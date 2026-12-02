@@ -49,6 +49,7 @@ pub use db::{
     Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats, format_number, preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
+pub use filament_api::PrefillRow;
 pub use error::{BackupError, CoreError, Result, SyncError};
 pub use events::{EngineEvent, ScanPhase};
 pub use file_ops::{OpKind, OpState, OpSummary};

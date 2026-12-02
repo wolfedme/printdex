@@ -236,3 +236,45 @@ async fn recipe_filament_roundtrip() {
     let got = e.model_data(m).await.unwrap().unwrap().recipe.unwrap();
     assert_eq!(got.filament, Some(f));
 }
+
+fn sliced_3mf(path: &std::path::Path, slice: &str) {
+    use std::io::Write;
+    let f = fs::File::create(path).unwrap();
+    let mut w = zip::ZipWriter::new(f);
+    let opts = zip::write::SimpleFileOptions::default();
+    w.start_file("Metadata/slice_info.config", opts).unwrap();
+    w.write_all(slice.as_bytes()).unwrap();
+    w.finish().unwrap();
+}
+
+#[tokio::test]
+async fn prefill_matches_colour() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib/Clip");
+    fs::create_dir_all(&root).unwrap();
+    sliced_3mf(
+        &root.join("clip.3mf"),
+        r##"<config><plate><filament id="1" type="PETG" color="#2C2A31" used_g="84.4"/>
+<filament id="2" type="PLA" color="#FFFFFF" used_g="3"/></plate></config>"##,
+    );
+    let e = Engine::open(&dir.path().join("data")).await.unwrap();
+    let lib = e.add_library(&dir.path().join("lib"), None).await.unwrap();
+    e.rescan(lib.id, CancellationToken::new()).await.unwrap();
+    let m = e.search("clip", 1).await.unwrap()[0].id;
+    let f = e.save_filament(&petg()).await.unwrap();
+    let mut teal = petg();
+    teal.id = printdex_core::FilamentId::new();
+    teal.name = "Jungle Teal".into();
+    teal.color = Some([0x2b, 0xb3, 0xb9]);
+    let t = e.save_filament(&teal).await.unwrap();
+    let black = e.add_spools(f, 1).await.unwrap()[0].id;
+    e.add_spools(t, 1).await.unwrap();
+    let rows = e.usage_prefill(m, &[]).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].grams, 84);
+    assert_eq!(rows[0].spool, Some(black));
+    assert_eq!(rows[0].material, Some(Material::Petg));
+    assert_eq!(rows[1].spool, None, "no white PLA in the drawer");
+    // Only the printed parts count.
+    assert!(e.usage_prefill(m, &["other.stl".into()]).await.unwrap().is_empty());
+}

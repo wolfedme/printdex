@@ -4,9 +4,93 @@
 use crate::engine::Engine;
 use crate::error::Result;
 use crate::events::EngineEvent;
-use crate::filament::{EventKind, Filament, FilamentView, Spool, SpoolEvent};
-use crate::ids::{FilamentId, SpoolEventId, SpoolId};
+use crate::filament::{
+    EventKind, Filament, FilamentView, Spool, SpoolEvent, color_distance, parse_color,
+};
+use crate::ids::{FilamentId, ModelId, SpoolEventId, SpoolId};
+use crate::model_data::Material;
 use crate::time::now_ms;
+use crate::walk::PrintableFormat;
+
+/// Colours closer than this count as the same filament colour.
+const SAME_COLOR: f32 = 40.0;
+
+/// A spool row Log a print can start with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefillRow {
+    pub material: Option<Material>,
+    pub color: Option<[u8; 3]>,
+    /// From the 3MF; 0 when unknown (the user types it).
+    pub grams: u32,
+    pub spool: Option<SpoolId>,
+}
+
+/// Picks the spool for filament of `material` and `color`: the recipe's
+/// filament first, then the closest colour, then an opened spool (use up
+/// what's open first), else none.
+fn pick_spool(
+    drawer: &[FilamentView],
+    material: Option<&Material>,
+    color: Option<[u8; 3]>,
+    recipe: Option<FilamentId>,
+    taken: &[SpoolId],
+) -> Option<SpoolId> {
+    let candidates: Vec<(&FilamentView, &crate::filament::SpoolView)> = drawer
+        .iter()
+        .filter(|f| !f.filament.archived)
+        .filter(|f| material.is_none_or(|m| &f.filament.material == m))
+        .flat_map(|f| f.on_hand().map(move |s| (f, s)))
+        .filter(|(_, s)| !taken.contains(&s.spool.id) && s.remaining_g > 0)
+        .collect();
+    // Prefer opened spools, then the least left, so open ones get used up.
+    let best = |mut v: Vec<(&FilamentView, &crate::filament::SpoolView)>| {
+        v.sort_by_key(|(_, s)| (!s.spool.opened, s.remaining_g, s.spool.number));
+        v.first().map(|(_, s)| s.spool.id)
+    };
+    if let Some(r) = recipe {
+        let of_recipe: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|(f, _)| f.filament.id == r)
+            .collect();
+        if !of_recipe.is_empty() && color.is_none() {
+            return best(of_recipe);
+        }
+    }
+    if let Some(c) = color {
+        let mut by_color: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter_map(|(f, s)| {
+                let d = color_distance(f.filament.color?, c);
+                (d < SAME_COLOR).then_some((f, s))
+            })
+            .collect();
+        if !by_color.is_empty() {
+            by_color.sort_by(|(fa, _), (fb, _)| {
+                let da = fa.filament.color.map_or(f32::MAX, |x| color_distance(x, c));
+                let db = fb.filament.color.map_or(f32::MAX, |x| color_distance(x, c));
+                da.total_cmp(&db)
+            });
+            let nearest = by_color.first().map(|(f, _)| f.filament.id);
+            return best(
+                by_color
+                    .into_iter()
+                    .filter(|(f, _)| Some(f.filament.id) == nearest)
+                    .collect(),
+            );
+        }
+        return None;
+    }
+    if recipe.is_some() {
+        return None;
+    }
+    candidates
+        .iter()
+        .any(|(_, s)| s.spool.opened)
+        .then(|| best(candidates.into_iter().filter(|(_, s)| s.spool.opened).collect()))
+        .flatten()
+}
 
 impl Engine {
     pub(crate) fn drawer_changed(&self) {
@@ -101,6 +185,98 @@ impl Engine {
         self.db.delete_spool(id).await?;
         self.drawer_changed();
         Ok(())
+    }
+
+    /// Spool rows to start Log a print with, for model `model` printing
+    /// `parts` (file names; empty: the whole model): one row per filament
+    /// its sliced 3MFs use, with grams and a matching spool. Without a
+    /// sliced 3MF, one row for the recipe's filament when it has one.
+    pub async fn usage_prefill(&self, model: ModelId, parts: &[String]) -> Result<Vec<PrefillRow>> {
+        let Some(detail) = self.db.model_detail(model).await? else {
+            return Ok(Vec::new());
+        };
+        let lib = self.db.library(detail.library_id).await?;
+        let recipe = self
+            .db
+            .model_data(model)
+            .await?
+            .and_then(|d| d.recipe)
+            .and_then(|r| r.filament);
+        let files: Vec<std::path::PathBuf> = detail
+            .parts
+            .iter()
+            .filter(|p| p.format == PrintableFormat::ThreeMf)
+            .filter(|p| {
+                parts.is_empty()
+                    || parts.iter().any(|n| {
+                        p.rel_path.rsplit('/').next() == Some(n.as_str()) || p.rel_path == *n
+                    })
+            })
+            .map(|p| lib.path.join(&p.rel_path))
+            .collect();
+        let fs = self.fs.clone();
+        let uses = tokio::task::spawn_blocking(move || {
+            let mut all: Vec<printdex_mesh::FilamentUse> = Vec::new();
+            for path in files {
+                let read = fs
+                    .open(&path)
+                    .map_err(printdex_mesh::MeshError::from)
+                    .and_then(|f| {
+                        printdex_mesh::threemf_filament_usage(f, printdex_mesh::Limits::default())
+                    });
+                match read {
+                    Ok(u) => {
+                        for x in u {
+                            match all
+                                .iter_mut()
+                                .find(|a| a.material == x.material && a.color == x.color)
+                            {
+                                Some(a) => a.grams += x.grams,
+                                None => all.push(x),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(path = %path.display(), error = %e, "no 3MF filament usage");
+                    }
+                }
+            }
+            all
+        })
+        .await
+        .unwrap_or_default();
+        let drawer = self.db.drawer().await?;
+        let mut taken = Vec::new();
+        let mut rows = Vec::new();
+        for u in uses {
+            let material = Material::parse(&u.material);
+            let color = u.color.as_deref().and_then(parse_color);
+            let spool = pick_spool(&drawer, material.as_ref(), color, recipe, &taken);
+            taken.extend(spool);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "rounded, clamped grams"
+            )]
+            let grams = u.grams.round().clamp(0.0, 100_000.0) as u32;
+            rows.push(PrefillRow {
+                material,
+                color,
+                grams,
+                spool,
+            });
+        }
+        if rows.is_empty()
+            && let Some(f) = recipe.and_then(|r| drawer.iter().find(|f| f.filament.id == r))
+        {
+            rows.push(PrefillRow {
+                material: Some(f.filament.material.clone()),
+                color: f.filament.color,
+                grams: 0,
+                spool: pick_spool(&drawer, None, None, recipe, &[]),
+            });
+        }
+        Ok(rows)
     }
 
     /// Deletes a filament and its spools, if no print used them.

@@ -489,6 +489,66 @@ pub fn filament<R: Read + Seek>(reader: R, limits: Limits) -> Result<Option<Stri
     Ok(None)
 }
 
+/// Filament a sliced 3MF uses, per filament slot over all its plates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilamentUse {
+    /// Material as the slicer wrote it ("PETG", "PLA-CF").
+    pub material: String,
+    /// `#rrggbb` (Bambu writes `#RRGGBB` or `#RRGGBBAA`), as written.
+    pub color: Option<String>,
+    pub grams: f32,
+}
+
+/// Grams of filament the sliced plates in the 3MF package `reader` use,
+/// from Bambu Studio / OrcaSlicer's `Metadata/slice_info.config`, summed
+/// per filament slot over all plates, in slot order. Empty when the
+/// package was not sliced by those slicers.
+pub fn filament_usage<R: Read + Seek>(reader: R, limits: Limits) -> Result<Vec<FilamentUse>> {
+    let mut zip =
+        zip::ZipArchive::new(BufReader::with_capacity(1 << 16, reader)).map_err(zip_err)?;
+    let cap = limits.max_entry_bytes.min(MAX_CONFIG);
+    let Some(name) = entry_name(&mut zip, "Metadata/slice_info.config") else {
+        return Ok(Vec::new());
+    };
+    let bytes = read_entry(&mut zip, &name, cap)?;
+    Ok(slice_info_usage(&bytes))
+}
+
+fn slice_info_usage(xml: &[u8]) -> Vec<FilamentUse> {
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut buf = Vec::new();
+    // Slot id -> use, kept in first-seen order.
+    let mut out: Vec<(String, FilamentUse)> = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == b"filament" => {
+                let id = attr(&e, b"id").unwrap_or_default();
+                let grams = attr(&e, b"used_g")
+                    .and_then(|g| g.trim().parse::<f32>().ok())
+                    .filter(|g| g.is_finite() && *g > 0.0)
+                    .unwrap_or(0.0);
+                let material = attr(&e, b"type").and_then(|t| clean(&t));
+                let color = attr(&e, b"color").and_then(|c| clean(&c));
+                match out.iter_mut().find(|(k, _)| *k == id) {
+                    Some((_, u)) => u.grams += grams,
+                    None => {
+                        if let Some(material) = material {
+                            out.push((id, FilamentUse { material, color, grams }));
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out.into_iter()
+        .map(|(_, u)| u)
+        .filter(|u| u.grams > 0.0)
+        .collect()
+}
+
 /// A usable filament name: trimmed, not blank.
 fn clean(s: &str) -> Option<String> {
     let s = s.trim();
@@ -815,6 +875,46 @@ mod tests {
             filament_of(&[("Metadata/project_settings.config", settings)]),
             Some("PLA".into())
         );
+    }
+
+    fn usage_of(entries: &[(&str, &[u8])]) -> Vec<FilamentUse> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(bytes).unwrap();
+        }
+        let bytes = w.finish().unwrap().into_inner();
+        filament_usage(Cursor::new(bytes), Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn usage_single_plate() {
+        let slice = br##"<config><plate><metadata key="index" value="1"/>
+<filament id="1" type="PETG" color="#2BB3B9" used_m="28.1" used_g="84.21"/></plate></config>"##;
+        let u = usage_of(&[("Metadata/slice_info.config", slice)]);
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].material, "PETG");
+        assert_eq!(u[0].color.as_deref(), Some("#2BB3B9"));
+        assert!((u[0].grams - 84.21).abs() < 0.01);
+    }
+
+    #[test]
+    fn usage_multi_plate_sums_and_multi_filament() {
+        let slice = br##"<config>
+<plate><filament id="1" type="PLA" color="#FFFFFF" used_g="10.5"/><filament id="2" type="PLA" color="#000000" used_g="2"/></plate>
+<plate><filament id="1" type="PLA" color="#FFFFFF" used_g="4.5"/><filament id="3" type="TPU" color="#FF00FF" used_g="0"/></plate>
+</config>"##;
+        let u = usage_of(&[("Metadata/slice_info.config", slice)]);
+        assert_eq!(u.len(), 2);
+        assert!((u[0].grams - 15.0).abs() < 0.01);
+        assert_eq!(u[1].color.as_deref(), Some("#000000"));
+    }
+
+    #[test]
+    fn usage_without_slice_info_is_empty() {
+        let settings = br#"{"filament_type": ["PLA"]}"#;
+        assert!(usage_of(&[("Metadata/project_settings.config", settings)]).is_empty());
     }
 
     #[test]
