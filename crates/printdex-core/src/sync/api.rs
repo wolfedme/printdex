@@ -97,34 +97,37 @@ impl Engine {
     /// (`<library>/.printdex/sync`). A non-empty passphrase encrypts a new
     /// space; joining an encrypted one needs its passphrase.
     pub async fn add_library_space(&self, lib: LibraryId, passphrase: &str) -> Result<SpaceInfo> {
-        let library = self.db.library(lib).await?;
-        for s in self.db.sync_spaces().await? {
-            if s.kind == SpaceKind::Library && s.library_id == Some(lib) {
-                return Err(SyncError::AlreadyLinked.into());
+        self.user_write(async {
+            let library = self.db.library(lib).await?;
+            for s in self.db.sync_spaces().await? {
+                if s.kind == SpaceKind::Library && s.library_id == Some(lib) {
+                    return Err(SyncError::AlreadyLinked.into());
+                }
             }
-        }
-        let store = FolderStore::new(library_space_dir(&library.path));
-        let (file, created) = self.create_or_join(&store, passphrase, true).await?;
-        let lib_sync = file.library.ok_or(SyncError::Corrupt)?;
-        let id = self
-            .db
-            .insert_space(
-                SpaceKind::Library,
-                Some(lib),
-                None,
-                &library.display_name,
-                file.space_id,
-                file.kdf.is_some(),
-                now_ms(),
-            )
-            .await?;
-        self.after_add(id, &file, passphrase, true).await?;
-        if created {
-            self.write_library_file(&store, lib_sync, &library.display_name)
+            let store = FolderStore::new(library_space_dir(&library.path));
+            let (file, created) = self.create_or_join(&store, passphrase, true).await?;
+            let lib_sync = file.library.ok_or(SyncError::Corrupt)?;
+            let id = self
+                .db
+                .insert_space(
+                    SpaceKind::Library,
+                    Some(lib),
+                    None,
+                    &library.display_name,
+                    file.space_id,
+                    file.kdf.is_some(),
+                    now_ms(),
+                )
                 .await?;
-        }
-        self.link_in(id, lib, lib_sync).await?;
-        self.space_info(id).await
+            self.after_add(id, &file, passphrase, true).await?;
+            if created {
+                self.write_library_file(&store, lib_sync, &library.display_name)
+                    .await?;
+            }
+            self.link_in(id, lib, lib_sync).await?;
+            self.space_info(id).await
+        })
+        .await
     }
 
     /// Creates or joins a space on a folder or remote target.
@@ -135,29 +138,32 @@ impl Engine {
         passphrase: &str,
         remember: bool,
     ) -> Result<SpaceInfo> {
-        let limit = self.backup_config().await?.schedule.upload_limit_kib;
-        let store = super::store::open_store(&target, secrets, limit)?;
-        let (file, _) = self
-            .create_or_join(store.as_ref(), passphrase, false)
-            .await?;
-        let json = serde_json::to_string(&target).map_err(|_| SyncError::Corrupt)?;
-        let id = self
-            .db
-            .insert_space(
-                SpaceKind::Target,
-                None,
-                Some(&json),
-                &space_name(&target),
-                file.space_id,
-                file.kdf.is_some(),
-                now_ms(),
-            )
-            .await?;
-        if let Some(s) = &secrets.secret {
-            self.secrets.set(&secret_key(id), s, remember);
-        }
-        self.after_add(id, &file, passphrase, remember).await?;
-        self.space_info(id).await
+        self.user_write(async {
+            let limit = self.backup_config().await?.schedule.upload_limit_kib;
+            let store = super::store::open_store(&target, secrets, limit)?;
+            let (file, _) = self
+                .create_or_join(store.as_ref(), passphrase, false)
+                .await?;
+            let json = serde_json::to_string(&target).map_err(|_| SyncError::Corrupt)?;
+            let id = self
+                .db
+                .insert_space(
+                    SpaceKind::Target,
+                    None,
+                    Some(&json),
+                    &space_name(&target),
+                    file.space_id,
+                    file.kdf.is_some(),
+                    now_ms(),
+                )
+                .await?;
+            if let Some(s) = &secrets.secret {
+                self.secrets.set(&secret_key(id), s, remember);
+            }
+            self.after_add(id, &file, passphrase, remember).await?;
+            self.space_info(id).await
+        })
+        .await
     }
 
     async fn after_add(
@@ -246,22 +252,25 @@ impl Engine {
 
     /// Unlocks an encrypted space with its passphrase.
     pub async fn unlock_space(&self, space: i64, passphrase: &str, remember: bool) -> Result<()> {
-        let row = self.space_row(space).await?;
-        let store = self.space_store(&row).await?;
-        let bytes = store
-            .read(SPACE_FILE)
-            .await?
-            .ok_or(SyncError::Unreachable("space.toml is missing".into()))?;
-        let file = parse_space_file(&bytes)?;
-        let key = derive_checked(passphrase, &file).await?;
-        self.sync
-            .keys
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(space, key);
-        self.secrets.set(&pass_key(space), passphrase, remember);
-        self.sync.poke.notify_one();
-        Ok(())
+        self.user_write(async {
+            let row = self.space_row(space).await?;
+            let store = self.space_store(&row).await?;
+            let bytes = store
+                .read(SPACE_FILE)
+                .await?
+                .ok_or(SyncError::Unreachable("space.toml is missing".into()))?;
+            let file = parse_space_file(&bytes)?;
+            let key = derive_checked(passphrase, &file).await?;
+            self.sync
+                .keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(space, key);
+            self.secrets.set(&pass_key(space), passphrase, remember);
+            self.sync.poke.notify_one();
+            Ok(())
+        })
+        .await
     }
 
     /// Libraries published in a space, with a suggested local match.
@@ -334,49 +343,58 @@ impl Engine {
         lib: LibraryId,
         remote: Option<Uuid>,
     ) -> Result<()> {
-        let row = self.space_row(space).await?;
-        if row.kind == SpaceKind::Library {
-            return Err(SyncError::AlreadyLinked.into());
-        }
-        let links = self.db.sync_links(space).await?;
-        if links.iter().any(|(l, s)| *l == lib || Some(*s) == remote) {
-            return Err(SyncError::AlreadyLinked.into());
-        }
-        let library = self.db.library(lib).await?;
-        let lib_sync = match remote {
-            Some(id) => id,
-            None => {
-                let id = Uuid::now_v7();
-                let store = self.space_store(&row).await?;
-                self.write_library_file(store.as_ref(), id, &library.display_name)
-                    .await?;
-                id
+        self.user_write(async {
+            let row = self.space_row(space).await?;
+            if row.kind == SpaceKind::Library {
+                return Err(SyncError::AlreadyLinked.into());
             }
-        };
-        self.link_in(space, lib, lib_sync).await
+            let links = self.db.sync_links(space).await?;
+            if links.iter().any(|(l, s)| *l == lib || Some(*s) == remote) {
+                return Err(SyncError::AlreadyLinked.into());
+            }
+            let library = self.db.library(lib).await?;
+            let lib_sync = match remote {
+                Some(id) => id,
+                None => {
+                    let id = Uuid::now_v7();
+                    let store = self.space_store(&row).await?;
+                    self.write_library_file(store.as_ref(), id, &library.display_name)
+                        .await?;
+                    id
+                }
+            };
+            self.link_in(space, lib, lib_sync).await
+        })
+        .await
     }
 
     /// Stops syncing a library in a space. Local data stays.
     pub async fn unlink_library(&self, space: i64, lib: LibraryId) -> Result<()> {
-        if !self.db.unlink_library(space, lib).await? {
-            return Err(SyncError::NotLinked.into());
-        }
-        Ok(())
+        self.user_write(async {
+            if !self.db.unlink_library(space, lib).await? {
+                return Err(SyncError::NotLinked.into());
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Leaves a space. Local data stays and nothing in the space is
     /// deleted.
     pub async fn remove_space(&self, space: i64) -> Result<()> {
-        self.space_row(space).await?;
-        self.db.remove_space(space).await?;
-        self.secrets.delete(&pass_key(space));
-        self.secrets.delete(&secret_key(space));
-        self.sync
-            .keys
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&space);
-        Ok(())
+        self.user_write(async {
+            self.space_row(space).await?;
+            self.db.remove_space(space).await?;
+            self.secrets.delete(&pass_key(space));
+            self.secrets.delete(&secret_key(space));
+            self.sync
+                .keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&space);
+            Ok(())
+        })
+        .await
     }
 
     /// Every space and how its syncing goes.
@@ -458,27 +476,30 @@ impl Engine {
     /// Forgets a device that hasn't synced for 30 days and removes its
     /// files from the space.
     pub async fn forget_device(&self, space: i64, install: Uuid) -> Result<()> {
-        let row = self.space_row(space).await?;
-        let device = self
-            .db
-            .sync_devices(space)
-            .await?
-            .into_iter()
-            .find(|d| d.install == install)
-            .ok_or(SyncError::SpaceNotFound)?;
-        if now_ms() - device.last_seen < FORGET_AFTER_MS {
-            return Err(SyncError::DeviceRecent.into());
-        }
-        let store = self.space_store(&row).await?;
-        let base = format!("installs/{}", install.hyphenated());
-        for dir in [super::log::log_dir(install), super::log::snap_dir(install)] {
-            for name in store.list(&dir).await? {
-                store.delete(&format!("{dir}/{name}")).await?;
+        self.user_write(async {
+            let row = self.space_row(space).await?;
+            let device = self
+                .db
+                .sync_devices(space)
+                .await?
+                .into_iter()
+                .find(|d| d.install == install)
+                .ok_or(SyncError::SpaceNotFound)?;
+            if now_ms() - device.last_seen < FORGET_AFTER_MS {
+                return Err(SyncError::DeviceRecent.into());
             }
-        }
-        store.delete(&format!("{base}/device.toml")).await?;
-        self.db.remove_device(space, install).await?;
-        Ok(())
+            let store = self.space_store(&row).await?;
+            let base = format!("installs/{}", install.hyphenated());
+            for dir in [super::log::log_dir(install), super::log::snap_dir(install)] {
+                for name in store.list(&dir).await? {
+                    store.delete(&format!("{dir}/{name}")).await?;
+                }
+            }
+            store.delete(&format!("{base}/device.toml")).await?;
+            self.db.remove_device(space, install).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// "Edited elsewhere" entries of a model, newest first.
@@ -488,47 +509,51 @@ impl Engine {
 
     /// Puts a kept value back (as a new change of this install).
     pub async fn restore_edit(&self, id: Uuid) -> Result<()> {
-        let e = self
-            .db
-            .edit_entry(id)
-            .await?
-            .ok_or(CoreError::ModelNotFound)?;
-        let text = e.value.as_str().unwrap_or_default().to_owned();
-        match Key::parse(&e.key) {
-            Some(Key::Model {
-                field: ModelField::Notes,
-                ..
-            }) => self.set_notes(e.model, &text).await?,
-            Some(Key::Recipe {
-                field: RecipeField::Notes,
-                ..
-            }) => {
-                let notes = serde_json::from_value(e.value.clone()).unwrap_or_default();
-                let mut r = self
-                    .db
-                    .model_data(e.model)
-                    .await?
-                    .and_then(|d| d.recipe)
-                    .unwrap_or_default();
-                r.notes = notes;
-                self.set_recipe(e.model, Some(&r)).await?;
+        self.user_write(async {
+            let e = self
+                .db
+                .edit_entry(id)
+                .await?
+                .ok_or(CoreError::ModelNotFound)?;
+            let text = e.value.as_str().unwrap_or_default().to_owned();
+            match Key::parse(&e.key) {
+                Some(Key::Model {
+                    field: ModelField::Notes,
+                    ..
+                }) => self.set_notes(e.model, &text).await?,
+                Some(Key::Recipe {
+                    field: RecipeField::Notes,
+                    ..
+                }) => {
+                    let notes = serde_json::from_value(e.value.clone()).unwrap_or_default();
+                    let mut r = self
+                        .db
+                        .model_data(e.model)
+                        .await?
+                        .and_then(|d| d.recipe)
+                        .unwrap_or_default();
+                    r.notes = notes;
+                    self.set_recipe(e.model, Some(&r)).await?;
+                }
+                Some(Key::Attempt {
+                    attempt,
+                    field: AttemptField::Notes,
+                    ..
+                }) => {
+                    let (_, mut a) = self.db.attempt(AttemptId(attempt)).await?;
+                    a.notes = text;
+                    self.update_attempt(&a).await?;
+                }
+                _ => {}
             }
-            Some(Key::Attempt {
-                attempt,
-                field: AttemptField::Notes,
-                ..
-            }) => {
-                let (_, mut a) = self.db.attempt(AttemptId(attempt)).await?;
-                a.notes = text;
-                self.update_attempt(&a).await?;
-            }
-            _ => {}
-        }
-        self.db.dismiss_edit(id).await
+            self.db.dismiss_edit(id).await
+        })
+        .await
     }
 
     pub async fn dismiss_edit(&self, id: Uuid) -> Result<()> {
-        self.db.dismiss_edit(id).await
+        self.user_write(async { self.db.dismiss_edit(id).await })
+            .await
     }
 
     /// Which other device last changed this model's notes and attempts.

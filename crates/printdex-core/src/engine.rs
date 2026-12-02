@@ -379,7 +379,8 @@ impl Engine {
     }
 
     /// Runs a command the user started that writes the database. Every
-    /// public command that writes (here, in `user_data.rs`, and file
+    /// public command that writes (here, in `user_data.rs`,
+    /// `filament_api.rs`, `backup/config.rs` and `sync/api.rs`, and file
     /// actions through `execute`) goes through it, so a full disk under the
     /// database is [`CoreError::DiskFull`] with the database file rather
     /// than a raw `SQLITE_FULL`. Background work classifies its own errors.
@@ -714,6 +715,33 @@ mod disk_full_tests {
         .unwrap();
         let name = "n".repeat(512 * 1024);
         let r = engine.rename_library(lib.id, &name).await;
+        assert!(
+            matches!(&r, Err(CoreError::DiskFull(p)) if *p == data.join(DB_FILE)),
+            "{r:?}"
+        );
+    }
+
+    /// The filament drawer's writes are user commands too.
+    #[tokio::test]
+    async fn save_filament_on_full_database_is_disk_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let engine = Engine::open_with_cache(&data, &dir.path().join("cache"))
+            .await
+            .unwrap();
+        let (pages,): (i64,) = sqlx::query_as("PRAGMA page_count")
+            .fetch_one(engine.db.writer())
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA max_page_count = {pages}"
+        )))
+        .execute(engine.db.writer())
+        .await
+        .unwrap();
+        let mut f = crate::filament::Filament::new(crate::model_data::Material::Petg);
+        f.notes = "n".repeat(512 * 1024);
+        let r = engine.save_filament(&f).await;
         assert!(
             matches!(&r, Err(CoreError::DiskFull(p)) if *p == data.join(DB_FILE)),
             "{r:?}"
