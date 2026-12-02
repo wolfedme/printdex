@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM scan_skips\n                     WHERE library_id = ? AND (path = ? OR (path >= ? AND path < ?))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "3d202fc269f0002939dedfb65ba3cf67d0735fbd9f7d6a79b3628d047eb3af61"
+}

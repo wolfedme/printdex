@@ -259,15 +259,22 @@ fn start_watcher(
 }
 
 /// `path` relative to `root`, `/`-joined: `Some("")` for the root itself,
-/// `None` for paths outside it, non-UTF-8 paths, and Printdex's own
-/// sidecars (writing one must not trigger a rescan).
+/// `None` for paths outside it and Printdex's own sidecars (writing one
+/// must not trigger a rescan). A path with a non-UTF-8 component maps to
+/// its nearest UTF-8 ancestor (`""` for the root), so the folder is
+/// rescanned and the rest of it stays watched.
 fn relevant(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
+    let mut cut = false;
     for c in rel.components() {
-        parts.push(c.as_os_str().to_str()?);
+        let Some(name) = c.as_os_str().to_str() else {
+            cut = true;
+            break;
+        };
+        parts.push(name);
     }
-    if parts.last().is_some_and(|n| is_sidecar_name(n)) {
+    if !cut && parts.last().is_some_and(|n| is_sidecar_name(n)) {
         return None;
     }
     Some(parts.join("/"))
@@ -485,6 +492,21 @@ mod tests {
         assert_eq!(relevant(root, Path::new("/elsewhere/x")), None);
         assert_eq!(relevant(root, Path::new("/lib/a/.printdex.toml")), None);
         assert_eq!(relevant(root, Path::new("/lib/.b.stl.printdex.toml")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_change_triggers_parent_rescan() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new("/lib");
+        let bad = |rel: &[u8]| Path::new("/lib").join(OsStr::from_bytes(rel));
+        assert_eq!(
+            relevant(root, &bad(b"a/b/bad\xff/x.stl")).as_deref(),
+            Some("a/b")
+        );
+        assert_eq!(relevant(root, &bad(b"a/bad\xff.stl")).as_deref(), Some("a"));
+        assert_eq!(relevant(root, &bad(b"bad\xff.stl")).as_deref(), Some(""));
     }
 
     #[test]

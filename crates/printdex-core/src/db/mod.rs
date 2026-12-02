@@ -11,6 +11,7 @@ pub(crate) mod organize;
 mod prints;
 mod search;
 mod sidecars;
+mod skips;
 pub(crate) mod sync;
 mod thumbs;
 
@@ -53,6 +54,7 @@ pub use search::{
     to_fts_query,
 };
 pub use sidecars::{SidecarState, SidecarTarget};
+pub use skips::SkippedFile;
 pub use sync::{DeviceRow, EditEntry, FieldRow, SpaceKind, SpaceRow};
 pub use thumbs::{
     IMAGE_EXTENSIONS, ImageSource, ModelSources, PartSource, ramp as preview_ramp, render_material,

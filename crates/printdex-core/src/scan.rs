@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::cpu::run_cpu;
-use crate::db::{Db, KnownFile, Library};
+use crate::db::{Db, KnownFile, Library, SkippedFile};
 use crate::error::{CoreError, Result};
 use crate::events::{EngineEvent, ScanPhase};
 use crate::fingerprint::{Fingerprint, fingerprint_with};
@@ -404,16 +404,19 @@ async fn run_scan_with(
         return Err(CoreError::LibraryOffline(lib.path.clone()));
     }
     let mut keep = Vec::new();
+    let mut skip_rows = Vec::with_capacity(walked.skipped.len());
     for skipped in &walked.skipped {
+        let rel = skipped.path.strip_prefix(&lib.path).ok();
+        if let Some(display) = rel.map(rel_lossy) {
+            skip_rows.push(SkippedFile {
+                path: display,
+                reason: skipped.reason,
+            });
+        }
         if skipped.reason != SkipReason::Unreadable {
             continue;
         }
-        match skipped
-            .path
-            .strip_prefix(&lib.path)
-            .ok()
-            .and_then(rel_string)
-        {
+        match rel.and_then(rel_string) {
             Some(rel) if !rel.is_empty() => keep.push(rel),
             // The root itself (or something outside it) failed.
             _ => return Err(CoreError::LibraryOffline(lib.path.clone())),
@@ -447,6 +450,15 @@ async fn run_scan_with(
     // Drop files that vanished or changed mid-scan; re-key fingerprints to
     // the new indices.
     if !failed.is_empty() {
+        skip_rows.extend(
+            failed
+                .iter()
+                .filter_map(|&i| files.get(i))
+                .map(|f| SkippedFile {
+                    path: f.rel_path.clone(),
+                    reason: SkipReason::Unreadable,
+                }),
+        );
         keep.extend(
             failed
                 .iter()
@@ -514,6 +526,7 @@ async fn run_scan_with(
             },
         )
         .await?;
+    db.replace_skips(lib.id, subtrees, &skip_rows).await?;
     if subtrees.is_none() {
         db.set_last_full_scan(lib.id, now_ms()).await?;
         // The scan reached the folder: rows missing longer than the grace
@@ -624,6 +637,16 @@ fn scope_of(subtrees: &[String]) -> Option<Vec<String>> {
     tops.sort_unstable();
     tops.dedup();
     Some(tops)
+}
+
+/// `/`-joined relative path for display; a name that is not UTF-8 shows
+/// with replacement characters.
+fn rel_lossy(rel: &Path) -> String {
+    let parts: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    parts.join("/")
 }
 
 /// `/`-joined UTF-8 relative path, or `None` if not representable.

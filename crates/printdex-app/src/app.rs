@@ -318,6 +318,10 @@ pub struct App {
     pub apps_kept: bool,
     /// The library whose "Remove" asks for confirmation.
     pub confirm_remove: Option<LibraryId>,
+    /// Per library: how many paths its scans skipped, and the first few.
+    pub skips: HashMap<LibraryId, (u64, Vec<printdex_core::SkippedFile>)>,
+    /// The library whose skipped paths are showing in Settings.
+    pub skips_open: Option<LibraryId>,
     /// Libraries whose folder can't be reached, with the time it was
     /// noticed ("14:02"). Their models stay browsable.
     pub offline: HashMap<LibraryId, String>,
@@ -410,6 +414,9 @@ pub enum Message {
     OpenSettings,
     Back,
     ShowSection(SettingsSection),
+    /// A library's skipped paths, read after a scan.
+    Skips(LibraryId, Box<(u64, Vec<printdex_core::SkippedFile>)>),
+    ToggleSkips(LibraryId),
     AskRemove(LibraryId),
     CancelRemove,
     ConfirmRemove(LibraryId),
@@ -512,6 +519,8 @@ impl App {
             settings_kept,
             apps_kept,
             confirm_remove: None,
+            skips: HashMap::new(),
+            skips_open: None,
             offline: HashMap::new(),
             renaming: None,
             settings,
@@ -787,6 +796,12 @@ impl App {
                     .filter(|l| self.library(l.id).is_none())
                     .map(|l| self.check_status(l.id, false))
                     .collect();
+                let skips: Vec<_> = libraries
+                    .iter()
+                    .filter(|l| self.library(l.id).is_none())
+                    .map(|l| self.load_skips(l.id))
+                    .collect();
+                let checks: Vec<_> = checks.into_iter().chain(skips).collect();
                 self.libraries = libraries;
                 self.counts = counts;
                 self.offline
@@ -883,13 +898,17 @@ impl App {
                 match result {
                     Ok(summary) => {
                         tracing::info!(?summary, "scan finished");
+                        let skips = self.load_skips(id);
                         if summary.partial {
-                            return Task::none();
+                            return skips;
                         }
                         let Some(name) = self.library(id).map(|l| l.display_name.clone()) else {
-                            return Task::none();
+                            return skips;
                         };
-                        self.show_info(scan_summary_text(&name, &summary, first))
+                        Task::batch([
+                            skips,
+                            self.show_info(scan_summary_text(&name, &summary, first)),
+                        ])
                     }
                     Err(e) if matches!(*e, CoreError::Cancelled) => Task::none(),
                     Err(e) if matches!(*e, CoreError::LibraryOffline(_)) => {
@@ -1039,6 +1058,21 @@ impl App {
                 // Thumbnails are rendered again as they come on screen.
                 self.thumbs.clear();
                 self.measure_cache()
+            }
+            Message::Skips(id, list) => {
+                if list.0 == 0 {
+                    self.skips.remove(&id);
+                    if self.skips_open == Some(id) {
+                        self.skips_open = None;
+                    }
+                } else if self.library(id).is_some() {
+                    self.skips.insert(id, *list);
+                }
+                Task::none()
+            }
+            Message::ToggleSkips(id) => {
+                self.skips_open = (self.skips_open != Some(id)).then_some(id);
+                Task::none()
             }
             Message::AskRemove(id) => {
                 self.confirm_remove = Some(id);
@@ -1759,6 +1793,23 @@ impl App {
         self.error = Some(error_text(e));
     }
 
+    /// Reads the paths scans skipped in library `id`.
+    fn load_skips(&self, id: LibraryId) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { engine.skipped_files(id, SKIPS_SHOWN).await },
+            move |r| match r {
+                Ok(list) => Message::Skips(id, Box::new(list)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not read the skipped files");
+                    Message::Skips(id, Box::new((0, Vec::new())))
+                }
+            },
+        )
+    }
+
     pub(crate) fn load_libraries(&self) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
@@ -1856,6 +1907,9 @@ pub(crate) fn launch(
     )
 }
 
+/// How many skipped paths Settings lists per library.
+pub const SKIPS_SHOWN: u32 = 50;
+
 /// How long the scan summary stays.
 const SCAN_NOTE: std::time::Duration = std::time::Duration::from_secs(6);
 
@@ -1863,6 +1917,21 @@ const SCAN_NOTE: std::time::Duration = std::time::Duration::from_secs(6);
 /// changed: "Workshop rescanned in 0.4 s: 3 new, 2 moved with everything
 /// you wrote". Real numbers only; speed is the feature, so the time shows.
 pub fn scan_summary_text(library: &str, s: &ScanSummary, first: bool) -> String {
+    let text = scan_summary_base(library, s, first);
+    if s.skipped == 0 {
+        return text;
+    }
+    let skipped = t_args(
+        "scan-skipped",
+        &[
+            ("count", Arg::count(s.skipped)),
+            ("n", Arg::str(crate::format::group(s.skipped))),
+        ],
+    );
+    format!("{text} {skipped}")
+}
+
+fn scan_summary_base(library: &str, s: &ScanSummary, first: bool) -> String {
     let time = scan_time(s.duration_ms);
     let lib = || Arg::str(library.to_owned());
     if first {
@@ -2074,6 +2143,18 @@ mod tests {
             duration_ms: ms,
             partial: false,
         }
+    }
+
+    #[test]
+    fn scan_summary_mentions_skipped() {
+        let mut s = summary(0, 0, 0, 380);
+        let plain = scan_summary_text("Workshop", &s, false);
+        s.skipped = 3;
+        let text = scan_summary_text("Workshop", &s, false);
+        assert!(text.starts_with(&plain), "{text}");
+        assert!(text.ends_with("3 files skipped."), "{text}");
+        s.skipped = 1;
+        assert!(scan_summary_text("Workshop", &s, true).ends_with("1 file skipped."));
     }
 
     #[test]

@@ -165,6 +165,15 @@ fn libraries(app: &App, p: Palette) -> Element<'_, Message> {
     for lib in &app.libraries {
         table = table.push(widgets::hairline(p));
         table = table.push(library_row(app, p, lib));
+        if let Some((total, list)) = app.skips.get(&lib.id) {
+            table = table.push(skips_row(
+                p,
+                lib.id,
+                *total,
+                list,
+                app.skips_open == Some(lib.id),
+            ));
+        }
         if app.confirm_remove == Some(lib.id) {
             table = table.push(confirm_row(p, lib));
         }
@@ -518,6 +527,77 @@ pub(super) fn small_button<'a>(p: Palette, label: String, msg: Message) -> Eleme
         .style(move |_, status| p.button_secondary(status))
         .on_press(msg)
         .into()
+}
+
+/// "N files skipped" under a library, opening into the paths and why.
+fn skips_row<'a>(
+    p: Palette,
+    id: printdex_core::LibraryId,
+    total: u64,
+    list: &[printdex_core::SkippedFile],
+    open: bool,
+) -> Element<'a, Message> {
+    let label = t_args(
+        "scan-skipped-library",
+        &[("count", Arg::count(total)), ("n", Arg::str(group(total)))],
+    );
+    let toggle = button(
+        row![
+            icons::icon(
+                if open {
+                    Icon::ChevronDown
+                } else {
+                    Icon::Chevron
+                },
+                theme::ICON_DENSE,
+                p.n.ink_2
+            ),
+            text(label)
+                .size(theme::SIZE_CAPTION)
+                .font(theme::FONT_MEDIUM),
+        ]
+        .spacing(theme::S2)
+        .align_y(Alignment::Center),
+    )
+    .padding([4.0, theme::S3])
+    .style(move |_, status| p.button_ghost(status))
+    .on_press(Message::ToggleSkips(id));
+    let mut col = column![toggle].spacing(theme::S2);
+    if open {
+        for s in list {
+            let why = match s.reason {
+                printdex_core::SkipReason::NonUtf8 => t("scan-skip-non-utf8"),
+                printdex_core::SkipReason::Unreadable => t("scan-skip-unreadable"),
+            };
+            col = col.push(
+                row![
+                    text(s.path.clone())
+                        .size(theme::SIZE_DATA)
+                        .font(theme::FONT_DATA)
+                        .color(p.n.ink)
+                        .wrapping(text::Wrapping::None)
+                        .width(Length::FillPortion(3)),
+                    text(why)
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_2)
+                        .width(Length::FillPortion(2)),
+                ]
+                .spacing(theme::S5),
+            );
+        }
+        let shown = u64::try_from(list.len()).unwrap_or(u64::MAX);
+        if total > shown {
+            col = col.push(
+                text(t_args(
+                    "scan-skipped-more",
+                    &[("n", Arg::str(group(total - shown)))],
+                ))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_2),
+            );
+        }
+    }
+    container(col).padding([theme::S2, theme::S5]).into()
 }
 
 fn confirm_row<'a>(p: Palette, lib: &Library) -> Element<'a, Message> {

@@ -395,6 +395,17 @@ impl Engine {
         self.db.libraries().await
     }
 
+    /// How many paths scans skipped in library `lib` (names that are not
+    /// UTF-8, folders that could not be read), and the first `limit` of
+    /// them by path.
+    pub async fn skipped_files(
+        &self,
+        lib: LibraryId,
+        limit: u32,
+    ) -> Result<(u64, Vec<crate::db::SkippedFile>)> {
+        self.db.skipped_files(lib, limit).await
+    }
+
     /// The library registered at `path`, if any.
     pub async fn library_by_path(&self, path: &Path) -> Result<Option<Library>> {
         let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());

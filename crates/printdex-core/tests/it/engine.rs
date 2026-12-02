@@ -385,3 +385,94 @@ async fn library_status_offline_when_root_missing() {
         LibraryStatus::Offline
     );
 }
+
+/// Whether this process is held to file permissions (root is not).
+#[cfg(unix)]
+fn permissions_enforced(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let probe = dir.join("probe");
+    fs::create_dir_all(&probe).unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).unwrap();
+    let enforced = fs::read_dir(&probe).is_err();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir(&probe).unwrap();
+    enforced
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn skipped_files_are_recorded() {
+    use printdex_core::SkipReason;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fx::new().await;
+    if !permissions_enforced(f.dir.path()) {
+        return;
+    }
+    let root = f.lib(&["Dragon/a.stl", "Orc/orc.stl", "Locked/b.stl"]);
+    fs::write(root.join(OsStr::from_bytes(b"Bad\xff.stl")), b"x").unwrap();
+    fs::set_permissions(root.join("Locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    let scanned = f.engine.rescan(lib.id, go()).await;
+    fs::set_permissions(root.join("Locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    let summary = scanned.unwrap();
+    assert_eq!(summary.skipped, 2);
+    let (total, list) = f.engine.skipped_files(lib.id, 50).await.unwrap();
+    assert_eq!(total, 2);
+    let got: Vec<(&str, SkipReason)> = list.iter().map(|s| (s.path.as_str(), s.reason)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("Bad\u{fffd}.stl", SkipReason::NonUtf8),
+            ("Locked", SkipReason::Unreadable)
+        ]
+    );
+    // Siblings are indexed, and the list can be cut short.
+    assert_eq!(f.engine.search("dragon", 10).await.unwrap().len(), 1);
+    assert_eq!(f.engine.search("orc", 10).await.unwrap().len(), 1);
+    let (total, list) = f.engine.skipped_files(lib.id, 1).await.unwrap();
+    assert_eq!((total, list.len()), (2, 1));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn skips_are_replaced_on_rescan() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fx::new().await;
+    let root = f.lib(&["Dragon/a.stl"]);
+    let bad = root.join(OsStr::from_bytes(b"Bad\xff.stl"));
+    fs::write(&bad, b"x").unwrap();
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    assert_eq!(f.engine.skipped_files(lib.id, 50).await.unwrap().0, 1);
+    fs::rename(&bad, root.join("Good.stl")).unwrap();
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    let (total, list) = f.engine.skipped_files(lib.id, 50).await.unwrap();
+    assert_eq!((total, list.len()), (0, 0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subtree_scan_replaces_only_its_own_skips() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fx::new().await;
+    let root = f.lib(&["A/a.stl", "B/b.stl"]);
+    let bad_a = root.join("A").join(OsStr::from_bytes(b"x\xff.stl"));
+    let bad_b = root.join("B").join(OsStr::from_bytes(b"y\xff.stl"));
+    fs::write(&bad_a, b"x").unwrap();
+    fs::write(&bad_b, b"x").unwrap();
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    assert_eq!(f.engine.skipped_files(lib.id, 50).await.unwrap().0, 2);
+    fs::remove_file(&bad_a).unwrap();
+    f.engine
+        .rescan_paths(lib.id, vec!["A".into()], go())
+        .await
+        .unwrap();
+    let (total, list) = f.engine.skipped_files(lib.id, 50).await.unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(list[0].path, "B/y\u{fffd}.stl");
+}

@@ -44,7 +44,8 @@ pub mod walk;
 
 pub use db::{
     AssetInfo, ChangeMode, Library, LibraryKind, ModelDetail, ModelHit, PartInfo, RecipeFacts,
-    Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats, format_number, preview_ramp,
+    Scope, SearchFilter, SkippedFile, Smart, SmartCounts, SortOrder, Stats, format_number,
+    preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
 pub use error::{BackupError, CoreError, Result, SyncError};
@@ -63,7 +64,7 @@ pub use thumbs::{
     DEFAULT_CACHE_LIMIT, Detail, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure, ThumbKind,
     ThumbTarget, ThumbnailService,
 };
-pub use walk::PrintableFormat;
+pub use walk::{PrintableFormat, SkipReason};
 
 /// Version of the engine crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -46,6 +46,17 @@ scan-change-moved = { $count ->
 }
 scan-change-back = { $n } back
 scan-change-missing = { $n } missing
+scan-skipped = { $count ->
+    [one] 1 file skipped.
+   *[other] { $n } files skipped.
+}
+scan-skipped-library = { $count ->
+    [one] 1 file skipped
+   *[other] { $n } files skipped
+}
+scan-skipped-more = And { $n } more.
+scan-skip-non-utf8 = The name is not valid text
+scan-skip-unreadable = Printdex could not read it
 
 toolbar-search = Search models
 toolbar-rescan = Rescan
