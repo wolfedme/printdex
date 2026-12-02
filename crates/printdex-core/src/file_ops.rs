@@ -865,7 +865,8 @@ fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
 /// Everything else keeps its own kind: a `FileSystem` source's kind (a full
 /// disk is `StorageFull`, so it becomes [`CoreError::DiskFull`]; a refused
 /// permission stays `PermissionDenied`), a vanished item is `NotFound`, and
-/// any other error (`Os`, other `Unknown`, root, path and string errors) is
+/// Windows shell codes in `Os` are mapped by [`os_error_kind`]; any other
+/// error (other `Os`, other `Unknown`, root, path and string errors) is
 /// `Other`.
 #[cfg(all(
     unix,
@@ -904,9 +905,31 @@ fn file_system_kind(_: &trash::Error, _: &[PathBuf]) -> Option<io::ErrorKind> {
     None
 }
 
+/// What a Windows shell HRESULT from trash's `Error::Os` means, for the
+/// ones Printdex tells apart (values from `windows::Win32::UI::Shell`,
+/// reported by trash 5.4.0's `windows.rs` per failed item). A drive or
+/// share without a Recycle Bin is `Unsupported`: with `FOF_WANTNUKEWARNING`
+/// and no UI, Windows skips the item instead of deleting it for good.
+fn os_error_kind(code: i32) -> Option<io::ErrorKind> {
+    const RECYCLE_FORCE_NUKE: u32 = 0x8027_0036;
+    const RECYCLE_BIN_NOT_FOUND: u32 = 0x8027_003A;
+    const DISK_FULL: u32 = 0x8027_0032;
+    const DISK_FULL_CLEAN: u32 = 0x8027_0033;
+    match u32::from_ne_bytes(code.to_ne_bytes()) {
+        RECYCLE_FORCE_NUKE | RECYCLE_BIN_NOT_FOUND => Some(io::ErrorKind::Unsupported),
+        DISK_FULL | DISK_FULL_CLEAN => Some(io::ErrorKind::StorageFull),
+        _ => None,
+    }
+}
+
 fn trash_error(e: trash::Error, items: &[PathBuf]) -> io::Error {
     if let trash::Error::CouldNotAccess { .. } = e {
         return io::Error::new(io::ErrorKind::NotFound, e);
+    }
+    if let trash::Error::Os { code, .. } = e
+        && let Some(kind) = os_error_kind(code)
+    {
+        return io::Error::new(kind, e);
     }
     if let Some(kind) = file_system_kind(&e, items) {
         return io::Error::new(kind, e);
@@ -1202,6 +1225,26 @@ mod tests {
             }),
             K::Other
         );
+    }
+
+    /// The Windows shell's HRESULTs (as trash 5.4.0 passes them in
+    /// `Error::Os`): a drive or share without a Recycle Bin is "no trash",
+    /// a full drive is a full disk, anything else stays `Other`.
+    #[test]
+    fn windows_trash_codes_map_by_what_they_mean() {
+        use io::ErrorKind as K;
+        let os = |hresult: u32| trash::Error::Os {
+            code: i32::from_ne_bytes(hresult.to_ne_bytes()),
+            description: "shell".into(),
+        };
+        // COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND
+        assert_eq!(kind_of(os(0x8027_0036)), K::Unsupported);
+        assert_eq!(kind_of(os(0x8027_003A)), K::Unsupported);
+        // COPYENGINE_E_DISK_FULL, COPYENGINE_E_DISK_FULL_CLEAN
+        assert_eq!(kind_of(os(0x8027_0032)), K::StorageFull);
+        assert_eq!(kind_of(os(0x8027_0033)), K::StorageFull);
+        // COPYENGINE_E_RECYCLE_SIZE_TOO_BIG is not "no trash".
+        assert_eq!(kind_of(os(0x8027_0037)), K::Other);
     }
 
     #[cfg(target_os = "linux")]
