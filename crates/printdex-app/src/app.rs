@@ -3279,14 +3279,14 @@ mod tests {
             ..Options::in_memory(PathBuf::from("/nonexistent"))
         });
         let s = Settings {
-            color_theme: ColorTheme::Glacier,
+            color_theme: ColorTheme::Cobalt,
             ..a.settings
         };
         let task = a.update(Message::SettingsChanged(s));
-        assert_eq!(a.color_theme(), ColorTheme::Glacier);
+        assert_eq!(a.color_theme(), ColorTheme::Cobalt);
         assert_eq!(
             a.target_palette(),
-            Palette::new(ColorTheme::Glacier, a.mode(), Surface::Solid)
+            Palette::new(ColorTheme::Cobalt, a.mode(), Surface::Solid)
         );
         assert!(task.units() > 0, "a save was started");
         // Without a config folder nothing is written.
@@ -3347,7 +3347,7 @@ mod tests {
         let mut a = app();
         let before = a.palette();
         let s = Settings {
-            color_theme: ColorTheme::RosePetg,
+            color_theme: ColorTheme::Iris,
             ..a.settings
         };
         let _ = a.update(Message::SettingsChanged(s));

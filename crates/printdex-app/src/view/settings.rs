@@ -25,13 +25,11 @@ const MODELS_WIDTH: f32 = 70.0;
 
 pub fn theme_name(theme: ColorTheme) -> String {
     match theme {
-        ColorTheme::GraphiteSignal => t("theme-graphite"),
-        ColorTheme::VioletFrost => t("theme-frost"),
-        ColorTheme::SmokedQuartz => t("theme-quartz"),
-        ColorTheme::SeaGlass => t("theme-seaglass"),
-        ColorTheme::AmberResin => t("theme-resin"),
-        ColorTheme::RosePetg => t("theme-rose"),
-        ColorTheme::Glacier => t("theme-glacier"),
+        ColorTheme::Graphite => t("theme-graphite"),
+        ColorTheme::Cobalt => t("theme-cobalt"),
+        ColorTheme::Iris => t("theme-iris"),
+        ColorTheme::Stone => t("theme-stone"),
+        ColorTheme::Carbon => t("theme-carbon"),
     }
 }
 

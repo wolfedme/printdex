@@ -241,13 +241,11 @@ settings-config-folder = Settings file
 settings-licence = Licence
 settings-licence-value = GPL-3.0. Printdex is free software.
 
-theme-graphite = Graphite signal
-theme-frost = Violet frost
-theme-quartz = Smoked quartz
-theme-seaglass = Sea glass
-theme-resin = Amber resin
-theme-rose = Rose PETG
-theme-glacier = Glacier
+theme-graphite = Graphite
+theme-cobalt = Cobalt
+theme-iris = Iris
+theme-stone = Stone
+theme-carbon = Carbon
 
 sidebar-offline = Offline since { $time }
 toolbar-retry = Retry
