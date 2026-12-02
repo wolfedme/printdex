@@ -685,6 +685,11 @@ fn appearance(app: &App, p: Palette) -> Element<'_, Message> {
         move |translucency| Message::SettingsChanged(Settings { translucency, ..s }),
     );
 
+    let title_bar = toggler(s.own_title_bar)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(move |own_title_bar| Message::SettingsChanged(Settings { own_title_bar, ..s }));
+
     let motion = toggler(s.reduce_motion)
         .size(20)
         .style(move |_, status| p.toggler(status))
@@ -715,6 +720,12 @@ fn appearance(app: &App, p: Palette) -> Element<'_, Message> {
             t("settings-translucency"),
             translucency_note,
             translucency
+        ),
+        setting(
+            p,
+            t("settings-title-bar"),
+            t("settings-title-bar-body"),
+            title_bar.into()
         ),
         setting(
             p,

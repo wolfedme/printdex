@@ -15,6 +15,7 @@
 mod app;
 mod apps;
 mod backup_ui;
+mod chrome;
 mod filament_ui;
 mod files;
 mod filters;
@@ -114,6 +115,7 @@ fn main() -> anyhow::Result<()> {
         session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
         "window surface"
     );
+    let own_title_bar = settings.own_title_bar;
     let options = Options {
         data_dir,
         cache_dir,
@@ -138,6 +140,7 @@ fn main() -> anyhow::Result<()> {
                 min_size: Some(app::MIN_WINDOW),
                 transparent: glass_window,
                 blur: glass_window,
+                decorations: !own_title_bar,
                 icon: window_icon(),
                 ..iced::window::Settings::default()
             })

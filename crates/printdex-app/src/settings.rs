@@ -38,6 +38,10 @@ pub enum Translucency {
     Off,
 }
 
+/// The own title bar is the default except on macOS, whose native title
+/// bar (traffic lights) is what people expect there.
+pub const OWN_TITLE_BAR_DEFAULT: bool = !cfg!(target_os = "macos");
+
 /// Thumbnail cache size limits on offer, in megabytes (1,000,000 bytes).
 pub const CACHE_LIMITS_MB: [u32; 5] = [250, 500, 1000, 2000, 5000];
 /// The default cache limit, 1 GB.
@@ -50,6 +54,8 @@ pub struct Settings {
     pub view: ViewMode,
     pub sort: SortOrder,
     pub translucency: Translucency,
+    /// Draw Printdex's own title bar instead of the system one.
+    pub own_title_bar: bool,
     pub reduce_motion: bool,
     /// Thumbnail cache size limit, one of [`CACHE_LIMITS_MB`].
     pub cache_mb: u32,
@@ -65,6 +71,7 @@ impl Default for Settings {
             view: ViewMode::default(),
             sort: SortOrder::default(),
             translucency: Translucency::default(),
+            own_title_bar: OWN_TITLE_BAR_DEFAULT,
             reduce_motion: false,
             cache_mb: DEFAULT_CACHE_MB,
             update_checks: None,
@@ -229,6 +236,9 @@ impl Settings {
         }) {
             s.translucency = v;
         }
+        if let Some(v) = table.get("own-title-bar").and_then(toml::Value::as_bool) {
+            s.own_title_bar = v;
+        }
         if let Some(v) = table.get("reduce-motion").and_then(toml::Value::as_bool) {
             s.reduce_motion = v;
         }
@@ -255,6 +265,7 @@ impl Settings {
             "translucency".into(),
             translucency_key(self.translucency).into(),
         );
+        t.insert("own-title-bar".into(), self.own_title_bar.into());
         t.insert("reduce-motion".into(), self.reduce_motion.into());
         t.insert("cache-limit-mb".into(), i64::from(self.cache_mb).into());
         if let Some(v) = self.update_checks {
@@ -312,6 +323,7 @@ mod tests {
             view: ViewMode::List,
             sort: SortOrder::RecentlyAdded,
             translucency: Translucency::Off,
+            own_title_bar: !OWN_TITLE_BAR_DEFAULT,
             reduce_motion: true,
             cache_mb: 5000,
             update_checks: Some(true),
