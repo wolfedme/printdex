@@ -117,12 +117,34 @@ fn lock_file(data_dir: &Path, name: &str) -> Result<(std::fs::File, PathBuf)> {
     Ok((file, path))
 }
 
-/// Takes the cross-process scan lock for library `id`.
+/// Whether a lock failure means the file system can't lock at all (an
+/// NFSv3 mount without lockd gives ENOLCK, some SMB mounts ENOTSUP), not
+/// that the lock is held or the folder is broken.
+fn lock_unsupported(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error() {
+        use rustix::io::Errno;
+        return [Errno::NOLCK, Errno::NOTSUP, Errno::OPNOTSUPP]
+            .iter()
+            .any(|n| n.raw_os_error() == code);
+    }
+    false
+}
+
+/// Takes the cross-process scan lock for library `id`. On a file system
+/// that can't lock, goes on without it (the in-process claim still holds).
 fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
     let (file, path) = lock_file(data_dir, &format!("scan-{id}.lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::AlreadyScanning(id)),
+        Err(std::fs::TryLockError::Error(source)) if lock_unsupported(&source) => {
+            tracing::warn!(path = %path.display(), error = %source, "this file system can't lock; scanning without the cross-process lock");
+            Ok(file)
+        }
         Err(std::fs::TryLockError::Error(source)) => Err(CoreError::Io { path, source }),
     }
 }
@@ -130,7 +152,8 @@ fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
 /// Takes the lock that keeps a second Printdex off this data folder. The OS
 /// drops it if the process dies. A folder that can't be written or a full
 /// disk is reported like the database's own failures (`db` is the database
-/// file the errors carry).
+/// file the errors carry). On a file system that can't lock at all,
+/// Printdex opens without the lock and logs a warning rather than refusing.
 fn instance_lock(data_dir: &Path, db: &Path) -> Result<std::fs::File> {
     let (file, path) =
         lock_file(data_dir, "instance.lock").map_err(|e| crate::db::classify_open_error(e, db))?;
@@ -138,6 +161,10 @@ fn instance_lock(data_dir: &Path, db: &Path) -> Result<std::fs::File> {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => {
             Err(CoreError::AlreadyRunning(data_dir.to_path_buf()))
+        }
+        Err(std::fs::TryLockError::Error(source)) if lock_unsupported(&source) => {
+            tracing::warn!(path = %path.display(), error = %source, "this file system can't lock; opening without the single-instance lock");
+            Ok(file)
         }
         Err(std::fs::TryLockError::Error(source)) => Err(crate::db::classify_open_error(
             CoreError::Io { path, source },
@@ -623,6 +650,38 @@ impl Engine {
     /// Row counts.
     pub async fn stats(&self) -> Result<Stats> {
         self.db.stats().await
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::io;
+
+    /// A file system that can't lock (NFSv3 without lockd, some SMB
+    /// mounts) is told apart from a lock someone holds or a real failure.
+    #[test]
+    fn unsupported_locks_are_recognized() {
+        assert!(lock_unsupported(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        #[cfg(unix)]
+        for e in [
+            rustix::io::Errno::NOLCK,
+            rustix::io::Errno::NOTSUP,
+            rustix::io::Errno::OPNOTSUPP,
+        ] {
+            assert!(
+                lock_unsupported(&io::Error::from_raw_os_error(e.raw_os_error())),
+                "{e:?}"
+            );
+        }
+        assert!(!lock_unsupported(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!lock_unsupported(&io::Error::from(
+            io::ErrorKind::StorageFull
+        )));
     }
 }
 
