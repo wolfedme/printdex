@@ -8,9 +8,16 @@
 //! package against that signed feed, so an unsigned or tampered release is
 //! never installed. This is the only network call the app makes, and only
 //! after consent.
+//!
+//! By default only normal releases count (`releases/latest`, which GitHub
+//! never points at a pre-release). With Settings › Updates › Include
+//! pre-releases on, the newest published release, pre-release or not, is
+//! looked up through GitHub's releases API and its own signed feed is used.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use iced::Task;
@@ -23,6 +30,12 @@ use crate::app::{App, Message};
 
 /// Where published releases live (drafts and pre-releases are skipped).
 pub const FEED_URL: &str = "https://github.com/wolfedme/printdex/releases/latest/download";
+
+/// Published releases, pre-releases included, newest first (opt-in only).
+const RELEASES_API: &str = "https://api.github.com/repos/wolfedme/printdex/releases?per_page=30";
+
+/// One release's files: `{DOWNLOAD_BASE}/{tag}/{file}`.
+const DOWNLOAD_BASE: &str = "https://github.com/wolfedme/printdex/releases/download";
 
 /// The release signing key (see packaging/README.md).
 const RELEASE_KEY: &str = include_str!("../../../packaging/minisign.pub");
@@ -55,11 +68,51 @@ fn is_not_found(e: &velopack::Error) -> bool {
         if matches!(**n, velopack::NetworkError::Http(ureq::Error::StatusCode(404))))
 }
 
-/// An [`HttpSource`] whose feed must be signed by the release key.
+/// The highest-versioned published release tag (`vX.Y.Z[-pre]`) in a
+/// GitHub releases API answer. Drafts and tags that aren't versions are
+/// skipped; pre-releases count.
+pub fn newest_tag(api_json: &str) -> Option<String> {
+    let releases: Vec<serde_json::Value> = serde_json::from_str(api_json).ok()?;
+    releases
+        .iter()
+        .filter(|r| r["draft"].as_bool() != Some(true))
+        .filter_map(|r| {
+            let tag = r["tag_name"].as_str()?;
+            let version = semver::Version::parse(tag.strip_prefix('v')?).ok()?;
+            Some((version, tag.to_owned()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, tag)| tag)
+}
+
+/// Release downloads whose feed must be signed by the release key.
 struct SignedSource {
-    base: String,
     key: PublicKey,
-    http: HttpSource,
+    /// Settings › Updates › Include pre-releases.
+    prereleases: Arc<AtomicBool>,
+    /// The base URL of the feed last read; packages come from the same
+    /// release.
+    base: Mutex<String>,
+}
+
+impl SignedSource {
+    /// Where to read the feed: the latest normal release, or with
+    /// pre-releases on, the newest published release. `None`: nothing
+    /// published yet.
+    fn feed_base(&self) -> Result<Option<String>, velopack::Error> {
+        if !self.prereleases.load(Ordering::Relaxed) {
+            return Ok(Some(FEED_URL.to_owned()));
+        }
+        let options = velopack::download::HttpOptions {
+            Headers: vec![velopack::download::HttpHeader {
+                Name: "Accept".into(),
+                Value: "application/vnd.github+json".into(),
+            }],
+            ..Default::default()
+        };
+        let json = velopack::download::download_url_as_string(RELEASES_API, Some(&options))?;
+        Ok(newest_tag(&json).map(|tag| format!("{DOWNLOAD_BASE}/{tag}")))
+    }
 }
 
 impl UpdateSource for SignedSource {
@@ -69,7 +122,15 @@ impl UpdateSource for SignedSource {
         _app: &Manifest,
         _staged_user_id: &str,
     ) -> Result<VelopackAssetFeed, velopack::Error> {
-        let url = format!("{}/releases.{channel}.json", self.base);
+        let Some(base) = self.feed_base()? else {
+            tracing::info!("no published release");
+            return Ok(VelopackAssetFeed::default());
+        };
+        let url = format!("{base}/releases.{channel}.json");
+        *self
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = base;
         let json = match velopack::download::download_url_as_string(&url, None) {
             // No published release yet (only drafts, or a release without
             // this platform's feed): nothing newer to install.
@@ -91,8 +152,12 @@ impl UpdateSource for SignedSource {
         local_file: &Path,
         progress: Option<Sender<i16>>,
     ) -> Result<(), velopack::Error> {
-        self.http
-            .download_release_entry(asset, local_file, progress)
+        let base = self
+            .base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        HttpSource::new(base).download_release_entry(asset, local_file, progress)
     }
 }
 
@@ -117,6 +182,8 @@ pub struct Updates {
     /// Finished checks only (a failed one counts, so a broken network
     /// isn't retried in a loop).
     pub last_check: Option<SystemTime>,
+    /// Shared with the update source: follow pre-releases too.
+    prereleases: Arc<AtomicBool>,
     /// Tests stand in for an installed build.
     #[cfg(test)]
     pub fake_available: bool,
@@ -125,12 +192,13 @@ pub struct Updates {
 impl Updates {
     /// Set up for the installed app; without a release key or outside a
     /// Velopack install, updates stay off.
-    pub fn start() -> Updates {
+    pub fn start(prereleases: bool) -> Updates {
+        let prereleases = Arc::new(AtomicBool::new(prereleases));
         let manager = release_key().and_then(|key| {
             let source = SignedSource {
-                base: FEED_URL.to_owned(),
                 key,
-                http: HttpSource::new(FEED_URL),
+                prereleases: prereleases.clone(),
+                base: Mutex::new(FEED_URL.to_owned()),
             };
             UpdateManager::new(source, None, None)
                 .inspect_err(|e| tracing::info!(error = %e, "updates off"))
@@ -138,8 +206,14 @@ impl Updates {
         });
         Updates {
             manager,
+            prereleases,
             ..Updates::default()
         }
+    }
+
+    /// Whether checks also consider pre-releases (from the next check on).
+    pub fn set_prereleases(&self, on: bool) {
+        self.prereleases.store(on, Ordering::Relaxed);
     }
 
     pub fn available(&self) -> bool {
@@ -162,6 +236,8 @@ impl Updates {
 pub enum Ux {
     /// The answer to "Check for updates automatically?".
     Consent(bool),
+    /// Settings › Updates › Include pre-releases.
+    Prereleases(bool),
     /// Settings › About › Check now.
     CheckNow,
     /// Hourly: check if one is due.
@@ -179,6 +255,18 @@ impl App {
                 self.settings.update_checks = Some(yes);
                 let save = self.save_settings();
                 if yes {
+                    Task::batch([save, self.check_updates()])
+                } else {
+                    save
+                }
+            }
+            Ux::Prereleases(on) => {
+                self.settings.update_prereleases = on;
+                self.updates.set_prereleases(on);
+                // A ready update from the other track stays until restart.
+                self.updates.last_check = None;
+                let save = self.save_settings();
+                if self.settings.update_checks == Some(true) {
                     Task::batch([save, self.check_updates()])
                 } else {
                     save
@@ -370,10 +458,42 @@ mod tests {
     }
 
     #[test]
+    fn newest_tag_picks_highest_published_version() {
+        let api = r#"[
+            {"tag_name": "v0.3.0", "draft": true, "prerelease": false},
+            {"tag_name": "v0.2.0-rc.1", "draft": false, "prerelease": true},
+            {"tag_name": "nightly", "draft": false, "prerelease": true},
+            {"tag_name": "v0.1.1", "draft": false, "prerelease": false},
+            {"tag_name": "v0.2.0-beta.2", "draft": false, "prerelease": true}
+        ]"#;
+        assert_eq!(newest_tag(api).as_deref(), Some("v0.2.0-rc.1"));
+        // A final release beats its own pre-releases.
+        let api = r#"[
+            {"tag_name": "v0.2.0-rc.1", "draft": false, "prerelease": true},
+            {"tag_name": "v0.2.0", "draft": false, "prerelease": false}
+        ]"#;
+        assert_eq!(newest_tag(api).as_deref(), Some("v0.2.0"));
+        assert_eq!(newest_tag("[]"), None);
+        assert_eq!(newest_tag(r#"{"message": "rate limited"}"#), None);
+    }
+
+    #[test]
+    fn prerelease_toggle_is_saved_and_reaches_the_source() {
+        let mut a = app();
+        let _ = a.on_updates(Ux::Prereleases(true));
+        assert!(a.settings.update_prereleases);
+        assert!(a.updates.prereleases.load(Ordering::Relaxed));
+        let saved = crate::settings::Settings::parse(&a.settings.to_toml());
+        assert!(saved.update_prereleases);
+        let _ = a.on_updates(Ux::Prereleases(false));
+        assert!(!a.updates.prereleases.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn placeholder_key_turns_updates_off() {
         if RELEASE_KEY.contains("placeholder") {
             assert!(release_key().is_none());
-            assert!(!Updates::start().available());
+            assert!(!Updates::start(false).available());
         } else {
             assert!(release_key().is_some());
         }

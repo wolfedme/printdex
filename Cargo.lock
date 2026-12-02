@@ -4831,6 +4831,7 @@ dependencies = [
  "printdex-mesh",
  "printdex-render",
  "rfd",
+ "semver",
  "serde_json",
  "tempfile",
  "tokio",

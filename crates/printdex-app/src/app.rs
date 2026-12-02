@@ -578,7 +578,7 @@ impl App {
         ));
         let mode = iced::system::theme().map(Message::SystemMode);
         let mut app = App::new(options);
-        app.updates = crate::updates::Updates::start();
+        app.updates = crate::updates::Updates::start(app.settings.update_prereleases);
         let check = Task::done(Message::Updates(crate::updates::Ux::Tick));
         // A settings file from an earlier run means this isn't a fresh
         // install.
