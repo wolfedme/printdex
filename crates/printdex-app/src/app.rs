@@ -276,6 +276,8 @@ pub struct App {
     /// Multi-select, file action dialogs, undo toast, Open with.
     pub files: crate::files::FilesUi,
     pub updates: crate::updates::Updates,
+    /// Release notes shown over the app ("What's new").
+    pub whats_new: Option<Vec<crate::whats_new::Release>>,
     /// Settings › Backup and the sidebar status line.
     pub backup: crate::backup_ui::BackupUi,
     /// Settings › Sync, the sidebar sync line and the model view's
@@ -395,6 +397,7 @@ pub enum Message {
     DismissDiskFull,
     Report(ReportUx),
     Updates(crate::updates::Ux),
+    WhatsNew(crate::whats_new::Wx),
     Backup(crate::backup_ui::Bx),
     Sync(crate::sync_ui::Sx),
     Filament(crate::filament_ui::Fx),
@@ -505,6 +508,7 @@ impl App {
             engine: None,
             monitor: None,
             updates: crate::updates::Updates::default(),
+            whats_new: None,
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
             filament: crate::filament_ui::FilamentUi::default(),
@@ -569,11 +573,19 @@ impl App {
         let mut app = App::new(options);
         app.updates = crate::updates::Updates::start();
         let check = Task::done(Message::Updates(crate::updates::Ux::Tick));
+        // A settings file from an earlier run means this isn't a fresh
+        // install.
+        let existing_install = app
+            .options
+            .config_dir
+            .as_ref()
+            .is_some_and(|d| d.join(crate::settings::FILE_NAME).exists());
+        let whats_new = app.start_whats_new(existing_install);
         let notice = match app.config_notice.take() {
             Some(text) => app.show_info(text),
             None => Task::none(),
         };
-        (app, Task::batch([open, mode, check, notice]))
+        (app, Task::batch([open, mode, check, whats_new, notice]))
     }
 
     /// Light or dark right now: the `--mode` override, else the setting,
@@ -781,6 +793,7 @@ impl App {
             }
             Message::Files(f) => self.on_files(f),
             Message::Updates(u) => self.on_updates(u),
+            Message::WhatsNew(w) => self.on_whats_new(w),
             Message::Backup(b) => self.on_backup(b),
             Message::Sync(m) => self.on_sync(m),
             Message::Filament(m) => self.on_filament(m),
@@ -997,6 +1010,9 @@ impl App {
                 operation::focus(search_id()),
                 operation::select_all(search_id()),
             ]),
+            Message::Escape if self.whats_new.is_some() => {
+                self.update(Message::WhatsNew(crate::whats_new::Wx::Close))
+            }
             Message::Escape
                 if self.files.dialog.is_some()
                     || self.files.open_menu

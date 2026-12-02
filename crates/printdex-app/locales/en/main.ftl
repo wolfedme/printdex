@@ -521,6 +521,16 @@ updates-restart = Restart to update
 updates-failed = Could not check for updates: { $error }
 updates-unavailable = Updates come with the installed app. This copy wasn't installed with the Printdex installer, so it doesn't update itself.
 
+## What's new
+whats-new-title = What's new in Printdex { $version }
+whats-new-new = New
+whats-new-fixed = Fixed
+whats-new-faster = Faster
+whats-new-none = No release notes for this version.
+whats-new-all = All release notes
+whats-new-close = Got it
+whats-new-button = What's new
+
 ## Report a bug
 report-title = Report a bug
 report-body = Opens a new issue on GitHub, or saves a file with logs you can send another way. Nothing is sent without you.

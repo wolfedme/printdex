@@ -19,6 +19,7 @@ mod statusbar;
 mod sync;
 mod toolbar;
 mod viewer;
+mod whats_new;
 mod widgets;
 
 pub use organize::notes_editor_id;
@@ -77,6 +78,9 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         layers = layers.push(toasts);
     }
     if let Some(dialog) = files::dialog(app, p) {
+        layers = layers.push(dialog);
+    }
+    if let Some(dialog) = whats_new::dialog(app, p) {
         layers = layers.push(dialog);
     }
     layers.into()
