@@ -114,7 +114,13 @@ impl Db {
         let base = SqliteConnectOptions::from_str("sqlite://")?
             .filename(path)
             .journal_mode(mode)
-            .synchronous(SqliteSynchronous::Normal)
+            // NORMAL is safe only with WAL; in rollback-journal mode (a
+            // share) a commit cut off at the wrong moment can corrupt.
+            .synchronous(if mode == SqliteJournalMode::Wal {
+                SqliteSynchronous::Normal
+            } else {
+                SqliteSynchronous::Full
+            })
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
 
@@ -611,5 +617,26 @@ mod tests {
             journal_mode_for(LibraryKind::Removable),
             SqliteJournalMode::Wal
         );
+    }
+
+    /// `synchronous = NORMAL` is safe only with WAL: in rollback-journal
+    /// mode (a share) a commit cut off at the wrong moment can corrupt
+    /// the database, so it is FULL there, on writer and readers alike.
+    #[tokio::test]
+    async fn rollback_journal_syncs_fully() {
+        let dir = tempfile::tempdir().unwrap();
+        for (kind, want) in [(LibraryKind::Network, 2), (LibraryKind::Local, 1)] {
+            let path = dir.path().join(format!("{kind:?}.db"));
+            let db = Db::open_with(&path, journal_mode_for(kind)).await.unwrap();
+            for pool in [&db.writer, &db.reader] {
+                let sync: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                assert_eq!(sync, want, "{kind:?}");
+            }
+            db.reader.close().await;
+            db.writer.close().await;
+        }
     }
 }
