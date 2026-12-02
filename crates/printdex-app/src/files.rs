@@ -150,6 +150,7 @@ pub fn error_text(e: &CoreError) -> String {
         }
         CoreError::HasLinks(_) => t("files-error-has-links"),
         CoreError::TargetOffline => t("files-error-offline"),
+        CoreError::LibraryReadOnly(_) => t("files-error-read-only"),
         CoreError::LibraryOffline(_) => t("files-error-source-offline"),
         CoreError::AlreadyScanning(_) => t("files-error-busy"),
         CoreError::TrashUnavailable => t("files-error-trash"),
@@ -160,6 +161,15 @@ pub fn error_text(e: &CoreError) -> String {
 }
 
 impl App {
+    /// Whether a library holding any of the action targets was found not
+    /// writable by its last scan: Rename, Move and Trash are off then.
+    pub fn targets_read_only(&self) -> bool {
+        self.action_targets()
+            .iter()
+            .filter_map(|id| self.lib_of(*id))
+            .any(|l| self.library(l).is_some_and(|l| l.read_only))
+    }
+
     /// The models a file action applies to: the picked set, else the open
     /// model, else the selected card.
     pub fn action_targets(&self) -> Vec<ModelId> {
@@ -258,6 +268,9 @@ impl App {
                 Task::none()
             }
             Fx::AskRename => {
+                if self.targets_read_only() {
+                    return Task::none();
+                }
                 let ids = self.action_targets();
                 let [id] = ids.as_slice() else {
                     return Task::none();
@@ -280,6 +293,9 @@ impl App {
                 Task::none()
             }
             Fx::AskMove => {
+                if self.targets_read_only() {
+                    return Task::none();
+                }
                 let ids = self.action_targets();
                 let Some(first) = ids.first() else {
                     return Task::none();
@@ -341,6 +357,9 @@ impl App {
                 Task::none()
             }
             Fx::AskTrash => {
+                if self.targets_read_only() {
+                    return Task::none();
+                }
                 let ids = self.action_targets();
                 if ids.is_empty() {
                     return Task::none();

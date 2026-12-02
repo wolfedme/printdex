@@ -476,3 +476,102 @@ async fn subtree_scan_replaces_only_its_own_skips() {
     assert_eq!(total, 1);
     assert_eq!(list[0].path, "B/y\u{fffd}.stl");
 }
+
+async fn read_only(engine: &Engine, id: printdex_core::LibraryId) -> bool {
+    let libs = engine.libraries().await.unwrap();
+    libs.iter().find(|l| l.id == id).unwrap().read_only
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_library_is_flagged_and_actions_refuse() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fx::new().await;
+    if !permissions_enforced(f.dir.path()) {
+        return;
+    }
+    let root = f.lib(&["Hook/hook.stl", "plain.stl"]);
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    assert!(!lib.read_only);
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    assert!(!read_only(&f.engine, lib.id).await);
+    let hook = f.engine.search("hook", 10).await.unwrap()[0].id;
+    let plain = f.engine.search("plain", 10).await.unwrap()[0].id;
+
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    let scanned = f.engine.rescan(lib.id, go()).await;
+    let flagged = read_only(&f.engine, lib.id).await;
+    let renamed = f.engine.rename_model(plain, "other").await;
+    let moved = f.engine.move_models(&[hook], lib.id, "Sub").await;
+    let trashed = f.engine.trash_models(&[hook]).await;
+    let left = (
+        root.join("plain.stl").exists(),
+        root.join("Hook/hook.stl").exists(),
+        root.read_dir().unwrap().count(),
+    );
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    scanned.unwrap();
+    assert!(flagged, "the folder can't be written to");
+    for r in [renamed, moved, trashed] {
+        assert!(
+            matches!(r, Err(CoreError::LibraryReadOnly(id)) if id == lib.id),
+            "{r:?}"
+        );
+    }
+    assert_eq!(left, (true, true, 2));
+    // No probe file is left behind.
+    assert_eq!(root.read_dir().unwrap().count(), 2);
+
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    assert!(!read_only(&f.engine, lib.id).await);
+    f.engine.rename_model(plain, "other").await.unwrap();
+}
+
+#[tokio::test]
+async fn library_root_becomes_a_file() {
+    let f = Fx::new().await;
+    let root = f.lib(&["Hook/hook.stl", "Plain/plain.stl"]);
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    fs::write(&root, b"not a folder").unwrap();
+    assert_eq!(
+        f.engine.library_status(lib.id).await.unwrap(),
+        LibraryStatus::Offline
+    );
+    assert!(matches!(
+        f.engine.rescan(lib.id, go()).await,
+        Err(CoreError::LibraryOffline(_))
+    ));
+    assert!(!read_only(&f.engine, lib.id).await);
+    let stats = f.engine.stats().await.unwrap();
+    assert_eq!((stats.models, stats.missing_models), (2, 0));
+    // The grace period never started: nothing carries a missing date.
+    for q in ["hook", "plain"] {
+        let h = f.engine.search(q, 10).await.unwrap();
+        let d = f.engine.model(h[0].id).await.unwrap().unwrap();
+        assert_eq!(d.missing_since, None, "{}", d.name);
+    }
+    // The folder comes back and everything is as it was.
+    fs::remove_file(&root).unwrap();
+    touch(&root, "Hook/hook.stl");
+    touch(&root, "Plain/plain.stl");
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    let stats = f.engine.stats().await.unwrap();
+    assert_eq!((stats.models, stats.missing_models), (2, 0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_folder_twice_via_symlink_is_refused() {
+    let f = Fx::new().await;
+    let root = f.lib(&["Hook/hook.stl"]);
+    f.engine.add_library(&root, None).await.unwrap();
+    let link = f.dir.path().join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    assert!(matches!(
+        f.engine.add_library(&link, None).await,
+        Err(CoreError::LibraryOverlaps { .. })
+    ));
+    assert_eq!(f.engine.libraries().await.unwrap().len(), 1);
+}

@@ -211,6 +211,18 @@ fn threemf_material(fs: &dyn Fs, path: &Path) -> Option<String> {
     }
 }
 
+/// Whether a file can be created in `root`: writes a tiny hidden file and
+/// removes it again. Nothing stays behind either way. A refusal is
+/// information, not an error.
+fn probe_writable(root: &Path) -> bool {
+    let probe = root.join(format!(".printdex-probe-{}", std::process::id()));
+    let ok = crate::fsx::durable_write(&probe, b"probe", crate::fsx::Durability::Cache).is_ok();
+    if ok {
+        let _ = std::fs::remove_file(&probe);
+    }
+    ok
+}
+
 /// Scans `lib` and writes the result. Emits `ScanStarted`, `ScanProgress`
 /// and `ScanFinished`, or `ScanFailed` on error. Nothing is written when the
 /// scan is cancelled or the library is offline.
@@ -279,6 +291,7 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
             existing: existing.clone(),
         },
         CoreError::LibraryOffline(p) => CoreError::LibraryOffline(p.clone()),
+        CoreError::LibraryReadOnly(id) => CoreError::LibraryReadOnly(*id),
         CoreError::AlreadyScanning(id) => CoreError::AlreadyScanning(*id),
         CoreError::Cancelled => CoreError::Cancelled,
         CoreError::Backup(b) => CoreError::Backup(b.clone()),
@@ -532,6 +545,15 @@ async fn run_scan_with(
     }
     if subtrees.is_none() {
         db.set_last_full_scan(lib.id, now_ms()).await?;
+        // Only a library that was just read is probed; an offline one never
+        // gets here, so its flag keeps what the last scan found.
+        let root = lib.path.clone();
+        let writable = tokio::task::spawn_blocking(move || probe_writable(&root))
+            .await
+            .unwrap_or(true);
+        if let Err(e) = db.set_library_read_only(lib.id, !writable).await {
+            tracing::warn!(error = %e, "could not record whether the library is writable");
+        }
         // The scan reached the folder: rows missing longer than the grace
         // period can go. (An offline library never gets here, so its rows
         // never age out.)
@@ -695,6 +717,7 @@ mod tests {
                 change_mode: crate::db::ChangeMode::Auto,
                 sidecar_enabled: true,
                 last_full_scan_at: None,
+                read_only: false,
             };
             db.insert_library(&lib).await.unwrap();
             let (tx, _) = broadcast::channel(256);

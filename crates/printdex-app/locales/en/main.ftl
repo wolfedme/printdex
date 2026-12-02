@@ -434,6 +434,7 @@ filter-material = Material
 files-rename = Rename
 files-move = Move to…
 files-trash = Move to trash
+files-read-only = This library is read-only
 files-clear = Clear selection
 files-selected = { $count ->
     [one] 1 model selected
@@ -492,6 +493,7 @@ files-error-busy = The library is being scanned. Try again in a moment.
 files-error-trash = The system trash can't be used for this folder.
 files-error-undo = There is nothing to undo.
 files-error-gone = The model's files are no longer where Printdex saw them.
+files-error-read-only = This library is read-only, so its files can't be changed from Printdex.
 files-error-outside = That folder is not in one of your libraries.
 files-error-other = The files could not be changed. Nothing was lost; see the log for details.
 

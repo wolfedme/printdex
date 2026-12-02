@@ -478,6 +478,12 @@ impl Engine {
         let roots = self.roots(&steps).await?;
         let mut libs: Vec<LibraryId> = roots.keys().copied().collect();
         libs.sort();
+        // A library the last scan found not writable: nothing is touched.
+        for lib in &libs {
+            if self.db.library(*lib).await?.read_only {
+                return Err(CoreError::LibraryReadOnly(*lib));
+            }
+        }
         let mut guards: Vec<ScanGuard<'_>> = Vec::new();
         for lib in &libs {
             guards.push(self.claim(*lib)?);
@@ -1076,9 +1082,18 @@ mod tests {
             "CON",
             "com1.stl",
             "tab\there",
+            "a.",
+            "a ",
+            "con.txt",
+            "LPT1",
+            "lpt9.tar.gz",
         ] {
             assert!(!valid_name(bad), "{bad:?}");
         }
+        assert!(valid_name(&"a".repeat(255)));
+        assert!(!valid_name(&"a".repeat(256)));
+        // The limit is in bytes, not characters.
+        assert!(!valid_name(&"ä".repeat(128)));
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub enum CoreError {
     LibraryNameInvalid,
     #[error("library folder is offline or unreadable: {}", .0.display())]
     LibraryOffline(PathBuf),
+    #[error("library is read-only: {0}")]
+    LibraryReadOnly(LibraryId),
     #[error("library is already being scanned: {0}")]
     AlreadyScanning(LibraryId),
     #[error("tag is empty or too long")]

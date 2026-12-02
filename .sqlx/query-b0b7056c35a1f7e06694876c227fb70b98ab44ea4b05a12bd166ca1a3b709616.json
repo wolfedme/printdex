@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE libraries SET read_only = ? WHERE id = ? AND read_only != ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "b0b7056c35a1f7e06694876c227fb70b98ab44ea4b05a12bd166ca1a3b709616"
+}

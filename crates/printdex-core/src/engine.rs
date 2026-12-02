@@ -402,6 +402,7 @@ impl Engine {
                 change_mode: ChangeMode::Auto,
                 sidecar_enabled: true,
                 last_full_scan_at: None,
+                read_only: false,
             };
             self.db.insert_library(&lib).await?;
             let _ = self.events.send(EngineEvent::LibraryAdded(lib.clone()));
