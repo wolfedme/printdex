@@ -1510,6 +1510,7 @@ impl WantAttempt {
             duration_min: self.duration_min,
             notes: self.notes.clone(),
             parts: self.parts.clone(),
+            spools: Vec::new(),
             photos: Vec::new(),
             number: 0,
             updated_at: self.updated_at.max(1),

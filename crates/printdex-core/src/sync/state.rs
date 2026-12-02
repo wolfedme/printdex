@@ -322,6 +322,7 @@ mod tests {
             duration_min: None,
             notes: String::new(),
             parts: vec![],
+            spools: vec![],
             photos: vec![],
             number: 1,
             updated_at: 60,

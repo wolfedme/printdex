@@ -8,7 +8,9 @@ use sqlx::SqliteConnection;
 use crate::db::Db;
 use crate::db::organize::{ensure_model, refresh_fts};
 use crate::error::{CoreError, Result};
-use crate::ids::{AttemptId, ModelId, PhotoId};
+use crate::db::filament::set_attempt_uses;
+use crate::filament::SpoolUse;
+use crate::ids::{AttemptId, FilamentId, ModelId, PhotoId, SpoolId};
 use crate::model_data::{
     Attempt, AttemptResult, DURATION_MIN, NewAttempt, PartOverride, PhotoRef, PrintSettings,
     Recipe, RecipeNote, TEXT_MAX_BYTES,
@@ -49,7 +51,8 @@ pub(crate) async fn load_recipe(
 ) -> Result<Option<Recipe>> {
     let row = sqlx::query!(
         r#"SELECT settings, required, notes, parts, from_attempt as "from_attempt: AttemptId",
-                  updated_at FROM recipes WHERE model_id = ?"#,
+                  filament_id as "filament_id: FilamentId", updated_at
+           FROM recipes WHERE model_id = ?"#,
         id
     )
     .fetch_optional(&mut *conn)
@@ -60,6 +63,7 @@ pub(crate) async fn load_recipe(
         notes: parse::<Vec<RecipeNote>>(&r.notes),
         parts: parse::<Vec<PartOverride>>(&r.parts),
         from_attempt: r.from_attempt,
+        filament: r.filament_id,
         updated_at: r.updated_at,
     }))
 }
@@ -94,6 +98,15 @@ pub(crate) async fn load_attempts(
     )
     .fetch_all(&mut *conn)
     .await?;
+    let uses = sqlx::query!(
+        r#"SELECT e.attempt_id as "attempt!: AttemptId", e.spool_id as "spool!: SpoolId", e.grams
+           FROM spool_events e JOIN attempts a ON a.id = e.attempt_id
+           JOIN spools s ON s.id = e.spool_id
+           WHERE a.model_id = ? AND e.kind = 'used' ORDER BY s.number"#,
+        id
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     let mut out: Vec<Attempt> = rows
         .into_iter()
         .enumerate()
@@ -111,6 +124,14 @@ pub(crate) async fn load_attempts(
                 .map(|p| PhotoRef {
                     id: p.id,
                     path: photo_dir.join(r.id.to_string()).join(&p.file_name),
+                })
+                .collect(),
+            spools: uses
+                .iter()
+                .filter(|u| u.attempt == r.id)
+                .map(|u| SpoolUse {
+                    spool: u.spool,
+                    grams: u32::try_from(u.grams.max(0)).unwrap_or(0),
                 })
                 .collect(),
             number: u32::try_from(i + 1).unwrap_or(u32::MAX),
@@ -177,6 +198,7 @@ impl Db {
             now,
         )
         .await?;
+        set_attempt_uses(&mut tx, attempt, a.printed_at, &a.spools, now).await?;
         tx.commit().await?;
         Ok(attempt)
     }
@@ -186,6 +208,7 @@ impl Db {
         check_attempt(&a.settings, a.duration_min, &a.notes)?;
         let mut tx = self.writer().begin().await?;
         let model = attempt_model(&mut tx, a.id).await?;
+        let now = now_ms();
         write_attempt(
             &mut tx,
             model,
@@ -198,9 +221,10 @@ impl Db {
                 notes: &a.notes,
                 parts: &a.parts,
             },
-            now_ms(),
+            now,
         )
         .await?;
+        set_attempt_uses(&mut tx, a.id, a.printed_at, &a.spools, now).await?;
         tx.commit().await?;
         Ok(model)
     }
@@ -406,11 +430,21 @@ async fn write_recipe(conn: &mut SqliteConnection, id: ModelId, r: &Recipe, at: 
     let required = json(&r.required);
     let notes = json(&r.notes);
     let parts = json(&r.parts);
+    // A filament this install doesn't have (yet) is left out.
+    let filament = match r.filament {
+        Some(f) => sqlx::query_scalar!(
+            r#"SELECT id as "id!: FilamentId" FROM filaments WHERE id = ?"#,
+            f
+        )
+        .fetch_optional(&mut *conn)
+        .await?,
+        None => None,
+    };
     sqlx::query!(
-        "INSERT INTO recipes (model_id, material, settings, required, notes, parts, from_attempt, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+        "INSERT INTO recipes (model_id, material, settings, required, notes, parts, from_attempt, filament_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
          ON CONFLICT (model_id) DO UPDATE SET material = ?2, settings = ?3, required = ?4, notes = ?5,
-           parts = ?6, from_attempt = ?7, updated_at = ?8",
+           parts = ?6, from_attempt = ?7, filament_id = ?8, updated_at = ?9",
         id,
         material,
         settings,
@@ -418,6 +452,7 @@ async fn write_recipe(conn: &mut SqliteConnection, id: ModelId, r: &Recipe, at: 
         notes,
         parts,
         r.from_attempt,
+        filament,
         at
     )
     .execute(&mut *conn)
@@ -514,6 +549,7 @@ mod tests {
             duration_min: Some(161),
             notes: String::new(),
             parts: vec![],
+            spools: vec![],
         }
     }
 
@@ -567,6 +603,7 @@ mod tests {
             }],
             parts: vec![],
             from_attempt: None,
+            filament: None,
             updated_at: 0,
         };
         db.set_recipe(m, Some(&r)).await.unwrap();

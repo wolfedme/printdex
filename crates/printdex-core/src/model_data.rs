@@ -7,7 +7,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::ids::{AttemptId, CollectionId, PhotoId};
+use crate::filament::SpoolUse;
+use crate::ids::{AttemptId, CollectionId, FilamentId, PhotoId};
 
 /// Longest tag, in characters.
 pub const TAG_MAX_CHARS: usize = 64;
@@ -363,6 +364,8 @@ pub struct Recipe {
     pub notes: Vec<RecipeNote>,
     pub parts: Vec<PartOverride>,
     pub from_attempt: Option<AttemptId>,
+    /// The filament in the drawer this model is printed with.
+    pub filament: Option<FilamentId>,
     pub updated_at: i64,
 }
 
@@ -373,6 +376,7 @@ impl Recipe {
             && self.required.is_empty()
             && self.notes.is_empty()
             && self.parts.is_empty()
+            && self.filament.is_none()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -415,6 +419,8 @@ pub struct Attempt {
     /// File names of the parts printed; empty means the whole model.
     pub parts: Vec<String>,
     pub photos: Vec<PhotoRef>,
+    /// Spools it used, with grams.
+    pub spools: Vec<SpoolUse>,
     /// 1 for the oldest attempt of the model.
     pub number: u32,
     pub updated_at: i64,
@@ -429,6 +435,8 @@ pub struct NewAttempt {
     pub duration_min: Option<u32>,
     pub notes: String,
     pub parts: Vec<String>,
+    /// Spools it used, with grams (none is fine).
+    pub spools: Vec<SpoolUse>,
 }
 
 /// A collection with its model count.

@@ -159,6 +159,7 @@ fn attempt(notes: &str) -> NewAttempt {
         duration_min: Some(42),
         notes: notes.into(),
         parts: vec![],
+        spools: vec![],
     }
 }
 

@@ -10,6 +10,7 @@ mod backup_scheduler;
 mod chaos;
 mod engine;
 mod file_ops;
+mod filament;
 mod identity;
 mod monitor;
 mod open;

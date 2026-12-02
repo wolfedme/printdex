@@ -2,6 +2,7 @@
 
 pub(crate) mod backup;
 pub mod file_ops;
+pub(crate) mod filament;
 mod files;
 mod libraries;
 mod missing;
