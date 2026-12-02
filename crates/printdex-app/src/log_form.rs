@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use iced::widget::text_editor;
 use printdex_core::model_data::{self, Range};
 use printdex_core::{
-    Adhesion, Attempt, AttemptId, AttemptResult, CoreError, Material, NewAttempt, PartOverride,
-    PrintSettings, Recipe, RecipeNote, Supports,
+    Adhesion, Attempt, AttemptId, AttemptResult, CoreError, FilamentId, Material, NewAttempt,
+    PartOverride, PrefillRow, PrintSettings, Recipe, RecipeNote, SpoolId, SpoolUse, Supports,
 };
 
 use crate::i18n::{Arg, t, t_args};
@@ -35,7 +35,28 @@ pub enum Field {
     Infill,
     Walls,
     Duration,
+    Outcome,
     Text,
+    Spools,
+}
+
+/// One "Filament used" row: a spool and the grams this print took.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpoolRow {
+    pub spool: Option<SpoolId>,
+    pub grams: String,
+    /// What the sliced file asked for, when no spool matched.
+    pub wanted: Option<(Option<Material>, Option<[u8; 3]>)>,
+}
+
+impl SpoolRow {
+    pub fn blank() -> SpoolRow {
+        SpoolRow {
+            spool: None,
+            grams: String::new(),
+            wanted: None,
+        }
+    }
 }
 
 /// Fields that can be marked "required" in a recipe, with their stored
@@ -52,7 +73,9 @@ pub const REQUIRABLE: [(&str, &str); 6] = [
 #[derive(Debug)]
 pub struct LogForm {
     pub mode: FormMode,
-    pub outcome: AttemptResult,
+    /// How the print went; a new log starts with none picked so the
+    /// user never saves a success by accident.
+    pub outcome: Option<AttemptResult>,
     pub printer: String,
     pub date: String,
     pub material: String,
@@ -71,6 +94,9 @@ pub struct LogForm {
     pub photos: Vec<PathBuf>,
     /// Settings came from the recipe.
     pub prefilled: bool,
+    /// A prefilled log shows its settings folded into one summary line
+    /// until the user opens them to change something.
+    pub settings_open: bool,
     /// Recipe editor: required field names and the notes.
     pub required: BTreeSet<String>,
     pub recipe_notes: Vec<RecipeNote>,
@@ -88,6 +114,12 @@ pub struct LogForm {
     kept: PrintSettings,
     kept_recipe: Recipe,
     pub error: Option<(Field, String)>,
+    /// Log and edit: spools this print used.
+    pub spools: Vec<SpoolRow>,
+    /// The user changed the spool rows, so a late prefill leaves them.
+    pub spools_touched: bool,
+    /// Recipe editor: the filament it is printed with.
+    pub recipe_filament: Option<FilamentId>,
 }
 
 /// `0.2` → `"0.20"` for layer heights, `"0.4"` for nozzles: short and exact.
@@ -252,7 +284,7 @@ impl LogForm {
     fn blank(mode: FormMode) -> LogForm {
         LogForm {
             mode,
-            outcome: AttemptResult::Success,
+            outcome: None,
             printer: String::new(),
             date: today(),
             material: String::new(),
@@ -269,6 +301,7 @@ impl LogForm {
             notes: text_editor::Content::new(),
             photos: Vec::new(),
             prefilled: false,
+            settings_open: false,
             required: BTreeSet::new(),
             recipe_notes: Vec::new(),
             new_note: String::new(),
@@ -279,6 +312,9 @@ impl LogForm {
             kept: PrintSettings::default(),
             kept_recipe: Recipe::default(),
             error: None,
+            spools: Vec::new(),
+            spools_touched: false,
+            recipe_filament: None,
         }
     }
 
@@ -321,12 +357,61 @@ impl LogForm {
     pub fn edit(a: &Attempt) -> LogForm {
         let mut f = LogForm::blank(FormMode::Edit(a.id));
         f.fill(&a.settings);
-        f.outcome = a.result;
+        f.outcome = Some(a.result);
         f.printer = a.settings.printer.clone().unwrap_or_default();
         f.date = date_text(a.printed_at);
         f.duration = a.duration_min.map(format_duration).unwrap_or_default();
         f.notes = text_editor::Content::with_text(&a.notes);
+        f.spools = a
+            .spools
+            .iter()
+            .map(|u| SpoolRow {
+                spool: Some(u.spool),
+                grams: u.grams.to_string(),
+                wanted: None,
+            })
+            .collect();
         f
+    }
+
+    /// Starts the spool rows from the sliced file and the drawer, unless
+    /// the user already changed them.
+    pub fn apply_prefill(&mut self, rows: &[PrefillRow]) {
+        if self.mode != FormMode::Log || self.spools_touched {
+            return;
+        }
+        self.spools = rows
+            .iter()
+            .map(|r| SpoolRow {
+                spool: r.spool,
+                grams: if r.grams == 0 {
+                    String::new()
+                } else {
+                    r.grams.to_string()
+                },
+                wanted: r.spool.is_none().then(|| (r.material.clone(), r.color)),
+            })
+            .collect();
+    }
+
+    /// Grams per spool from the rows; rows without a spool or grams are
+    /// left out, the same spool twice adds up.
+    pub fn spool_uses(&self) -> Result<Vec<SpoolUse>, (Field, String)> {
+        let mut out: Vec<SpoolUse> = Vec::new();
+        for r in &self.spools {
+            let Some(spool) = r.spool else { continue };
+            if r.grams.trim().is_empty() {
+                continue;
+            }
+            let grams = crate::filament_ui::parse_grams(&r.grams)
+                .filter(|g| *g > 0)
+                .ok_or_else(|| (Field::Spools, t("form-error-spool-grams")))?;
+            match out.iter_mut().find(|u| u.spool == spool) {
+                Some(u) => u.grams = u.grams.saturating_add(grams),
+                None => out.push(SpoolUse { spool, grams }),
+            }
+        }
+        Ok(out)
     }
 
     /// Editing the recipe of a model made of `parts` (file names).
@@ -336,6 +421,7 @@ impl LogForm {
             f.fill(&r.settings);
             f.printer = r.settings.printer.clone().unwrap_or_default();
             f.required = r.required.clone();
+            f.recipe_filament = r.filament;
             f.recipe_notes = r.notes.clone();
             f.model_settings = r.settings.clone();
             f.overrides = r.parts.clone();
@@ -380,7 +466,11 @@ impl LogForm {
             Some(i) if typed.is_empty() => {
                 overrides.remove(i);
             }
-            Some(i) => overrides[i].settings = typed,
+            Some(i) => {
+                if let Some(o) = overrides.get_mut(i) {
+                    o.settings = typed;
+                }
+            }
             None if typed.is_empty() => {}
             None => overrides.push(PartOverride {
                 part: part.clone(),
@@ -487,6 +577,31 @@ impl LogForm {
         }
     }
 
+    /// The settings fields fold away: a new log filled in from the
+    /// recipe, not opened, with no setting in error.
+    pub fn settings_folded(&self) -> bool {
+        self.mode == FormMode::Log
+            && self.prefilled
+            && !self.settings_open
+            && !matches!(
+                self.error,
+                Some((
+                    Field::Layer
+                        | Field::Nozzle
+                        | Field::Bed
+                        | Field::Hotend
+                        | Field::Infill
+                        | Field::Walls,
+                    _
+                ))
+            )
+    }
+
+    fn outcome(&self) -> Result<AttemptResult, (Field, String)> {
+        self.outcome
+            .ok_or_else(|| (Field::Outcome, t("form-error-outcome")))
+    }
+
     fn notes_text(&self) -> String {
         self.notes.text().trim_end().to_owned()
     }
@@ -495,13 +610,15 @@ impl LogForm {
     pub fn new_attempt(&self) -> Result<NewAttempt, (Field, String)> {
         let printed_at =
             parse_date(&self.date).ok_or_else(|| (Field::Date, t("form-error-date")))?;
+        let result = self.outcome()?;
         Ok(NewAttempt {
             printed_at,
-            result: self.outcome,
+            result,
             settings: self.settings()?,
             duration_min: self.duration_min()?,
             notes: self.notes_text(),
             parts: Vec::new(),
+            spools: self.spool_uses()?,
         })
     }
 
@@ -512,12 +629,14 @@ impl LogForm {
         } else {
             parse_date(&self.date).ok_or_else(|| (Field::Date, t("form-error-date")))?
         };
+        let result = self.outcome()?;
         Ok(Attempt {
             printed_at,
-            result: self.outcome,
+            result,
             settings: self.settings()?,
             duration_min: self.duration_min()?,
             notes: self.notes_text(),
+            spools: self.spool_uses()?,
             ..a.clone()
         })
     }
@@ -538,9 +657,11 @@ impl LogForm {
             required: self.required.clone(),
             notes,
             parts,
+            filament: self.recipe_filament,
             ..self.kept_recipe.clone()
         };
-        if r.settings.is_empty() && r.notes.is_empty() && r.parts.is_empty() {
+        if r.settings.is_empty() && r.notes.is_empty() && r.parts.is_empty() && r.filament.is_none()
+        {
             return Ok(None);
         }
         Ok(Some(r))
@@ -569,8 +690,13 @@ mod tests {
 
     #[test]
     fn form_prefills_from_recipe() {
-        let f = LogForm::log(Some(&recipe()), Some("Voron"));
+        let mut f = LogForm::log(Some(&recipe()), Some("Voron"));
         assert!(f.prefilled);
+        // The recipe's settings fold into one line until opened.
+        assert!(f.settings_folded());
+        f.settings_open = true;
+        assert!(!f.settings_folded());
+        f.outcome = Some(AttemptResult::Success);
         assert_eq!(f.material, "PETG");
         assert_eq!(f.layer, "0.20");
         assert_eq!(f.nozzle, "0.4");
@@ -591,6 +717,10 @@ mod tests {
     #[test]
     fn form_rejects_out_of_range_with_message() {
         let mut f = LogForm::log(Some(&recipe()), None);
+        // Nothing is picked until the user says how it went.
+        assert_eq!(f.outcome, None);
+        assert_eq!(f.new_attempt().unwrap_err().0, Field::Outcome);
+        f.outcome = Some(AttemptResult::Failed);
         f.bed = "850".into();
         let (field, msg) = f.new_attempt().unwrap_err();
         assert_eq!(field, Field::Bed);
@@ -642,10 +772,11 @@ mod tests {
             photos: vec![],
             number: 2,
             updated_at: 0,
+            spools: vec![],
         };
         let mut f = LogForm::edit(&a);
         assert_eq!(f.duration, "1 h 30 m");
-        f.outcome = AttemptResult::Partial;
+        f.outcome = Some(AttemptResult::Partial);
         let b = f.updated(&a).unwrap();
         assert_eq!(b.printed_at, a.printed_at);
         assert_eq!(b.result, AttemptResult::Partial);
@@ -728,5 +859,64 @@ mod tests {
     fn single_part_models_have_no_part_choice() {
         let f = LogForm::recipe(Some(&recipe()), &["only.stl".into()]);
         assert!(!f.has_part_choice());
+    }
+
+    #[test]
+    fn spool_rows_add_up_and_skip_blanks() {
+        let a = SpoolId::new();
+        let b = SpoolId::new();
+        let mut f = LogForm::log(None, None);
+        f.spools = vec![
+            SpoolRow {
+                spool: Some(a),
+                grams: "84".into(),
+                wanted: None,
+            },
+            SpoolRow {
+                spool: Some(a),
+                grams: "16 g".into(),
+                wanted: None,
+            },
+            SpoolRow {
+                spool: Some(b),
+                grams: String::new(),
+                wanted: None,
+            },
+            SpoolRow {
+                spool: None,
+                grams: "40".into(),
+                wanted: None,
+            },
+        ];
+        assert_eq!(
+            f.spool_uses().unwrap(),
+            vec![SpoolUse {
+                spool: a,
+                grams: 100
+            }]
+        );
+        f.spools[0].grams = "lots".into();
+        assert_eq!(f.spool_uses().unwrap_err().0, Field::Spools);
+    }
+
+    #[test]
+    fn prefill_fills_untouched_log_only() {
+        let s = SpoolId::new();
+        let rows = vec![PrefillRow {
+            material: Some(Material::Petg),
+            color: None,
+            grams: 84,
+            spool: Some(s),
+        }];
+        let mut f = LogForm::log(None, None);
+        f.apply_prefill(&rows);
+        assert_eq!(f.spools.len(), 1);
+        assert_eq!(f.spools[0].grams, "84");
+        f.spools_touched = true;
+        f.apply_prefill(&[]);
+        assert_eq!(f.spools.len(), 1);
+        let mut r = LogForm::recipe(None, &[]);
+        r.apply_prefill(&rows);
+        assert!(r.spools.is_empty());
     }
 }

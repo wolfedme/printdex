@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM spool_events WHERE id = ? AND kind != 'used'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "78bdb3befaf37d09399eee733dd885ab86ff86ecb4e5dcd36ddcb53fcdd85706"
+}

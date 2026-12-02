@@ -1,0 +1,98 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT settings, required, notes, parts, from_attempt as \"from_attempt: AttemptId\",\n                  filament_id as \"filament_id: FilamentId\", updated_at\n           FROM recipes WHERE model_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "settings",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "settings"
+          }
+        }
+      },
+      {
+        "name": "required",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "required"
+          }
+        }
+      },
+      {
+        "name": "notes",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "notes"
+          }
+        }
+      },
+      {
+        "name": "parts",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "parts"
+          }
+        }
+      },
+      {
+        "name": "from_attempt: AttemptId",
+        "ordinal": 4,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "from_attempt"
+          }
+        }
+      },
+      {
+        "name": "filament_id: FilamentId",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "filament_id"
+          }
+        }
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "acf480565bfdb552c0321835e8da66539cd5c4f7f5456e39b5ad1e8024ef6c91"
+}

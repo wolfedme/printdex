@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT rel_path, size, mtime_ns, fp_hash, material_fp, missing_since FROM parts\n                   WHERE library_id = ? AND rel_path >= ? AND rel_path < ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "rel_path",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "rel_path"
+          }
+        }
+      },
+      {
+        "name": "size",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "size"
+          }
+        }
+      },
+      {
+        "name": "mtime_ns",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "mtime_ns"
+          }
+        }
+      },
+      {
+        "name": "fp_hash",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "fp_hash"
+          }
+        }
+      },
+      {
+        "name": "material_fp",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "material_fp"
+          }
+        }
+      },
+      {
+        "name": "missing_since",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "missing_since"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "ac56cf3388291fde13aaf4a381a215e9f1558793eef26e5b2af080ac3e750c89"
+}

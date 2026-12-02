@@ -34,6 +34,17 @@ pub enum CoreError {
     ModelNotFound,
     #[error("attempt not found")]
     AttemptNotFound,
+    #[error("filament not found")]
+    FilamentNotFound,
+    #[error("spool not found")]
+    SpoolNotFound,
+    /// Logged prints used this spool (or a spool of this filament); mark
+    /// it used up instead.
+    #[error("prints used this spool")]
+    SpoolInUse,
+    /// A filament or spool field is empty, too long or out of range.
+    #[error("filament {0} is not valid")]
+    FilamentValueInvalid(&'static str),
     #[error("source link must start with http:// or https://")]
     SourceInvalid,
     #[error("text is too long")]
@@ -52,12 +63,27 @@ pub enum CoreError {
     NameInvalid,
     #[error("something named {0} is already there")]
     NameTaken(String),
+    #[error("this folder contains links, which Printdex can't move between drives")]
+    HasLinks(PathBuf),
     #[error("the destination folder is offline or unreadable")]
     TargetOffline,
     #[error("the system trash cannot be used here")]
     TrashUnavailable,
     #[error("this action can no longer be undone")]
     UndoUnavailable,
+    /// The database was last used by a newer Printdex (it has migrations
+    /// this build doesn't know). Nothing was changed.
+    #[error("the database at {} is from a newer Printdex", .0.display())]
+    DataTooNew(PathBuf),
+    /// The database file is damaged or not a database.
+    #[error("the database at {} is damaged", .0.display())]
+    DataCorrupt(PathBuf),
+    /// The database file or its folder can't be written.
+    #[error("the database at {} can't be written", .0.display())]
+    DataReadOnly(PathBuf),
+    /// The disk holding the database is full.
+    #[error("the disk holding {} is full", .0.display())]
+    DiskFull(PathBuf),
     #[error("i/o error at {}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -70,6 +96,41 @@ pub enum CoreError {
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error("backup: {0}")]
     Backup(#[from] BackupError),
+    #[error("sync: {0}")]
+    Sync(#[from] SyncError),
+}
+
+/// Why a sync could not run or a file in a sync space was skipped.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SyncError {
+    #[error("a file in the sync space is cut short")]
+    Truncated,
+    #[error("a file in the sync space is damaged")]
+    Corrupt,
+    #[error("the sync space was written by a newer Printdex (format {0})")]
+    NewerFormat(u32),
+    #[error("wrong sync passphrase")]
+    WrongPassphrase,
+    #[error("the sync passphrase is needed")]
+    PassphraseNeeded,
+    #[error("the sync space cannot be written")]
+    ReadOnly,
+    #[error("the sync space rejected the credentials")]
+    Credentials,
+    #[error("the sync space cannot be reached: {0}")]
+    Unreachable(String),
+    #[error("the sync space is full")]
+    Full,
+    #[error("sync space not found")]
+    SpaceNotFound,
+    #[error("this library is not linked to that sync space")]
+    NotLinked,
+    #[error("this library is already linked to that sync space")]
+    AlreadyLinked,
+    #[error("this device was seen too recently to be forgotten")]
+    DeviceRecent,
+    #[error("{0}")]
+    Storage(String),
 }
 
 /// Why a backup or restore could not run, grouped by what the user can do

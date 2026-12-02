@@ -1,8 +1,21 @@
 //! Printdex desktop app.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
 
 mod app;
 mod apps;
 mod backup_ui;
+mod filament_ui;
 mod files;
 mod filters;
 mod format;
@@ -15,9 +28,11 @@ mod motion;
 mod nav;
 mod org;
 mod prints;
+mod report;
 mod restore_ui;
 mod search;
 mod settings;
+mod sync_ui;
 mod theme;
 mod thumbs;
 mod updates;
@@ -58,13 +73,6 @@ enum ModeArg {
 fn main() -> anyhow::Result<()> {
     // First thing: Velopack's install/update hooks may run and exit here.
     velopack::VelopackApp::build().run();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,wgpu=warn,naga=warn,iced_wgpu=warn".into()),
-        )
-        .init();
-
     let cli = Cli::parse();
     let cache_dir = match (&cli.cache_dir, &cli.data_dir) {
         (Some(c), _) => c.clone(),
@@ -77,10 +85,21 @@ fn main() -> anyhow::Result<()> {
         None => printdex_core::Engine::default_data_dir()
             .context("no data folder for this user; pass --data-dir")?,
     };
+    let log_dir = printdex_core::diagnostics::log_dir(&data_dir);
+    let filter = std::env::var("RUST_LOG")
+        .unwrap_or_else(|_| "info,wgpu=warn,naga=warn,iced_wgpu=warn".to_string());
+    let _log_guard = printdex_core::diagnostics::init(&log_dir, &filter);
+    // Read before the hook is installed, so this run's own crash isn't seen.
+    let crash = printdex_core::diagnostics::unseen_crash(&log_dir);
+    printdex_core::diagnostics::install_panic_hook(
+        log_dir,
+        env!("CARGO_PKG_VERSION"),
+        printdex_core::diagnostics::CrashSource::App,
+    );
     let config_dir = cli.config_dir.or_else(settings::Settings::default_dir);
-    let settings = config_dir
+    let (settings, settings_status) = config_dir
         .as_deref()
-        .map(settings::Settings::load)
+        .map(settings::Settings::load_with_status)
         .unwrap_or_default();
     // The window's transparency is fixed at creation: glass only where the
     // OS blurs and translucency is on.
@@ -91,7 +110,9 @@ fn main() -> anyhow::Result<()> {
         cache_dir,
         config_dir,
         settings,
+        settings_status,
         glass_window,
+        crash,
         mode: cli.mode.map(|m| match m {
             ModeArg::Light => theme::Mode::Light,
             ModeArg::Dark => theme::Mode::Dark,
@@ -105,6 +126,7 @@ fn main() -> anyhow::Result<()> {
             .subscription(App::subscription)
             .window(iced::window::Settings {
                 size: app::INITIAL_WINDOW,
+                min_size: Some(app::MIN_WINDOW),
                 transparent: glass_window,
                 blur: glass_window,
                 icon: window_icon(),

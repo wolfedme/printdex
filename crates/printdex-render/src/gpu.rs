@@ -1,10 +1,10 @@
 //! GPU thumbnail rendering on a headless wgpu device.
 //!
 //! The GPU rasterizes the triangles (the expensive part for big meshes)
-//! into a colour target and a depth-value target at the supersampled
-//! size. Both are read back and finished on the CPU with the same edge
-//! pass and downsampling as [`crate::render`], so a thumbnail looks the
-//! same whichever path drew it.
+//! into a normal target and a depth-value target at the supersampled
+//! size. Both are read back and finished on the CPU with the same
+//! shading, occlusion, edge pass and downsampling as [`crate::render`],
+//! so a thumbnail looks the same whichever path drew it.
 //!
 //! [`GpuRenderer::new`] only accepts hardware adapters: a software adapter
 //! (llvmpipe, WARP) is no faster than the CPU rasterizer. Set
@@ -13,15 +13,19 @@
 
 use std::sync::mpsc;
 
-use printdex_mesh::Mesh;
+use glam::Vec3;
+use printdex_mesh::{Mesh, pack};
 use wgpu::util::DeviceExt;
 
-use crate::raster::{Frame, Image, RenderOptions, Target, Tri, finish, prepare};
+use crate::raster::{
+    Frame, Image, RenderOptions, Target, Tri, finish, pack_px, prepare, wants_smooth_normals,
+};
 
 /// Vertices per buffer: 3M × 20 bytes stays well under wgpu's default
 /// 256 MB buffer limit.
 const CHUNK_VERTICES: usize = 3 << 20;
-/// Bytes per vertex: x, y, z (clip space), raw depth, then RGBA8.
+/// Bytes per vertex: x, y, z (clip space), raw depth, then the normal as
+/// snorm8x4.
 const VERTEX_BYTES: usize = 20;
 /// Value the depth-value target is cleared to: "nothing here".
 const EMPTY_DEPTH: f32 = -1.0e30;
@@ -29,20 +33,20 @@ const EMPTY_DEPTH: f32 = -1.0e30;
 const SHADER: &str = r#"
 struct VOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(0) normal: vec3<f32>,
     @location(1) depth: f32,
 };
 
 struct FOut {
-    @location(0) color: vec4<f32>,
+    @location(0) normal: vec4<f32>,
     @location(1) depth: f32,
 };
 
 @vertex
-fn vs(@location(0) pos: vec4<f32>, @location(1) color: vec4<f32>) -> VOut {
+fn vs(@location(0) pos: vec4<f32>, @location(1) normal: vec4<f32>) -> VOut {
     var o: VOut;
     o.clip = vec4<f32>(pos.xy, pos.z, 1.0);
-    o.color = color;
+    o.normal = normal.xyz;
     o.depth = pos.w;
     return o;
 }
@@ -50,7 +54,12 @@ fn vs(@location(0) pos: vec4<f32>, @location(1) color: vec4<f32>) -> VOut {
 @fragment
 fn fs(i: VOut) -> FOut {
     var o: FOut;
-    o.color = i.color;
+    let len = length(i.normal);
+    var n = vec3<f32>(0.0);
+    if len > 0.0 {
+        n = i.normal / len;
+    }
+    o.normal = vec4<f32>(n * 0.5 + 0.5, 1.0);
     o.depth = i.depth;
     return o;
 }
@@ -138,17 +147,19 @@ impl GpuRenderer {
 
     /// Renders `mesh` like [`crate::render`], on the GPU.
     pub fn render(&self, mesh: &Mesh, opts: &RenderOptions) -> Result<Image, GpuError> {
-        let mut bytes: Vec<u8> = Vec::new();
+        let normals = wants_smooth_normals(mesh, opts).then(|| printdex_mesh::corner_normals(mesh));
+        let mut bytes: Vec<u8> = Vec::with_capacity(mesh.positions.len() * VERTEX_BYTES);
         // Clip-space z needs the depth range, known only after the pass:
         // store raw depth now and convert below.
-        let frame = prepare(mesh, opts, |t: Tri| {
-            for k in 0..3 {
-                for v in [t.px[k].x, t.px[k].y, 0.0, t.depth[k]] {
+        let frame = prepare(mesh, normals.as_deref(), opts, |t: Tri| {
+            for ((px, depth), normal) in t.px.iter().zip(t.depth).zip(t.normal) {
+                for v in [px.x, px.y, 0.0, depth] {
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
-                bytes.extend_from_slice(&[t.color[0], t.color[1], t.color[2], 255]);
+                bytes.extend(pack(normal.to_array()).map(i8::cast_unsigned));
             }
         });
+        drop(normals);
         let Some(frame) = frame else {
             return Ok(Image::transparent(opts.width, opts.height));
         };
@@ -190,7 +201,7 @@ impl GpuRenderer {
             })
         };
         let readable = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        let color = texture("color", wgpu::TextureFormat::Rgba8Unorm, readable);
+        let color = texture("normal", wgpu::TextureFormat::Rgba8Unorm, readable);
         let depth_value = texture("depth value", wgpu::TextureFormat::R32Float, readable);
         let depth = texture(
             "depth",
@@ -262,7 +273,8 @@ impl GpuRenderer {
             });
             pass.set_pipeline(&self.pipeline);
             for buf in &buffers {
-                let count = (buf.size() as usize / VERTEX_BYTES) as u32;
+                // Buffers hold at most CHUNK_VERTICES vertices.
+                let count = u32::try_from(buf.size() / VERTEX_BYTES as u64).unwrap_or(u32::MAX);
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..count, 0..1);
             }
@@ -300,21 +312,23 @@ impl GpuRenderer {
         {
             let colors = color_out.slice(..).get_mapped_range();
             let depths = depth_out.slice(..).get_mapped_range();
-            let w = frame.w as usize;
-            for y in 0..frame.h as usize {
-                let base = y * row as usize;
-                for x in 0..w {
-                    let o = base + x * 4;
-                    let z = f32::from_le_bytes([
-                        depths[o],
-                        depths[o + 1],
-                        depths[o + 2],
-                        depths[o + 3],
-                    ]);
+            // (`max(1)`: chunk sizes must not be 0; an empty target reads nothing.)
+            let (w, row) = ((frame.w as usize).max(1), (row as usize).max(1));
+            let unit = |c: u8| f32::from(c) / 255.0 * 2.0 - 1.0;
+            // Readback rows are `row` bytes, padded past the w pixels.
+            let rows = depths.chunks(row).zip(colors.chunks(row));
+            let targets = target.depth.chunks_mut(w).zip(target.normal.chunks_mut(w));
+            for ((depth_row, color_row), (z_row, n_row)) in rows.zip(targets) {
+                let read = depth_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(color_row.as_chunks::<4>().0);
+                for ((z, c), (z_out, n_out)) in read.zip(z_row.iter_mut().zip(n_row)) {
+                    let z = f32::from_le_bytes(*z);
                     if z > EMPTY_DEPTH / 2.0 {
-                        let i = y * w + x;
-                        target.depth[i] = z;
-                        target.color[i] = [colors[o], colors[o + 1], colors[o + 2]];
+                        *z_out = z;
+                        *n_out = pack_px(Vec3::new(unit(c[0]), unit(c[1]), unit(c[2])));
                     }
                 }
             }
@@ -330,17 +344,16 @@ impl GpuRenderer {
 fn to_clip(bytes: &mut [u8], frame: &Frame) {
     let (w, h) = (frame.w as f32, frame.h as f32);
     let range = (frame.dmax - frame.dmin).max(1e-6);
-    let read = |b: &[u8], i: usize| f32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    for v in bytes.chunks_mut(VERTEX_BYTES) {
-        let (x, y, d) = (read(v, 0), read(v, 4), read(v, 12));
-        let clip = [
-            x / w * 2.0 - 1.0,
-            1.0 - y / h * 2.0,
-            ((frame.dmax - d) / range).clamp(0.0, 1.0) * 0.999,
-        ];
-        for (k, c) in clip.iter().enumerate() {
-            v[k * 4..k * 4 + 4].copy_from_slice(&c.to_le_bytes());
-        }
+    for v in bytes.as_chunks_mut::<VERTEX_BYTES>().0 {
+        // x, y, z (unused until now), raw depth, then the normal.
+        let [x, y, z, d, ..] = v.as_chunks_mut::<4>().0 else {
+            continue;
+        };
+        let f = |b: &[u8; 4]| f32::from_le_bytes(*b);
+        let (px, py, depth) = (f(x), f(y), f(d));
+        *x = (px / w * 2.0 - 1.0).to_le_bytes();
+        *y = (1.0 - py / h * 2.0).to_le_bytes();
+        *z = (((frame.dmax - depth) / range).clamp(0.0, 1.0) * 0.999).to_le_bytes();
     }
 }
 
@@ -367,7 +380,7 @@ fn pipeline(d: &wgpu::Device) -> wgpu::RenderPipeline {
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride: VERTEX_BYTES as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Unorm8x4],
+                attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Snorm8x4],
             }],
         },
         fragment: Some(wgpu::FragmentState {

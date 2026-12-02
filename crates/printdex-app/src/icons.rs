@@ -27,6 +27,7 @@ icon_files! {
     Folder => "folder.svg",
     Refresh => "refresh-cw.svg",
     Layers => "layers-2.svg",
+    Material => "cylinder.svg",
     Alert => "triangle-alert.svg",
     ExternalLink => "external-link.svg",
     FolderOpen => "folder-open.svg",
@@ -61,6 +62,15 @@ icon_files! {
     App => "app-window.svg",
     ChevronDown => "chevron-down.svg",
     Backup => "archive.svg",
+    Sync => "arrow-left-right.svg",
+    Lock => "lock.svg",
+    Device => "monitor.svg",
+    Spool => "disc-3.svg",
+    Weigh => "scale.svg",
+    Dried => "wind.svg",
+    UsedUp => "circle-slash.svg",
+    OnHand => "archive-restore.svg",
+    Adjust => "diff.svg",
 }
 
 /// `icon` at `size` px, tinted `color`.

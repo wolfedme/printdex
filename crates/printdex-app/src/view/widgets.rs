@@ -1,6 +1,7 @@
 //! Small pieces shared by several views.
 
-use iced::widget::{Space, button, container, row, text};
+use super::focus::button;
+use iced::widget::{Space, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::Message;
@@ -41,7 +42,7 @@ pub fn icon_button<'a>(
     p: Palette,
     icon: Icon,
     label: String,
-    style: fn(&Palette, button::Status) -> button::Style,
+    style: fn(&Palette, iced::widget::button::Status) -> iced::widget::button::Style,
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
     let fg = if on_press.is_some() {
@@ -61,6 +62,23 @@ pub fn icon_button<'a>(
     .padding([8.0, theme::S5])
     .style(move |_, status| style(&p, status))
     .on_press_maybe(on_press)
+    .into()
+}
+
+/// Wraps a control in the app's tooltip, shown below it. Used where a
+/// label is dropped for space, so the name is still one hover away.
+pub fn with_tip<'a>(
+    p: Palette,
+    content: impl Into<Element<'a, Message>>,
+    label: String,
+) -> Element<'a, Message> {
+    iced::widget::tooltip(
+        content,
+        container(text(label).size(theme::SIZE_CAPTION))
+            .padding([3.0, theme::S3])
+            .style(move |_| p.tooltip()),
+        iced::widget::tooltip::Position::Bottom,
+    )
     .into()
 }
 
@@ -110,6 +128,7 @@ pub fn segmented<'a, T: Copy + PartialEq + 'a>(
                 .height(theme::CONTROL_HEIGHT - 6.0)
                 .padding([4.0, theme::S4])
                 .style(move |_, status| p.segment(is_active, status))
+                .radius(theme::RADIUS_CONTROL - 3.0)
                 .on_press(on_pick(value)),
         );
     }

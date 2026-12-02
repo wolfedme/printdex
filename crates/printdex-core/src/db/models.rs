@@ -4,6 +4,7 @@ use crate::db::Db;
 use crate::error::Result;
 use crate::grouping::ModelKind;
 use crate::ids::{AssetId, LibraryId, ModelId, PartId};
+use crate::model_data::Material;
 use crate::walk::PrintableFormat;
 
 /// A printable file of a model.
@@ -18,6 +19,8 @@ pub struct PartInfo {
     pub dims: Option<[f32; 3]>,
     /// Triangle count, once the file has been measured.
     pub triangles: Option<u64>,
+    /// The material the file's own (3MF slicer) settings name.
+    pub material: Option<Material>,
 }
 
 /// A non-printable file of a model (image, PDF, readme…).
@@ -45,6 +48,15 @@ pub struct ModelDetail {
     pub missing_since: Option<i64>,
     pub parts: Vec<PartInfo>,
     pub assets: Vec<AssetInfo>,
+}
+
+/// A stored dimension in millimetres at display precision.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "f64 to f32 rounds to the nearest f32 (or infinity); it never panics and the extra precision is not displayed"
+)]
+fn to_f32(v: f64) -> f32 {
+    v as f32
 }
 
 impl ModelDetail {
@@ -88,7 +100,8 @@ impl Db {
                       CASE WHEN measured_fp IS fp_hash THEN dim_x END as "dim_x?: f64",
                       CASE WHEN measured_fp IS fp_hash THEN dim_y END as "dim_y?: f64",
                       CASE WHEN measured_fp IS fp_hash THEN dim_z END as "dim_z?: f64",
-                      CASE WHEN measured_fp IS fp_hash THEN triangles END as "triangles?: i64"
+                      CASE WHEN measured_fp IS fp_hash THEN triangles END as "triangles?: i64",
+                      file_material
                FROM parts
                WHERE model_id = ? AND (missing_since IS NULL OR ?) ORDER BY rel_path"#,
             id,
@@ -103,10 +116,11 @@ impl Db {
             format: format_from_db(&r.format),
             size: size(r.size),
             dims: match (r.dim_x, r.dim_y, r.dim_z) {
-                (Some(x), Some(y), Some(z)) => Some([x as f32, y as f32, z as f32]),
+                (Some(x), Some(y), Some(z)) => Some([to_f32(x), to_f32(y), to_f32(z)]),
                 _ => None,
             },
             triangles: r.triangles.and_then(|t| u64::try_from(t).ok()),
+            material: r.file_material.as_deref().and_then(Material::parse),
         })
         .collect();
         let assets = sqlx::query!(

@@ -1,8 +1,9 @@
 //! Settings: libraries, appearance, about.
 
+use super::focus::button;
+use super::focus::toggler;
 use iced::widget::{
-    Space, button, column, container, pick_list, row, scrollable, text, text_input, toggler,
-    tooltip,
+    Space, column, container, pick_list, row, scrollable, text, text_input, tooltip,
 };
 use iced::{Alignment, Element, Length};
 use printdex_core::{ChangeMode, Library, LibraryKind, ScanPhase};
@@ -63,6 +64,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             t("settings-storage"),
         ),
         (SettingsSection::Backup, Icon::Backup, t("settings-backup")),
+        (SettingsSection::Sync, Icon::Sync, t("settings-sync")),
         (SettingsSection::About, Icon::FileText, t("settings-about")),
     ] {
         let active = app.settings_section == section;
@@ -97,6 +99,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         SettingsSection::Apps => apps(app, p),
         SettingsSection::Storage => storage(app, p),
         SettingsSection::Backup => super::backup::view(app, p),
+        SettingsSection::Sync => super::sync::view(app, p),
         SettingsSection::About => about(app, p),
     };
 
@@ -306,7 +309,7 @@ fn change_detection(app: &App, p: Palette) -> Element<'_, Message> {
     col.into()
 }
 
-const ACTIONS_WIDTH: f32 = 150.0;
+const ACTIONS_WIDTH: f32 = 180.0;
 
 fn library_row<'a>(app: &'a App, p: Palette, lib: &'a Library) -> Element<'a, Message> {
     let name: Element<'a, Message> = match &app.renaming {
@@ -392,6 +395,12 @@ fn library_row<'a>(app: &'a App, p: Palette, lib: &'a Library) -> Element<'a, Me
                     t("settings-rescan")
                 },
                 (!scanning).then_some(Message::RescanLibrary(lib.id))
+            ),
+            icon_only(
+                p,
+                Icon::Sync,
+                t("sync-this-library"),
+                Some(Message::Sync(crate::sync_ui::Sx::SyncLibrary(lib.id)))
             ),
             icon_only(
                 p,
@@ -860,6 +869,7 @@ fn about(app: &App, p: Palette) -> Element<'_, Message> {
         .width(Length::Fill)
         .style(move |_| p.pane(false, false)),
         updates(app, p),
+        report(p),
     ]
     .spacing(theme::S6)
     .into()
@@ -942,6 +952,41 @@ fn updates(app: &App, p: Palette) -> Element<'_, Message> {
         ]
         .spacing(theme::S6)
         .align_y(Alignment::Center),
+    ]
+    .spacing(theme::S5)
+    .into()
+}
+
+/// Settings › About › Report a bug: a prefilled GitHub issue, or a file
+/// with logs to send another way.
+fn report(p: Palette) -> Element<'static, Message> {
+    use crate::app::ReportUx;
+    column![
+        text(t("report-title"))
+            .size(theme::SIZE_SECTION)
+            .font(theme::FONT_BOLD)
+            .color(p.n.ink),
+        widgets::hairline(p),
+        text(t("report-body"))
+            .size(theme::SIZE_BODY)
+            .color(p.n.ink_2),
+        row![
+            widgets::icon_button(
+                p,
+                Icon::ExternalLink,
+                t("report-open-issue"),
+                Palette::button_primary,
+                Some(Message::Report(ReportUx::OpenIssue)),
+            ),
+            widgets::icon_button(
+                p,
+                Icon::File,
+                t("report-save"),
+                Palette::button_secondary,
+                Some(Message::Report(ReportUx::SaveDiagnostics)),
+            ),
+        ]
+        .spacing(theme::S4),
     ]
     .spacing(theme::S5)
     .into()

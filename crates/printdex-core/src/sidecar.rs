@@ -13,19 +13,22 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::db::{Db, Organize, SidecarTarget};
 use crate::error::{CoreError, Result};
+use crate::events::EngineEvent;
 use crate::grouping::ModelKind;
 use crate::ids::{AttemptId, ModelId, Uuid};
 use crate::model_data::{
     Attempt, AttemptResult, ModelData, PartOverride, PrintSettings, Recipe, RecipeNote,
 };
+use crate::supervise::{TaskName, spawn_supervised};
 use crate::time::system_time_to_ns;
 
 /// File name of a folder model's sidecar; single-file models use
@@ -245,16 +248,77 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<i64> {
             "model folder not found",
         ));
     }
-    let tmp = dir.join(format!(".printdex-{:016x}.tmp", fastrand::u64(..)));
-    let result = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result?;
+    set_aside_if_broken(path)?;
+    crate::fsx::durable_write(path, text.as_bytes(), crate::fsx::Durability::UserData)?;
     Ok(std::fs::metadata(path)?
         .modified()
         .map(system_time_to_ns)
         .unwrap_or(0))
+}
+
+/// Renames an existing sidecar that cannot be read as one (bad TOML, wrong
+/// schema, too large) to `.<name>.broken-<unix_ms>` beside it, so the write
+/// that follows doesn't destroy the person's file. Other read errors leave
+/// the file alone. Best effort: a failed rename is logged and the write
+/// goes on. Blocking.
+fn set_aside_if_broken(path: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    // Broken: too large, not UTF-8, or not a sidecar. Missing: nothing to
+    // do. Any other I/O error is returned, so the write doesn't go over a
+    // file that couldn't be looked at.
+    let broken = match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(f) => {
+            if f.metadata()?.len() > MAX_BYTES {
+                true
+            } else {
+                let mut bytes = Vec::new();
+                f.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+                match String::from_utf8(bytes) {
+                    Ok(text) => bytes_too_big(&text) || SidecarFile::parse(&text).is_err(),
+                    Err(_) => true,
+                }
+            }
+        }
+    };
+    if !broken {
+        return Ok(());
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other("sidecar has no folder"));
+    };
+    // Sidecar names start with a dot already.
+    let name = name.to_string_lossy();
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    for n in 0..100 {
+        let suffix = if n == 0 {
+            format!("{at}")
+        } else {
+            format!("{at}-{n}")
+        };
+        let to = dir.join(format!("{name}.broken-{suffix}"));
+        match crate::fsx::rename_no_replace(path, &to) {
+            Ok(()) => {
+                tracing::warn!(from = %path.display(), to = %to.display(), "unreadable sidecar set aside");
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "could not set aside unreadable sidecar; not overwriting it");
+                return Err(e);
+            }
+        }
+    }
+    Err(std::io::Error::other(
+        "no free name to set the sidecar aside",
+    ))
+}
+
+fn bytes_too_big(text: &str) -> bool {
+    text.len() as u64 > MAX_BYTES
 }
 
 /// Reads a sidecar, refusing files over [`MAX_BYTES`]. Blocking.
@@ -292,13 +356,25 @@ pub async fn write_now(db: &Db, id: ModelId, install: Uuid) -> Result<bool> {
     let text = file.to_toml()?;
     let path = sidecar_path(&target);
     let p = path.clone();
-    let mtime = tokio::task::spawn_blocking(move || write_atomic(&p, &text))
-        .await
-        .map_err(|e| CoreError::Io {
-            path: path.clone(),
-            source: std::io::Error::other(e.to_string()),
-        })?
-        .map_err(|source| CoreError::Io { path, source })?;
+    // A single file's sidecar sits in a folder that outlives the file: if
+    // the file is gone (moved or deleted by hand), write nothing there.
+    let model =
+        (target.kind == ModelKind::SingleFile).then(|| join_rel(&target.root, &target.rel_path));
+    let mtime = tokio::task::spawn_blocking(move || {
+        if model.is_some_and(|m| !m.exists()) {
+            return Ok(None);
+        }
+        write_atomic(&p, &text).map(Some)
+    })
+    .await
+    .map_err(|e| CoreError::Io {
+        path: path.clone(),
+        source: std::io::Error::other(e.to_string()),
+    })?
+    .map_err(|source| CoreError::Io { path, source })?;
+    let Some(mtime) = mtime else {
+        return Ok(false);
+    };
     db.set_sidecar_mtime(id, Some(mtime)).await?;
     Ok(true)
 }
@@ -347,7 +423,10 @@ pub async fn import(
     }
     if let Some(r) = &file.recipe {
         let existing = db.model_data(id).await?.and_then(|d| d.recipe);
-        if existing.is_none_or(|e| r.updated_at > e.updated_at) {
+        if existing
+            .as_ref()
+            .is_none_or(|e| r.updated_at > e.updated_at)
+        {
             let recipe = Recipe {
                 settings: r.settings.clone(),
                 required: r.required.clone(),
@@ -358,6 +437,8 @@ pub async fn import(
                     .as_deref()
                     .and_then(|s| Uuid::parse_str(s).ok())
                     .map(AttemptId),
+                // Sidecars don't name drawer filaments; keep the link.
+                filament: existing.and_then(|e| e.filament),
                 updated_at: r.updated_at,
             };
             if let Err(e) = db.import_recipe(id, &recipe).await {
@@ -377,6 +458,7 @@ pub async fn import(
             duration_min: a.duration_min,
             notes: a.notes.clone(),
             parts: a.parts.clone(),
+            spools: Vec::new(),
             photos: Vec::new(),
             number: 0,
             updated_at: a.updated_at,
@@ -449,6 +531,15 @@ pub async fn import_library(
                 continue;
             }
         };
+        let own = file.writer.is_empty()
+            || file.writer == install.hyphenated().to_string()
+            || predecessors.contains(&file.writer);
+        if !own && db.syncs_library_with(lib, &file.writer).await? {
+            // That install syncs this library with us: its changes arrive
+            // through the sync log, which knows which field is newer.
+            db.set_sidecar_mtime(state.id, Some(real_mtime)).await?;
+            continue;
+        }
         let imported = import(db, state.id, &file, install, &predecessors).await?;
         db.set_sidecar_mtime(state.id, Some(real_mtime)).await?;
         summary.imported += 1;
@@ -469,6 +560,9 @@ enum Cmd {
 #[derive(Clone, Debug)]
 pub struct SidecarWriter {
     tx: mpsc::UnboundedSender<Cmd>,
+    /// Held for each write, and by file actions while they move models, so
+    /// a write never lands at a path a model is being moved away from.
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for Cmd {
@@ -481,11 +575,32 @@ impl std::fmt::Debug for Cmd {
 }
 
 impl SidecarWriter {
-    /// Starts the writer task. Must be called inside a tokio runtime.
-    pub fn start(db: Db, install: Uuid, delay: Duration) -> SidecarWriter {
+    /// Starts the writer task, supervised: a panic restarts it with the
+    /// queue intact. Must be called inside a tokio runtime.
+    pub(crate) fn start(
+        db: Db,
+        install: Uuid,
+        delay: Duration,
+        events: broadcast::Sender<EngineEvent>,
+    ) -> SidecarWriter {
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(run(db, install, delay, rx));
-        SidecarWriter { tx }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let state = Arc::new(tokio::sync::Mutex::new(WriterState {
+            rx,
+            pending: HashMap::new(),
+        }));
+        let run_gate = gate.clone();
+        spawn_supervised(TaskName::SidecarWriter, events, move || {
+            run(db.clone(), install, delay, state.clone(), run_gate.clone())
+        });
+        SidecarWriter { tx, gate }
+    }
+
+    /// Waits for a write in progress and keeps new ones from starting until
+    /// the guard is dropped. File actions hold it while they move models
+    /// and update their paths.
+    pub(crate) async fn hold(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.gate.clone().lock_owned().await
     }
 
     /// Writes model `id`'s sidecar after the debounce delay.
@@ -502,9 +617,26 @@ impl SidecarWriter {
     }
 }
 
-async fn run(db: Db, install: Uuid, delay: Duration, mut rx: mpsc::UnboundedReceiver<Cmd>) {
-    let mut pending: HashMap<ModelId, Instant> = HashMap::new();
+/// What the writer keeps across a restart: its commands and the models
+/// waiting for their write.
+struct WriterState {
+    rx: mpsc::UnboundedReceiver<Cmd>,
+    pending: HashMap<ModelId, Instant>,
+}
+
+async fn run(
+    db: Db,
+    install: Uuid,
+    delay: Duration,
+    state: Arc<tokio::sync::Mutex<WriterState>>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+) {
+    // Held for the whole run; a panic releases it (a tokio mutex is not
+    // poisoned) for the next run.
+    let mut state = state.lock().await;
+    let WriterState { rx, pending } = &mut *state;
     loop {
+        crate::fsx::faults::checkpoint(TaskName::SidecarWriter);
         let next = pending.values().min().copied();
         tokio::select! {
             cmd = rx.recv() => match cmd {
@@ -512,16 +644,16 @@ async fn run(db: Db, install: Uuid, delay: Duration, mut rx: mpsc::UnboundedRece
                     pending.insert(id, Instant::now() + delay);
                 }
                 Some(Cmd::Flush(done)) => {
-                    write_due(&db, install, &mut pending, None).await;
+                    write_due(&db, install, pending, None, &gate).await;
                     let _ = done.send(());
                 }
                 None => {
-                    write_due(&db, install, &mut pending, None).await;
+                    write_due(&db, install, pending, None, &gate).await;
                     return;
                 }
             },
             () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
-                write_due(&db, install, &mut pending, Some(Instant::now())).await;
+                write_due(&db, install, pending, Some(Instant::now()), &gate).await;
             }
         }
     }
@@ -533,6 +665,7 @@ async fn write_due(
     install: Uuid,
     pending: &mut HashMap<ModelId, Instant>,
     now: Option<Instant>,
+    gate: &tokio::sync::Mutex<()>,
 ) {
     let due: Vec<ModelId> = pending
         .iter()
@@ -541,6 +674,7 @@ async fn write_due(
         .collect();
     for id in due {
         pending.remove(&id);
+        let _gate = gate.lock().await;
         match write_now(db, id, install).await {
             Ok(_) => {}
             Err(e) => {

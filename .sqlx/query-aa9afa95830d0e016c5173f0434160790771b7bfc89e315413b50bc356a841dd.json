@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT e.spool_id as \"spool: SpoolId\", e.grams FROM spool_events e\n           JOIN spools s ON s.id = e.spool_id\n           WHERE e.attempt_id = ? AND e.kind = 'used' ORDER BY s.number",
+  "describe": {
+    "columns": [
+      {
+        "name": "spool: SpoolId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "spool_id"
+          }
+        }
+      },
+      {
+        "name": "grams",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "grams"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "aa9afa95830d0e016c5173f0434160790771b7bfc89e315413b50bc356a841dd"
+}

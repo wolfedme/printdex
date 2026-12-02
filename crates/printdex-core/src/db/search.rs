@@ -67,6 +67,9 @@ pub struct ModelHit {
     /// The material previews are drawn in: the recipe's, else the latest
     /// attempt's.
     pub material: Option<Material>,
+    /// The ramp the cover preview is drawn in: `material`, else what the
+    /// cover part's 3MF settings or path name.
+    pub preview_material: printdex_render::Material,
     pub recipe: Option<RecipeFacts>,
     pub last_print: Option<LastPrint>,
 }
@@ -99,7 +102,8 @@ pub struct SearchFilter {
     pub formats: Vec<PrintableFormat>,
     /// `Some(true)`: two or more present parts; `Some(false)`: at most one.
     pub multi_part: Option<bool>,
-    /// Keep models whose material (recipe, else latest attempt) is one of
+    /// Keep models whose material (recipe, else latest attempt; without
+    /// either, any part's 3MF slicer material or path word) is one of
     /// these. Empty keeps every model.
     pub materials: Vec<Material>,
 }
@@ -243,12 +247,23 @@ fn push_from_where(
             .push_bind(multi);
     }
     if !filter.materials.is_empty() {
-        q.push(format!(" AND {} IN (", material_sql()));
+        // The recipe's (else latest print's) material decides; a model
+        // with neither matches by what its parts' 3MF settings or paths name.
+        let mat = material_sql();
+        q.push(format!(" AND CASE WHEN {mat} IS NOT NULL THEN {mat} IN ("));
         let mut sep = q.separated(", ");
-        for mat in &filter.materials {
-            sep.push_bind(mat.key());
+        for m in &filter.materials {
+            sep.push_bind(m.key());
         }
-        q.push(")");
+        q.push(
+            ") ELSE EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
+             AND coalesce(p.file_material, nullif(p.path_material, '')) IN (",
+        );
+        let mut sep = q.separated(", ");
+        for m in &filter.materials {
+            sep.push_bind(m.key());
+        }
+        q.push(")) END");
     }
 }
 
@@ -285,6 +300,19 @@ fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
         .as_ref()
         .and_then(|r| r.material.clone())
         .or_else(|| material.as_deref().and_then(Material::parse));
+    // The cover part's preview material, as `Db::part_source` works it out,
+    // so the well under a preview matches the preview's own colour.
+    let cover_path: Option<String> = row.try_get("cover_path")?;
+    let cover_material: Option<String> = row.try_get("cover_material")?;
+    let preview_material = match super::thumbs::ramp(material.clone()) {
+        printdex_render::Material::Unknown => super::thumbs::ramp(
+            cover_material
+                .as_deref()
+                .and_then(Material::parse)
+                .or_else(|| cover_path.as_deref().and_then(Material::infer_from_path)),
+        ),
+        m => m,
+    };
     Ok(ModelHit {
         id: row.try_get("id")?,
         library_id: row.try_get("library_id")?,
@@ -296,6 +324,7 @@ fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
         missing: row.try_get::<Option<i64>, _>("missing_since")?.is_some(),
         created_at: row.try_get("created_at")?,
         material,
+        preview_material,
         recipe,
         last_print,
     })
@@ -337,7 +366,11 @@ impl Db {
                     (SELECT r.settings FROM recipes r WHERE r.model_id = m.id) as recipe,
                     {} as last_result, {} as last_at,
                     (SELECT count(*) FROM attempts a WHERE a.model_id = m.id AND a.result = 'success') as successes,
-                    {} as material",
+                    {} as material,
+                    (SELECT p.rel_path FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
+                       ORDER BY p.rel_path LIMIT 1) as cover_path,
+                    (SELECT p.file_material FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
+                       ORDER BY p.rel_path LIMIT 1) as cover_material",
             latest("result"),
             latest("printed_at"),
             material_sql()
@@ -915,6 +948,7 @@ mod tests {
             duration_min: None,
             notes: String::new(),
             parts: vec![],
+            spools: vec![],
         }
     }
 

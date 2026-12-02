@@ -3,16 +3,23 @@ name: CI
 # Branches (#109): feature PRs go into `dev` (the default branch); `main`
 # only takes `dev` through a release PR, or a hotfix PR.
 #
-# Minutes budget (private repo: Linux 1x, Windows 2x, macOS 10x). Each heavy
-# job runs once per change:
-# - PR into dev, push to dev: one Linux job (fmt, clippy, tests). The dev push
-#   also saves the build cache; PRs can only restore the default branch's.
-# - PR into main: Windows, macOS, MSRV, bench smoke. The Linux job is skipped
-#   for the release PR (head `dev`), which dev's push already tested.
+# Time budget: a PR stays under 5 minutes wall time (Max). The repo is
+# public, so standard runners cost no minutes; what's slow or noisy is
+# offloaded instead (#161):
+# - PR into dev: Linux fmt + clippy + test, Windows test, macOS test and the
+#   MSRV check, all in parallel.
+# - Push to dev: the same jobs plus bench smoke. Its runs save the build
+#   cache of every OS; PRs can only restore the default branch's, so this
+#   is what keeps the Windows and macOS PR jobs fast.
+# - PR into main: the same plus bench smoke. (The Linux job skip for a PR
+#   with head `dev` is from before release/vX.Y.Z branches, #168.)
 # - Push to main: nothing here; the PR tested that exact merge, and
-#   release-cut.yml tags the release.
-# - Weekly / manual: everything, on dev, which keeps every cache warm.
-# - `ci: full` label on a PR into dev: the heavy jobs too.
+#   release-tag.yml tags the release.
+# - The release PR is opened by release-prepare.yml, whose token can't
+#   trigger workflows, so it starts this workflow by hand on the release
+#   commit (manual run = everything).
+# - Weekly / manual: everything, on dev.
+# - `ci: full` label on a PR into dev: bench smoke too.
 # - Docs, Markdown and design-tooling-only changes run nothing.
 # Dependency and licence checks live in deny.yml.
 
@@ -48,6 +55,9 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name || 'run' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 env:
   SQLX_OFFLINE: "true"
   CARGO_TERM_COLOR: always
@@ -70,11 +80,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/dev' }}
           # A failing job would otherwise never save, and every later run
@@ -82,52 +92,50 @@ jobs:
           cache-on-failure: true
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # No doctests exist; examples are already checked by clippy.
+      - run: cargo test --workspace --lib --bins --tests
 
   test-windows:
     name: test (windows)
-    if: &heavy >-
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
-       github.base_ref == 'main') ||
-      (github.event_name == 'pull_request' &&
-       contains(github.event.pull_request.labels.*.name, 'ci: full') &&
-       (github.event.action != 'labeled' || github.event.label.name == 'ci: full'))
+    # Every run except label events (the run that opened/updated the PR
+    # already tested that commit).
+    if: &all-os github.event.action != 'labeled'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
           cache-on-failure: true
-      - run: cargo test --workspace
+      - run: cargo test --workspace --lib --bins --tests
 
   test-macos:
     name: test (macos)
-    # macOS bills 10x: release PRs, weekly, manual or `ci: full` only.
-    if: *heavy
-    runs-on: macos-latest
+    if: *all-os
+    # macOS arm64 runners queue 10+ min (GitHub capacity notice, 2026-11);
+    # the Intel image starts right away and tests the same file system.
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
           cache-on-failure: true
-      - run: cargo test --workspace
+      - run: cargo test --workspace --lib --bins --tests
 
   msrv:
     name: msrv
-    if: *heavy
+    if: *all-os
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.94
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@2d81d658c8c4093152107cdb91c1e9545a9f992c # 1.94
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
           cache-on-failure: true
@@ -135,13 +143,22 @@ jobs:
 
   bench-smoke:
     name: bench smoke (20k parts)
-    if: *heavy
+    # Too slow and noisy for every PR: dev pushes, release PRs, weekly,
+    # manual, or the `ci: full` label.
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
+       github.base_ref == 'main') ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'ci: full') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci: full'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
           cache-on-failure: true
@@ -163,7 +180,7 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cargo run --release -p printdex-cli -- bench check bench-report.json | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: bench-report

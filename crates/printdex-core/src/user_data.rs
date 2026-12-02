@@ -13,16 +13,19 @@ use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
 use crate::ids::{AttemptId, CollectionId, LibraryId, ModelId, PhotoId};
 use crate::model_data::{
-    Attempt, CollectionInfo, ModelData, NewAttempt, PhotoRef, Recipe, RecipeNote, TagCount,
+    Attempt, CollectionInfo, Material, ModelData, NewAttempt, PhotoRef, Recipe, RecipeNote,
+    TagCount,
 };
 
 impl Engine {
     fn changed(&self, id: ModelId) {
         self.sidecars.queue(id);
+        self.mark_sync_dirty(id);
         let _ = self.events.send(EngineEvent::ModelDataChanged(id));
     }
 
     fn lists_changed(&self) {
+        self.sync.poke.notify_one();
         let _ = self.events.send(EngineEvent::OrganizeChanged);
     }
 
@@ -135,10 +138,32 @@ impl Engine {
         Ok(())
     }
 
+    /// Sets (or clears) the recipe material of every model in `ids`,
+    /// keeping the rest of each recipe ("Set material" on a selection).
+    /// A recipe left with nothing in it is removed. Returns how many
+    /// models changed.
+    pub async fn set_material(&self, ids: &[ModelId], material: Option<Material>) -> Result<usize> {
+        let mut changed = 0;
+        for &id in ids {
+            let old = self.db.model_data(id).await?.and_then(|d| d.recipe);
+            let mut recipe = old.clone().unwrap_or_default();
+            recipe.settings.material = material.clone();
+            let new = (!recipe.is_empty()).then_some(recipe);
+            if new != old {
+                self.set_recipe(id, new.as_ref()).await?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Records a print of model `id`.
     pub async fn log_attempt(&self, id: ModelId, attempt: &NewAttempt) -> Result<AttemptId> {
         let a = self.db.log_attempt(id, attempt).await?;
         self.changed(id);
+        if !attempt.spools.is_empty() {
+            let _ = self.events.send(EngineEvent::FilamentChanged);
+        }
         Ok(a)
     }
 
@@ -146,6 +171,8 @@ impl Engine {
     pub async fn update_attempt(&self, attempt: &Attempt) -> Result<()> {
         let model = self.db.update_attempt(attempt).await?;
         self.changed(model);
+        // Its spool use may have changed or gone.
+        let _ = self.events.send(EngineEvent::FilamentChanged);
         Ok(())
     }
 
@@ -155,6 +182,8 @@ impl Engine {
         let paths: Vec<_> = photos.into_iter().map(|p| p.path).collect();
         let _ = tokio::task::spawn_blocking(move || crate::photos::delete_files(&paths)).await;
         self.changed(model);
+        // Grams it took go back to its spools.
+        let _ = self.events.send(EngineEvent::FilamentChanged);
         Ok(())
     }
 
@@ -249,5 +278,15 @@ impl Engine {
     /// Writes all queued sidecars now (tests, shutdown).
     pub async fn flush_sidecars(&self) {
         self.sidecars.flush().await;
+    }
+
+    /// Writes queued sidecars, then checkpoints and closes the database so
+    /// its file can be moved (Windows refuses to move an open file). Call
+    /// it before handing the data folder to another `Engine` or process,
+    /// such as the restart after a restore; every clone of this engine
+    /// stops working.
+    pub async fn close(&self) {
+        self.sidecars.flush().await;
+        self.db.close().await;
     }
 }

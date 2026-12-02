@@ -9,7 +9,8 @@ use std::time::Duration;
 use iced::Task;
 use iced::widget::{operation, text_editor};
 use printdex_core::{
-    Adhesion, AttemptId, AttemptResult, CoreError, Engine, ModelId, PhotoId, Supports,
+    Adhesion, AttemptId, AttemptResult, CoreError, Engine, FilamentId, ModelId, PhotoId,
+    PrefillRow, SpoolId, Supports,
 };
 
 use crate::app::{App, Message, Screen};
@@ -22,6 +23,41 @@ pub const SHOWN_ATTEMPTS: usize = 3;
 const TOAST: Duration = Duration::from_millis(2600);
 /// Printer suggestions under the field.
 const PRINTER_SUGGESTIONS: usize = 4;
+
+/// The toast after logging a print. It notices effort that paid off: a
+/// first try that worked, or the first success after failed tries. A
+/// failure that says what went wrong points to "Add as note", which
+/// keeps the fix in the recipe.
+pub fn saved_toast(
+    earlier: &[printdex_core::Attempt],
+    result: AttemptResult,
+    has_notes: bool,
+) -> String {
+    let number = earlier.len() as u64 + 1;
+    let saved = t_args("log-saved", &[("n", Arg::str(number.to_string()))]);
+    let succeeded = earlier.iter().any(|a| a.result == AttemptResult::Success);
+    let extra = match result {
+        AttemptResult::Success if earlier.is_empty() => Some(t("log-saved-first-try")),
+        AttemptResult::Success if !succeeded => Some(t_args(
+            "log-saved-first-success",
+            &[
+                ("count", Arg::count(earlier.len() as u64)),
+                ("n", Arg::str(earlier.len().to_string())),
+            ],
+        )),
+        AttemptResult::Failed | AttemptResult::Partial if has_notes => {
+            Some(t("log-saved-note-hint"))
+        }
+        _ => None,
+    };
+    match extra {
+        Some(e) => t_args(
+            "log-saved-with",
+            &[("saved", Arg::str(saved)), ("extra", Arg::str(e))],
+        ),
+        None => saved,
+    }
+}
 
 pub fn printer_input_id() -> iced::widget::Id {
     iced::widget::Id::new("form-printer")
@@ -111,6 +147,8 @@ pub enum Pr {
     ClearPart,
     Close,
     Outcome(AttemptResult),
+    /// Unfold the settings of a prefilled log.
+    ShowSettings,
     Input(Input, String),
     Notes(text_editor::Action),
     Supports(Option<Supports>),
@@ -124,7 +162,8 @@ pub enum Pr {
     FileDropped(PathBuf),
     Save,
     /// The attempt saved (or the recipe), with photo errors if any.
-    Saved(Result<Option<(AttemptId, u32)>, Arc<CoreError>>),
+    /// The saved attempt and its toast ("Attempt 4 saved").
+    Saved(Result<Option<(AttemptId, String)>, Arc<CoreError>>),
     ShowAll(bool),
     AskDelete(AttemptId),
     ConfirmDelete(AttemptId),
@@ -138,6 +177,14 @@ pub enum Pr {
     Done(Result<(), Arc<CoreError>>),
     HideToast(u64),
     Unmark(AttemptId),
+    /// Spool rows worked out from the sliced file and the drawer.
+    Prefill(Vec<PrefillRow>),
+    SpoolPick(usize, SpoolId),
+    SpoolGrams(usize, String),
+    AddSpoolRow,
+    RemoveSpoolRow(usize),
+    /// Recipe editor: the filament it is printed with.
+    RecipeFilament(Option<FilamentId>),
 }
 
 impl From<Pr> for Message {
@@ -214,6 +261,7 @@ impl App {
                 };
                 let data = self.org.data_for(id);
                 let recipe = data.and_then(|d| d.recipe.as_ref());
+                let msg_is_log = matches!(msg, Pr::OpenLog);
                 let form = match msg {
                     Pr::OpenLog => {
                         let last = data
@@ -241,7 +289,18 @@ impl App {
                 self.prints.note_for = None;
                 self.prints.form = Some(form);
                 self.motion.panel_opened(std::time::Instant::now());
-                Task::batch([self.load_printers(), operation::focus(printer_input_id())])
+                let prefill = match (msg_is_log, self.engine.clone()) {
+                    (true, Some(engine)) => Task::perform(
+                        async move { engine.usage_prefill(id, &[]).await.unwrap_or_default() },
+                        |rows| Message::Prints(Pr::Prefill(rows)),
+                    ),
+                    _ => Task::none(),
+                };
+                Task::batch([
+                    self.load_printers(),
+                    operation::focus(printer_input_id()),
+                    prefill,
+                ])
             }
             Pr::Close => {
                 self.prints.form = None;
@@ -263,8 +322,22 @@ impl App {
                 Task::none()
             }
             Pr::Outcome(o) => {
+                if let Some(f) = &mut self.prints.form
+                    && f.mode != FormMode::Recipe
+                {
+                    f.outcome = Some(o);
+                    if f.error
+                        .as_ref()
+                        .is_some_and(|(field, _)| *field == Field::Outcome)
+                    {
+                        f.error = None;
+                    }
+                }
+                Task::none()
+            }
+            Pr::ShowSettings => {
                 if let Some(f) = &mut self.prints.form {
-                    f.outcome = o;
+                    f.settings_open = true;
                 }
                 Task::none()
             }
@@ -292,6 +365,69 @@ impl App {
             Pr::Notes(action) => {
                 if let Some(f) = &mut self.prints.form {
                     f.notes.perform(action);
+                }
+                Task::none()
+            }
+            Pr::Prefill(rows) => {
+                if let Some(f) = &mut self.prints.form {
+                    f.apply_prefill(&rows);
+                    if let Some(spool) = f.spools.iter().find_map(|r| r.spool) {
+                        fill_from_spool(&self.filament, f, spool);
+                    }
+                }
+                Task::none()
+            }
+            Pr::SpoolPick(i, spool) => {
+                if let Some(f) = &mut self.prints.form {
+                    if f.spools.is_empty() {
+                        f.spools.push(crate::log_form::SpoolRow::blank());
+                    }
+                    if let Some(r) = f.spools.get_mut(i) {
+                        r.spool = Some(spool);
+                        r.wanted = None;
+                    }
+                    f.spools_touched = true;
+                    fill_from_spool(&self.filament, f, spool);
+                }
+                Task::none()
+            }
+            Pr::SpoolGrams(i, g) => {
+                if let Some(f) = &mut self.prints.form {
+                    if f.spools.is_empty() {
+                        f.spools.push(crate::log_form::SpoolRow::blank());
+                    }
+                    if let Some(r) = f.spools.get_mut(i) {
+                        r.grams = g;
+                    }
+                    f.spools_touched = true;
+                    if f.error.as_ref().is_some_and(|(x, _)| *x == Field::Spools) {
+                        f.error = None;
+                    }
+                }
+                Task::none()
+            }
+            Pr::AddSpoolRow => {
+                if let Some(f) = &mut self.prints.form {
+                    if f.spools.is_empty() {
+                        f.spools.push(crate::log_form::SpoolRow::blank());
+                    }
+                    f.spools.push(crate::log_form::SpoolRow::blank());
+                    f.spools_touched = true;
+                }
+                Task::none()
+            }
+            Pr::RemoveSpoolRow(i) => {
+                if let Some(f) = &mut self.prints.form
+                    && i < f.spools.len()
+                {
+                    f.spools.remove(i);
+                    f.spools_touched = true;
+                }
+                Task::none()
+            }
+            Pr::RecipeFilament(id) => {
+                if let Some(f) = &mut self.prints.form {
+                    f.recipe_filament = id;
                 }
                 Task::none()
             }
@@ -366,14 +502,13 @@ impl App {
             Pr::Saved(Ok(saved)) => {
                 self.prints.saving = false;
                 self.prints.form = None;
-                let Some((attempt, number)) = saved else {
+                let Some((attempt, toast)) = saved else {
                     return Task::none();
                 };
                 self.prints.fresh = Some(attempt);
                 self.prints.toast_seq += 1;
                 let seq = self.prints.toast_seq;
-                self.prints.toast =
-                    Some(t_args("log-saved", &[("n", Arg::str(number.to_string()))]));
+                self.prints.toast = Some(toast);
                 Task::batch([
                     Task::perform(tokio::time::sleep(TOAST), move |()| {
                         Message::Prints(Pr::HideToast(seq))
@@ -482,14 +617,15 @@ impl App {
         let task = match form.mode {
             FormMode::Log => match form.new_attempt() {
                 Ok(new) => {
-                    let number = data.map_or(0, |d| d.attempts.len()) as u32 + 1;
+                    let earlier = data.map_or(&[][..], |d| d.attempts.as_slice());
+                    let toast = saved_toast(earlier, new.result, !new.notes.trim().is_empty());
                     Task::perform(
                         async move {
                             let a = engine.log_attempt(id, &new).await?;
                             for p in photos {
                                 engine.add_photo(a, &p).await?;
                             }
-                            Ok(Some((a, number)))
+                            Ok(Some((a, toast)))
                         },
                         |r: Result<_, CoreError>| Message::Prints(Pr::Saved(r.map_err(Arc::new))),
                     )
@@ -541,6 +677,25 @@ impl App {
     }
 }
 
+/// Fills the print's material and filament from a picked spool, where
+/// the user left them empty, so sidecars and search keep the filament.
+fn fill_from_spool(ui: &crate::filament_ui::FilamentUi, f: &mut LogForm, spool: SpoolId) {
+    let Some((fv, _)) = ui.spool(spool) else {
+        return;
+    };
+    if f.material.trim().is_empty() {
+        f.material = fv.filament.material.label().to_owned();
+    }
+    if f.filament.trim().is_empty() {
+        let brand_name = [fv.filament.brand.trim(), fv.filament.name.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        f.filament = brand_name;
+    }
+}
+
 /// Whether `field` has the form's error.
 pub fn has_error(form: &LogForm, field: Field) -> bool {
     form.error.as_ref().is_some_and(|(f, _)| *f == field)
@@ -549,6 +704,45 @@ pub fn has_error(form: &LogForm, field: Field) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tried(result: AttemptResult) -> printdex_core::Attempt {
+        printdex_core::Attempt {
+            id: AttemptId::new(),
+            printed_at: 0,
+            result,
+            settings: printdex_core::PrintSettings::default(),
+            duration_min: None,
+            notes: String::new(),
+            parts: vec![],
+            photos: vec![],
+            number: 1,
+            updated_at: 0,
+            spools: vec![],
+        }
+    }
+
+    #[test]
+    fn saved_toast_notices_effort_that_paid_off() {
+        use AttemptResult::{Failed, Partial, Success};
+        assert_eq!(
+            saved_toast(&[], Success, false),
+            "Attempt 1 saved. Printed on the first try."
+        );
+        assert_eq!(
+            saved_toast(&[tried(Failed), tried(Partial)], Success, false),
+            "Attempt 3 saved. First success, after 2 tries that didn’t work."
+        );
+        // Not the first success: no fanfare.
+        assert_eq!(
+            saved_toast(&[tried(Success), tried(Failed)], Success, false),
+            "Attempt 3 saved"
+        );
+        assert_eq!(
+            saved_toast(&[], Failed, true),
+            "Attempt 1 saved. “Add as note” on it keeps the fix in the recipe."
+        );
+        assert_eq!(saved_toast(&[], Failed, false), "Attempt 1 saved");
+    }
 
     #[test]
     fn printer_suggestions_prefer_prefix() {

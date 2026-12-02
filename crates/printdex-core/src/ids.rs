@@ -59,6 +59,18 @@ id_type!(
     /// A photo attached to a print attempt.
     PhotoId
 );
+id_type!(
+    /// A filament product you can buy again (brand, material, colour).
+    FilamentId
+);
+id_type!(
+    /// One physical spool of a filament.
+    SpoolId
+);
+id_type!(
+    /// Something that happened to a spool: weighed, used, adjusted, dried.
+    SpoolEventId
+);
 
 #[cfg(test)]
 mod tests {

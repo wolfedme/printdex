@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE spools SET opened = 1, updated_at = ? WHERE id = ? AND opened = 0",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b74e9b79ae9799b377f021505183b82e2e64e6857585f908f91101b960623d20"
+}

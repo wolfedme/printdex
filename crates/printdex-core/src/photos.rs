@@ -40,7 +40,7 @@ pub fn store_photo(
     let n = std::fs::File::open(src)
         .and_then(|mut f| f.read(&mut head))
         .map_err(io)?;
-    let ext = photo_extension(&head[..n]).ok_or(CoreError::PhotoInvalid)?;
+    let ext = photo_extension(head.get(..n).unwrap_or_default()).ok_or(CoreError::PhotoInvalid)?;
     let dir = photo_dir.join(attempt.to_string());
     std::fs::create_dir_all(&dir).map_err(|source| CoreError::Io {
         path: dir.clone(),
@@ -48,7 +48,8 @@ pub fn store_photo(
     })?;
     let name = format!("{photo}.{ext}");
     let dest = dir.join(&name);
-    std::fs::copy(src, &dest).map_err(|source| CoreError::Io { path: dest, source })?;
+    crate::fsx::copy_file_durable(src, &dest)
+        .map_err(|source| CoreError::Io { path: dest, source })?;
     Ok(name)
 }
 
@@ -56,6 +57,7 @@ pub fn store_photo(
 /// logged.
 pub fn delete_files(paths: &[std::path::PathBuf]) {
     for p in paths {
+        // Safe because callers pass only photos whose rows a delete (here or synced) already removed.
         if let Err(e) = std::fs::remove_file(p)
             && e.kind() != std::io::ErrorKind::NotFound
         {

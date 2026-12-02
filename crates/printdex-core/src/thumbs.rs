@@ -28,6 +28,7 @@ use crate::cpu::run_cpu;
 use crate::db::{Db, ImageSource, ModelSources, PartSource};
 use crate::events::EngineEvent;
 use crate::ids::{ModelId, PartId};
+use crate::supervise::{TaskName, spawn_supervised};
 use crate::walk::PrintableFormat;
 
 /// Thumbnail size in pixels. The grid shows them at up to about 1.3× this
@@ -36,7 +37,7 @@ pub const THUMB_WIDTH: u32 = 384;
 pub const THUMB_HEIGHT: u32 = 288;
 /// Bumped when the look of rendered thumbnails changes; old files are then
 /// simply ignored.
-const CACHE_VERSION: &str = "v1";
+const CACHE_VERSION: &str = "v2";
 /// Mesh memory allowed in flight across all jobs, in MiB.
 pub const BUDGET_MIB: u32 = 768;
 /// Largest folder image decoded for a cover.
@@ -52,6 +53,11 @@ const TOUCH_AFTER: Duration = Duration::from_secs(3600);
 /// Triangle budget of the "full detail" 3D preview. Beyond this, even full
 /// detail is decimated, so a 50M-triangle file can't exhaust GPU memory.
 pub const FULL_DETAIL_TRIANGLES: usize = 8_000_000;
+
+/// Largest 3D preview that gets smooth normals (about 0.2 s of welding on
+/// top of the load); full-detail meshes beyond it are drawn faceted, which
+/// at that density only shows when zoomed far in.
+pub const SMOOTH_PREVIEW_TRIANGLES: usize = 1_000_000;
 
 /// How much of a mesh the 3D preview loads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -72,6 +78,10 @@ pub struct Preview {
     pub triangles: u64,
     /// Whether `mesh` has fewer triangles than the file.
     pub decimated: bool,
+    /// Smooth corner normals for shading `mesh` (see
+    /// [`printdex_mesh::corner_normals`]); `None` for meshes so dense that
+    /// facets never show and welding would only slow the load.
+    pub normals: Option<Vec<printdex_mesh::PackedNormal>>,
     /// The model's material, for the viewer's colours.
     pub material: printdex_render::Material,
 }
@@ -194,8 +204,16 @@ pub(crate) fn weight(format: PrintableFormat, size: u64) -> u32 {
         PrintableFormat::Obj => 1.0,
         PrintableFormat::ThreeMf => 6.0,
     };
-    let mib = (size as f64 * factor / f64::from(1u32 << 20)).ceil();
-    (mib as u32).clamp(1, BUDGET_MIB)
+    let mib = (size as f64 * factor / f64::from(1u32 << 20))
+        .ceil()
+        .clamp(1.0, f64::from(BUDGET_MIB));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "mib is clamped to [1, BUDGET_MIB], which fits u32; the cast also saturates and never panics"
+    )]
+    let weight = mib as u32;
+    weight
 }
 
 /// Handle to the thumbnail workers. Cheap to clone.
@@ -256,8 +274,9 @@ impl Gpu {
         opts: &printdex_render::RenderOptions,
     ) -> printdex_render::Image {
         if let Some(gpu) = self.get() {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.render(mesh, opts)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::diagnostics::recovering(|| gpu.render(mesh, opts))
+            }));
             match result {
                 Ok(Ok(img)) => return img,
                 Ok(Err(e)) => {
@@ -301,9 +320,11 @@ impl ThumbnailService {
             dirty: AtomicBool::new(true),
         });
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        for _ in 0..(cores / 2).clamp(1, 4) {
-            tokio::spawn(worker(inner.clone()));
-        }
+        let workers = (cores / 2).clamp(1, 4);
+        let run = inner.clone();
+        spawn_supervised(TaskName::Thumbnails, inner.events.clone(), move || {
+            run_workers(run.clone(), workers)
+        });
         ThumbnailService { inner }
     }
 
@@ -345,16 +366,21 @@ impl ThumbnailService {
         };
         let (path, format, material) = (src.path.clone(), src.format, src.material);
         run_cpu(move || {
-            let mesh = load_mesh(&path, format)?;
-            let bounds = mesh.bounds().ok_or(ThumbFailure::Invalid)?;
-            let triangles = mesh.triangles();
-            let mesh = printdex_mesh::decimate(mesh, target);
-            Ok(Preview {
-                decimated: mesh.triangles() < triangles,
-                mesh,
-                dims: bounds.size(),
-                triangles: triangles as u64,
-                material,
+            crate::diagnostics::recovering(|| {
+                let mesh = load_mesh(&path, format)?;
+                let bounds = mesh.bounds().ok_or(ThumbFailure::Invalid)?;
+                let triangles = mesh.triangles();
+                let mesh = printdex_mesh::decimate(mesh, target);
+                let normals = (mesh.triangles() <= SMOOTH_PREVIEW_TRIANGLES)
+                    .then(|| printdex_mesh::corner_normals(&mesh));
+                Ok(Preview {
+                    normals,
+                    decimated: mesh.triangles() < triangles,
+                    mesh,
+                    dims: bounds.size(),
+                    triangles: triangles as u64,
+                    material,
+                })
             })
         })
         .await
@@ -383,6 +409,7 @@ impl ThumbnailService {
     /// shown.
     pub async fn clear_cache(&self) -> std::io::Result<()> {
         let root = self.inner.root().to_owned();
+        // Safe because the cache holds only thumbnails, which are rendered again.
         tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&root) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -442,6 +469,7 @@ fn evict(root: &Path, limit: u64) -> u64 {
         if total <= goal {
             break;
         }
+        // Safe because the cache holds only thumbnails, which are rendered again.
         if std::fs::remove_file(&f.path).is_ok() {
             total -= f.size;
             freed += f.size;
@@ -465,8 +493,31 @@ fn lock(q: &Mutex<Queue>) -> std::sync::MutexGuard<'_, Queue> {
     q.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// One supervised run: `n` workers on their own tasks. A panic in any of
+/// them ends the run (the others are aborted with it) and the supervisor
+/// restarts all of them.
+async fn run_workers(inner: Arc<Inner>, n: usize) {
+    // A restart follows a panic: nothing is running any more. The jobs that
+    // were are dropped until the app asks for them again (its visible set
+    // changes), so a model that panics the renderer is not retried in a
+    // loop.
+    lock(&inner.queue).running.clear();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..n {
+        set.spawn(crate::diagnostics::recovering_future(worker(inner.clone())));
+    }
+    while let Some(done) = set.join_next().await {
+        if let Err(e) = done
+            && e.is_panic()
+        {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+}
+
 async fn worker(inner: Arc<Inner>) {
     loop {
+        crate::fsx::faults::checkpoint(TaskName::Thumbnails);
         let target = loop {
             let notified = inner.wake.notified();
             if let Some(t) = lock(&inner.queue).next() {
@@ -511,9 +562,11 @@ fn part_key(p: &PartSource) -> String {
     let content = p
         .fp_hash
         .unwrap_or_else(|| xxh3_64(&p.mtime_ns.to_le_bytes()));
-    // Unknown keeps the milestone 2 key, so neutral renders stay cached.
+    // Unknown changed from the grey ramp to natural filament, so it takes
+    // a new key; ASA/ABS took over the old grey ramp under its own key.
     let material = match p.material {
-        printdex_render::Material::Unknown => "",
+        printdex_render::Material::Unknown => "-nat",
+        printdex_render::Material::Asa => "-asa",
         printdex_render::Material::Petg => "-petg",
         printdex_render::Material::Pla => "-pla",
         printdex_render::Material::Tpu => "-tpu",
@@ -597,14 +650,16 @@ fn load_mesh(path: &Path, format: PrintableFormat) -> Result<printdex_mesh::Mesh
 
 /// The first row of `img` with a visible pixel; the height when empty.
 fn top_row(img: &printdex_render::Image) -> u32 {
-    let row = img.width as usize * 4;
+    let row = usize::try_from(img.width)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(4);
     if row == 0 {
         return img.height;
     }
     img.rgba
         .chunks(row)
-        .position(|r| r.chunks(4).any(|px| px[3] > 0))
-        .map_or(img.height, |y| y as u32)
+        .position(|r| r.chunks(4).any(|px| px.get(3).is_some_and(|&a| a > 0)))
+        .map_or(img.height, |y| u32::try_from(y).unwrap_or(img.height))
 }
 
 fn render_part(
@@ -687,15 +742,10 @@ impl Inner {
     /// Writes `bytes` under `key` with extension `ext`, atomically.
     async fn store(&self, key: &str, ext: &str, bytes: Vec<u8>) -> Option<PathBuf> {
         let path = self.path_for(key, ext);
-        let tmp = path.with_extension(format!("{ext}.tmp{:08x}", fastrand::u32(..)));
         self.dirty.store(true, Ordering::Relaxed);
         tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(path.parent()?).ok()?;
-            std::fs::write(&tmp, bytes).ok()?;
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                return None;
-            }
+            crate::fsx::durable_write(&path, &bytes, crate::fsx::Durability::Cache).ok()?;
             Some(path)
         })
         .await
@@ -742,10 +792,13 @@ impl Inner {
         }
         let path = src.path.clone();
         let png = run_cpu(move || {
-            let bytes = printdex_mesh::threemf_thumbnail(&path, printdex_mesh::Limits::default())
-                .map_err(|_| ThumbFailure::Invalid)?
-                .ok_or(ThumbFailure::NoSource)?;
-            image_to_png(&bytes)
+            crate::diagnostics::recovering(|| {
+                let bytes =
+                    printdex_mesh::threemf_thumbnail(&path, printdex_mesh::Limits::default())
+                        .map_err(|_| ThumbFailure::Invalid)?
+                        .ok_or(ThumbFailure::NoSource)?;
+                image_to_png(&bytes)
+            })
         })
         .await;
         match png {
@@ -767,7 +820,11 @@ impl Inner {
         };
         let (path, format, material, gpu) =
             (src.path.clone(), src.format, src.material, self.gpu.clone());
-        match run_cpu(move || render_part(&path, format, material, &gpu)).await {
+        match run_cpu(move || {
+            crate::diagnostics::recovering(|| render_part(&path, format, material, &gpu))
+        })
+        .await
+        {
             Ok(r) => {
                 if let Err(e) = self
                     .db
@@ -798,8 +855,10 @@ impl Inner {
         }
         let path = img.path.clone();
         let png = run_cpu(move || {
-            let bytes = std::fs::read(&path).map_err(|_| ThumbFailure::Unreadable)?;
-            image_to_png(&bytes)
+            crate::diagnostics::recovering(|| {
+                let bytes = std::fs::read(&path).map_err(|_| ThumbFailure::Unreadable)?;
+                image_to_png(&bytes)
+            })
         })
         .await;
         match png {
@@ -855,6 +914,23 @@ mod tests {
 
     fn m(n: u8) -> ThumbTarget {
         ThumbTarget::Model(ModelId(uuid::Uuid::from_bytes([n; 16])))
+    }
+
+    #[test]
+    fn top_row_survives_a_short_pixel_buffer() {
+        // Three bytes cannot hold one RGBA pixel; there is no alpha to read.
+        let img = printdex_render::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0],
+        };
+        assert_eq!(top_row(&img), 1);
+        let img = printdex_render::Image {
+            width: 1,
+            height: 2,
+            rgba: vec![0, 0, 0, 0, 1, 1, 1, 9],
+        };
+        assert_eq!(top_row(&img), 1);
     }
 
     #[test]
@@ -942,7 +1018,15 @@ mod tests {
             material: printdex_render::Material::Petg,
             ..a.clone()
         };
-        assert_eq!(part_key(&a), "p000000000000000a0000000000000063");
-        assert_eq!(part_key(&petg), format!("{}-petg", part_key(&a)));
+        let asa = PartSource {
+            material: printdex_render::Material::Asa,
+            ..a.clone()
+        };
+        let base = "p000000000000000a0000000000000063";
+        // Unknown is drawn in natural filament now, under its own key, so
+        // the grey renders cached before the change are not reused.
+        assert_eq!(part_key(&a), format!("{base}-nat"));
+        assert_eq!(part_key(&petg), format!("{base}-petg"));
+        assert_eq!(part_key(&asa), format!("{base}-asa"));
     }
 }

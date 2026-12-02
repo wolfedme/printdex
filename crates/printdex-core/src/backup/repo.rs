@@ -23,7 +23,7 @@ use rustic_core::{
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::remote::{RemoteBackend, Throttle};
+use super::remote::{RemoteBackend, Throttle, layered_operator};
 use crate::error::{BackupError, CoreError, Result};
 
 /// A file in a snapshot: path (relative to what was asked for) and size.
@@ -395,9 +395,28 @@ fn remote_backend(
     secrets: &TargetSecrets,
     opts: &RepoOptions,
 ) -> Result<RemoteBackend> {
-    let throttle = opts.throttle.map(Throttle);
+    let (op, location) = operator(target, secrets, opts.throttle.map(Throttle))?;
+    RemoteBackend::from_operator(op, location).map_err(classify)
+}
+
+/// The async OpenDAL operator for a remote target and its display
+/// location (shared by backup and sync). Folders have none.
+pub(crate) fn operator(
+    target: &Target,
+    secrets: &TargetSecrets,
+    throttle: Option<Throttle>,
+) -> Result<(opendal::Operator, String)> {
     let secret = secrets.secret.clone().unwrap_or_default();
-    let be = match target {
+    let built = |r: std::result::Result<opendal::Operator, opendal::Error>, loc: String| {
+        r.map(|op| (op, loc)).map_err(|e| {
+            classify(rustic_core::RusticError::with_source(
+                rustic_core::ErrorKind::Backend,
+                "Setting up the target failed.",
+                e,
+            ))
+        })
+    };
+    let out = match target {
         Target::Folder { .. } => return Err(BackupError::TargetInvalid.into()),
         Target::S3 {
             endpoint,
@@ -415,15 +434,17 @@ fn remote_backend(
                 .root(&format!("/{}", prefix.trim_matches('/')))
                 .disable_config_load()
                 .disable_ec2_metadata();
-            RemoteBackend::new(b, format!("s3:{endpoint}/{bucket}/{prefix}"), throttle)
-                .map_err(classify)?
+            built(
+                layered_operator(b, throttle),
+                format!("s3:{endpoint}/{bucket}/{prefix}"),
+            )?
         }
         Target::WebDav { url, user } => {
             let b = opendal::services::Webdav::default()
                 .endpoint(url)
                 .username(user)
                 .password(&secret);
-            RemoteBackend::new(b, format!("webdav:{url}"), throttle).map_err(classify)?
+            built(layered_operator(b, throttle), format!("webdav:{url}"))?
         }
         #[cfg(unix)]
         Target::Sftp {
@@ -441,13 +462,15 @@ fn remote_backend(
             if let Some(k) = key_file.as_ref().and_then(|k| k.to_str()) {
                 b = b.key(k);
             }
-            RemoteBackend::new(b, format!("sftp:{user}@{host}:{path}"), throttle)
-                .map_err(classify)?
+            built(
+                layered_operator(b, throttle),
+                format!("sftp:{user}@{host}:{path}"),
+            )?
         }
         #[cfg(not(unix))]
         Target::Sftp { .. } => return Err(BackupError::Unsupported.into()),
     };
-    Ok(be)
+    Ok(out)
 }
 
 /// Writes and removes a small file at the target, to check it can be
@@ -462,6 +485,7 @@ pub(crate) fn probe(target: &Target, secrets: &TargetSecrets) -> Result<()> {
             }
             let file = path.join(NAME);
             std::fs::write(&file, b"printdex").map_err(|e| classify_io(&e))?;
+            // Safe because it is the probe file written just above.
             std::fs::remove_file(&file).map_err(|e| classify_io(&e))?;
             Ok(())
         }
@@ -749,9 +773,23 @@ impl Repo {
             .keep_weekly(i32::try_from(keep.weekly).unwrap_or(i32::MAX))
             .keep_monthly(i32::try_from(keep.monthly).unwrap_or(i32::MAX));
         let now = rustic_core::jiff::Zoned::now();
-        let ids: Vec<_> = opts
-            .apply(snaps, &now)
-            .map_err(classify)?
+        let mut decided = opts.apply(snaps, &now).map_err(classify)?;
+        // An unmounted share can look like an empty folder and back up as
+        // an empty snapshot, again and again: the newest snapshot that
+        // holds files is kept whatever the policy says.
+        let has_files = |s: &SnapshotFile| {
+            s.summary
+                .as_ref()
+                .is_some_and(|m| m.total_files_processed > 0)
+        };
+        if let Some(last) = decided
+            .iter_mut()
+            .filter(|d| has_files(&d.snapshot))
+            .max_by_key(|d| d.snapshot.time.timestamp())
+        {
+            last.keep = true;
+        }
+        let ids: Vec<_> = decided
             .into_iter()
             .filter(|s| !s.keep)
             .map(|s| s.snapshot.id)

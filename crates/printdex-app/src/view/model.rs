@@ -1,7 +1,8 @@
 //! Model view: one model's parts, other files and details.
 
-use iced::widget::{Space, button, column, container, image, row, scrollable, stack, text};
-use iced::{Alignment, ContentFit, Element, Length};
+use super::focus::button;
+use iced::widget::{Space, column, container, image, row, scrollable, stack, text};
+use iced::{Alignment, ContentFit, Element, Length, Padding};
 use printdex_core::{
     Detail, ModelDetail, ModelKind, PartInfo, PrintableFormat, ThumbFailure, ThumbTarget,
     format_number,
@@ -24,12 +25,32 @@ use crate::viewer::Load;
 
 /// Width of the details column.
 const SIDE_WIDTH: f32 = 384.0;
+/// Space kept below the log form for its pinned Save row.
+const FOOT_ROOM: f32 = 56.0;
 /// Height of the large preview well.
 const PREVIEW_HEIGHT: f32 = 340.0;
 /// Width of the preview inside the well (4:3 of its inner height).
 const PREVIEW_WIDTH: f32 = (PREVIEW_HEIGHT - 2.0 * theme::S9) * 4.0 / 3.0;
-const TILE_WIDTH: f32 = 112.0;
-const TILE_WELL: f32 = 76.0;
+/// Narrowest a part tile gets; tiles widen to fill the main column.
+const TILE_MIN_WIDTH: f32 = 100.0;
+/// Preview well height per pixel of tile width.
+const TILE_WELL_RATIO: f32 = 0.68;
+/// Side gutter of the header, body and status bar; the same as the
+/// library's toolbar and grid, so content keeps its left edge.
+const GUTTER: f32 = theme::S7;
+/// Space between groups in the main column (and between the columns).
+const GROUP_GAP: f32 = theme::S8;
+
+/// Width of each part tile so a row of them fills `main` exactly.
+fn tile_width(main: f32) -> f32 {
+    let n = ((main + theme::S4) / (TILE_MIN_WIDTH + theme::S4))
+        .floor()
+        .max(1.0);
+    // Whole pixels, rounded down so a full row never wraps.
+    ((main - theme::S4 * (n - 1.0)) / n)
+        .floor()
+        .max(TILE_MIN_WIDTH)
+}
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     match &app.model {
@@ -52,16 +73,42 @@ fn mm(v: f32) -> String {
     }
 }
 
+/// The material a part's preview is drawn in, so its well matches it:
+/// the model's recipe or latest print, else the part's own 3MF settings
+/// or path (the same rule the viewer and the thumbnails use).
+fn part_material(app: &App, pt: &PartInfo) -> printdex_render::Material {
+    match app
+        .org
+        .data
+        .as_ref()
+        .filter(|(id, _)| app.open_model() == Some(*id))
+    {
+        Some((_, data)) => data.preview_material_at(&pt.rel_path, pt.material.as_ref()),
+        None => printdex_core::preview_ramp(
+            pt.material
+                .clone()
+                .or_else(|| printdex_core::Material::infer_from_path(&pt.rel_path)),
+        ),
+    }
+}
+
 /// The large preview: the interactive 3D viewer once the part's mesh is
 /// loaded, the thumbnail until then. The flag says whether the viewer
 /// shows (it fills the well with less padding).
-fn preview_well<'a>(app: &'a App, p: Palette, pt: &PartInfo) -> (Element<'a, Message>, bool) {
+/// `width` is the most the still picture may take: [`PREVIEW_WIDTH`], or
+/// less when the main column is narrow, so the picture is never clipped.
+fn preview_well<'a>(
+    app: &'a App,
+    p: Palette,
+    pt: &PartInfo,
+    width: f32,
+) -> (Element<'a, Message>, bool) {
     let thumb = |label: Option<String>| -> Element<'a, Message> {
         let picture = preview::preview(
             app,
             p,
             ThumbTarget::Part(pt.id),
-            Look::still(PREVIEW_WIDTH, PREVIEW_HEIGHT - 2.0 * theme::S9).labelled(),
+            Look::still(width, PREVIEW_HEIGHT - 2.0 * theme::S9).labelled(),
         );
         match label {
             Some(l) => stack![
@@ -82,7 +129,7 @@ fn preview_well<'a>(app: &'a App, p: Palette, pt: &PartInfo) -> (Element<'a, Mes
             app,
             p,
             ThumbTarget::Part(pt.id),
-            Look::still(PREVIEW_WIDTH, PREVIEW_HEIGHT - 2.0 * theme::S9),
+            Look::still(width, PREVIEW_HEIGHT - 2.0 * theme::S9),
         );
         return (picture, false);
     }
@@ -132,11 +179,19 @@ fn preview_well<'a>(app: &'a App, p: Palette, pt: &PartInfo) -> (Element<'a, Mes
     (layers.into(), true)
 }
 
-/// The primary "Log a print" button in the header.
+/// The primary "Log a print" button in the header. While its panel is
+/// open it shows pressed (Signal Wash, accent border) rather than greyed
+/// out, so it reads as "this is open", not "you can't" (DESIGN.md
+/// "Buttons").
 fn log_button<'a>(p: Palette, enabled: bool) -> Element<'a, Message> {
+    let fg = if enabled {
+        p.t.on_primary
+    } else {
+        p.t.accent_ink
+    };
     button(
         row![
-            icons::icon(Icon::LogPrint, theme::ICON, p.t.on_primary),
+            icons::icon(Icon::LogPrint, theme::ICON, fg),
             text(t("log-a-print")).size(theme::SIZE_BODY),
         ]
         .spacing(7)
@@ -144,7 +199,13 @@ fn log_button<'a>(p: Palette, enabled: bool) -> Element<'a, Message> {
     )
     .height(theme::CONTROL_HEIGHT)
     .padding([8.0, theme::S5])
-    .style(move |_, status| p.button_primary(status))
+    .style(move |_, status| {
+        if enabled {
+            p.button_primary(status)
+        } else {
+            p.button_secondary(iced::widget::button::Status::Pressed)
+        }
+    })
     .on_press_maybe(enabled.then_some(Message::Prints(crate::prints::Pr::OpenLog)))
     .into()
 }
@@ -196,6 +257,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     }
     let current = d.parts.get(part);
     let gone = d.missing_since.is_some();
+    let compact = app.compact();
     let reveal = app
         .model_path(&d.rel_path)
         .filter(|_| !gone)
@@ -207,23 +269,37 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         column![
             crumbs,
             row![
-                text(d.name.clone())
-                    .size(theme::SIZE_DISPLAY)
-                    .font(theme::FONT_BOLD)
-                    .color(p.n.ink)
-                    .wrapping(text::Wrapping::None),
-                text(d.number.map(format_number).unwrap_or_default())
-                    .size(theme::SIZE_BODY)
-                    .font(theme::FONT_DATA)
-                    .color(p.n.ink_3),
-                Space::new().width(Length::Fill),
-                icon_button(
-                    p,
-                    Icon::FolderOpen,
-                    t("model-show-in-folder"),
-                    Palette::button_ghost,
-                    reveal
-                ),
+                // A long name is clipped rather than pushing the actions
+                // (and Log a print) out of the window.
+                container(
+                    row![
+                        text(d.name.clone())
+                            .size(theme::SIZE_DISPLAY)
+                            .font(theme::FONT_BOLD)
+                            .color(p.n.ink)
+                            .wrapping(text::Wrapping::None),
+                        text(d.number.map(format_number).unwrap_or_default())
+                            .size(theme::SIZE_BODY)
+                            .font(theme::FONT_DATA)
+                            .color(p.n.ink_3)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(theme::S4)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .clip(true),
+                if compact {
+                    tip(p, Icon::FolderOpen, t("model-show-in-folder"), reveal)
+                } else {
+                    icon_button(
+                        p,
+                        Icon::FolderOpen,
+                        t("model-show-in-folder"),
+                        Palette::button_ghost,
+                        reveal,
+                    )
+                },
                 file_actions(p, gone),
                 restore_button(app, p, d.id),
                 open_button(app, p, open),
@@ -234,7 +310,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         ]
         .spacing(theme::S2),
     )
-    .padding([theme::S5, theme::S8])
+    .padding([theme::S5, GUTTER])
     .width(Length::Fill)
     .style(move |_| p.bar());
     let mut header = column![header];
@@ -285,17 +361,25 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         }
         parts.join(" · ")
     });
+    // The main column's width: the part tiles fill it edge to edge, and
+    // the still preview shrinks to fit it.
+    let main_width =
+        app.window.width - theme::SIDEBAR_WIDTH - 1.0 - 2.0 * GUTTER - SIDE_WIDTH - GROUP_GAP;
+    let picture_w = PREVIEW_WIDTH
+        .min(main_width - 2.0 * theme::S5 - 2.0 * theme::S9)
+        .max(1.0);
     let (well, three_d) = match current {
-        Some(pt) => preview_well(app, p, pt),
+        Some(pt) => preview_well(app, p, pt, picture_w),
         None => (icons::placeholder().into(), false),
     };
+    let tray = current.map_or_else(Default::default, |pt| part_material(app, pt));
     let preview = container(
         column![
             container(well)
                 .padding(if three_d { theme::S2 } else { theme::S9 })
                 .center_x(Length::Fill)
                 .height(PREVIEW_HEIGHT)
-                .style(move |_| p.well()),
+                .style(move |_| p.material_well(tray)),
             text(caption)
                 .size(theme::SIZE_DATA)
                 .font(theme::FONT_DATA)
@@ -308,12 +392,14 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
 
     let parts_size: u64 = d.parts.iter().map(|pt| pt.size).sum();
     let n = d.parts.len() as u64;
+    let tile_w = tile_width(main_width);
     let mut tiles = row![].spacing(theme::S4);
     for (i, pt) in d.parts.iter().enumerate() {
-        tiles = tiles.push(tile(app, p, pt, app.motion.part(i, part), i));
+        tiles = tiles.push(tile(app, p, pt, app.motion.part(i, part), i, tile_w));
     }
-    let mut main = column![
-        preview,
+    // A heading sits close to what it names and apart from the group
+    // before it.
+    let parts = column![
         widgets::section(
             p,
             t("model-parts"),
@@ -327,9 +413,17 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             )),
         ),
         tiles.wrap().vertical_spacing(theme::S4),
-        organize::notes(&app.org, p, d.id),
     ]
-    .spacing(theme::S5);
+    .spacing(theme::S4);
+    let mut main = column![
+        preview,
+        parts,
+        organize::notes(&app.org, p, d.id, super::sync::notes_device(app, d.id))
+    ]
+    .spacing(GROUP_GAP);
+    if let Some(e) = super::sync::edited_elsewhere(app, p, d.id) {
+        main = main.push(e);
+    }
 
     if !d.assets.is_empty() {
         let mut files = column![].spacing(0);
@@ -339,13 +433,15 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             }
             files = files.push(asset_row(app, p, &a.rel_path, a.size));
         }
-        main = main
-            .push(widgets::section(p, t("model-other-files"), None))
-            .push(
+        main = main.push(
+            column![
+                widgets::section(p, t("model-other-files"), None),
                 container(files)
                     .padding([theme::S2, theme::S5])
                     .style(move |_| p.pane(false, false)),
-            );
+            ]
+            .spacing(theme::S4),
+        );
     }
 
     // Side column: details.
@@ -385,49 +481,52 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         .map(|(_, data)| data);
     let mut side = column![].spacing(theme::S6).width(SIDE_WIDTH);
     side = match (&app.prints.form, data) {
-        (Some(f), _) => side.push(prints::form(app, p, f)),
+        // Room under the form for the pinned Save row.
+        (Some(f), _) => side
+            .push(prints::form(app, p, f))
+            .push(Space::new().height(FOOT_ROOM)),
         (None, Some(data)) => side
+            // The core loop first: how to print it, how it went.
             .push(prints::recipe_card(p, data))
-            .push(organize)
             .push(prints::print_log(app, p, data))
+            .push(organize)
             .push(details),
         (None, None) => side.push(organize).push(details),
     };
 
     let body = scrollable(
         row![main.width(Length::Fill), side]
-            .spacing(theme::S8)
-            .padding([theme::S8, theme::S8]),
+            .spacing(GROUP_GAP)
+            .padding([GROUP_GAP, GUTTER]),
     )
     .height(Length::Fill)
     .style(move |_, status| p.scrollbar(status));
 
-    let status = container(
-        row![
-            hint(p, "Esc", t("status-key-back")),
-            hint(p, "←→", t("status-key-part")),
-            hint(p, "O", t("status-key-open-file")),
-            hint(p, "T", t("status-key-tag")),
-            hint(p, "N", t("status-key-notes")),
-            hint(p, "L", t("status-key-log")),
+    // Key hints only; the added date lives in Details. The viewer hint
+    // goes first when the window narrows.
+    let mut hints = row![
+        hint(p, "Esc", t("status-key-back")),
+        hint(p, "←→", t("status-key-part")),
+        hint(p, "O", t("status-key-open-file")),
+        hint(p, "T", t("status-key-tag")),
+        hint(p, "N", t("status-key-notes")),
+        hint(p, "L", t("status-key-log")),
+    ]
+    .spacing(theme::S6)
+    .align_y(Alignment::Center);
+    if !compact {
+        hints = hints.push(
             text(t("status-key-turn"))
                 .size(theme::SIZE_CAPTION)
                 .color(p.n.ink_3),
-            Space::new().width(Length::Fill),
-            text(t_args(
-                "status-added",
-                &[("date", Arg::str(date(d.created_at)))]
-            ))
-            .size(theme::SIZE_CAPTION)
-            .font(theme::FONT_MEDIUM),
-        ]
-        .spacing(theme::S6)
-        .align_y(Alignment::Center),
-    )
-    .height(theme::STATUSBAR_HEIGHT)
-    .padding([0.0, theme::S7])
-    .align_y(Alignment::Center)
-    .style(move |_| p.bar());
+        );
+    }
+    let status = container(hints)
+        .width(Length::Fill)
+        .height(theme::STATUSBAR_HEIGHT)
+        .padding([0.0, GUTTER])
+        .align_y(Alignment::Center)
+        .style(move |_| p.bar());
 
     column![
         header,
@@ -436,10 +535,24 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             container(body)
                 .height(Length::Fill)
                 .style(move |_| p.ground()),
+            // The form's Save row stays pinned to the bottom of the side
+            // column while the form scrolls under it.
+            match &app.prints.form {
+                Some(f) => container(container(prints::form_foot(app, p, f)).width(SIDE_WIDTH))
+                    .padding(Padding {
+                        right: GUTTER,
+                        bottom: theme::S5,
+                        ..Padding::ZERO
+                    })
+                    .align_bottom(Length::Fill)
+                    .align_right(Length::Fill)
+                    .into(),
+                None => Element::from(Space::new()),
+            },
             // "Attempt 4 saved" floats over the bottom of the side column.
             match app.prints.toast.as_deref() {
                 Some(m) => container(container(prints::toast(p, m)).width(SIDE_WIDTH))
-                    .padding(theme::S8)
+                    .padding([GROUP_GAP, GUTTER])
                     .align_bottom(Length::Fill)
                     .align_right(Length::Fill)
                     .into(),
@@ -459,19 +572,22 @@ fn tile<'a>(
     pt: &PartInfo,
     selected: f32,
     index: usize,
+    width: f32,
 ) -> Element<'a, Message> {
-    let inner = TILE_WIDTH - 2.0 * theme::S3 - 2.0 * theme::S4;
+    let inner = width - 2.0 * theme::S3 - 2.0 * theme::S4;
+    let well = (width * TILE_WELL_RATIO).round();
+    let tray = part_material(app, pt);
     let body = column![
         container(preview::preview(
             app,
             p,
             ThumbTarget::Part(pt.id),
-            Look::still(inner, TILE_WELL - 2.0 * theme::S4),
+            Look::still(inner, well - 2.0 * theme::S4),
         ))
         .padding(theme::S4)
         .width(Length::Fill)
-        .height(TILE_WELL)
-        .style(move |_| p.well()),
+        .height(well)
+        .style(move |_| p.material_well(tray)),
         container(
             text(file_name(&pt.rel_path).to_owned())
                 .size(theme::SIZE_CAPTION)
@@ -488,12 +604,13 @@ fn tile<'a>(
     button(
         container(body)
             .padding(theme::S3)
-            .width(TILE_WIDTH)
+            .width(width)
             .clip(true)
-            .style(move |_| p.pane_fade(selected, false)),
+            .style(move |_| p.part_tile(selected, false)),
     )
     .padding(0)
     .style(move |_, _| p.bare())
+    .radius(theme::RADIUS_PANE)
     .on_press(Message::SelectPart(index))
     .into()
 }
@@ -731,7 +848,7 @@ fn missing_banner<'a>(
         .into()
     };
     container(content)
-        .padding([theme::S4, theme::S8])
+        .padding([theme::S4, GUTTER])
         .width(Length::Fill)
         .style(move |_| p.error_line())
         .into()
@@ -774,4 +891,22 @@ fn restore_button<'a>(app: &App, p: Palette, id: printdex_core::ModelId) -> Elem
         Palette::button_ghost,
         Some(Message::Restore(crate::restore_ui::Rx::OpenModel(id))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_tiles_fill_the_main_column() {
+        for main in [343.0_f32, 420.0, 599.0, 1000.0] {
+            let w = tile_width(main);
+            let n = ((main + theme::S4) / (w + theme::S4)).floor();
+            let row = n * w + (n - 1.0) * theme::S4;
+            assert!(w >= TILE_MIN_WIDTH, "{main}: {w}");
+            assert!(row <= main && main - row < n, "{main}: {n} × {w} = {row}");
+        }
+        // Too narrow for even one tile: the minimum, never less.
+        assert_eq!(tile_width(40.0), TILE_MIN_WIDTH);
+    }
 }

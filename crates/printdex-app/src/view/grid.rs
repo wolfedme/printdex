@@ -6,7 +6,9 @@ use printdex_core::{ModelHit, ThumbTarget, format_number};
 
 use crate::app::{App, GRID_PAD_X, GRID_PAD_Y, GridViewport, Message, grid_id};
 use crate::format::{group, parent_path};
-use crate::grid::{CHIP_LINE, COLUMN_GAP, GridMetrics, PANE_PADDING, ROW_GAP, STATUS_LINE};
+use crate::grid::{
+    CHIP_LINE, COLUMN_GAP, GridMetrics, NAME_LINES, PANE_PADDING, ROW_GAP, STATUS_LINE,
+};
 use crate::i18n::{Arg, t_args};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
@@ -23,10 +25,9 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
 
     let mut col = column![Space::new().height(GRID_PAD_Y + visible.start as f32 * stride)];
     for r in visible.clone() {
-        let start = r * m.columns;
-        let end = (start + m.columns).min(hits.len());
+        let items = crate::grid::item_range(r..r + 1, m.columns, hits.len());
         let mut panes = row![].spacing(COLUMN_GAP);
-        for hit in &hits[start..end] {
+        for hit in hits.get(items).unwrap_or_default() {
             panes = panes.push(pane(app, p, &m, hit));
         }
         col = col.push(container(panes).height(stride).align_y(Alignment::Start));
@@ -55,11 +56,21 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
 fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'a, Message> {
     let hovered = app.hovered == Some(hit.id);
     let motion = &app.motion;
-    let selection = if !app.files.picked.is_empty() {
-        f32::from(u8::from(app.picked(hit.id)))
+    // One model selected: wash and ring together. Several picked: the
+    // wash and a check mark show what's picked, the ring alone shows the
+    // keyboard cursor (DESIGN.md "Model pane").
+    let picking = !app.files.picked.is_empty();
+    let picked = picking && app.picked(hit.id);
+    let (wash, ring) = if picking {
+        (
+            f32::from(u8::from(picked)),
+            f32::from(u8::from(app.selected == Some(hit.id))),
+        )
     } else {
-        motion.selection(hit.id, app.selected)
+        let s = motion.selection(hit.id, app.selected);
+        (s, s)
     };
+    let material = hit.preview_material;
     let inner_w = (m.pane_width - 2.0 * PANE_PADDING - 2.0 * theme::S5).max(0.0);
     let inner_h = (m.well_height - 2.0 * theme::S5).max(0.0);
 
@@ -77,10 +88,20 @@ fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'
         .padding(theme::S5)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| p.well()),
+        .style(move |_| p.material_well(material)),
     ]
     .width(Length::Fill)
     .height(m.well_height);
+    if picked {
+        well = well.push(
+            container(
+                container(icons::icon(Icon::Check, theme::ICON_CHIP, p.t.on_primary))
+                    .padding(3)
+                    .style(move |_| p.check_badge()),
+            )
+            .padding(theme::S3),
+        );
+    }
     if hit.part_count > 1 {
         let n = u64::from(hit.part_count);
         well = well.push(
@@ -107,34 +128,45 @@ fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'
         );
     }
 
+    // Name and meta read as one group under the well: the meta follows
+    // the name whether it takes one line or two, and the slack a short
+    // name leaves goes to the bottom of the pane, not between them.
     let folder = parent_path(&hit.rel_path);
-    let body = column![
-        well,
-        container(
-            row![
-                text(hit.name.clone())
-                    .size(theme::SIZE_BODY)
-                    .font(theme::FONT_STRONG)
-                    .line_height(1.3)
-                    .width(Length::Fill),
-                text(hit.number.map(format_number).unwrap_or_default())
-                    .size(theme::SIZE_DATA)
-                    .font(theme::FONT_DATA)
-                    .color(p.n.ink_3)
-                    .line_height(1.6)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(theme::S3)
-        )
-        .height(34)
-        .clip(true),
-        container(super::prints::card_chips(p, hit).unwrap_or_else(|| {
-            text(folder.to_owned())
+    let name = container(
+        row![
+            text(hit.name.clone())
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_STRONG)
+                .line_height(1.3)
+                .width(Length::Fill),
+            text(hit.number.map(format_number).unwrap_or_default())
                 .size(theme::SIZE_DATA)
                 .font(theme::FONT_DATA)
                 .color(p.n.ink_3)
-                .wrapping(text::Wrapping::None)
-                .into()
+                .line_height(1.6)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(theme::S3),
+    )
+    .max_height(NAME_LINES)
+    .clip(true);
+    let meta = column![
+        container(super::prints::card_chips(p, hit).unwrap_or_else(|| {
+            // A folder is a word, not measured data: Figtree, not mono.
+            // Models at the library root have no folder to show.
+            if folder.is_empty() {
+                return Space::new().into();
+            }
+            row![
+                icons::icon(Icon::Folder, theme::ICON_CHIP, p.n.ink_3),
+                text(folder.to_owned())
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.n.ink_3)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(theme::S2)
+            .align_y(Alignment::Center)
+            .into()
         }))
         .height(CHIP_LINE)
         .align_y(Alignment::Center)
@@ -145,6 +177,7 @@ fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'
             .clip(true),
     ]
     .spacing(theme::S2);
+    let body = column![well, column![name, meta].spacing(theme::S2)].spacing(theme::S4);
 
     let id = hit.id;
     let card = container(body)
@@ -152,7 +185,7 @@ fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'
         .width(m.pane_width)
         .height(m.row_height)
         .clip(true)
-        .style(move |_| p.pane_fade(selection, hovered));
+        .style(move |_| p.pane_look(wash, ring, hovered));
     let card = container(card).padding(iced::Padding {
         top: motion.sink(id),
         ..iced::Padding::ZERO

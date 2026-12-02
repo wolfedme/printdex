@@ -6,12 +6,44 @@ app-title = Printdex
 app-opening = Opening your library…
 app-open-failed = Printdex could not open its data folder at { $path }.
 
+## The screen when the data folder doesn't open
+boot-too-new-title = Made by a newer Printdex
+boot-too-new = This data folder was last used by a newer Printdex. Update Printdex to open it; nothing was changed.
+boot-corrupt-title = The database is damaged
+boot-corrupt = Printdex's database in { $path } is damaged.
+boot-read-only-title = The data folder is read-only
+boot-read-only = Printdex can't write to { $path }. Check the folder's permissions.
+boot-disk-full-title = The disk is full
+boot-disk-full = The disk holding { $path } is full. Free some space, then try again.
+boot-other-title = Printdex couldn't start
+boot-set-aside = Set it aside and start fresh
+boot-try-again = Try again
+boot-show-folder = Show folder
+boot-set-aside-done = Started fresh. The damaged database is kept at { $path }. If you have a data backup, restore it from Settings › Backup.
+
 sidebar-libraries = Libraries
 sidebar-all-models = All models
 sidebar-add-library = Add library
 sidebar-scanning = Scanning { $library }
 sidebar-scan-listing = Listing files…
 sidebar-scan-progress = { $done } of { $total } files
+scan-done-first = { $count ->
+    [0] No models found in { $library } yet. Printdex looks for STL, 3MF and OBJ files.
+    [one] Found 1 model in { $library } in { $time }
+   *[other] Found { $n } models in { $library } in { $time }
+}
+scan-done-same = { $library } is up to date. Checked { $count ->
+    [one] 1 file
+   *[other] { $n } files
+} in { $time }.
+scan-done-changed = { $library } rescanned in { $time }: { $changes }
+scan-change-new = { $n } new
+scan-change-moved = { $count ->
+    [one] 1 moved with everything you wrote
+   *[other] { $n } moved with everything you wrote
+}
+scan-change-back = { $n } back
+scan-change-missing = { $n } missing
 
 toolbar-search = Search models
 toolbar-rescan = Rescan
@@ -37,7 +69,6 @@ status-key-open-model = Open
 status-key-back = Back to library
 status-key-part = Part
 status-key-open-file = Open file
-status-added = Added { $date }
 
 model-show-in-folder = Show in folder
 model-open = Open
@@ -88,6 +119,22 @@ empty-results-title = No models match “{ $query }”
 empty-results-body = Try fewer or shorter words.
 empty-filters-title = No models match these filters
 empty-filters-body = Remove a filter to see more.
+empty-clear-search = Clear search
+empty-clear-filters = Clear filters
+empty-failed-last-title = Nothing failed last time
+empty-failed-last-body = No model’s latest print failed. When one does, it waits here until you log a print that works.
+empty-never-printed-title = Every model here has been printed
+empty-never-printed-body = Models you haven’t logged a print for show up here.
+empty-missing-title = Nothing is missing
+empty-missing-body = Every model is where Printdex last saw it.
+empty-added-week-title = Nothing new this week
+empty-added-week-body = Models first found in the last seven days show up here.
+empty-collection-title = This collection is empty
+empty-collection-body = Open a model and choose Add to collection to put it here.
+empty-tag-title = No models have this tag
+empty-tag-body = Open a model and press T to tag it.
+empty-folder-title = No models in this folder yet
+empty-folder-body = Printdex looks for STL, 3MF and OBJ files. Add some to the folder, then press Rescan.
 
 error-library-overlaps = That folder overlaps the library at { $path }.
 error-library-invalid = That folder can’t be added. Pick a folder that exists and has a readable name.
@@ -118,6 +165,12 @@ header-models = { $count ->
 header-match = { $shown } of { $total } models match
 
 sidebar-settings = Settings
+sidebar-filament = Filament
+sidebar-filament-tip = Your spools and how much is left
+sidebar-filament-low = { $n ->
+    [one] 1 filament to reorder
+   *[other] { $n } filaments to reorder
+}
 
 settings-title = Settings
 settings-libraries = Libraries
@@ -295,6 +348,7 @@ log-count = { $count ->
     [one] { $n } attempt
    *[other] { $n } attempts
 }
+log-count-time = { $attempts } · { $time } logged
 log-a-print = Log a print
 log-edit-title = Edit attempt
 log-empty = Nothing printed yet. Log a print to remember what worked and what didn’t.
@@ -317,7 +371,18 @@ log-edit = Edit attempt
 log-delete = Delete attempt
 log-delete-confirm = Delete this attempt and its photos?
 log-saved = Attempt { $n } saved
+log-saved-with = { $saved }. { $extra }
+log-saved-first-try = Printed on the first try.
+log-saved-first-success = { $count ->
+    [one] First success, after 1 try that didn’t work.
+   *[other] First success, after { $n } tries that didn’t work.
+}
+log-saved-note-hint = “Add as note” on it keeps the fix in the recipe.
 form-outcome = Outcome
+form-outcome-keys = S, P or F
+form-settings-folded = Same settings as the recipe
+form-settings-change = Change
+form-duration-hint = 2h 15m
 form-prefilled = Filled in from the recipe. Change what you did differently.
 form-printer = Printer
 form-date = Date
@@ -347,11 +412,11 @@ form-save-attempt = Save attempt
 form-key-save = Save
 form-error-range = { $field } must be between { $min } and { $max }.
 form-error-number = { $field } must be a number.
+form-error-outcome = Pick how it went: Success, Partial or Failed.
 form-error-duration = Write the print time like 2h 15m, or in minutes.
 form-error-date = Use a date like 2026-11-17, today or earlier.
 form-error-photo = That photo can’t be added. Use PNG, JPEG or WebP.
 card-supports = Supports
-card-never-printed = Never printed
 card-printed = Printed { $n }×
 list-last-print = Last print
 filter-material = Material
@@ -364,6 +429,16 @@ files-clear = Clear selection
 files-selected = { $count ->
     [one] 1 model selected
    *[other] { $count } models selected
+}
+files-set-material = Set material
+files-clear-material = No material
+files-material-set = { $count ->
+    [one] { $material } set on 1 model
+   *[other] { $material } set on { $count } models
+}
+files-material-cleared = { $count ->
+    [one] Material cleared on 1 model
+   *[other] Material cleared on { $count } models
 }
 files-rename-title = Rename model
 files-rename-yes = Rename
@@ -401,6 +476,7 @@ files-undone = Undone
 files-undo = Undo
 files-error-name = That name can't be used. Avoid / \ : * ? " < > | and names starting with a dot.
 files-error-taken = Something named { $name } is already there.
+files-error-has-links = This folder contains links, which Printdex can't move between drives.
 files-error-offline = The destination folder can't be reached right now.
 files-error-source-offline = The model's library can't be reached right now.
 files-error-busy = The library is being scanned. Try again in a moment.
@@ -426,6 +502,21 @@ updates-ready = Printdex { $version } is ready to install.
 updates-restart = Restart to update
 updates-failed = Could not check for updates: { $error }
 updates-unavailable = Updates come with the installed app. This copy wasn't installed with the Printdex installer, so it doesn't update itself.
+
+## Report a bug
+report-title = Report a bug
+report-body = Opens a new issue on GitHub, or saves a file with logs you can send another way. Nothing is sent without you.
+report-open-issue = Open a GitHub issue
+report-save = Save diagnostics…
+report-saved = Diagnostics saved
+report-save-failed = Could not save diagnostics: { $error }
+report-zip-filter = Zip archive
+
+## Config files
+settings-broken = Settings file was unreadable and was set aside
+apps-broken = Apps file was unreadable and was set aside
+settings-broken-kept = Settings file is unreadable and could not be set aside, so changes won't be saved this time
+apps-broken-kept = Apps file is unreadable and could not be set aside, so changes won't be saved this time
 
 ## Backup (Settings › Backup and the sidebar line)
 settings-backup = Backup
@@ -606,3 +697,254 @@ restore-model-done = { $count ->
 restore-model-here = Restore here
 restore-model-elsewhere = Restore to another folder…
 restore-model-pick = Restore a copy into…
+
+## Sync
+
+settings-sync = Sync
+sync-body = Keep tags, collections, notes, recipes and the print log the same on all your computers. Model files are never copied: share them with your NAS, Syncthing or Dropbox.
+sync-loading = Loading…
+sync-on = Sync
+sync-on-body = Off keeps your spaces and your data. Changes made meanwhile go out when you turn it back on.
+sync-device = This device
+sync-device-body = How other computers name this one.
+sync-device-save = Save
+sync-spaces = Spaces
+sync-spaces-body = A space is the folder where your computers leave their changes for each other.
+sync-empty-title = Not syncing yet
+sync-empty-body = Put a space inside a library that every computer opens from your NAS, or in another place (a shared folder, S3, WebDAV or SFTP) when each computer has its own copy of the files.
+sync-add = Add space
+sync-now = Sync now
+sync-syncing = Syncing…
+sync-kind-library = Inside a library
+sync-kind-target = Another place
+sync-kind-library-body = Every computer opens this library from the same NAS share. The space sits in its .printdex folder.
+sync-kind-target-body = Each computer has its own copy of the files. The space can be a shared folder, an S3 bucket, a WebDAV server or an SFTP server.
+sync-where = Where the space goes
+sync-library = Library
+sync-library-first = Library to sync first
+sync-need-library = Pick a library.
+sync-need-fields = Fill in where the space goes.
+sync-ack = I understand that a lost passphrase can’t be recovered: this space’s data can only be read with it.
+sync-pick-folder = Choose a folder for the space
+sync-encrypt = Encrypt the space
+sync-encrypt-body-library = Off is fine on your own NAS. Every computer needs the passphrase once.
+sync-encrypt-body-target = Recommended: the place only ever sees encrypted data. Every computer needs the passphrase once.
+sync-joining = This space is encrypted. Enter the passphrase it was set up with.
+sync-save = Add space
+sync-saving = Adding…
+sync-kind-label-library = library space
+sync-encrypted = Encrypted
+sync-locked = Locked
+sync-unlock = Enter passphrase
+sync-unlock-body = This computer doesn’t have the passphrase of { $space }.
+sync-unlock-confirm = Unlock
+sync-last = Synced { $ago }
+sync-last-never = Not synced yet
+sync-last-error = Last try failed: { $error }
+sync-libraries = Libraries
+sync-libraries-none = No library syncs through this space yet.
+sync-library-pair = { $local } ↔ { $remote }
+sync-link = Link a library
+sync-unlink = Stop syncing
+sync-devices = Devices
+sync-device-this = { $name } (this device)
+sync-device-seen = { $name } · seen { $ago }
+sync-forget = Forget
+sync-forget-hint = A device can be forgotten after 30 days without syncing.
+sync-forget-confirm = Forget { $name }? Its changes stay; its folder in the space is removed.
+sync-forget-yes = Forget device
+sync-parked = { $count ->
+    [one] 1 model from another computer isn’t on this one
+   *[other] { $n } models from other computers aren’t on this one
+}
+sync-parked-show = Show
+sync-parked-hide = Hide
+sync-parked-body = Their data waits here and arrives as soon as a scan finds them.
+sync-parked-from = from { $device }
+sync-remove = Leave space
+sync-remove-confirm = Leave { $space }? This computer stops syncing through it. Your data here stays as it is.
+sync-remove-yes = Leave space
+sync-link-title = Link a library
+sync-link-body = Pick the library on this computer and the one in the space it matches.
+sync-link-local = On this computer
+sync-link-remote = In the space
+sync-link-new = Add it as a new library
+sync-link-suggested = same models
+sync-link-from = from { $device }
+sync-link-confirm = Link
+sync-link-linking = Linking…
+sync-link-none = Every library here already syncs through this space.
+sync-this-library = Sync this library…
+sync-status-off = Sync off
+sync-status-locked = Passphrase needed
+sync-status-waiting = Waiting for { $space }
+sync-status-synced = Synced { $ago }
+sync-status-never = Not synced yet
+sync-status-syncing = Syncing…
+sync-pop-queued = { $count ->
+    [0] Nothing waiting to go out
+    [one] 1 changed model waiting to go out
+   *[other] { $n } changed models waiting to go out
+}
+sync-pop-settings = Sync settings
+sync-on-device = on { $device }
+sync-edited-title = Edited elsewhere
+sync-edited-body = These edits were made at the same time on two computers. The newer one was kept; here is the other.
+sync-edited-notes = Notes
+sync-edited-recipe = Recipe notes
+sync-edited-attempt = Print notes
+sync-edited-other = Text
+sync-edited-meta = { $field } · on { $device }, { $time }
+sync-edited-restore = Restore
+sync-edited-copy = Copy
+sync-edited-dismiss = Dismiss
+sync-edited-copied = Copied
+sync-error-passphrase = That passphrase doesn’t open this space.
+sync-error-passphrase-needed = This space is encrypted: enter its passphrase.
+sync-error-unreachable = The space can’t be reached right now. Printdex tries again on its own.
+sync-error-read-only = Printdex can’t write to the space. Check that this computer may write there.
+sync-error-newer = The space was set up by a newer Printdex. Update Printdex on this computer.
+sync-error-already-linked = This library already syncs through that space.
+sync-error-device-recent = That device synced too recently to be forgotten.
+sync-error-damaged = A file in the space is damaged. Printdex skips it and keeps the rest.
+ago-now = just now
+ago-min = { $n } min ago
+ago-hours = { $n } h ago
+ago-days = { $n ->
+    [one] 1 day ago
+   *[other] { $n } days ago
+}
+
+crash-notice = Printdex closed unexpectedly last time.
+crash-show = Show file
+crash-report = Report a bug
+crash-dismiss = Dismiss
+task-stopped = { $task } stopped after repeated errors. Restart Printdex to try again.
+task-sidecars = Saving sidecar files
+task-thumbnails = Thumbnail rendering
+task-monitor = Watching for changes
+task-backup = Scheduled backups
+task-sync = Sync
+
+## Filament drawer
+
+filament-title = Filament
+filament-search = Search name, #12 or place
+filament-all = All
+filament-new = Filament
+filament-new-title = New filament
+filament-edit-title = Edit filament
+filament-add = Add filament
+filament-save = Save
+filament-cancel = Cancel
+filament-close = Close
+filament-delete = Delete
+filament-today = today
+filament-low-title = { $n ->
+    [one] 1 filament to reorder
+   *[other] { $n } filaments to reorder
+}
+filament-low-grams = { $left } g left, your rule says under { $rule } g
+filament-low-spares = { $n ->
+    [0] no unopened spool
+    [one] 1 unopened spool
+   *[other] { $n } unopened spools
+}, your rule wants { $rule }
+filament-shelf-sum = { $n ->
+    [one] 1 spool
+   *[other] { $n } spools
+} · { $weight }
+filament-no-spools = No spools
+filament-show-used-up = { $n ->
+    [one] Show 1 used-up spool
+   *[other] Show { $n } used-up spools
+}
+filament-hide-used-up = Hide used-up spools
+filament-left-of = { $left } g of { $net } g
+filament-dried-ago = dried { $ago }
+filament-never-dried = never dried
+filament-opened = opened
+filament-unopened = unopened
+filament-used-up = used up
+filament-weigh = Weigh
+filament-dried-today = Dried today
+filament-adjust = Adjust
+filament-history = History
+filament-edit-spool = Edit spool
+filament-edit-filament = Edit filament
+filament-add-spool = Add a spool
+filament-mark-used-up = Mark used up
+filament-back-on-hand = Back on hand
+filament-delete-spool = Delete spool
+filament-delete-filament = Delete filament
+filament-delete-spool-confirm = Delete spool { $spool } and its history?
+filament-delete-filament-confirm = Delete { $name } { $n ->
+    [0] ?
+    [one] and its spool?
+   *[other] and its { $n } spools?
+}
+filament-weigh-title = Weigh { $spool }
+filament-weigh-scale = On the scale
+filament-weigh-left = Filament left
+filament-weigh-scale-label = Scale reading
+filament-weigh-left-label = Filament left
+filament-weigh-minus-tare = Printdex takes off the empty spool ({ $g } g).
+filament-weigh-needs-tare = Add the empty spool's weight under Edit spool first, or type the filament left.
+filament-weigh-left-hint = Just the filament, without the spool.
+filament-save-weight = Save weight
+filament-adjust-title = Adjust grams
+filament-adjust-grams = Used
+filament-adjust-note = Why
+filament-adjust-note-hint = Failed purge, test strip…
+filament-adjust-hint = For filament used outside a logged print. A minus gives grams back.
+filament-edit-spool-title = Edit spool { $spool }
+filament-location = Where it is
+filament-location-hint = Drawer, dry box, AMS slot 2
+filament-net = Filament when new
+filament-tare = Empty spool
+filament-spools-to-add = Spools to add
+filament-brand = Brand
+filament-name = Name or colour
+filament-material = Material
+filament-color = Colour
+filament-rule = Reorder warning
+filament-rule-off = Off
+filament-rule-grams = Under a weight
+filament-rule-spares = Spare spools
+filament-rule-off-hint = No warning for this filament.
+filament-rule-grams-label = Warn under
+filament-rule-grams-hint = Counts every spool of it you have.
+filament-rule-spares-label = Keep unopened
+filament-rule-spares-hint = Warns when fewer unopened spools are left.
+filament-notes = Notes
+filament-notes-hint = Temperatures, where you buy it
+filament-event-weighed = Weighed
+filament-event-used = Used by a print
+filament-event-adjusted = Adjusted
+filament-event-dried = Dried
+filament-event-remove = Remove
+filament-history-empty = Nothing yet. Weigh-ins, drying and prints show here.
+filament-empty-title = Your drawer is empty
+filament-empty-body = Add a filament and its spools. Printdex keeps track of grams left from your logged prints and weigh-ins, when each spool was dried, and when to reorder.
+filament-no-match = No spools match
+filament-clear-search = Clear search
+filament-error-grams = Type whole grams, like 640.
+filament-error-no-tare = This spool has no empty weight yet. Type the filament left instead.
+filament-error-under-tare = That's less than the empty spool weighs.
+filament-error-material = Pick a material.
+filament-error-name = Give it a brand or a name.
+filament-error-color = Use a colour like #2a2a30.
+filament-error-count = Type a number from 1 to 50.
+filament-error-in-use = Prints used this. Mark it used up instead.
+form-spools = Filament used
+form-spool-pick = Pick a spool
+form-spool-wanted = No matching { $material } spool. Pick one
+form-spool-add = Add a spool
+form-spool-remove = Remove
+form-spool-short = Needs { $need } g, about { $left } g left.
+form-error-spool-grams = Type the grams used, like 84.
+form-recipe-filament = Printed with
+form-recipe-filament-none = No filament picked
+filament-empty-q = empty?
+filament-weigh-sum-scale = { $g } g on scale − { $tare } g spool = { $left } g left
+filament-weigh-sum-left = { $was } g → { $left } g

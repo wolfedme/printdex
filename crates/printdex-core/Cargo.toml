@@ -23,10 +23,14 @@ sqlx.workspace = true
 sysinfo.workspace = true
 trash.workspace = true
 thiserror.workspace = true
+pin-project-lite.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+zip.workspace = true
 uuid.workspace = true
 xxhash-rust.workspace = true
 rustic_core.workspace = true
@@ -34,13 +38,29 @@ rustic_backend.workspace = true
 opendal.workspace = true
 bytes.workspace = true
 keyring.workspace = true
+scrypt.workspace = true
+chacha20poly1305.workspace = true
+zstd.workspace = true
+gethostname.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 opendal = { workspace = true, features = ["services-sftp"] }
+# fsx::rename_no_replace: renameat2(RENAME_NOREPLACE) / renameatx_np(RENAME_EXCL).
+rustix = { version = "1", features = ["fs", "process"] }
+
+[features]
+# Turns on fsx::faults::arm so integration tests can fail or interfere with
+# the n-th file operation under a folder. Never enabled in release builds.
+fault-injection = []
 
 [dev-dependencies]
-zip.workspace = true
+# Itself, with fault injection on, for tests/it.
+printdex-core = { path = ".", features = ["fault-injection"] }
 tempfile.workspace = true
+# Writes sliced 3MF fixtures for the filament prefill tests.
+zip.workspace = true
+# Paused time for the supervision tests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

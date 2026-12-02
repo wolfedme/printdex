@@ -1,9 +1,8 @@
 //! The model view's organizing parts: tags, collections and source in the
 //! side column, notes in the main column.
 
-use iced::widget::{
-    Space, button, column, container, markdown, row, text, text_editor, text_input,
-};
+use super::focus::button;
+use iced::widget::{Space, column, container, markdown, row, text, text_editor, text_input};
 use iced::{Alignment, Element, Length, Padding, keyboard};
 use printdex_core::{ModelData, ModelId};
 
@@ -30,6 +29,30 @@ fn org(o: Org) -> Message {
 pub fn side<'a>(org_state: &'a OrgState, p: Palette, id: ModelId) -> Element<'a, Message> {
     static EMPTY: std::sync::LazyLock<ModelData> = std::sync::LazyLock::new(ModelData::default);
     let data = org_state.data_for(id).unwrap_or(&EMPTY);
+    // Nothing to show and nothing being edited: one row of add buttons
+    // instead of three headed sections of empty space.
+    let untouched = data.tags.is_empty()
+        && data.collections.is_empty()
+        && data.source.is_none()
+        && org_state.tag_input.is_none()
+        && !org_state.collection_menu
+        && org_state.source_edit.is_none();
+    if untouched {
+        return row![
+            add_button(p, Icon::Tag, t("tag-add"), org(Org::StartTag)),
+            add_button(
+                p,
+                Icon::Collection,
+                t("collection-add-model"),
+                org(Org::ToggleCollectionMenu)
+            ),
+            add_button(p, Icon::Link, t("source-add"), org(Org::StartSource)),
+        ]
+        .spacing(theme::S3)
+        .wrap()
+        .vertical_spacing(theme::S3)
+        .into();
+    }
     column![
         tags(org_state, p, data),
         collections(org_state, p, id, data),
@@ -320,11 +343,22 @@ pub fn short_url(url: &str) -> String {
 }
 
 /// The Notes section of the main column.
-pub fn notes<'a>(o: &'a OrgState, p: Palette, id: ModelId) -> Element<'a, Message> {
+/// The notes section; `device` is "on Laptop" when another computer
+/// wrote them last.
+pub fn notes<'a>(
+    o: &'a OrgState,
+    p: Palette,
+    id: ModelId,
+    device: Option<String>,
+) -> Element<'a, Message> {
     let has_notes = o.data_for(id).is_some_and(|d| !d.notes.trim().is_empty());
-    let mut head = row![widgets::section(p, t("model-notes"), None)]
-        .spacing(theme::S4)
-        .align_y(Alignment::Center);
+    let mut head = row![widgets::section(
+        p,
+        t("model-notes"),
+        device.filter(|_| has_notes)
+    )]
+    .spacing(theme::S4)
+    .align_y(Alignment::Center);
     head = head.push(Space::new().width(Length::Fill));
 
     let body: Element<'a, Message> = match &o.notes_edit {

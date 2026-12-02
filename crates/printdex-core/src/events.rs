@@ -8,6 +8,7 @@ use crate::db::Library;
 use crate::error::CoreError;
 use crate::ids::{LibraryId, ModelId};
 use crate::scan::ScanSummary;
+use crate::supervise::TaskName;
 use crate::thumbs::{ThumbFailure, ThumbKind, ThumbTarget};
 
 /// Stage of a running scan.
@@ -56,6 +57,8 @@ pub enum EngineEvent {
     ModelDataChanged(ModelId),
     /// The list of tags or collections changed (names or counts).
     OrganizeChanged,
+    /// The filament drawer changed (filaments, spools, weigh-ins, usage).
+    FilamentChanged,
     /// A missing model was forgotten.
     ModelForgotten(ModelId),
     /// A file action (rename, move, trash) finished or was undone.
@@ -95,4 +98,26 @@ pub enum EngineEvent {
     },
     /// What needs the user's attention now (empty: all is well).
     BackupNeedsAttention(Vec<Attention>),
+    SyncStarted {
+        space: i64,
+    },
+    SyncFinished {
+        space: i64,
+        /// Records this install published.
+        sent: usize,
+        /// Records taken from other installs.
+        applied: usize,
+    },
+    SyncFailed {
+        space: i64,
+        error: Arc<CoreError>,
+    },
+    /// Models another install has that this computer doesn't (yet).
+    SyncParked {
+        space: i64,
+        count: usize,
+    },
+    /// A background task panicked repeatedly and was stopped for the rest
+    /// of the session.
+    TaskStopped(TaskName),
 }

@@ -2,16 +2,32 @@
 //!
 //! This crate has no UI dependencies. The desktop app and the `printdex` CLI
 //! both drive it through the [`Engine`] handle.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
 
 pub mod backup;
 pub mod cpu;
 pub mod db;
+pub mod diagnostics;
 pub mod engine;
 pub mod error;
 pub mod events;
+pub mod filament;
+mod filament_api;
 pub mod file_ops;
 pub mod fingerprint;
 pub mod fs;
+pub mod fsx;
 pub mod grouping;
 pub mod identity;
 pub mod ids;
@@ -20,6 +36,8 @@ pub mod monitor;
 pub mod photos;
 pub mod scan;
 pub mod sidecar;
+mod supervise;
+pub mod sync;
 pub mod thumbs;
 pub mod time;
 mod user_data;
@@ -28,20 +46,28 @@ pub mod walk;
 
 pub use db::{
     AssetInfo, ChangeMode, Library, LibraryKind, ModelDetail, ModelHit, PartInfo, RecipeFacts,
-    Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats, format_number,
+    Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats, format_number, preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
-pub use error::{BackupError, CoreError, Result};
+pub use error::{BackupError, CoreError, Result, SyncError};
 pub use events::{EngineEvent, ScanPhase};
+pub use filament::{
+    EventKind, Filament, FilamentView, Spool, SpoolEvent, SpoolUse, SpoolView, StockRule,
+};
+pub use filament_api::PrefillRow;
 pub use file_ops::{OpKind, OpState, OpSummary};
 pub use grouping::ModelKind;
-pub use ids::{AssetId, AttemptId, CollectionId, LibraryId, ModelId, PartId, PhotoId, TagId};
+pub use ids::{
+    AssetId, AttemptId, CollectionId, FilamentId, LibraryId, ModelId, PartId, PhotoId,
+    SpoolEventId, SpoolId, TagId,
+};
 pub use model_data::{
     Adhesion, Attempt, AttemptResult, CollectionInfo, LastPrint, Material, ModelData, NewAttempt,
     PartOverride, PhotoRef, PrintSettings, Recipe, RecipeNote, Supports, TagCount,
 };
 pub use monitor::{Monitor, MonitorConfig};
 pub use scan::ScanSummary;
+pub use supervise::TaskName;
 pub use thumbs::{
     DEFAULT_CACHE_LIMIT, Detail, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure, ThumbKind,
     ThumbTarget, ThumbnailService,

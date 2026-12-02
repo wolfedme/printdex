@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/printdex-core", "crates/printdex-cli", "crates/printdex-app", "crates/printdex-mesh", "crates/printdex-render"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,9 +16,10 @@ printdex-mesh = { path = "crates/printdex-mesh" }
 printdex-render = { path = "crates/printdex-render" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "signal", "fs", "time"] }
 tokio-util = "0.7"
+pin-project-lite = "0.2"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 trash = "5"
-sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
+sysinfo = { version = "0.40", default-features = false, features = ["disk", "system"] }
 rayon = "1.12"
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate", "uuid"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
@@ -26,6 +28,7 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
 directories = "6"
 clap = { version = "4", features = ["derive"] }
 fastrand = "2"
@@ -35,6 +38,7 @@ iced = { version = "0.14", features = ["tokio", "svg", "image-without-codecs", "
 fluent-bundle = "0.16"
 unic-langid = { version = "0.9", features = ["macros"] }
 rfd = "0.15"
+url = "2.5.9"
 toml = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -56,6 +60,12 @@ rustic_backend = { version = "0.8", default-features = false }
 opendal = { version = "0.59", default-features = false, features = ["blocking", "http-transport-reqwest", "executors-tokio", "layers-retry", "layers-throttle", "services-s3", "services-webdav"] }
 bytes = "1"
 keyring = "4"
+# Sync: passphrase key (already in the tree via rustic), sealed batches,
+# compressed logs, default device name.
+scrypt = { version = "0.12", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+zstd = { version = "0.14", default-features = false }
+gethostname = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -85,3 +95,8 @@ zstd = { opt-level = 3 }
 zstd-safe = { opt-level = 3 }
 rustic_core = { opt-level = 3 }
 binrw = { opt-level = 3 }
+
+# iced's software renderer with one fix (merged damage regions); see
+# vendor/README.md. Remove once iced ships the fix.
+[patch.crates-io]
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }

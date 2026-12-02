@@ -203,7 +203,7 @@ where
 
 impl App {
     /// The model shown in the model view.
-    fn open_model(&self) -> Option<ModelId> {
+    pub(crate) fn open_model(&self) -> Option<ModelId> {
         match self.screen {
             Screen::Model(id) => Some(id),
             _ => None,
@@ -277,11 +277,23 @@ impl App {
                 match result {
                     Ok(Some(data)) => {
                         self.org.notes_md = markdown::parse(&data.notes).collect();
-                        let material = data.preview_material();
+                        let material = match self.current_part() {
+                            Some(pt) => {
+                                data.preview_material_at(&pt.rel_path, pt.material.as_ref())
+                            }
+                            None => data.preview_material(),
+                        };
                         self.org.data = Some((id, *data));
-                        return self.viewer.set_material(material).map(Message::Viewer);
+                        return Task::batch([
+                            self.viewer.set_material(material).map(Message::Viewer),
+                            self.load_model_sync(id),
+                        ]);
                     }
-                    Ok(None) => self.org.data = None,
+                    Ok(None) => {
+                        // The model is gone.
+                        self.org.data = None;
+                        self.forget_selection(id);
+                    }
                     Err(e) => self.show_error(&e),
                 }
                 Task::none()

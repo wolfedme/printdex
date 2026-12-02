@@ -7,6 +7,7 @@ use crate::error::Result;
 use crate::grouping::ModelKind;
 use crate::identity::{Arrival, Candidate, Key, match_moves};
 use crate::ids::{AssetId, LibraryId, ModelId, PartId};
+use crate::model_data::Material;
 use crate::scan::{ApplyStats, Moved, ScanWrite};
 use crate::time::now_ms;
 use crate::walk::FileKind;
@@ -21,6 +22,8 @@ pub struct KnownFile {
     pub size: u64,
     pub mtime_ns: i64,
     pub fp_hash: Option<u64>,
+    /// Fingerprint hash the 3MF material was read at.
+    pub material_fp: Option<u64>,
     pub is_part: bool,
     /// Seen by the last scan that reached it (`missing_since IS NULL`).
     pub present: bool,
@@ -76,6 +79,8 @@ enum Op<'a> {
         size: i64,
         mtime_ns: i64,
         fp_hash: Option<i64>,
+        /// The 3MF material read this scan, if it was read.
+        material: Option<Option<&'a str>>,
     },
     UpdatePart {
         id: PartId,
@@ -85,6 +90,7 @@ enum Op<'a> {
         size: i64,
         mtime_ns: i64,
         fp_hash: Option<i64>,
+        material: Option<Option<&'a str>>,
     },
     InsertAsset {
         id: AssetId,
@@ -131,7 +137,7 @@ fn overlaps(a: &str, b: &str) -> bool {
     let inside = |inner: &str, outer: &str| {
         inner.len() > outer.len()
             && inner.starts_with(outer)
-            && inner.as_bytes()[outer.len()] == b'/'
+            && inner.as_bytes().get(outer.len()) == Some(&b'/')
     };
     a == b || inside(a, b) || inside(b, a)
 }
@@ -146,7 +152,7 @@ impl Db {
         let mut out = Vec::new();
         for (lo, hi) in scope_ranges(scope) {
             let parts = sqlx::query!(
-                r#"SELECT rel_path, size, mtime_ns, fp_hash, missing_since FROM parts
+                r#"SELECT rel_path, size, mtime_ns, fp_hash, material_fp, missing_since FROM parts
                    WHERE library_id = ? AND rel_path >= ? AND rel_path < ?"#,
                 lib,
                 lo,
@@ -165,17 +171,19 @@ impl Db {
             .await?;
             out.extend(parts.into_iter().map(|r| KnownFile {
                 rel_path: r.rel_path,
-                size: r.size as u64,
+                size: super::size_from_db(r.size),
                 mtime_ns: r.mtime_ns,
-                fp_hash: r.fp_hash.map(|h| h as u64),
+                fp_hash: r.fp_hash.map(i64::cast_unsigned),
+                material_fp: r.material_fp.map(i64::cast_unsigned),
                 is_part: true,
                 present: r.missing_since.is_none(),
             }));
             out.extend(assets.into_iter().map(|r| KnownFile {
                 rel_path: r.rel_path,
-                size: r.size as u64,
+                size: super::size_from_db(r.size),
                 mtime_ns: r.mtime_ns,
                 fp_hash: None,
+                material_fp: None,
                 is_part: false,
                 present: r.missing_since.is_none(),
             }));
@@ -258,32 +266,27 @@ impl Db {
         for p in &parts {
             parts_of.entry(p.model_id).or_default().push(p);
         }
-        let key_of = |p: &PartRow| p.fp_hash.map(|h| (p.size as u64, h as u64));
-        let cand_rows: Vec<&ModelRow> = models
+        let key_of = |p: &PartRow| {
+            p.fp_hash
+                .map(|h| (super::size_from_db(p.size), h.cast_unsigned()))
+        };
+        // Both vectors are built together so `cand_rows[c]` lines up with
+        // `candidates[c]`.
+        let (cand_rows, candidates): (Vec<&ModelRow>, Vec<Candidate>) = models
             .iter()
             .filter(|m| !path_matched.contains(&m.id))
-            .filter(|m| {
-                parts_of
-                    .get(&m.id)
-                    .is_some_and(|ps| ps.iter().any(|p| key_of(p).is_some()))
-            })
-            .collect();
-        let candidates: Vec<Candidate> = cand_rows
-            .iter()
             .filter_map(|m| {
-                Some(Candidate {
-                    kind: ModelKind::from_db(&m.kind)?,
-                    keys: parts_of[&m.id].iter().filter_map(|p| key_of(p)).collect(),
-                })
+                let kind = ModelKind::from_db(&m.kind)?;
+                let keys: Vec<Key> = parts_of
+                    .get(&m.id)?
+                    .iter()
+                    .filter_map(|p| key_of(p))
+                    .collect();
+                (!keys.is_empty()).then_some((m, Candidate { kind, keys }))
             })
-            .collect();
-        // `from_db` never fails for rows we wrote; keep indices aligned anyway.
-        let cand_rows: Vec<&ModelRow> = cand_rows
-            .into_iter()
-            .filter(|m| ModelKind::from_db(&m.kind).is_some())
-            .collect();
+            .unzip();
         let file_key = |i: usize| -> Option<Key> {
-            let f = &write.files[i];
+            let f = write.files.get(i)?;
             write
                 .fingerprints
                 .get(&i)
@@ -294,27 +297,32 @@ impl Db {
                         .and_then(|p| key_of(p))
                 })
         };
-        let arriving: Vec<usize> = (0..write.groups.len())
-            .filter(|&g| !models_by_path.contains_key(write.groups[g].rel_path.as_str()))
+        let arriving: Vec<(usize, _)> = write
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !models_by_path.contains_key(g.rel_path.as_str()))
             .collect();
         let arrivals: Vec<Arrival> = arriving
             .iter()
-            .map(|&g| {
-                let group = &write.groups[g];
-                Arrival {
-                    kind: group.kind,
-                    keys: group
-                        .parts
-                        .iter()
-                        .filter(|&&i| matches!(write.files[i].kind, FileKind::Printable(_)))
-                        .map(|&i| file_key(i))
-                        .collect(),
-                }
+            .map(|&(_, group)| Arrival {
+                kind: group.kind,
+                keys: group
+                    .parts
+                    .iter()
+                    .filter(|&&i| {
+                        write
+                            .files
+                            .get(i)
+                            .is_some_and(|f| matches!(f.kind, FileKind::Printable(_)))
+                    })
+                    .map(|&i| file_key(i))
+                    .collect(),
             })
             .collect();
         let moved_to: HashMap<usize, &ModelRow> = match_moves(&arrivals, &candidates)
             .into_iter()
-            .map(|(a, c)| (arriving[a], cand_rows[c]))
+            .filter_map(|(a, c)| Some((arriving.get(a)?.0, *cand_rows.get(c)?)))
             .collect();
         // Old parts of moved models, by key, to carry their ids over.
         let mut reusable: HashMap<(ModelId, Key), Vec<&PartRow>> = HashMap::new();
@@ -379,13 +387,16 @@ impl Db {
             };
 
             for &i in &group.parts {
-                let file = &write.files[i];
+                let Some(file) = write.files.get(i) else {
+                    continue;
+                };
                 let FileKind::Printable(format) = file.kind else {
                     continue;
                 };
                 let format = format.as_str();
-                let size = file.size as i64;
-                let fp_hash = write.fingerprints.get(&i).map(|f| f.hash as i64);
+                let size = super::size_to_db(file.size);
+                let fp_hash = write.fingerprints.get(&i).map(|f| f.hash.cast_signed());
+                let material = write.materials.get(&i).map(|m| m.as_deref());
                 match parts_by_path.get(file.rel_path.as_str()) {
                     Some(row) => {
                         seen_parts.insert(row.id);
@@ -395,6 +406,7 @@ impl Db {
                             || row.size != size
                             || row.mtime_ns != file.mtime_ns
                             || row.fp_hash != new_hash
+                            || material.is_some()
                             || row.missing_since.is_some();
                         if changed {
                             ops.push(Op::UpdatePart {
@@ -405,6 +417,7 @@ impl Db {
                                 size,
                                 mtime_ns: file.mtime_ns,
                                 fp_hash: new_hash,
+                                material,
                             });
                         }
                     }
@@ -423,6 +436,7 @@ impl Db {
                                     size,
                                     mtime_ns: file.mtime_ns,
                                     fp_hash: fp_hash.or(row.fp_hash),
+                                    material,
                                 });
                             }
                             None => ops.push(Op::InsertPart {
@@ -433,6 +447,7 @@ impl Db {
                                 size,
                                 mtime_ns: file.mtime_ns,
                                 fp_hash,
+                                material,
                             }),
                         }
                     }
@@ -440,8 +455,10 @@ impl Db {
             }
 
             for &i in &group.assets {
-                let file = &write.files[i];
-                let size = file.size as i64;
+                let Some(file) = write.files.get(i) else {
+                    continue;
+                };
+                let size = super::size_to_db(file.size);
                 match assets_by_path.get(file.rel_path.as_str()) {
                     Some(row) => {
                         seen_assets.insert(row.id);
@@ -529,12 +546,16 @@ impl Db {
                         size,
                         mtime_ns,
                         fp_hash,
+                        material,
                     } => {
+                        let (read, file_material) = (material.is_some(), material.flatten());
+                        let material_fp = fp_hash.filter(|_| read);
                         sqlx::query!(
                             "INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns,
-                                                fp_hash, created_at, updated_at)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            id, model, lib, rel_path, format, size, mtime_ns, fp_hash, now, now
+                                                fp_hash, file_material, material_fp, created_at, updated_at)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            id, model, lib, rel_path, format, size, mtime_ns, fp_hash, file_material,
+                            material_fp, now, now
                         )
                         .execute(&mut *tx)
                         .await?;
@@ -547,12 +568,20 @@ impl Db {
                         size,
                         mtime_ns,
                         fp_hash,
+                        material,
                     } => {
+                        // Unread this scan: keep what was read before.
+                        let (read, file_material) = (material.is_some(), material.flatten());
                         sqlx::query!(
-                            "UPDATE parts SET model_id = ?, rel_path = ?, format = ?, size = ?, mtime_ns = ?,
-                                              fp_hash = ?, missing_since = NULL, updated_at = ?
-                             WHERE id = ?",
-                            model, rel_path, format, size, mtime_ns, fp_hash, now, id
+                            "UPDATE parts SET model_id = ?1, rel_path = ?2, format = ?3, size = ?4,
+                                              mtime_ns = ?5, fp_hash = ?6, missing_since = NULL,
+                                              updated_at = ?7,
+                                              file_material = CASE WHEN ?8 THEN ?9 ELSE file_material END,
+                                              material_fp = CASE WHEN ?8 THEN ?6 ELSE material_fp END,
+                                              path_material = CASE WHEN rel_path IS ?2 THEN path_material END
+                             WHERE id = ?10",
+                            model, rel_path, format, size, mtime_ns, fp_hash, now, read,
+                            file_material, id
                         )
                         .execute(&mut *tx)
                         .await?;
@@ -622,6 +651,33 @@ impl Db {
             }
             tx.commit().await?;
         }
+        self.fill_path_materials().await?;
         Ok(stats)
+    }
+
+    /// Looks up the material word in the path of every part that has not
+    /// been looked at since it was added or moved.
+    pub(crate) async fn fill_path_materials(&self) -> Result<()> {
+        loop {
+            let rows = sqlx::query!(
+                r#"SELECT id as "id!: PartId", rel_path FROM parts
+                   WHERE path_material IS NULL LIMIT 5000"#
+            )
+            .fetch_all(self.writer())
+            .await?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let mut tx = self.writer().begin().await?;
+            for r in rows {
+                let key = Material::infer_from_path(&r.rel_path)
+                    .map(|m| m.key())
+                    .unwrap_or_default();
+                sqlx::query!("UPDATE parts SET path_material = ? WHERE id = ?", key, r.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        }
     }
 }

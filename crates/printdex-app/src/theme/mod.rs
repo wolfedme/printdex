@@ -85,10 +85,14 @@ pub const FONT_FILES: [&[u8]; 6] = [
 
 /// Parses `#rrggbb` or `#rrggbbaa`. Panics on malformed input, which only
 /// ever comes from the constant tables below (covered by tests).
+#[expect(
+    clippy::indexing_slicing,
+    reason = "the assert checks the length (7 or 9) before any index is read"
+)]
 pub const fn hex(s: &str) -> Color {
     let b = s.as_bytes();
     assert!(
-        b[0] == b'#' && (b.len() == 7 || b.len() == 9),
+        (b.len() == 7 || b.len() == 9) && b[0] == b'#',
         "bad hex colour"
     );
     let r = byte(b[1], b[2]);
@@ -107,6 +111,10 @@ const fn byte(hi: u8, lo: u8) -> u8 {
     nibble(hi) * 16 + nibble(lo)
 }
 
+#[expect(
+    clippy::panic,
+    reason = "only constant colour tables reach this, and tests parse them all"
+)]
 const fn nibble(c: u8) -> u8 {
     match c {
         b'0'..=b'9' => c - b'0',
@@ -280,8 +288,8 @@ const STATUS_LIGHT: Status = Status {
     ok_soft: hex("#d9f3dd"),
     fail: hex("#c72e28"),
     fail_soft: hex("#ffe6e2"),
-    partial: hex("#8e5e00"),
-    partial_soft: hex("#feedc9"),
+    partial: hex("#a3560a"),
+    partial_soft: hex("#fcecdc"),
     offline: hex("#5c6b7a"),
 };
 
@@ -290,8 +298,8 @@ const STATUS_DARK: Status = Status {
     ok_soft: hex("#1a3520"),
     fail: hex("#fe6270"),
     fail_soft: hex("#572125"),
-    partial: hex("#ebbd57"),
-    partial_soft: hex("#46350d"),
+    partial: hex("#f5a55a"),
+    partial_soft: hex("#3d332b"),
     offline: hex("#8b9aab"),
 };
 
@@ -439,29 +447,41 @@ impl Palette {
         }
     }
 
-    /// Model pane part way into its selected look (`amount` 0..=1), for
-    /// the selection cross-fade.
-    pub fn pane_fade(&self, amount: f32, hovered: bool) -> container::Style {
-        if amount <= 0.0 {
-            return self.pane(false, hovered);
-        }
-        if amount >= 1.0 {
-            return self.pane(true, hovered);
-        }
-        let off = self.pane(false, hovered);
-        let on = self.pane(true, hovered);
-        let bg = |s: &container::Style| match s.background {
+    /// Model pane with the wash and the ring set apart (each `0..=1`).
+    /// While several models are picked, the wash and a check mark mark
+    /// the picked ones and the ring alone marks the keyboard cursor, so
+    /// "these are picked" never reads as "the cursor is here".
+    pub fn pane_look(&self, wash: f32, ring: f32, hovered: bool) -> container::Style {
+        let base = self.pane(false, hovered);
+        let bg = match base.background {
             Some(Background::Color(c)) => c,
-            _ => Color::TRANSPARENT,
+            _ => self.t.surface,
         };
+        let ring = ring.clamp(0.0, 1.0);
         container::Style {
-            background: Some(lerp(bg(&off), bg(&on), amount).into()),
+            background: Some(lerp(bg, self.t.accent_soft, wash.clamp(0.0, 1.0)).into()),
             border: Border {
-                color: lerp(off.border.color, on.border.color, amount),
-                width: off.border.width + (on.border.width - off.border.width) * amount,
+                color: lerp(self.n.edge, self.t.accent, ring),
+                width: 1.0 + ring,
                 radius: RADIUS_PANE.into(),
             },
-            ..on
+            ..base
+        }
+    }
+
+    /// Part tile part way into its current look (`amount` 0..=1): an ink
+    /// edge, not the accent, because the accent belongs to selection and
+    /// focus and the tile only says which part the viewer shows.
+    pub fn part_tile(&self, amount: f32, hovered: bool) -> container::Style {
+        let base = self.pane(false, hovered);
+        let amount = amount.clamp(0.0, 1.0);
+        container::Style {
+            border: Border {
+                color: lerp(self.n.edge, self.n.ink_2, amount),
+                width: 1.0 + amount,
+                radius: RADIUS_PANE.into(),
+            },
+            ..base
         }
     }
 
@@ -499,21 +519,31 @@ impl Palette {
         }
     }
 
-    /// A list row part way into its selected look (`amount` 0..=1).
-    pub fn list_row_fade(&self, amount: f32, hovered: bool) -> container::Style {
+    /// A list row: `wash` fills it (selected or picked), `ring` outlines
+    /// it (the keyboard cursor while several rows are picked).
+    pub fn list_row_look(&self, wash: f32, ring: f32, hovered: bool) -> container::Style {
         let base = if hovered {
             self.n.rule_soft
         } else {
             Color::TRANSPARENT
         };
-        let bg = if amount <= 0.0 {
+        let bg = if wash <= 0.0 {
             base
         } else {
-            lerp(base, self.t.accent_soft, amount)
+            lerp(base, self.t.accent_soft, wash.clamp(0.0, 1.0))
         };
+        let ring = ring.clamp(0.0, 1.0);
         container::Style {
             background: (bg.a > 0.0).then(|| bg.into()),
             text_color: Some(self.n.ink),
+            border: Border {
+                color: Color {
+                    a: self.t.accent.a * ring,
+                    ..self.t.accent
+                },
+                width: 2.0 * ring,
+                radius: RADIUS_CONTROL.into(),
+            },
             ..container::Style::default()
         }
     }
@@ -627,6 +657,45 @@ impl Palette {
         }
     }
 
+    /// The tray a preview stands in: a muted wash of its material, so
+    /// the grid reads by material at a glance (DESIGN.md "Material trays").
+    /// Light trays take 38% of the top tone onto the pane; dark trays mix
+    /// the side tone into the tray. Glass keeps the tray's own alpha.
+    pub fn tray_color(&self, material: printdex_render::Material) -> Color {
+        let ramp = material.ramp();
+        let rgb = |c: [u8; 3]| Color::from_rgb8(c[0], c[1], c[2]);
+        let opaque = |c: Color| Color { a: 1.0, ..c };
+        let c = match self.mode {
+            Mode::Light => mix(opaque(self.t.surface), rgb(ramp.top), 0.38),
+            Mode::Dark => mix(opaque(self.t.tray), rgb(ramp.side), 0.22),
+        };
+        Color {
+            a: self.t.tray.a,
+            ..c
+        }
+    }
+
+    /// Preview well tinted by `material` (see [`Palette::tray_color`]).
+    pub fn material_well(&self, material: printdex_render::Material) -> container::Style {
+        container::Style {
+            background: Some(self.tray_color(material).into()),
+            ..self.well()
+        }
+    }
+
+    /// The swatch dot of a material: its side tone.
+    pub fn material_dot(&self, material: printdex_render::Material) -> container::Style {
+        let c = material.ramp().side;
+        container::Style {
+            background: Some(Color::from_rgb8(c[0], c[1], c[2]).into()),
+            border: Border {
+                radius: RADIUS_CHIP.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        }
+    }
+
     /// Recipe/count chip.
     pub fn chip(&self) -> container::Style {
         container::Style {
@@ -649,6 +718,19 @@ impl Palette {
                 color: self.status.fail,
                 width: 1.0,
                 radius: RADIUS_CONTROL.into(),
+            },
+            ..container::Style::default()
+        }
+    }
+
+    /// Check mark on a picked model: Ink on Signal in a primary circle.
+    pub fn check_badge(&self) -> container::Style {
+        container::Style {
+            background: Some(self.t.primary.into()),
+            text_color: Some(self.t.on_primary),
+            border: Border {
+                radius: RADIUS_CHIP.into(),
+                ..Border::default()
             },
             ..container::Style::default()
         }
@@ -728,6 +810,34 @@ impl Palette {
             border: Border {
                 radius: (RADIUS_CONTROL - 3.0).into(),
                 ..Border::default()
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+
+    /// A material quick filter: a round pill with a hairline; on, it
+    /// takes the pressed look of a segment (Signal Wash, Signal Ink).
+    pub fn quick_filter(&self, active: bool, status: button::Status) -> button::Style {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (bg, fg, edge) = if active {
+            (self.t.accent_soft, self.t.accent_ink, self.t.accent)
+        } else if hovered {
+            (
+                mix(self.t.surface, self.n.ink, 0.04),
+                self.n.ink,
+                self.n.rule,
+            )
+        } else {
+            (self.t.surface, self.n.ink_2, self.n.rule)
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: fg,
+            border: Border {
+                color: edge,
+                width: 1.0,
+                radius: RADIUS_CHIP.into(),
             },
             shadow: Shadow::default(),
             snap: true,

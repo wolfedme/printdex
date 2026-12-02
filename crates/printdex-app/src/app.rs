@@ -10,14 +10,15 @@ use iced::keyboard::{self, key};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{Id, operation};
 use iced::{Event, Size, Subscription, Task, event, window};
+use printdex_core::diagnostics::{self, CrashReport};
 use printdex_core::{
-    CoreError, Engine, EngineEvent, Library, LibraryId, LibraryStatus, ModelDetail, ModelHit,
-    ModelId, PartInfo, ScanPhase, ScanSummary, Scope, SortOrder, ThumbTarget,
+    AttemptResult, CoreError, Engine, EngineEvent, Library, LibraryId, LibraryStatus, ModelDetail,
+    ModelHit, ModelId, PartInfo, ScanPhase, ScanSummary, Scope, SortOrder, TaskName, ThumbTarget,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::filters::{self, Chip};
-use crate::grid::GridMetrics;
+use crate::grid::{self, GridMetrics};
 use crate::i18n::{Arg, t, t_args};
 use crate::motion::Motion;
 use crate::nav::{self, Move};
@@ -50,6 +51,13 @@ pub const GRID_PAD_Y: f32 = theme::S6;
 pub const GRID_PAD_X: f32 = theme::S7;
 /// Initial window size (the DESIGN.md mock width).
 pub const INITIAL_WINDOW: Size = Size::new(1280.0, 800.0);
+/// Smallest window: the model header, the log form's side column and the
+/// toolbar still fit, in their compact form.
+pub const MIN_WINDOW: Size = Size::new(1024.0, 640.0);
+/// Below this content width (window minus sidebar), toolbars, headers and
+/// the status bar switch to their compact form: icon-only secondary
+/// actions and fewer key hints.
+pub const COMPACT_BELOW: f32 = 960.0;
 
 /// Startup options from the command line and the settings file.
 #[derive(Clone, Debug)]
@@ -63,9 +71,35 @@ pub struct Options {
     pub mode: Option<Mode>,
     /// Settings as loaded at startup.
     pub settings: Settings,
+    /// What loading `settings.toml` found at startup.
+    pub settings_status: crate::settings::ConfigStatus,
     /// Whether the window was created transparent with an OS blur. Fixed
     /// for the window's lifetime.
     pub glass_window: bool,
+    /// A crash record from an earlier run that the person hasn't seen yet.
+    pub crash: Option<CrashReport>,
+}
+
+/// What Settings > About > Report a bug does.
+#[derive(Clone, Debug)]
+pub enum ReportUx {
+    /// Open a prefilled GitHub issue in the browser.
+    OpenIssue,
+    /// Ask where to save the diagnostics zip, then write it.
+    SaveDiagnostics,
+    /// The zip was written to this path, or why it wasn't.
+    Saved(Result<PathBuf, String>),
+}
+
+/// What the crash notice's buttons do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashUx {
+    /// Reveal the crash file in the file manager.
+    Show,
+    /// Open Settings > About, where a bug report is made.
+    Report,
+    /// Hide the notice and remember it was seen.
+    Dismiss,
 }
 
 impl Options {
@@ -78,7 +112,9 @@ impl Options {
             config_dir: None,
             mode: None,
             settings: Settings::default(),
+            settings_status: crate::settings::ConfigStatus::Ok,
             glass_window: false,
+            crash: None,
         }
     }
 }
@@ -113,6 +149,7 @@ pub enum SettingsSection {
     Apps,
     Storage,
     Backup,
+    Sync,
     About,
 }
 
@@ -123,6 +160,7 @@ pub enum Screen {
     Library,
     Model(ModelId),
     Settings,
+    Filament,
 }
 
 /// Startup state.
@@ -130,7 +168,84 @@ pub enum Screen {
 pub enum Boot {
     Opening,
     Ready,
-    Failed(PathBuf),
+    /// The engine didn't open the data folder `dir`.
+    Failed {
+        dir: PathBuf,
+        reason: BootFailure,
+    },
+}
+
+/// Why the data folder didn't open, by what the user can do about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootFailure {
+    /// A newer Printdex used it last: update Printdex.
+    TooNew,
+    /// The database is damaged: set it aside and start fresh.
+    Corrupt,
+    /// The folder or database can't be written: fix permissions.
+    ReadOnly,
+    /// The disk is full: free space and try again.
+    DiskFull,
+    Other,
+}
+
+impl BootFailure {
+    pub fn of(e: &CoreError) -> BootFailure {
+        match e {
+            CoreError::DataTooNew(_) => BootFailure::TooNew,
+            CoreError::DataCorrupt(_) => BootFailure::Corrupt,
+            CoreError::DataReadOnly(_) => BootFailure::ReadOnly,
+            CoreError::DiskFull(_) => BootFailure::DiskFull,
+            _ => BootFailure::Other,
+        }
+    }
+}
+
+/// What the buttons on the "could not open" screen do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootUx {
+    /// Move the damaged database aside, then open again.
+    SetAside,
+    /// Open again (after freeing disk space).
+    Retry,
+    /// Open the data folder in the file manager.
+    ShowFolder,
+    /// Open a prefilled bug report.
+    Report,
+}
+
+/// The "could not open" screen's title and explanation for `reason`.
+pub(crate) fn boot_failure_text(reason: BootFailure, dir: &std::path::Path) -> (String, String) {
+    let path = || [("path", Arg::str(dir.display().to_string()))];
+    match reason {
+        BootFailure::TooNew => (t("boot-too-new-title"), t("boot-too-new")),
+        BootFailure::Corrupt => (t("boot-corrupt-title"), t_args("boot-corrupt", &path())),
+        BootFailure::ReadOnly => (t("boot-read-only-title"), t_args("boot-read-only", &path())),
+        BootFailure::DiskFull => (t("boot-disk-full-title"), t_args("boot-disk-full", &path())),
+        BootFailure::Other => (t("boot-other-title"), t_args("app-open-failed", &path())),
+    }
+}
+
+/// Opens the engine on `dir`; the result is the boot message.
+pub(crate) async fn open_engine(dir: PathBuf, cache: PathBuf) -> Message {
+    Message::Booted(
+        Engine::open_with_cache(&dir, &cache)
+            .await
+            .map_err(Arc::new),
+    )
+}
+
+/// Sets the damaged database in `dir` aside (off the UI thread).
+pub(crate) async fn set_aside(dir: PathBuf) -> Message {
+    let r = tokio::task::spawn_blocking(move || Engine::set_aside_database(&dir))
+        .await
+        .unwrap_or_else(|e| {
+            Err(CoreError::Io {
+                path: PathBuf::new(),
+                source: std::io::Error::other(e),
+            })
+        });
+    Message::SetAside(r.map_err(Arc::new))
 }
 
 /// Progress of one library's running scan.
@@ -156,14 +271,25 @@ pub struct App {
     pub updates: crate::updates::Updates,
     /// Settings › Backup and the sidebar status line.
     pub backup: crate::backup_ui::BackupUi,
+    /// Settings › Sync, the sidebar sync line and the model view's
+    /// "Edited elsewhere".
+    pub sync: crate::sync_ui::SyncUi,
+    /// The Filament screen and its forms.
+    pub filament: crate::filament_ui::FilamentUi,
     /// Restore wizard, library relinks and single-model restore.
     pub restore: crate::restore_ui::RestoreUi,
     /// Watches libraries for changes and offline shares while the app runs.
     pub monitor: Option<Arc<printdex_core::Monitor>>,
     pub boot: Boot,
+    /// Where a damaged database was set aside: shown once the engine opens,
+    /// beside the stopped-task toasts, until dismissed.
+    pub boot_note: Option<String>,
     pub libraries: Vec<Library>,
     pub counts: HashMap<LibraryId, u64>,
     pub scans: HashMap<LibraryId, ScanState>,
+    /// Libraries whose first scan is running (just added), so its
+    /// summary says what was found rather than what changed.
+    pub first_scans: std::collections::HashSet<LibraryId>,
     pub search: SearchState,
     pub selected: Option<ModelId>,
     pub hovered: Option<ModelId>,
@@ -174,6 +300,18 @@ pub struct App {
     pub chips: Vec<Chip>,
     pub filter_menu: bool,
     pub settings_section: SettingsSection,
+    /// The unseen crash the notice above the library is about.
+    pub crash: Option<CrashReport>,
+    /// Engine tasks that stopped after repeated errors, each with a toast
+    /// until dismissed, oldest first.
+    pub stopped: Vec<TaskName>,
+    /// A startup note (a config file was set aside), shown once at boot.
+    pub config_notice: Option<String>,
+    /// Never save over `settings.toml`: it is broken and couldn't be set
+    /// aside, or a data restore put it back and the restart is pending.
+    pub settings_kept: bool,
+    /// Likewise for `apps.toml`.
+    pub apps_kept: bool,
     /// The library whose "Remove" asks for confirmation.
     pub confirm_remove: Option<LibraryId>,
     /// Libraries whose folder can't be reached, with the time it was
@@ -201,16 +339,41 @@ pub struct App {
     started: std::time::Instant,
 }
 
+/// The toast text for an engine task that stopped after repeated errors.
+pub(crate) fn task_stopped_text(task: TaskName) -> String {
+    let label = t(match task {
+        TaskName::SidecarWriter => "task-sidecars",
+        TaskName::Thumbnails => "task-thumbnails",
+        TaskName::Monitor => "task-monitor",
+        TaskName::BackupScheduler => "task-backup",
+        TaskName::Sync => "task-sync",
+    });
+    t_args("task-stopped", &[("task", Arg::str(label))])
+}
+
 /// Libraries and their present-model counts.
 pub type LibrarySnapshot = (Vec<Library>, HashMap<LibraryId, u64>);
 
 #[derive(Clone, Debug)]
 pub enum Message {
     Booted(Result<Engine, Arc<CoreError>>),
+    /// A button on the "could not open" screen.
+    BootAction(BootUx),
+    /// The damaged database was moved to this path, or why it wasn't.
+    SetAside(Result<PathBuf, Arc<CoreError>>),
+    /// Hide the "damaged database kept at …" note.
+    DismissBootNote,
     MonitorStarted(Arc<printdex_core::Monitor>),
     Files(crate::files::Fx),
+    CrashNotice(CrashUx),
+    /// Hide the "stopped after repeated errors" toast of this task.
+    DismissTaskStopped(TaskName),
+    Report(ReportUx),
     Updates(crate::updates::Ux),
     Backup(crate::backup_ui::Bx),
+    Sync(crate::sync_ui::Sx),
+    Filament(crate::filament_ui::Fx),
+    OpenFilament,
     Restore(crate::restore_ui::Rx),
     Libraries(Result<LibrarySnapshot, Arc<CoreError>>),
     Engine(EngineEvent),
@@ -234,6 +397,8 @@ pub enum Message {
     Hover(Option<ModelId>),
     Nav(Move),
     FocusSearch,
+    /// Tab (forward) or Shift+Tab (back): move keyboard focus.
+    FocusMove(bool),
     Escape,
     SystemMode(iced::theme::Mode),
     DismissError,
@@ -257,6 +422,8 @@ pub enum Message {
     Status(LibraryId, Result<LibraryStatus, Arc<CoreError>>, bool),
     ToggleFilterMenu,
     ToggleChip(Chip),
+    /// Remove every filter chip.
+    ClearChips,
     ModelLoaded(ModelId, Result<Option<ModelDetail>, Arc<CoreError>>),
     SelectPart(usize),
     /// Open the selected part with the OS default app (O).
@@ -282,12 +449,27 @@ pub enum Message {
 impl App {
     /// State before the engine is open.
     pub fn new(options: Options) -> App {
-        let apps = options
+        let (apps, apps_status) = options
             .config_dir
             .as_deref()
-            .map(crate::apps::Apps::load)
+            .map(crate::apps::Apps::load_with_status)
             .unwrap_or_default();
+        use crate::settings::ConfigStatus as Cs;
+        let settings_kept = options.settings_status == Cs::BrokenKept;
+        let apps_kept = apps_status == Cs::BrokenKept;
+        let config_notice = if settings_kept {
+            Some(t("settings-broken-kept"))
+        } else if apps_kept {
+            Some(t("apps-broken-kept"))
+        } else if matches!(options.settings_status, Cs::SetAside(_)) {
+            Some(t("settings-broken"))
+        } else if matches!(apps_status, Cs::SetAside(_)) {
+            Some(t("apps-broken"))
+        } else {
+            None
+        };
         let settings = options.settings;
+        let crash = options.crash.clone();
         let mut search = SearchState::default();
         search.query.sort = settings.sort;
         App {
@@ -296,15 +478,19 @@ impl App {
             monitor: None,
             updates: crate::updates::Updates::default(),
             backup: crate::backup_ui::BackupUi::default(),
+            sync: crate::sync_ui::SyncUi::default(),
+            filament: crate::filament_ui::FilamentUi::default(),
             restore: crate::restore_ui::RestoreUi::default(),
             files: crate::files::FilesUi {
                 apps,
                 ..Default::default()
             },
             boot: Boot::Opening,
+            boot_note: None,
             libraries: Vec::new(),
             counts: HashMap::new(),
             scans: HashMap::new(),
+            first_scans: Default::default(),
             search,
             selected: None,
             hovered: None,
@@ -319,6 +505,11 @@ impl App {
             chips: Vec::new(),
             filter_menu: false,
             settings_section: SettingsSection::default(),
+            crash,
+            stopped: Vec::new(),
+            config_notice,
+            settings_kept,
+            apps_kept,
             confirm_remove: None,
             offline: HashMap::new(),
             renaming: None,
@@ -339,21 +530,19 @@ impl App {
 
     /// Initial state and the tasks that open the engine and read the OS theme.
     pub fn boot(options: Options) -> (App, Task<Message>) {
-        let dir = options.data_dir.clone();
-        let cache = options.cache_dir.clone();
-        let open = Task::perform(
-            async move {
-                Engine::open_with_cache(&dir, &cache)
-                    .await
-                    .map_err(Arc::new)
-            },
-            Message::Booted,
-        );
+        let open = Task::future(open_engine(
+            options.data_dir.clone(),
+            options.cache_dir.clone(),
+        ));
         let mode = iced::system::theme().map(Message::SystemMode);
         let mut app = App::new(options);
         app.updates = crate::updates::Updates::start();
         let check = Task::done(Message::Updates(crate::updates::Ux::Tick));
-        (app, Task::batch([open, mode, check]))
+        let notice = match app.config_notice.take() {
+            Some(text) => app.show_info(text),
+            None => Task::none(),
+        };
+        (app, Task::batch([open, mode, check, notice]))
     }
 
     /// Light or dark right now: the `--mode` override, else the setting,
@@ -407,6 +596,13 @@ impl App {
         self.selected = id;
     }
 
+    /// Clears the selection if it is `id`, a model that no longer exists.
+    pub(crate) fn forget_selection(&mut self, id: ModelId) {
+        if self.selected == Some(id) {
+            self.set_selected(None);
+        }
+    }
+
     pub fn title(&self) -> String {
         t("app-title")
     }
@@ -418,6 +614,11 @@ impl App {
     /// Grid layout for the current window width.
     pub fn metrics(&self) -> GridMetrics {
         GridMetrics::for_width(self.window.width - theme::SIDEBAR_WIDTH - 2.0 * GRID_PAD_X)
+    }
+
+    /// Whether the content area is narrow enough for compact chrome.
+    pub fn compact(&self) -> bool {
+        self.window.width - theme::SIDEBAR_WIDTH < COMPACT_BELOW
     }
 
     /// The grid viewport, estimated from the window until the scrollable
@@ -488,7 +689,7 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Screen::Settings => Vec::new(),
+            Screen::Settings | Screen::Filament => Vec::new(),
             Screen::Library => {
                 let hits = &self.search.hits;
                 let vp = self.grid_viewport();
@@ -496,11 +697,12 @@ impl App {
                     ViewMode::Grid => {
                         let m = self.metrics();
                         let rows = m.visible_rows(vp.offset - GRID_PAD_Y, vp.height, hits.len());
-                        rows.start * m.columns..(rows.end * m.columns).min(hits.len())
+                        grid::item_range(rows, m.columns, hits.len())
                     }
                     ViewMode::List => crate::list::visible_rows(vp.offset, vp.height, hits.len()),
                 };
-                hits[range]
+                hits.get(range)
+                    .unwrap_or_default()
                     .iter()
                     .map(|h| ThumbTarget::Model(h.id))
                     .collect()
@@ -540,12 +742,18 @@ impl App {
                     self.apply_cache_limit(),
                     self.load_lists(),
                     self.start_backups(),
+                    self.start_sync(),
                     self.load_pending(),
+                    // The sidebar shows how many filaments to reorder.
+                    self.load_filament(),
                 ])
             }
             Message::Files(f) => self.on_files(f),
             Message::Updates(u) => self.on_updates(u),
             Message::Backup(b) => self.on_backup(b),
+            Message::Sync(m) => self.on_sync(m),
+            Message::Filament(m) => self.on_filament(m),
+            Message::OpenFilament => self.open_filament(),
             Message::Restore(r) => self.on_restore(r),
             Message::MonitorStarted(monitor) => {
                 self.monitor = Some(monitor);
@@ -553,7 +761,26 @@ impl App {
             }
             Message::Booted(Err(e)) => {
                 tracing::error!(error = %e, "could not open engine");
-                self.boot = Boot::Failed(self.options.data_dir.clone());
+                self.boot = Boot::Failed {
+                    dir: self.options.data_dir.clone(),
+                    reason: BootFailure::of(&e),
+                };
+                Task::none()
+            }
+            Message::BootAction(ux) => self.on_boot_action(ux),
+            Message::SetAside(Ok(old)) => {
+                self.boot_note = Some(t_args(
+                    "boot-set-aside-done",
+                    &[("path", Arg::str(old.display().to_string()))],
+                ));
+                self.reopen()
+            }
+            Message::SetAside(Err(e)) => {
+                tracing::error!(error = %e, "could not set the database aside");
+                self.boot = Boot::Failed {
+                    dir: self.options.data_dir.clone(),
+                    reason: BootFailure::of(&e),
+                };
                 Task::none()
             }
             Message::Libraries(Ok((libraries, counts))) => {
@@ -646,6 +873,7 @@ impl App {
                     self.libraries.push(lib);
                 }
                 self.scans.insert(id, scan_starting());
+                self.first_scans.insert(id);
                 self.start_scan(id)
             }
             Message::LibraryAdded(Err(e)) => {
@@ -654,10 +882,17 @@ impl App {
             }
             Message::ScanDone(id, result) => {
                 self.scans.remove(&id);
+                let first = self.first_scans.remove(&id);
                 match result {
                     Ok(summary) => {
                         tracing::info!(?summary, "scan finished");
-                        Task::none()
+                        if summary.partial {
+                            return Task::none();
+                        }
+                        let Some(name) = self.library(id).map(|l| l.display_name.clone()) else {
+                            return Task::none();
+                        };
+                        self.show_info(scan_summary_text(&name, &summary, first))
                     }
                     Err(e) if matches!(*e, CoreError::Cancelled) => Task::none(),
                     Err(e) if matches!(*e, CoreError::LibraryOffline(_)) => {
@@ -706,13 +941,26 @@ impl App {
                 self.step_part(mv);
                 Task::none()
             }
-            Message::Nav(_) if self.screen == Screen::Settings => Task::none(),
+            Message::Nav(_) if matches!(self.screen, Screen::Settings | Screen::Filament) => {
+                Task::none()
+            }
             Message::Nav(mv) => self.navigate(mv),
+            Message::FocusMove(forward) => {
+                if forward {
+                    operation::focus_next()
+                } else {
+                    operation::focus_previous()
+                }
+            }
             Message::FocusSearch => Task::batch([
                 operation::focus(search_id()),
                 operation::select_all(search_id()),
             ]),
-            Message::Escape if self.files.dialog.is_some() || self.files.open_menu => {
+            Message::Escape
+                if self.files.dialog.is_some()
+                    || self.files.open_menu
+                    || self.files.material_menu =>
+            {
                 self.update(Message::Files(crate::files::Fx::Cancel))
             }
             Message::Escape if !self.files.picked.is_empty() && self.screen == Screen::Library => {
@@ -735,6 +983,15 @@ impl App {
             }
             Message::Escape if self.renaming.is_some() => self.update(Message::CancelRename),
             Message::Escape if self.confirm_remove.is_some() => self.update(Message::CancelRemove),
+            Message::Escape
+                if self.screen == Screen::Filament
+                    && (self.filament.panel.is_some() || self.filament.selected.is_some()) =>
+            {
+                if self.filament.panel.take().is_none() {
+                    self.filament.selected = None;
+                }
+                Task::none()
+            }
             Message::Escape if self.screen != Screen::Library => self.update(Message::Back),
             Message::Escape if self.filter_menu => {
                 self.filter_menu = false;
@@ -769,6 +1026,7 @@ impl App {
                 match section {
                     SettingsSection::Storage => self.measure_cache(),
                     SettingsSection::Backup => self.load_backup(),
+                    SettingsSection::Sync => self.load_sync(),
                     _ => Task::none(),
                 }
             }
@@ -892,6 +1150,13 @@ impl App {
                 self.filter_menu = !self.filter_menu;
                 Task::none()
             }
+            Message::ClearChips => {
+                self.chips.clear();
+                match self.search.update(|q| q.filter = filters::to_filter(&[])) {
+                    Some(ticket) => self.run_search(ticket),
+                    None => Task::none(),
+                }
+            }
             Message::ToggleChip(chip) => {
                 filters::toggle(&mut self.chips, chip);
                 if self.chips.contains(&chip) {
@@ -941,7 +1206,11 @@ impl App {
                         let part = part.min(detail.parts.len().saturating_sub(1));
                         ModelView::Loaded { detail, part }
                     }
-                    Ok(None) => ModelView::Missing(id),
+                    Ok(None) => {
+                        // Gone: keep the notice, drop the selection.
+                        self.forget_selection(id);
+                        ModelView::Missing(id)
+                    }
                     Err(e) => {
                         self.show_error(&e);
                         ModelView::Missing(id)
@@ -970,6 +1239,34 @@ impl App {
                 self.error = Some(t("error-launch"));
                 Task::none()
             }
+            Message::CrashNotice(ux) => match ux {
+                CrashUx::Show => match self.crash.as_ref().map(|c| c.path.clone()) {
+                    Some(path) => launch(move || opener::reveal(&path)),
+                    None => Task::none(),
+                },
+                CrashUx::Report => {
+                    self.screen = Screen::Settings;
+                    self.settings_section = SettingsSection::About;
+                    Task::none()
+                }
+                CrashUx::Dismiss => {
+                    let log_dir = diagnostics::log_dir(&self.options.data_dir);
+                    if let Err(e) = diagnostics::mark_crashes_seen(&log_dir) {
+                        tracing::warn!(error = %e, "could not remember the crash was seen");
+                    }
+                    self.crash = None;
+                    Task::none()
+                }
+            },
+            Message::DismissBootNote => {
+                self.boot_note = None;
+                Task::none()
+            }
+            Message::DismissTaskStopped(task) => {
+                self.stopped.retain(|t| *t != task);
+                Task::none()
+            }
+            Message::Report(ux) => self.on_report(ux),
             Message::OpenSettings => {
                 self.screen = Screen::Settings;
                 Task::none()
@@ -1114,6 +1411,10 @@ impl App {
 
     /// Writes the settings file off the UI thread.
     pub(crate) fn save_settings(&self) -> Task<Message> {
+        if self.settings_kept {
+            tracing::warn!("settings.toml is kept (unreadable, or restored); not saving settings");
+            return Task::none();
+        }
         let Some(dir) = self.options.config_dir.clone() else {
             return Task::none();
         };
@@ -1142,6 +1443,10 @@ impl App {
             EngineEvent::LibraryRemoved(id) => {
                 self.libraries.retain(|l| l.id != id);
                 self.counts.remove(&id);
+                let selected_there = self.selected_index().and_then(|i| self.search.hits.get(i));
+                if selected_there.is_some_and(|h| h.library_id == id) {
+                    self.set_selected(None);
+                }
                 let ticket = self.search.refresh();
                 Task::batch([self.load_libraries(), self.run_search(ticket)])
             }
@@ -1242,6 +1547,7 @@ impl App {
                 let ticket = self.search.refresh();
                 Task::batch([self.load_lists(), self.run_search(ticket)])
             }
+            EngineEvent::FilamentChanged => self.load_filament(),
             EngineEvent::SidecarForeign { library } => {
                 let name = self
                     .library(library)
@@ -1289,6 +1595,16 @@ impl App {
             | EngineEvent::BackupFinished { .. }
             | EngineEvent::BackupFailed { .. }
             | EngineEvent::BackupNeedsAttention(_)) => self.on_backup_event(event),
+            event @ (EngineEvent::SyncStarted { .. }
+            | EngineEvent::SyncFinished { .. }
+            | EngineEvent::SyncFailed { .. }
+            | EngineEvent::SyncParked { .. }) => self.on_sync_event(event),
+            EngineEvent::TaskStopped(task) => {
+                if !self.stopped.contains(&task) {
+                    self.stopped.push(task);
+                }
+                Task::none()
+            }
         }
     }
 
@@ -1321,7 +1637,10 @@ impl App {
         let Some(index) = nav::step(self.selected_index(), mv, columns, len) else {
             return Task::none();
         };
-        self.set_selected(Some(self.search.hits[index].id));
+        let Some(hit) = self.search.hits.get(index) else {
+            return Task::none();
+        };
+        self.set_selected(Some(hit.id));
         if self.settings.view == ViewMode::List {
             let vp = self.grid_viewport();
             return match crate::list::scroll_target(index, vp.offset, vp.height) {
@@ -1344,6 +1663,110 @@ impl App {
             }
             None => Task::none(),
         }
+    }
+
+    fn redactor(&self) -> diagnostics::Redactor {
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let roots: Vec<PathBuf> = self.libraries.iter().map(|l| l.path.clone()).collect();
+        diagnostics::Redactor::new(home.as_deref(), &roots)
+    }
+
+    fn system_summary(&self) -> String {
+        let backend = std::env::var("ICED_BACKEND").ok();
+        let renderer = crate::report::renderer_label(self.viewer.software, backend.as_deref());
+        diagnostics::system_summary(env!("CARGO_PKG_VERSION"), renderer)
+    }
+
+    fn on_report(&mut self, ux: ReportUx) -> Task<Message> {
+        match ux {
+            ReportUx::OpenIssue => {
+                // The record from startup, which Dismiss doesn't clear.
+                let url = crate::report::issue_url(
+                    &self.system_summary(),
+                    self.options.crash.as_ref(),
+                    &self.redactor(),
+                );
+                launch(move || opener::open_browser(url))
+            }
+            ReportUx::SaveDiagnostics => {
+                let log_dir = diagnostics::log_dir(&self.options.data_dir);
+                let summary = self.system_summary();
+                let redactor = self.redactor();
+                let name =
+                    crate::report::bundle_name(&jiff::ZonedDateTime::now().date().to_string());
+                // Looked up here: the strings are per thread.
+                let filter = t("report-zip-filter");
+                Task::perform(
+                    async move {
+                        let dest = rfd::AsyncFileDialog::new()
+                            .set_file_name(name)
+                            .add_filter(filter, &["zip"])
+                            .save_file()
+                            .await?
+                            .path()
+                            .to_path_buf();
+                        let out = dest.clone();
+                        let done = tokio::task::spawn_blocking(move || {
+                            diagnostics::save_bundle(&log_dir, &dest, &summary, &redactor)
+                        })
+                        .await;
+                        Some(match done {
+                            Ok(Ok(())) => Ok(out),
+                            Ok(Err(e)) => Err(e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        })
+                    },
+                    |r| match r {
+                        Some(r) => Message::Report(ReportUx::Saved(r)),
+                        None => Message::Launched(Ok(())),
+                    },
+                )
+            }
+            ReportUx::Saved(Ok(_)) => self.show_info(t("report-saved")),
+            ReportUx::Saved(Err(e)) => {
+                tracing::warn!(error = %e, "could not save diagnostics");
+                self.show_info(t_args("report-save-failed", &[("error", Arg::str(e))]))
+            }
+        }
+    }
+
+    fn on_boot_action(&mut self, ux: BootUx) -> Task<Message> {
+        match ux {
+            BootUx::SetAside => {
+                self.boot = Boot::Opening;
+                Task::future(set_aside(self.options.data_dir.clone()))
+            }
+            BootUx::Retry => self.reopen(),
+            BootUx::ShowFolder => {
+                let dir = self.options.data_dir.clone();
+                launch(move || opener::open(&dir))
+            }
+            BootUx::Report => self.on_report(ReportUx::OpenIssue),
+        }
+    }
+
+    /// Opens the engine again after a failed start.
+    fn reopen(&mut self) -> Task<Message> {
+        self.boot = Boot::Opening;
+        Task::future(open_engine(
+            self.options.data_dir.clone(),
+            self.options.cache_dir.clone(),
+        ))
+    }
+
+    /// A short success note, bottom centre, in the undo toast's place.
+    pub(crate) fn show_info(&mut self, text: String) -> Task<Message> {
+        if self.files.toast.is_some() {
+            // An undo offer outranks a note.
+            return Task::none();
+        }
+        self.files.note = None;
+        self.files.info = Some(text);
+        self.files.toast_seq += 1;
+        let seq = self.files.toast_seq;
+        Task::perform(tokio::time::sleep(SCAN_NOTE), move |()| {
+            Message::Files(crate::files::Fx::HideToast(seq))
+        })
     }
 
     pub(crate) fn show_error(&mut self, e: &CoreError) {
@@ -1448,6 +1871,75 @@ pub(crate) fn launch(
     )
 }
 
+/// How long the scan summary stays.
+const SCAN_NOTE: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// "Found 1,204 models in Workshop in 2.1 s", or for a rescan what
+/// changed: "Workshop rescanned in 0.4 s: 3 new, 2 moved with everything
+/// you wrote". Real numbers only; speed is the feature, so the time shows.
+pub fn scan_summary_text(library: &str, s: &ScanSummary, first: bool) -> String {
+    let time = scan_time(s.duration_ms);
+    let lib = || Arg::str(library.to_owned());
+    if first {
+        return t_args(
+            "scan-done-first",
+            &[
+                ("count", Arg::count(s.models_added)),
+                ("n", Arg::str(crate::format::group(s.models_added))),
+                ("library", lib()),
+                ("time", Arg::str(time)),
+            ],
+        );
+    }
+    let mut changes = Vec::new();
+    for (key, n) in [
+        ("scan-change-new", s.models_added),
+        ("scan-change-moved", s.models_moved),
+        ("scan-change-back", s.models_returned),
+        ("scan-change-missing", s.models_missing),
+    ] {
+        if n > 0 {
+            changes.push(t_args(
+                key,
+                &[
+                    ("count", Arg::count(n)),
+                    ("n", Arg::str(crate::format::group(n))),
+                ],
+            ));
+        }
+    }
+    if changes.is_empty() {
+        t_args(
+            "scan-done-same",
+            &[
+                ("library", lib()),
+                ("count", Arg::count(s.files_seen)),
+                ("n", Arg::str(crate::format::group(s.files_seen))),
+                ("time", Arg::str(time)),
+            ],
+        )
+    } else {
+        t_args(
+            "scan-done-changed",
+            &[
+                ("library", lib()),
+                ("time", Arg::str(time)),
+                ("changes", Arg::str(changes.join(", "))),
+            ],
+        )
+    }
+}
+
+/// 12 ms, 2.1 s, 38 s, 3 min 12 s.
+fn scan_time(ms: u64) -> String {
+    match ms {
+        0..1_000 => format!("{ms} ms"),
+        1_000..10_000 => format!("{:.1} s", ms as f64 / 1000.0),
+        10_000..60_000 => format!("{} s", ms / 1000),
+        _ => format!("{} min {} s", ms / 60_000, ms % 60_000 / 1000),
+    }
+}
+
 fn scan_starting() -> ScanState {
     ScanState {
         phase: ScanPhase::Walking,
@@ -1475,6 +1967,7 @@ pub fn error_text(e: &CoreError) -> String {
         CoreError::CollectionNameInvalid => t("error-collection-name"),
         CoreError::TextTooLong => t("error-text-too-long"),
         CoreError::Backup(b) => crate::backup_ui::backup_error_text(b),
+        CoreError::Sync(s) => crate::sync_ui::sync_error_text(s),
         _ => t("error-other"),
     }
 }
@@ -1494,6 +1987,9 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
             use crate::files::Fx;
             match key.as_ref() {
                 keyboard::Key::Named(key::Named::Escape) => Some(Message::Escape),
+                keyboard::Key::Named(key::Named::Tab) if !modifiers.command() => {
+                    Some(Message::FocusMove(!modifiers.shift()))
+                }
                 keyboard::Key::Named(key::Named::F2) if free => Some(Message::Files(Fx::AskRename)),
                 keyboard::Key::Named(key::Named::Delete) if free => {
                     Some(Message::Files(Fx::AskTrash))
@@ -1524,6 +2020,18 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
                     Some(Message::Prints(Pr::OpenLog))
                 }
                 keyboard::Key::Character("/") if free => Some(Message::FocusSearch),
+                // Log a print: the outcome by its first letter (ignored
+                // when no form is open).
+                keyboard::Key::Character(c @ ("s" | "p" | "f"))
+                    if free && !modifiers.command() && !modifiers.alt() =>
+                {
+                    let o = match c {
+                        "s" => AttemptResult::Success,
+                        "p" => AttemptResult::Partial,
+                        _ => AttemptResult::Failed,
+                    };
+                    Some(Message::Prints(Pr::Outcome(o)))
+                }
                 keyboard::Key::Named(named) if free => match named {
                     key::Named::ArrowLeft => Some(Message::Nav(Move::Left)),
                     key::Named::ArrowRight => Some(Message::Nav(Move::Right)),
@@ -1567,7 +2075,144 @@ fn engine_events(sub: &EngineSub) -> impl Stream<Item = Message> + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary(added: u64, moved: u64, missing: u64, ms: u64) -> ScanSummary {
+        ScanSummary {
+            files_seen: 4210,
+            fingerprinted: 0,
+            skipped: 0,
+            models_added: added,
+            models_missing: missing,
+            models_returned: 0,
+            models_moved: moved,
+            sidecars_imported: 0,
+            duration_ms: ms,
+            partial: false,
+        }
+    }
+
+    #[test]
+    fn scan_summary_says_what_was_found_and_how_fast() {
+        assert_eq!(
+            scan_summary_text("Workshop", &summary(1204, 0, 0, 2140), true),
+            "Found 1,204 models in Workshop in 2.1 s"
+        );
+        assert_eq!(
+            scan_summary_text("Workshop", &summary(0, 0, 0, 380), false),
+            "Workshop is up to date. Checked 4,210 files in 380 ms."
+        );
+        assert_eq!(
+            scan_summary_text("Workshop", &summary(3, 1, 2, 75_000), false),
+            "Workshop rescanned in 1 min 15 s: 3 new, 1 moved with everything you wrote, 2 missing"
+        );
+        assert!(scan_summary_text("Empty", &summary(0, 0, 0, 10), true).starts_with("No models"));
+    }
     use printdex_core::ModelKind;
+
+    fn crash_report(dir: &std::path::Path) -> CrashReport {
+        CrashReport {
+            path: dir.join("crash-1.txt"),
+            at_ms: 1,
+            message: "boom".into(),
+            location: "x.rs:1:1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn report_saved_and_failed_show_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = App::new(Options::in_memory(dir.path().to_path_buf()));
+        let _ = a.update(Message::Report(ReportUx::Saved(Ok(dir
+            .path()
+            .join("d.zip")))));
+        assert_eq!(a.files.info.as_deref(), Some("Diagnostics saved"));
+        a.files.info = None;
+        let _ = a.update(Message::Report(ReportUx::Saved(Err("disk full".into()))));
+        assert!(a.files.info.as_deref().unwrap().contains("disk full"));
+    }
+
+    #[test]
+    fn kept_broken_settings_block_saving_and_say_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = App::new(Options {
+            settings_status: crate::settings::ConfigStatus::BrokenKept,
+            ..Options::in_memory(tmp.path().to_path_buf())
+        });
+        assert!(a.settings_kept);
+        assert!(!a.apps_kept);
+        assert_eq!(a.config_notice, Some(t("settings-broken-kept")));
+        let b = App::new(Options {
+            settings_status: crate::settings::ConfigStatus::SetAside("x".into()),
+            ..Options::in_memory(tmp.path().to_path_buf())
+        });
+        assert!(!b.settings_kept);
+        assert_eq!(b.config_notice, Some(t("settings-broken")));
+    }
+
+    #[test]
+    fn crash_notice_shows_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = diagnostics::log_dir(tmp.path());
+        std::fs::create_dir_all(&logs).unwrap();
+        let mut a = App::new(Options {
+            crash: Some(crash_report(&logs)),
+            ..Options::in_memory(tmp.path().to_path_buf())
+        });
+        assert!(a.crash.is_some());
+        assert!(
+            crate::view::crash_notice(
+                &a,
+                Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid)
+            )
+            .is_some()
+        );
+        let _ = a.update(Message::CrashNotice(CrashUx::Report));
+        assert_eq!(a.screen, Screen::Settings);
+        assert_eq!(a.settings_section, SettingsSection::About);
+        assert!(a.crash.is_some());
+        let _ = a.update(Message::CrashNotice(CrashUx::Dismiss));
+        assert!(a.crash.is_none());
+        assert!(logs.join(".crash-seen").exists());
+    }
+
+    #[test]
+    fn task_stopped_shows_toast() {
+        let mut a = app();
+        let palette = || Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid);
+        assert!(crate::view::task_stopped(&a, palette()).is_none());
+        let _ = a.update(Message::Engine(EngineEvent::TaskStopped(
+            TaskName::Thumbnails,
+        )));
+        let _ = a.update(Message::Engine(EngineEvent::TaskStopped(
+            TaskName::Thumbnails,
+        )));
+        assert_eq!(a.stopped, [TaskName::Thumbnails], "one toast per task");
+        assert_eq!(
+            task_stopped_text(TaskName::Thumbnails),
+            "Thumbnail rendering stopped after repeated errors. Restart Printdex to try again."
+        );
+        assert!(crate::view::task_stopped(&a, palette()).is_some());
+        // The crash notice's "Report a bug", and the toast stays.
+        let _ = a.update(Message::CrashNotice(CrashUx::Report));
+        assert_eq!(a.screen, Screen::Settings);
+        assert_eq!(a.settings_section, SettingsSection::About);
+        assert_eq!(a.stopped, [TaskName::Thumbnails]);
+        let _ = a.update(Message::DismissTaskStopped(TaskName::Thumbnails));
+        assert!(a.stopped.is_empty());
+        assert!(crate::view::task_stopped(&a, palette()).is_none());
+    }
+
+    #[test]
+    fn no_crash_no_notice() {
+        let a = app();
+        assert!(
+            crate::view::crash_notice(
+                &a,
+                Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid)
+            )
+            .is_none()
+        );
+    }
 
     fn app() -> App {
         App::new(Options::in_memory(PathBuf::from("/nonexistent")))
@@ -1585,6 +2230,7 @@ mod tests {
             missing: false,
             created_at: 0,
             material: None,
+            preview_material: Default::default(),
             recipe: None,
             last_print: None,
         }
@@ -1762,7 +2408,123 @@ mod tests {
     fn boot_failure_is_reported() {
         let mut a = app();
         let _ = a.update(Message::Booted(Err(Arc::new(CoreError::Cancelled))));
-        assert_eq!(a.boot, Boot::Failed(PathBuf::from("/nonexistent")));
+        assert_eq!(
+            a.boot,
+            Boot::Failed {
+                dir: PathBuf::from("/nonexistent"),
+                reason: BootFailure::Other,
+            }
+        );
+    }
+
+    #[test]
+    fn boot_failure_reasons() {
+        let db = PathBuf::from("/nonexistent/printdex.db");
+        let cases = [
+            (CoreError::DataTooNew(db.clone()), BootFailure::TooNew),
+            (CoreError::DataCorrupt(db.clone()), BootFailure::Corrupt),
+            (CoreError::DataReadOnly(db.clone()), BootFailure::ReadOnly),
+            (CoreError::DiskFull(db.clone()), BootFailure::DiskFull),
+            (CoreError::Cancelled, BootFailure::Other),
+        ];
+        for (e, reason) in cases {
+            let mut a = app();
+            let _ = a.update(Message::Booted(Err(Arc::new(e))));
+            assert_eq!(
+                a.boot,
+                Boot::Failed {
+                    dir: PathBuf::from("/nonexistent"),
+                    reason,
+                }
+            );
+        }
+    }
+
+    /// Each reason's screen draws with its own explanation.
+    #[test]
+    fn boot_failure_texts_differ() {
+        let dir = PathBuf::from("/data");
+        let texts: Vec<String> = [
+            BootFailure::TooNew,
+            BootFailure::Corrupt,
+            BootFailure::ReadOnly,
+            BootFailure::DiskFull,
+            BootFailure::Other,
+        ]
+        .into_iter()
+        .map(|r| boot_failure_text(r, &dir).1)
+        .collect();
+        for (i, a) in texts.iter().enumerate() {
+            assert!(!a.is_empty());
+            for b in &texts[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert!(texts[1].contains("/data"), "{}", texts[1]);
+    }
+
+    #[tokio::test]
+    async fn set_aside_reboots() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("printdex.db"), [0xAB; 4096]).unwrap();
+        let mut a = App::new(Options::in_memory(data.clone()));
+
+        let msg = open_engine(data.clone(), data.join("cache")).await;
+        let _ = a.update(msg);
+        assert_eq!(
+            a.boot,
+            Boot::Failed {
+                dir: data.clone(),
+                reason: BootFailure::Corrupt,
+            }
+        );
+
+        let _ = a.update(Message::BootAction(BootUx::SetAside));
+        assert_eq!(a.boot, Boot::Opening);
+        let msg = set_aside(data.clone()).await;
+        let Message::SetAside(Ok(old)) = &msg else {
+            panic!("set aside failed: {msg:?}");
+        };
+        assert_eq!(std::fs::read(old).unwrap(), [0xAB; 4096]);
+        let old = old.clone();
+        let _ = a.update(msg);
+        assert_eq!(a.boot, Boot::Opening);
+
+        let msg = open_engine(data.clone(), data.join("cache")).await;
+        let _ = a.update(msg);
+        assert_eq!(a.boot, Boot::Ready);
+        let note = a
+            .boot_note
+            .clone()
+            .expect("a note says where the old file is");
+        assert!(note.contains(&old.display().to_string()), "{note}");
+        // It stays past the usual toast time, until dismissed.
+        let seq = a.files.toast_seq;
+        let _ = a.update(Message::Files(crate::files::Fx::HideToast(seq)));
+        assert_eq!(a.boot_note.as_ref(), Some(&note));
+        let p = Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid);
+        assert!(
+            crate::view::task_stopped(&a, p).is_some(),
+            "the note is drawn"
+        );
+        let _ = a.update(Message::DismissBootNote);
+        assert!(a.boot_note.is_none());
+        assert!(crate::view::task_stopped(&a, p).is_none());
+    }
+
+    #[tokio::test]
+    async fn disk_full_try_again_reboots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = App::new(Options::in_memory(dir.path().to_path_buf()));
+        let db = dir.path().join("printdex.db");
+        let _ = a.update(Message::Booted(Err(Arc::new(CoreError::DiskFull(db)))));
+        let _ = a.update(Message::BootAction(BootUx::Retry));
+        assert_eq!(a.boot, Boot::Opening);
+        let msg = open_engine(dir.path().to_path_buf(), dir.path().join("cache")).await;
+        let _ = a.update(msg);
+        assert_eq!(a.boot, Boot::Ready);
     }
 
     #[test]
@@ -2134,6 +2896,7 @@ mod tests {
                     size: 10,
                     dims: None,
                     triangles: None,
+                    material: None,
                 })
                 .collect(),
             assets: vec![],
@@ -2464,6 +3227,103 @@ mod tests {
         assert!(!a.org.confirm_forget, "asked once, done");
     }
 
+    /// Builds the whole window, as iced does every frame.
+    fn build_view(a: &App) {
+        let _ = crate::view::view(a);
+    }
+
+    #[test]
+    fn deleted_selected_model_clears_selection() {
+        // The model's detail comes back empty.
+        let mut a = app();
+        a.boot = Boot::Ready;
+        let h = hit("orc");
+        deliver(&mut a, vec![h.clone()]);
+        let _ = a.update(Message::Select(h.id));
+        let _ = a.update(Message::OpenModel(h.id));
+        let _ = a.update(Message::ModelLoaded(h.id, Ok(None)));
+        assert_eq!(a.selected, None);
+        assert_eq!(a.model, Some(ModelView::Missing(h.id)), "notice stays");
+        build_view(&a);
+        let _ = a.update(Message::Escape);
+        assert_eq!(a.selected, None);
+        build_view(&a);
+
+        // Its data comes back empty.
+        let mut a = app();
+        a.boot = Boot::Ready;
+        deliver(&mut a, vec![h.clone()]);
+        let _ = a.update(Message::Select(h.id));
+        let _ = a.update(Message::OpenModel(h.id));
+        let _ = a.update(Message::Org(Org::DataLoaded(h.id, Ok(None))));
+        assert_eq!(a.selected, None);
+        build_view(&a);
+
+        // Its library is removed.
+        let mut a = app();
+        a.boot = Boot::Ready;
+        let lib = Library {
+            id: h.library_id,
+            ..library("NAS")
+        };
+        a.libraries.push(lib.clone());
+        deliver(&mut a, vec![h.clone()]);
+        let _ = a.update(Message::Select(h.id));
+        let _ = a.update(Message::Engine(EngineEvent::LibraryRemoved(lib.id)));
+        assert_eq!(a.selected, None);
+        build_view(&a);
+
+        // Removing another library keeps it.
+        let mut a = app();
+        a.boot = Boot::Ready;
+        a.libraries.push(lib.clone());
+        deliver(&mut a, vec![h.clone()]);
+        let _ = a.update(Message::Select(h.id));
+        let _ = a.update(Message::Engine(EngineEvent::LibraryRemoved(
+            LibraryId::new(),
+        )));
+        assert_eq!(a.selected, Some(h.id));
+
+        // An empty result for a model that is not selected changes nothing.
+        let other = hit("goblin");
+        let _ = a.update(Message::OpenModel(other.id));
+        let _ = a.update(Message::Select(h.id));
+        let _ = a.update(Message::ModelLoaded(other.id, Ok(None)));
+        assert_eq!(a.selected, Some(h.id));
+    }
+
+    #[test]
+    fn view_builds_for_odd_states() {
+        // No libraries at all.
+        let mut a = app();
+        a.boot = Boot::Ready;
+        assert!(a.libraries.is_empty());
+        build_view(&a);
+        deliver(&mut a, vec![]);
+        build_view(&a);
+        // A model with no parts.
+        let id = ModelId::new();
+        let _ = a.update(Message::OpenModel(id));
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &[])))));
+        assert!(matches!(a.model, Some(ModelView::Loaded { part: 0, .. })));
+        build_view(&a);
+        let _ = a.update(Message::SelectPart(0));
+        let _ = a.update(Message::Nav(Move::Right));
+        let _ = a.update(Message::OpenPart);
+        build_view(&a);
+        // A window shrunk to one pixel, on each screen.
+        let _ = a.update(Message::WindowResized(Size::new(1.0, 1.0)));
+        build_view(&a);
+        let _ = a.update(Message::Back);
+        deliver(&mut a, vec![hit("a"), hit("b")]);
+        let _ = a.update(Message::Nav(Move::Down));
+        build_view(&a);
+        let _ = a.update(Message::OpenSettings);
+        build_view(&a);
+        let _ = a.update(Message::WindowResized(Size::new(0.0, 0.0)));
+        build_view(&a);
+    }
+
     #[test]
     fn forgotten_model_closes_its_view() {
         let mut a = app();
@@ -2717,6 +3577,13 @@ mod tests {
         let _ = a.update(Message::Booted(Ok(engine)));
         model_open(&mut a);
         let _ = a.update(Message::Prints(Pr::OpenLog));
+        // No outcome picked yet: Save names the missing choice.
+        let _ = a.update(Message::SaveShortcut);
+        assert!(!a.prints.saving);
+        let f = a.prints.form.as_ref().unwrap();
+        assert!(crate::prints::has_error(f, crate::log_form::Field::Outcome));
+        let _ = a.update(Message::Prints(Pr::Outcome(AttemptResult::Failed)));
+        assert!(a.prints.form.as_ref().unwrap().error.is_none());
         let _ = a.update(Message::SaveShortcut);
         assert!(a.prints.saving, "save dispatched");
         // A second Ctrl+Enter while saving does nothing.
@@ -2732,6 +3599,7 @@ mod tests {
         let _ = a.update(Message::Booted(Ok(engine)));
         model_open(&mut a);
         let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::Outcome(AttemptResult::Success)));
         let _ = a.update(Message::Prints(Pr::Input(
             crate::prints::Input::Bed,
             "180".into(),
@@ -2740,6 +3608,7 @@ mod tests {
         assert!(!a.prints.saving);
         let f = a.prints.form.as_ref().unwrap();
         assert!(crate::prints::has_error(f, crate::log_form::Field::Bed));
+        assert!(!f.settings_folded(), "a setting in error is shown");
     }
 
     #[tokio::test]
@@ -2748,7 +3617,10 @@ mod tests {
         model_open(&mut a);
         let _ = a.update(Message::Prints(Pr::OpenLog));
         let attempt = printdex_core::AttemptId::new();
-        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((attempt, 4))))));
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            attempt,
+            "Attempt 4 saved".into(),
+        ))))));
         assert!(a.prints.form.is_none());
         assert_eq!(a.prints.fresh, Some(attempt));
         assert_eq!(a.prints.toast.as_deref(), Some("Attempt 4 saved"));

@@ -1,4 +1,16 @@
 //! `printdex`: command line front end for the Printdex engine.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
 
 mod bench;
 
@@ -39,9 +51,22 @@ enum Command {
     },
     /// Print row counts.
     Stats,
+    /// Spools in the filament drawer and grams left.
+    #[command(subcommand)]
+    Filament(FilamentCommand),
     /// Synthetic libraries and benchmarks.
     #[command(subcommand)]
     Bench(BenchCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum FilamentCommand {
+    /// List spools on hand: number, material, filament, grams left.
+    List {
+        /// Only filaments their stock rule says to reorder.
+        #[arg(long)]
+        low: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -91,15 +116,8 @@ const EXIT_CANCELLED: u8 = 130;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,sqlx=error")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    let _log_guard = init_diagnostics(cli.data_dir.as_deref());
     match run(cli).await {
         Ok(code) => code,
         Err(e) => {
@@ -111,6 +129,24 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Logs to stderr and the data folder's log file, and records panics.
+fn init_diagnostics(
+    data_dir: Option<&std::path::Path>,
+) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let data_dir = data_dir
+        .map(std::path::Path::to_path_buf)
+        .or_else(Engine::default_data_dir)?;
+    let log_dir = printdex_core::diagnostics::log_dir(&data_dir);
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "warn,sqlx=error".to_string());
+    let guard = printdex_core::diagnostics::init(&log_dir, &filter);
+    printdex_core::diagnostics::install_panic_hook(
+        log_dir,
+        env!("CARGO_PKG_VERSION"),
+        printdex_core::diagnostics::CrashSource::Cli,
+    );
+    guard
 }
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
@@ -141,6 +177,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("parts: {}", s.parts);
             println!("assets: {}", s.assets);
             println!("missing_models: {}", s.missing_models);
+        }
+        Command::Filament(FilamentCommand::List { low }) => {
+            for f in engine.filaments().await? {
+                if low && !f.low {
+                    continue;
+                }
+                for s in f.on_hand() {
+                    println!(
+                        "#{:<4} {:<5} {:<40} {:>6} g{}",
+                        s.spool.number,
+                        f.filament.material.label(),
+                        f.filament.display_name(),
+                        s.remaining_g,
+                        if f.low { "  reorder" } else { "" }
+                    );
+                }
+            }
         }
         Command::Bench(_) => unreachable!("handled above"),
     }

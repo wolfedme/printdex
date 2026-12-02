@@ -63,10 +63,33 @@ fn join(root: &str, rel: &str) -> PathBuf {
 
 /// The preview ramp for a stored material key (see `Material::key`).
 pub fn render_material(key: Option<&str>) -> printdex_render::Material {
-    match key.and_then(crate::model_data::Material::parse) {
+    ramp(key.and_then(crate::model_data::Material::parse))
+}
+
+/// The preview ramp for a model's recipe (or last print) material, else
+/// the part's own: what its 3MF slicer settings name, else a material word
+/// in its path, so a fresh library still reads by material.
+fn preview_material(
+    key: Option<&str>,
+    file_material: Option<&str>,
+    rel_path: &str,
+) -> printdex_render::Material {
+    ramp(
+        key.or(file_material)
+            .and_then(crate::model_data::Material::parse)
+            .or_else(|| crate::model_data::Material::infer_from_path(rel_path)),
+    )
+}
+
+/// The preview ramp for a material.
+pub fn ramp(m: Option<crate::model_data::Material>) -> printdex_render::Material {
+    match m {
         Some(crate::model_data::Material::Petg) => printdex_render::Material::Petg,
         Some(crate::model_data::Material::Pla) => printdex_render::Material::Pla,
         Some(crate::model_data::Material::Tpu) => printdex_render::Material::Tpu,
+        Some(crate::model_data::Material::Asa | crate::model_data::Material::Abs) => {
+            printdex_render::Material::Asa
+        }
         _ => printdex_render::Material::Unknown,
     }
 }
@@ -76,6 +99,7 @@ impl Db {
     pub async fn part_source(&self, id: PartId) -> Result<Option<PartSource>> {
         let row = sqlx::query!(
             r#"SELECT l.path as lib_path, p.rel_path, p.format, p.size, p.mtime_ns, p.fp_hash,
+                      p.file_material,
                       coalesce((SELECT r.material FROM recipes r WHERE r.model_id = p.model_id),
                                (SELECT a.material FROM attempts a WHERE a.model_id = p.model_id
                                   AND a.material IS NOT NULL ORDER BY a.printed_at DESC, a.id DESC LIMIT 1))
@@ -92,8 +116,12 @@ impl Db {
             format: format_from_db(&r.format),
             size: u64::try_from(r.size).unwrap_or(0),
             mtime_ns: r.mtime_ns,
-            fp_hash: r.fp_hash.map(|h| h as u64),
-            material: render_material(r.material.as_deref()),
+            fp_hash: r.fp_hash.map(i64::cast_unsigned),
+            material: preview_material(
+                r.material.as_deref(),
+                r.file_material.as_deref(),
+                &r.rel_path,
+            ),
         }))
     }
 
@@ -116,7 +144,8 @@ impl Db {
             return Ok(None);
         };
         let parts = sqlx::query!(
-            r#"SELECT id as "id!: PartId", rel_path, format, size, mtime_ns, fp_hash FROM parts
+            r#"SELECT id as "id!: PartId", rel_path, format, size, mtime_ns, fp_hash, file_material
+               FROM parts
                WHERE model_id = ? AND missing_since IS NULL ORDER BY rel_path"#,
             id
         )
@@ -129,8 +158,12 @@ impl Db {
             format: format_from_db(&r.format),
             size: u64::try_from(r.size).unwrap_or(0),
             mtime_ns: r.mtime_ns,
-            fp_hash: r.fp_hash.map(|h| h as u64),
-            material: render_material(lib.material.as_deref()),
+            fp_hash: r.fp_hash.map(i64::cast_unsigned),
+            material: preview_material(
+                lib.material.as_deref(),
+                r.file_material.as_deref(),
+                &r.rel_path,
+            ),
         })
         .collect();
         let images = sqlx::query!(
@@ -163,7 +196,7 @@ impl Db {
     ) -> Result<()> {
         let (x, y, z) = (f64::from(dims[0]), f64::from(dims[1]), f64::from(dims[2]));
         let tris = i64::try_from(triangles).unwrap_or(i64::MAX);
-        let fp = fp.map(|h| h as i64);
+        let fp = fp.map(u64::cast_signed);
         sqlx::query!(
             "UPDATE parts SET dim_x = ?, dim_y = ?, dim_z = ?, triangles = ?, measured_fp = ?
              WHERE id = ?",

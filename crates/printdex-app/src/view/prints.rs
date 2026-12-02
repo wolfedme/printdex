@@ -1,8 +1,9 @@
 //! Recipe card, print log and the "Log a print" form (DESIGN.md "Recipe
 //! card and print log").
 
+use super::focus::button;
 use iced::widget::{
-    Space, button, column, container, image, mouse_area, row, text, text_editor, text_input,
+    Space, column, container, image, mouse_area, row, text, text_editor, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Padding, keyboard};
 use printdex_core::{
@@ -73,11 +74,35 @@ pub fn chip<'a>(p: Palette, s: String, mono: bool) -> Element<'a, Message> {
     .into()
 }
 
+/// A material chip: the material's swatch dot, then its name, so the
+/// chip names the colour the previews are drawn in.
+pub fn material_chip<'a>(p: Palette, m: &Material) -> Element<'a, Message> {
+    let ramp = printdex_core::preview_ramp(Some(m.clone()));
+    container(
+        row![
+            container(Space::new())
+                .width(7)
+                .height(7)
+                .style(move |_| p.material_dot(ramp)),
+            text(m.label().to_owned())
+                .size(theme::SIZE_DATA)
+                .font(theme::FONT_MEDIUM)
+                .color(p.n.ink_2)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding([1.0, 7.0])
+    .style(move |_| p.chip())
+    .into()
+}
+
 /// Chips for the settings of an attempt.
 fn setting_chips<'a>(p: Palette, s: &PrintSettings, duration: Option<u32>) -> Element<'a, Message> {
     let mut r = row![].spacing(theme::S2);
     if let Some(m) = &s.material {
-        r = r.push(chip(p, m.label().to_owned(), false));
+        r = r.push(material_chip(p, m));
     }
     if let Some(l) = s.layer_mm {
         r = r.push(chip(p, layer_text(l), true));
@@ -289,10 +314,22 @@ pub fn recipe_card<'a>(p: Palette, data: &'a ModelData) -> Element<'a, Message> 
 /// The print log under the organize pane.
 pub fn print_log<'a>(app: &'a App, p: Palette, data: &'a ModelData) -> Element<'a, Message> {
     let n = data.attempts.len() as u64;
+    // Effort worth acknowledging: the print time logged, when any was.
+    let logged: u32 = data.attempts.iter().filter_map(|a| a.duration_min).sum();
     let caption = (n > 0).then(|| {
-        t_args(
+        let count = t_args(
             "log-count",
             &[("count", Arg::count(n)), ("n", Arg::str(n.to_string()))],
+        );
+        if logged == 0 {
+            return count;
+        }
+        t_args(
+            "log-count-time",
+            &[
+                ("attempts", Arg::str(count)),
+                ("time", Arg::str(crate::log_form::format_duration(logged))),
+            ],
         )
     });
     let head = section_head(p, Icon::LogPrint, t("log-title"), caption).push(
@@ -322,7 +359,7 @@ pub fn print_log<'a>(app: &'a App, p: Palette, data: &'a ModelData) -> Element<'
     } else {
         SHOWN_ATTEMPTS.min(data.attempts.len())
     };
-    for (i, a) in data.attempts[..shown].iter().enumerate() {
+    for (i, a) in data.attempts.iter().take(shown).enumerate() {
         if i > 0 {
             col = col.push(widgets::hairline(p));
         }
@@ -373,6 +410,7 @@ fn entry<'a>(
     if let Some(printer) = &a.settings.printer {
         meta.push(printer.clone());
     }
+
     let head = row![
         icons::icon(icon, theme::ICON_DENSE, color),
         text(word)
@@ -390,12 +428,30 @@ fn entry<'a>(
         ))
         .size(theme::SIZE_CAPTION)
         .color(p.n.ink_3),
+        // Edit and delete sit on the heading line instead of a row of
+        // their own under every attempt.
+        row![
+            ghost_icon(p, Icon::Rename, t("log-edit"), pr(Pr::OpenEdit(a.id))),
+            ghost_icon(p, Icon::Remove, t("log-delete"), pr(Pr::AskDelete(a.id))),
+        ]
+        .spacing(theme::S1),
     ]
     .spacing(theme::S3)
     .align_y(Alignment::Center);
     let mut col = column![head].spacing(theme::S3);
-    if !a.settings.is_empty() || a.duration_min.is_some() {
-        col = col.push(setting_chips(p, &a.settings, a.duration_min));
+    let device = super::sync::attempt_device(app, a.id);
+    if !a.settings.is_empty() || a.duration_min.is_some() || device.is_some() {
+        let mut chips = row![setting_chips(p, &a.settings, a.duration_min)]
+            .spacing(theme::S3)
+            .align_y(Alignment::Center);
+        if let Some(d) = device {
+            // Logged or last changed on another computer.
+            chips = chips.push(text(d).size(theme::SIZE_CAPTION).color(p.n.ink_3));
+        }
+        col = col.push(chips);
+    }
+    if let Some(spools) = super::filament::attempt_spools(app, p, a) {
+        col = col.push(spools);
     }
     if !a.notes.trim().is_empty() {
         col = col.push(
@@ -495,32 +551,27 @@ fn entry<'a>(
             );
         }
         _ => {
-            let mut actions = row![].spacing(theme::S1).align_y(Alignment::Center);
-            match a.result {
-                AttemptResult::Success if !is_recipe => {
-                    actions =
-                        actions.push(small(p, t("log-save-recipe"), pr(Pr::SaveAsRecipe(a.id))));
+            // One text action at most: "Save as recipe" only on the newest
+            // success (older ones are rarely what you want to keep), "Add as
+            // note" on failures that say what went wrong.
+            let newest_success = data
+                .attempts
+                .iter()
+                .filter(|x| x.result == AttemptResult::Success)
+                .max_by_key(|x| (x.printed_at, x.number))
+                .map(|x| x.id);
+            let action = match a.result {
+                AttemptResult::Success if !is_recipe && newest_success == Some(a.id) => {
+                    Some(small(p, t("log-save-recipe"), pr(Pr::SaveAsRecipe(a.id))))
                 }
                 AttemptResult::Failed | AttemptResult::Partial if !a.notes.trim().is_empty() => {
-                    actions = actions.push(small(p, t("log-add-as-note"), pr(Pr::StartNote(a.id))));
+                    Some(small(p, t("log-add-as-note"), pr(Pr::StartNote(a.id))))
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(action) = action {
+                col = col.push(row![action]);
             }
-            actions = actions
-                .push(Space::new().width(Length::Fill))
-                .push(ghost_icon(
-                    p,
-                    Icon::Rename,
-                    t("log-edit"),
-                    pr(Pr::OpenEdit(a.id)),
-                ))
-                .push(ghost_icon(
-                    p,
-                    Icon::Remove,
-                    t("log-delete"),
-                    pr(Pr::AskDelete(a.id)),
-                ));
-            col = col.push(actions);
         }
     }
     let fresh = app.prints.fresh == Some(a.id);
@@ -673,7 +724,7 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         let mut seg = row![].spacing(theme::S1);
         for o in outcomes {
             let (icon, word, color) = outcome(p, o);
-            let on = f.outcome == o;
+            let on = f.outcome == Some(o);
             seg = seg.push(
                 button(
                     row![
@@ -686,26 +737,52 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
                 .width(Length::Fill)
                 .padding([4.0, theme::S4])
                 .style(move |_, status| {
-                    let mut s = p.segment(on, status);
+                    // The chosen outcome takes its status wash and colour
+                    // (DESIGN.md "Outcome picker"), never the accent.
+                    let mut s = p.segment(false, status);
                     if on {
+                        let wash = match o {
+                            AttemptResult::Success => p.status.ok_soft,
+                            AttemptResult::Partial => p.status.partial_soft,
+                            AttemptResult::Failed => p.status.fail_soft,
+                        };
+                        s.background = Some(wash.into());
+                        s.text_color = color;
                         s.border.color = color;
                         s.border.width = 1.5;
                     }
                     s
                 })
+                .radius(theme::RADIUS_CONTROL - 3.0)
                 .on_press(pr(Pr::Outcome(o))),
             );
         }
+        let missing = has_error(f, Field::Outcome);
         body = body.push(
             column![
-                text(t("form-outcome"))
-                    .size(theme::SIZE_DATA)
-                    .color(p.n.ink_2),
-                container(seg).padding(2).style(move |_| p.segmented()),
+                row![
+                    text(t("form-outcome"))
+                        .size(theme::SIZE_DATA)
+                        .color(p.n.ink_2),
+                    Space::new().width(Length::Fill),
+                    text(t("form-outcome-keys"))
+                        .size(theme::SIZE_DATA)
+                        .font(theme::FONT_DATA)
+                        .color(p.n.ink_3),
+                ]
+                .align_y(Alignment::Center),
+                container(seg).padding(2).style(move |_| {
+                    let mut s = p.segmented();
+                    if missing {
+                        s.border.color = p.status.fail;
+                        s.border.width = 1.5;
+                    }
+                    s
+                }),
             ]
             .spacing(theme::S1),
         );
-        if f.prefilled {
+        if f.prefilled && !f.settings_folded() {
             body = body.push(
                 row![
                     icons::icon(Icon::Sparkle, theme::ICON_DENSE, p.t.accent_ink),
@@ -756,149 +833,168 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         }));
     }
 
-    // Material.
-    body = body.push(
-        row![
-            field(
-                p,
-                t("form-material"),
-                Input::Material,
-                &f.material,
-                &f.hint(Input::Material),
-                None,
-                false
-            ),
-            field(
-                p,
-                t("form-filament"),
-                Input::Filament,
-                &f.filament,
-                &f.hint(Input::Filament),
-                None,
-                false
-            ),
-        ]
-        .spacing(theme::S4),
-    );
-    let known: Vec<String> = Material::KNOWN
-        .iter()
-        .map(|m| m.label().to_owned())
-        .filter(|m| !m.eq_ignore_ascii_case(f.material.trim()))
-        .collect();
-    body = body.push(suggestion_row(p, known, |s| {
-        pr(Pr::Input(Input::Material, s))
-    }));
-
-    // Numbers.
-    body = body.push(
-        row![
-            field(
-                p,
-                t("form-layer"),
-                Input::Layer,
-                &f.layer,
-                &f.hint(Input::Layer),
-                Some("mm"),
-                has_error(f, Field::Layer)
-            ),
-            field(
-                p,
-                t("form-nozzle"),
-                Input::Nozzle,
-                &f.nozzle,
-                &f.hint(Input::Nozzle),
-                Some("mm"),
-                has_error(f, Field::Nozzle)
-            ),
-            field(
-                p,
-                t("form-infill"),
-                Input::Infill,
-                &f.infill,
-                &f.hint(Input::Infill),
-                Some("%"),
-                has_error(f, Field::Infill)
-            ),
-        ]
-        .spacing(theme::S4),
-    );
-    body = body.push(
-        row![
-            field(
-                p,
-                t("form-bed"),
-                Input::Bed,
-                &f.bed,
-                &f.hint(Input::Bed),
-                Some("°C"),
-                has_error(f, Field::Bed)
-            ),
-            field(
-                p,
-                t("form-hotend"),
-                Input::Hotend,
-                &f.hotend,
-                &f.hint(Input::Hotend),
-                Some("°C"),
-                has_error(f, Field::Hotend)
-            ),
-            field(
-                p,
-                t("form-walls"),
-                Input::Walls,
-                &f.walls,
-                &f.hint(Input::Walls),
-                None,
-                has_error(f, Field::Walls)
-            ),
-        ]
-        .spacing(theme::S4),
-    );
-    let supports = f.supports;
-    // On a part, "not set" means "as the whole model".
-    let unset = if f.scope.is_some() {
-        t("form-as-model")
+    // Material and the numbers. A log filled in from the recipe folds
+    // them into one summary line: most prints follow the recipe, and the
+    // outcome and notes are what the user came to write.
+    if f.settings_folded() {
+        body = body.push(folded_settings(p, f));
     } else {
-        t("form-unset")
-    };
-    body = body.push(
-        column![
-            text(t("form-supports"))
-                .size(theme::SIZE_DATA)
-                .color(p.n.ink_2),
-            segmented(
-                p,
-                &[
-                    (None, None, Some(unset.clone())),
-                    (Some(Supports::None), None, Some(t("supports-none"))),
-                    (Some(Supports::Normal), None, Some(t("supports-normal"))),
-                    (Some(Supports::Tree), None, Some(t("supports-tree"))),
-                ],
-                supports,
-                |s| pr(Pr::Supports(s)),
-            ),
-        ]
-        .spacing(theme::S1),
-    );
-    body = body.push(
-        column![
-            text(t("form-adhesion"))
-                .size(theme::SIZE_DATA)
-                .color(p.n.ink_2),
-            segmented(
-                p,
-                &[
-                    (None, None, Some(unset.clone())),
-                    (Some(Adhesion::Skirt), None, Some(t("adhesion-skirt"))),
-                    (Some(Adhesion::Brim), None, Some(t("adhesion-brim"))),
-                    (Some(Adhesion::Raft), None, Some(t("adhesion-raft"))),
-                ],
-                f.adhesion,
-                |a| pr(Pr::Adhesion(a)),
-            ),
-        ]
-        .spacing(theme::S1),
-    );
+        let mut settings = column![].spacing(theme::S5);
+        // Material.
+        settings = settings.push(
+            row![
+                field(
+                    p,
+                    t("form-material"),
+                    Input::Material,
+                    &f.material,
+                    &f.hint(Input::Material),
+                    None,
+                    false
+                ),
+                field(
+                    p,
+                    t("form-filament"),
+                    Input::Filament,
+                    &f.filament,
+                    &f.hint(Input::Filament),
+                    None,
+                    false
+                ),
+            ]
+            .spacing(theme::S4),
+        );
+        let known: Vec<String> = Material::KNOWN
+            .iter()
+            .map(|m| m.label().to_owned())
+            .filter(|m| !m.eq_ignore_ascii_case(f.material.trim()))
+            .collect();
+        settings = settings.push(suggestion_row(p, known, |s| {
+            pr(Pr::Input(Input::Material, s))
+        }));
+
+        // Numbers.
+        settings = settings.push(
+            row![
+                field(
+                    p,
+                    t("form-layer"),
+                    Input::Layer,
+                    &f.layer,
+                    &f.hint(Input::Layer),
+                    Some("mm"),
+                    has_error(f, Field::Layer)
+                ),
+                field(
+                    p,
+                    t("form-nozzle"),
+                    Input::Nozzle,
+                    &f.nozzle,
+                    &f.hint(Input::Nozzle),
+                    Some("mm"),
+                    has_error(f, Field::Nozzle)
+                ),
+                field(
+                    p,
+                    t("form-infill"),
+                    Input::Infill,
+                    &f.infill,
+                    &f.hint(Input::Infill),
+                    Some("%"),
+                    has_error(f, Field::Infill)
+                ),
+            ]
+            .spacing(theme::S4),
+        );
+        settings = settings.push(
+            row![
+                field(
+                    p,
+                    t("form-bed"),
+                    Input::Bed,
+                    &f.bed,
+                    &f.hint(Input::Bed),
+                    Some("°C"),
+                    has_error(f, Field::Bed)
+                ),
+                field(
+                    p,
+                    t("form-hotend"),
+                    Input::Hotend,
+                    &f.hotend,
+                    &f.hint(Input::Hotend),
+                    Some("°C"),
+                    has_error(f, Field::Hotend)
+                ),
+                field(
+                    p,
+                    t("form-walls"),
+                    Input::Walls,
+                    &f.walls,
+                    &f.hint(Input::Walls),
+                    None,
+                    has_error(f, Field::Walls)
+                ),
+            ]
+            .spacing(theme::S4),
+        );
+        let supports = f.supports;
+        // On a part, "not set" means "as the whole model".
+        let unset = if f.scope.is_some() {
+            t("form-as-model")
+        } else {
+            t("form-unset")
+        };
+        settings = settings.push(
+            column![
+                text(t("form-supports"))
+                    .size(theme::SIZE_DATA)
+                    .color(p.n.ink_2),
+                segmented(
+                    p,
+                    &[
+                        (None, None, Some(unset.clone())),
+                        (Some(Supports::None), None, Some(t("supports-none"))),
+                        (Some(Supports::Normal), None, Some(t("supports-normal"))),
+                        (Some(Supports::Tree), None, Some(t("supports-tree"))),
+                    ],
+                    supports,
+                    |s| pr(Pr::Supports(s)),
+                ),
+            ]
+            .spacing(theme::S1),
+        );
+        settings = settings.push(
+            column![
+                text(t("form-adhesion"))
+                    .size(theme::SIZE_DATA)
+                    .color(p.n.ink_2),
+                segmented(
+                    p,
+                    &[
+                        (None, None, Some(unset.clone())),
+                        (Some(Adhesion::Skirt), None, Some(t("adhesion-skirt"))),
+                        (Some(Adhesion::Brim), None, Some(t("adhesion-brim"))),
+                        (Some(Adhesion::Raft), None, Some(t("adhesion-raft"))),
+                    ],
+                    f.adhesion,
+                    |a| pr(Pr::Adhesion(a)),
+                ),
+            ]
+            .spacing(theme::S1),
+        );
+        body = body.push(settings);
+    }
+
+    if !is_recipe {
+        if let Some(rows) = super::filament::spool_rows(app, p, f) {
+            body = body.push(rows);
+        }
+    } else if f.scope.is_none()
+        && let Some(pick) = super::filament::recipe_filament(app, p, f)
+    {
+        body = body.push(pick);
+    }
 
     if is_recipe && f.scope.is_some() {
         body = body.push(row![widgets::icon_button(
@@ -983,16 +1079,15 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
                 t("form-duration"),
                 Input::Duration,
                 &f.duration,
-                &f.hint(Input::Duration),
+                &t("form-duration-hint"),
                 None,
                 has_error(f, Field::Duration)
             )]
             .push(Space::new().width(Length::FillPortion(1))),
         );
-        let label = if f.outcome == AttemptResult::Success {
-            t("form-notes")
-        } else {
-            t("form-what-went-wrong")
+        let label = match f.outcome {
+            Some(AttemptResult::Partial | AttemptResult::Failed) => t("form-what-went-wrong"),
+            _ => t("form-notes"),
         };
         body = body.push(
             column![
@@ -1069,36 +1164,6 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
             .align_y(Alignment::Center),
         );
     }
-
-    let save_label = match f.mode {
-        FormMode::Log => t("form-save-attempt"),
-        _ => t("action-save"),
-    };
-    let mut save = button(
-        row![
-            icons::icon(Icon::Check, theme::ICON_DENSE, p.t.on_primary),
-            text(save_label).size(theme::SIZE_BODY),
-        ]
-        .spacing(theme::S2)
-        .align_y(Alignment::Center),
-    )
-    .padding([6.0, theme::S5])
-    .style(move |_, status| p.button_primary(status));
-    if !app.prints.saving {
-        save = save.on_press(pr(Pr::Save));
-    }
-    let foot = row![
-        super::statusbar::hint(p, "Ctrl Enter", t("form-key-save")),
-        Space::new().width(Length::Fill),
-        button(text(t("action-cancel")).size(theme::SIZE_BODY))
-            .padding([6.0, theme::S5])
-            .style(move |_, status| p.button_ghost(status))
-            .on_press(pr(Pr::Close)),
-        save,
-    ]
-    .spacing(theme::S4)
-    .align_y(Alignment::Center);
-    body = body.push(widgets::hairline(p)).push(foot);
 
     let (offset, alpha) = app.motion.panel();
     container(
@@ -1177,7 +1242,7 @@ pub fn card_chips<'a>(p: Palette, hit: &printdex_core::ModelHit) -> Option<Eleme
     let r = hit.recipe.as_ref()?;
     let mut chips: Vec<Element<'a, Message>> = Vec::new();
     if let Some(m) = &r.material {
-        chips.push(chip(p, m.label().to_owned(), false));
+        chips.push(material_chip(p, m));
     }
     match (r.supports, r.layer_mm) {
         (Some(Supports::Normal | Supports::Tree), _) => {
@@ -1201,8 +1266,10 @@ pub fn status_line<'a>(
     p: Palette,
     last: Option<&printdex_core::LastPrint>,
 ) -> Element<'a, Message> {
+    // Never printed is the common case and an absence, so it shows
+    // nothing; the "Never printed" smart filter finds those models.
     let (icon, word, color, when) = match last {
-        None => (Icon::NeverPrinted, t("card-never-printed"), p.n.ink_3, None),
+        None => return Space::new().into(),
         Some(l) => {
             let (icon, word, color) = match l.result {
                 AttemptResult::Success => (
@@ -1220,7 +1287,7 @@ pub fn status_line<'a>(
         text(word)
             .size(theme::SIZE_DATA)
             .font(theme::FONT_MEDIUM)
-            .color(if last.is_some() { color } else { p.n.ink_3 })
+            .color(color)
             .wrapping(text::Wrapping::None),
     ]
     .spacing(theme::S2)
@@ -1234,4 +1301,94 @@ pub fn status_line<'a>(
         );
     }
     r.into()
+}
+
+/// The form's Save and Cancel row. The model view pins it to the bottom
+/// of the window, so Save never scrolls out of reach.
+pub fn form_foot<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message> {
+    let save_label = match f.mode {
+        FormMode::Log => t("form-save-attempt"),
+        _ => t("action-save"),
+    };
+    let mut save = button(
+        row![
+            icons::icon(Icon::Check, theme::ICON_DENSE, p.t.on_primary),
+            text(save_label).size(theme::SIZE_BODY),
+        ]
+        .spacing(theme::S2)
+        .align_y(Alignment::Center),
+    )
+    .padding([6.0, theme::S5])
+    .style(move |_, status| p.button_primary(status));
+    if !app.prints.saving {
+        save = save.on_press(pr(Pr::Save));
+    }
+    let foot = row![
+        super::statusbar::hint(p, "Ctrl Enter", t("form-key-save")),
+        Space::new().width(Length::Fill),
+        button(text(t("action-cancel")).size(theme::SIZE_BODY))
+            .padding([6.0, theme::S5])
+            .style(move |_, status| p.button_ghost(status))
+            .on_press(pr(Pr::Close)),
+        save,
+    ]
+    .spacing(theme::S4)
+    .align_y(Alignment::Center);
+
+    let (offset, alpha) = app.motion.panel();
+    container(
+        container(foot)
+            .padding([theme::S4, theme::S6])
+            .width(Length::Fill)
+            .style(move |_| {
+                let mut s = p.pane(false, false);
+                s.background = Some(
+                    Color {
+                        a: alpha,
+                        ..p.t.surface
+                    }
+                    .into(),
+                );
+                s
+            }),
+    )
+    .padding(Padding {
+        left: offset,
+        ..Padding::ZERO
+    })
+    .into()
+}
+
+/// One line standing in for the settings of a log filled in from the
+/// recipe: what will be saved, and a way to change it.
+fn folded_settings<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
+    let summary = f
+        .settings()
+        .map(|s| setting_chips(p, &s, None))
+        .unwrap_or_else(|_| Space::new().into());
+    button(
+        column![
+            row![
+                icons::icon(Icon::Sparkle, theme::ICON_DENSE, p.t.accent_ink),
+                text(t("form-settings-folded"))
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.n.ink_2)
+                    .width(Length::Fill),
+                text(t("form-settings-change"))
+                    .size(theme::SIZE_CAPTION)
+                    .font(theme::FONT_MEDIUM)
+                    .color(p.n.ink),
+                icons::icon(Icon::ChevronDown, theme::ICON_DENSE, p.n.ink_2),
+            ]
+            .spacing(theme::S3)
+            .align_y(Alignment::Center),
+            summary,
+        ]
+        .spacing(theme::S3),
+    )
+    .width(Length::Fill)
+    .padding([theme::S4, theme::S4])
+    .style(move |_, status| p.button_secondary(status))
+    .on_press(pr(Pr::ShowSettings))
+    .into()
 }

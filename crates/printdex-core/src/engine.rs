@@ -19,6 +19,9 @@ use crate::scan::{ScanSummary, SidecarCtx, scan_library, scan_subtrees};
 use crate::sidecar::SidecarWriter;
 use crate::thumbs::ThumbnailService;
 
+/// The database file in the data folder.
+const DB_FILE: &str = "printdex.db";
+
 /// Event channel capacity. Slow subscribers miss old events (`Lagged`).
 const EVENT_CAPACITY: usize = 1024;
 
@@ -58,6 +61,8 @@ pub struct Engine {
     pub(crate) cache_dir: PathBuf,
     /// Backup secrets (session and OS credential store).
     pub(crate) secrets: Arc<crate::backup::secrets::Store>,
+    /// Sync jobs, keys and the changes waiting to be published.
+    pub(crate) sync: Arc<crate::sync::run::SyncState>,
 }
 
 /// Removes a library from the "scanning" set on every exit path. Holds the
@@ -68,6 +73,24 @@ pub(crate) struct ScanGuard<'a> {
     scanning: &'a Mutex<HashSet<LibraryId>>,
     id: LibraryId,
     _lock: std::fs::File,
+}
+
+/// Removes stale temporary files a crash left in the data folder and in each
+/// photo attempt folder. Runs on the blocking pool.
+async fn sweep_data_dir(data_dir: &Path) {
+    let data_dir = data_dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let hour = std::time::Duration::from_secs(3600);
+        crate::fsx::sweep_temp_files(&data_dir, hour);
+        if let Ok(rd) = std::fs::read_dir(data_dir.join("photos")) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    crate::fsx::sweep_temp_files(&e.path(), hour);
+                }
+            }
+        }
+    })
+    .await;
 }
 
 /// Takes the cross-process scan lock for library `id`.
@@ -130,11 +153,25 @@ impl Engine {
             source,
         })?;
         crate::backup::restore::apply_staged(data_dir)?;
-        let db = Db::open(&data_dir.join("printdex.db")).await?;
+        sweep_data_dir(data_dir).await;
+        let db_path = data_dir.join(DB_FILE);
+        let opened = async {
+            let db = Db::open(&db_path).await?;
+            let install = db.install_id().await?;
+            Ok::<_, CoreError>((db, install))
+        };
+        let (db, install) = match opened.await {
+            Ok(v) => v,
+            Err(e) => return Err(crate::db::diagnose_open_error(e, &db_path).await),
+        };
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let thumbs = ThumbnailService::start(db.clone(), events.clone(), cache_dir);
-        let install = db.install_id().await?;
-        let sidecars = SidecarWriter::start(db.clone(), install, crate::sidecar::DEBOUNCE);
+        let sidecars = SidecarWriter::start(
+            db.clone(),
+            install,
+            crate::sidecar::DEBOUNCE,
+            events.clone(),
+        );
         let engine = Engine {
             db,
             events,
@@ -148,12 +185,72 @@ impl Engine {
             backup: Arc::new(crate::backup::run::BackupState::default()),
             cache_dir: cache_dir.to_path_buf(),
             secrets: Arc::new(crate::backup::secrets::Store::default()),
+            sync: Arc::new(crate::sync::run::SyncState::default()),
         };
         match engine.reconcile_ops().await {
             Ok(names) => *engine.recovered.lock().unwrap_or_else(|p| p.into_inner()) = names,
             Err(e) => tracing::warn!(error = %e, "could not check interrupted file actions"),
         }
         Ok(engine)
+    }
+
+    /// Moves a damaged `printdex.db` (and its `-wal` and `-shm`, when
+    /// there) out of the way as `printdex.db.broken-<ms>` (`…-wal`,
+    /// `…-shm`), never replacing anything, so the next open starts an empty
+    /// database. Returns the database's new path. Call it only while no
+    /// engine has the folder open.
+    ///
+    /// The companions move first: a `-wal` left next to a new database
+    /// could be replayed into it. If the database itself can't be moved,
+    /// they are moved back.
+    pub fn set_aside_database(data_dir: &Path) -> Result<PathBuf> {
+        let db = data_dir.join(DB_FILE);
+        let io = |path: &Path, source: std::io::Error| {
+            let read_only = matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            );
+            if read_only {
+                return CoreError::DataReadOnly(db.clone());
+            }
+            crate::db::classify_open_error(
+                CoreError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                },
+                &db,
+            )
+        };
+        db.symlink_metadata().map_err(|e| io(&db, e))?;
+        let aside = data_dir.join(format!("{DB_FILE}.broken-{}", crate::time::now_ms()));
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let undo = |moved: &[(PathBuf, PathBuf)]| {
+            for (from, to) in moved {
+                if let Err(e) = crate::fsx::rename_no_replace(to, from) {
+                    tracing::warn!(error = %e, path = %to.display(), "could not move back");
+                }
+            }
+        };
+        for suffix in ["-wal", "-shm"] {
+            let from = data_dir.join(format!("{DB_FILE}{suffix}"));
+            if from.symlink_metadata().is_err() {
+                continue;
+            }
+            let mut to = aside.clone().into_os_string();
+            to.push(suffix);
+            let to = PathBuf::from(to);
+            if let Err(e) = crate::fsx::rename_no_replace(&from, &to) {
+                undo(&moved);
+                return Err(io(&from, e));
+            }
+            moved.push((from, to));
+        }
+        if let Err(e) = crate::fsx::rename_no_replace(&db, &aside) {
+            undo(&moved);
+            return Err(io(&db, e));
+        }
+        tracing::warn!(path = %aside.display(), "set the damaged database aside");
+        Ok(aside)
     }
 
     /// This install's id (the host name of its backups).
@@ -282,7 +379,7 @@ impl Engine {
             writer: &self.sidecars,
             install: self.install,
         };
-        match subtrees {
+        let summary = match subtrees {
             None => {
                 scan_library(
                     self.fs.clone(),
@@ -306,7 +403,16 @@ impl Engine {
                 )
                 .await
             }
+        };
+        if summary.is_ok()
+            && let Ok(spaces) = self.db.spaces_of_library(id).await
+            && !spaces.is_empty()
+        {
+            // New models may be ones another install has data for.
+            self.sync.rematch_all(spaces);
+            self.sync.poke.notify_one();
         }
+        summary
     }
 
     /// Takes library `id` for a scan or a file action: no other scan or
