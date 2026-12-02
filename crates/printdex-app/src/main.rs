@@ -135,6 +135,7 @@ fn main() -> anyhow::Result<()> {
         iced::application(move || App::boot(options.clone()), App::update, view::view)
             .title(App::title)
             .theme(App::theme)
+            .style(App::style)
             .subscription(App::subscription)
             .window(iced::window::Settings {
                 size: app::INITIAL_WINDOW,

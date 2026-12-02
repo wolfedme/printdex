@@ -661,6 +661,22 @@ impl App {
         self.palette().iced_theme()
     }
 
+    /// The window's own background. With glass it is clear: every pane
+    /// already draws its translucent tint, and a tinted background under
+    /// them stacked two layers (about 97% opaque), so the desktop never
+    /// showed through.
+    pub fn style(&self, theme: &iced::Theme) -> iced::theme::Style {
+        let base = iced::theme::Base::base(theme);
+        if self.surface() == Surface::Glass {
+            iced::theme::Style {
+                background_color: iced::Color::TRANSPARENT,
+                ..base
+            }
+        } else {
+            base
+        }
+    }
+
     /// Grid layout for the current window width.
     pub fn metrics(&self) -> GridMetrics {
         GridMetrics::for_width(self.window.width - theme::SIDEBAR_WIDTH - 2.0 * GRID_PAD_X)
