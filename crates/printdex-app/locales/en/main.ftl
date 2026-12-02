@@ -945,3 +945,6 @@ form-spool-short = Needs { $need } g, about { $left } g left.
 form-error-spool-grams = Type the grams used, like 84.
 form-recipe-filament = Printed with
 form-recipe-filament-none = No filament picked
+filament-empty-q = empty?
+filament-weigh-sum-scale = { $g } g on scale − { $tare } g spool = { $left } g left
+filament-weigh-sum-left = { $was } g → { $left } g

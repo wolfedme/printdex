@@ -149,6 +149,24 @@ fn toolbar<'a>(ui: &'a FilamentUi, p: Palette) -> Element<'a, Message> {
         }
     }
 
+    // The empty drawer has its own button; one is enough.
+    let new_button: Element<'a, Message> = if ui.loaded && ui.drawer.is_empty() {
+        Space::new().into()
+    } else {
+        button(
+            row![
+                icons::icon(Icon::Plus, theme::ICON, p.t.on_primary),
+                text(t("filament-new")).size(theme::SIZE_BODY),
+            ]
+            .spacing(theme::S3)
+            .align_y(Alignment::Center),
+        )
+        .height(theme::CONTROL_HEIGHT)
+        .padding([7.0, theme::S5])
+        .style(move |_, s| p.button_primary(s))
+        .on_press(fx(Fx::NewFilament))
+        .into()
+    };
     container(
         row![
             text(t("filament-title"))
@@ -158,18 +176,7 @@ fn toolbar<'a>(ui: &'a FilamentUi, p: Palette) -> Element<'a, Message> {
             search,
             chips,
             Space::new().width(Length::Fill),
-            button(
-                row![
-                    icons::icon(Icon::Plus, theme::ICON, p.t.on_primary),
-                    text(t("filament-new")).size(theme::SIZE_BODY),
-                ]
-                .spacing(theme::S3)
-                .align_y(Alignment::Center),
-            )
-            .height(theme::CONTROL_HEIGHT)
-            .padding([7.0, theme::S5])
-            .style(move |_, s| p.button_primary(s))
-            .on_press(fx(Fx::NewFilament)),
+            new_button,
         ]
         .spacing(theme::S6)
         .align_y(Alignment::Center),
@@ -234,7 +241,14 @@ fn low_band<'a>(ui: &'a FilamentUi, p: Palette) -> Element<'a, Message> {
                     .size(theme::SIZE_BODY)
                     .font(theme::FONT_MEDIUM)
                     .color(p.n.ink),
-                text(why).size(theme::SIZE_BODY).color(p.n.ink_2),
+                text(why)
+                    .size(theme::SIZE_BODY)
+                    .color(p.n.ink_2)
+                    .width(Length::Fill),
+                button(text(t("filament-add-spool")).size(theme::SIZE_CAPTION))
+                    .padding([3.0, theme::S4])
+                    .style(move |_, st| p.button_secondary(st))
+                    .on_press(fx(Fx::AddSpool(f.filament.id))),
             ]
             .spacing(theme::S4)
             .align_y(Alignment::Center),
@@ -355,13 +369,7 @@ fn spool_item<'a>(
     on: bool,
 ) -> Element<'a, Message> {
     let used_up = s.spool.used_up_at.is_some();
-    let frac = if s.spool.net_g == 0 {
-        0.0
-    } else {
-        #[expect(clippy::cast_precision_loss, reason = "a fraction for drawing")]
-        let r = s.remaining_g as f32 / s.spool.net_g as f32;
-        r.clamp(0.0, 1.0)
-    };
+    let frac = fraction(s);
     let grams_color = if used_up {
         p.n.ink_3
     } else if f.low {
@@ -374,12 +382,27 @@ fn spool_item<'a>(
     } else {
         f.filament.name.clone()
     };
-    let content = column![
-        disc(p, f, if used_up { 0.0 } else { frac }, DISC),
-        text(format!("{} g", group(u64::from(s.remaining_g))))
+    // Low stock says so with its icon, not colour alone; an empty spool
+    // asks whether it is used up.
+    let empty = !used_up && s.remaining_g == 0;
+    let grams_text = if empty {
+        t("filament-empty-q")
+    } else {
+        format!("{} g", group(u64::from(s.remaining_g)))
+    };
+    let mut grams_line = row![].spacing(theme::S1).align_y(Alignment::Center);
+    if f.low && !used_up {
+        grams_line = grams_line.push(icons::icon(Icon::Alert, theme::ICON_CHIP, p.status.partial));
+    }
+    let grams_line = grams_line.push(
+        text(grams_text)
             .size(theme::SIZE_CAPTION)
             .font(theme::FONT_DATA)
             .color(grams_color),
+    );
+    let content = column![
+        disc(p, f, if used_up { 0.0 } else { frac }, DISC),
+        grams_line,
         row![
             text(format_spool_number(s.spool.number))
                 .size(theme::SIZE_DATA)
@@ -493,16 +516,23 @@ fn filament_rgb(f: &FilamentView) -> [u8; 3] {
     })
 }
 
+/// How full a spool is, 0 to 1, for drawing.
+fn fraction(s: &SpoolView) -> f32 {
+    if s.spool.net_g == 0 || s.spool.used_up_at.is_some() {
+        return 0.0;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "a fraction for drawing")]
+    let r = s.remaining_g as f32 / s.spool.net_g as f32;
+    r.clamp(0.0, 1.0)
+}
+
 fn swatch<'a>(p: Palette, f: &FilamentView, size: f32) -> Element<'a, Message> {
     let [r, g, b] = filament_rgb(f);
     container(Space::new().width(size).height(size))
         .style(move |_| container::Style {
             border: iced::Border {
                 radius: theme::RADIUS_CHIP.into(),
-                color: Color {
-                    a: 0.6,
-                    ..p.n.ink_3
-                },
+                color: p.n.ink_2,
                 width: 1.0,
             },
             ..p.swatch(Color::from_rgb8(r, g, b))
@@ -515,63 +545,109 @@ fn hex(c: Color) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-fn opacity(c: Color) -> f32 {
-    c.a
-}
-
 /// A spool seen side-on: the flange, the wound filament (its area in
 /// proportion to grams left) and the hub.
 fn disc<'a>(p: Palette, f: &FilamentView, frac: f32, size: f32) -> Element<'a, Message> {
-    let [r, g, b] = filament_rgb(f);
-    let fill = format!("#{r:02x}{g:02x}{b:02x}");
-    // A darker edge so white filament reads on a light flange, a lighter
-    // one so black filament reads on a dark flange.
-    let lum = (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)) / 255.0;
-    let edge = if lum < 0.3 {
-        let up = |c: u8| c.saturating_add(70);
-        format!("#{:02x}{:02x}{:02x}", up(r), up(g), up(b))
-    } else {
-        let down = |c: u8| c.saturating_sub(c / 4 + 18);
-        format!("#{:02x}{:02x}{:02x}", down(r), down(g), down(b))
-    };
-    let flange = hex(p.n.rule);
-    let flange_a = opacity(p.n.rule).max(0.08);
-    let rim = hex(p.n.ink_3);
-    let rim_a = 0.35;
-    let ink = hex(p.n.ink_3);
-    let core = hex(Color {
+    let rgb = filament_rgb(f);
+    let fill = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+    // A solid flange, so the selection wash never tints the spool.
+    let base = Color {
         a: 1.0,
         ..p.t.surface
+    };
+    let flange_c = mix(base, Color { a: 1.0, ..p.n.ink }, 0.09);
+    let flange = hex(flange_c);
+    let fil = Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
+    // Filament close to the flange colour gets a strong outline and a gap
+    // ring, so a full black spool on dark (or white on light) reads full.
+    let low_contrast = contrast(fil, flange_c) < 1.6;
+    let edge_c = if low_contrast {
+        if p.mode == theme::Mode::Dark {
+            p.n.ink_2
+        } else {
+            p.n.ink_3
+        }
+    } else if luminance(fil) > luminance(flange_c) {
+        mix(fil, Color::BLACK, 0.3)
+    } else {
+        mix(fil, Color::WHITE, 0.3)
+    };
+    let edge = hex(Color { a: 1.0, ..edge_c });
+    let edge_w = if low_contrast { 2.5 } else { 1.2 };
+    let lines = hex(if luminance(fil) > 0.4 {
+        mix(fil, Color::BLACK, 0.35)
+    } else {
+        mix(fil, Color::WHITE, 0.35)
+    });
+    let rim = hex(Color {
+        a: 1.0,
+        ..p.n.ink_3
+    });
+    let ink = hex(Color {
+        a: 1.0,
+        ..p.n.ink_3
     });
     let hub = 15.0_f32;
-    let max = 45.0_f32;
+    let max = 44.0_f32;
     let wound = (hub * hub + frac * (max * max - hub * hub)).sqrt();
     let mut s = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-<circle cx="50" cy="50" r="47" fill="{flange}" fill-opacity="{flange_a}" stroke="{rim}" stroke-opacity="{rim_a}" stroke-width="1.5"/>"#
+<circle cx="50" cy="50" r="47" fill="{flange}" stroke="{rim}" stroke-opacity="0.4" stroke-width="1.5"/>"#
     );
     if frac > 0.0 {
-        s.push_str(&format!(
-            r#"<circle cx="50" cy="50" r="{wound:.2}" fill="{fill}" stroke="{edge}" stroke-width="1.2"/>"#
-        ));
-        // Faint winding lines.
-        let mut rr = hub + 5.0;
-        while rr < wound - 2.0 {
+        if low_contrast {
             s.push_str(&format!(
-                r#"<circle cx="50" cy="50" r="{rr:.2}" fill="none" stroke="{edge}" stroke-opacity="0.28" stroke-width="0.6"/>"#
+                r#"<circle cx="50" cy="50" r="{:.2}" fill="{flange}"/>"#,
+                wound + 1.5
+            ));
+        }
+        s.push_str(&format!(
+            r#"<circle cx="50" cy="50" r="{wound:.2}" fill="{fill}" stroke="{edge}" stroke-width="{edge_w}"/>"#
+        ));
+        let mut rr = hub + 5.0;
+        while rr < wound - 2.5 {
+            s.push_str(&format!(
+                r#"<circle cx="50" cy="50" r="{rr:.2}" fill="none" stroke="{lines}" stroke-opacity="0.45" stroke-width="0.6"/>"#
             ));
             rr += 5.0;
         }
     }
     s.push_str(&format!(
-        r#"<circle cx="50" cy="50" r="{hub}" fill="{core}" stroke="{ink}" stroke-opacity="0.55" stroke-width="1.2"/>
-<circle cx="50" cy="50" r="6" fill="none" stroke="{ink}" stroke-opacity="0.55" stroke-width="1.2"/>
-</svg>"#
+        r#"<circle cx="50" cy="50" r="{hub}" fill="{flange}" stroke="{ink}" stroke-opacity="0.6" stroke-width="1.2"/>
+<circle cx="50" cy="50" r="6" fill="{core}" stroke="{ink}" stroke-opacity="0.6" stroke-width="1.2"/>
+</svg>"#,
+        core = hex(base)
     ));
     svg(svg::Handle::from_memory(s.into_bytes()))
         .width(size)
         .height(size)
         .into()
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: 1.0,
+    }
+}
+
+/// Relative luminance (WCAG), from sRGB.
+fn luminance(c: Color) -> f32 {
+    let lin = |v: f32| {
+        if v <= 0.040_45 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+fn contrast(a: Color, b: Color) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 fn ago_days(at: i64) -> String {
@@ -619,6 +695,13 @@ fn detail_bar<'a>(p: Palette, f: &'a FilamentView, s: &'a SpoolView) -> Element<
 
     let used_up = sp.used_up_at.is_some();
     let mut actions = row![].spacing(theme::S3).align_y(Alignment::Center);
+    if !used_up && s.remaining_g == 0 {
+        actions = actions.push(action(
+            Icon::UsedUp,
+            t("filament-mark-used-up"),
+            fx(Fx::UsedUp(id, true)),
+        ));
+    }
     if !used_up {
         actions = actions
             .push(action(Icon::Weigh, t("filament-weigh"), fx(Fx::Weigh(id))))
@@ -683,7 +766,7 @@ fn detail_bar<'a>(p: Palette, f: &'a FilamentView, s: &'a SpoolView) -> Element<
     container(
         column![
             row![
-                swatch(p, f, 12.0),
+                disc(p, f, fraction(s), 20.0),
                 text(format!(
                     "{} {}",
                     format_spool_number(sp.number),
@@ -862,13 +945,39 @@ fn input(field: FilamentInput) -> impl Fn(String) -> Message {
 
 fn weigh_panel<'a>(p: Palette, s: &'a SpoolView, w: &'a WeighForm) -> Element<'a, Message> {
     let tare = s.spool.tare_g;
-    let hint = match (w.scale, tare) {
-        (true, Some(t)) => t_args(
-            "filament-weigh-minus-tare",
-            &[("g", Arg::str(group(u64::from(t))))],
+    // The sum as it will be saved: "1,012 g on scale − 193 g spool = 819 g".
+    let typed = crate::filament_ui::parse_grams(&w.input);
+    let (hint, live) = match (w.scale, tare, typed) {
+        (true, None, _) => (t("filament-weigh-needs-tare"), false),
+        (true, Some(tare), Some(g)) if g >= tare => (
+            t_args(
+                "filament-weigh-sum-scale",
+                &[
+                    ("g", Arg::str(group(u64::from(g)))),
+                    ("tare", Arg::str(group(u64::from(tare)))),
+                    ("left", Arg::str(group(u64::from(g - tare)))),
+                ],
+            ),
+            true,
         ),
-        (true, None) => t("filament-weigh-needs-tare"),
-        (false, _) => t("filament-weigh-left-hint"),
+        (true, Some(tare), _) => (
+            t_args(
+                "filament-weigh-minus-tare",
+                &[("g", Arg::str(group(u64::from(tare))))],
+            ),
+            false,
+        ),
+        (false, _, Some(g)) => (
+            t_args(
+                "filament-weigh-sum-left",
+                &[
+                    ("was", Arg::str(group(u64::from(s.remaining_g)))),
+                    ("left", Arg::str(group(u64::from(g)))),
+                ],
+            ),
+            true,
+        ),
+        (false, _, None) => (t("filament-weigh-left-hint"), false),
     };
     let mut col = column![
         row![
@@ -906,7 +1015,18 @@ fn weigh_panel<'a>(p: Palette, s: &'a SpoolView, w: &'a WeighForm) -> Element<'a
                 |v| fx(Fx::WeighInput(v)),
             ))
             .width(FIELD_NARROW + 24.0),
-            text(hint).size(theme::SIZE_CAPTION).color(p.n.ink_3),
+            container(if live {
+                text(hint)
+                    .size(theme::SIZE_CAPTION)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink)
+            } else {
+                text(hint).size(theme::SIZE_CAPTION).color(p.n.ink_3)
+            })
+            .padding(Padding {
+                bottom: 7.0,
+                ..Padding::ZERO
+            }),
         ]
         .spacing(theme::S5)
         .align_y(Alignment::End),
@@ -1049,15 +1169,18 @@ fn history<'a>(p: Palette, events: &'a [SpoolEvent]) -> Element<'a, Message> {
                 .size(theme::SIZE_DATA)
                 .font(theme::FONT_DATA)
                 .color(p.n.ink_3)
-                .width(96),
+                .width(84),
             text(what)
                 .size(theme::SIZE_CAPTION)
                 .color(p.n.ink_2)
-                .width(Length::Fill),
+                .width(220),
             text(grams)
                 .size(theme::SIZE_CAPTION)
                 .font(theme::FONT_DATA)
-                .color(p.n.ink),
+                .color(p.n.ink)
+                .width(72)
+                .align_x(Alignment::End),
+            Space::new().width(Length::Fill),
         ]
         .spacing(theme::S4)
         .align_y(Alignment::Center)
@@ -1067,7 +1190,7 @@ fn history<'a>(p: Palette, events: &'a [SpoolEvent]) -> Element<'a, Message> {
         } else {
             ghost_icon(
                 p,
-                Icon::Close,
+                Icon::Remove,
                 t("filament-event-remove"),
                 fx(Fx::DeleteEvent(e.id)),
             )
@@ -1418,12 +1541,13 @@ impl std::fmt::Display for SpoolChoice {
     }
 }
 
-/// "#4 PETG Galaxy Black · 640 g": short enough for the picker.
+/// "#4 Galaxy Black · 640 g": short enough for the picker; the number
+/// tells two spools of the same name apart.
 fn spool_label(f: &FilamentView, s: &SpoolView) -> String {
     let name = if f.filament.name.trim().is_empty() {
         f.filament.display_name()
     } else {
-        format!("{} {}", f.filament.material.label(), f.filament.name.trim())
+        f.filament.name.trim().to_owned()
     };
     format!(
         "{} {} · {} g",
@@ -1503,9 +1627,9 @@ pub(super) fn spool_rows<'a>(
             None => t("form-spool-pick"),
         };
         let dot: Element<'a, Message> = match r.spool.and_then(|id| app.filament.spool(id)) {
-            Some((f, _)) => swatch(p, f, 10.0),
+            Some((f, s)) => disc(p, f, fraction(s), 18.0),
             None => match r.wanted {
-                Some((_, Some([cr, cg, cb]))) => container(Space::new().width(10).height(10))
+                Some((_, Some([cr, cg, cb]))) => container(Space::new().width(18).height(18))
                     .style(move |_| container::Style {
                         border: iced::Border {
                             radius: theme::RADIUS_CHIP.into(),
@@ -1515,7 +1639,7 @@ pub(super) fn spool_rows<'a>(
                         ..p.swatch(Color::from_rgb8(cr, cg, cb))
                     })
                     .into(),
-                _ => Space::new().width(10).height(10).into(),
+                _ => Space::new().width(18).height(18).into(),
             },
         };
         let mut line = row![
@@ -1552,7 +1676,7 @@ pub(super) fn spool_rows<'a>(
                 .spacing(theme::S2)
                 .align_y(Alignment::Center)
             )
-            .width(96),
+            .width(84),
         ]
         .spacing(theme::S3)
         .align_y(Alignment::Center);

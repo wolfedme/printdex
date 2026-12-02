@@ -371,6 +371,9 @@ impl App {
             Pr::Prefill(rows) => {
                 if let Some(f) = &mut self.prints.form {
                     f.apply_prefill(&rows);
+                    if let Some(spool) = f.spools.iter().find_map(|r| r.spool) {
+                        fill_from_spool(&self.filament, f, spool);
+                    }
                 }
                 Task::none()
             }
@@ -384,6 +387,7 @@ impl App {
                         r.wanted = None;
                     }
                     f.spools_touched = true;
+                    fill_from_spool(&self.filament, f, spool);
                 }
                 Task::none()
             }
@@ -670,6 +674,25 @@ impl App {
         form.error = None;
         self.prints.saving = true;
         task
+    }
+}
+
+/// Fills the print's material and filament from a picked spool, where
+/// the user left them empty, so sidecars and search keep the filament.
+fn fill_from_spool(ui: &crate::filament_ui::FilamentUi, f: &mut LogForm, spool: SpoolId) {
+    let Some((fv, _)) = ui.spool(spool) else {
+        return;
+    };
+    if f.material.trim().is_empty() {
+        f.material = fv.filament.material.label().to_owned();
+    }
+    if f.filament.trim().is_empty() {
+        let brand_name = [fv.filament.brand.trim(), fv.filament.name.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        f.filament = brand_name;
     }
 }
 
