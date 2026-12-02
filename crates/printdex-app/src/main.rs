@@ -87,7 +87,7 @@ fn main() -> anyhow::Result<()> {
     };
     let log_dir = printdex_core::diagnostics::log_dir(&data_dir);
     let filter = std::env::var("RUST_LOG")
-        .unwrap_or_else(|_| "info,wgpu=warn,naga=warn,iced_wgpu=warn".to_string());
+        .unwrap_or_else(|_| "info,wgpu=warn,naga=warn,iced_wgpu=info".to_string());
     let _log_guard = printdex_core::diagnostics::init(&log_dir, &filter);
     // Read before the hook is installed, so this run's own crash isn't seen.
     let crash = printdex_core::diagnostics::unseen_crash(&log_dir);
@@ -105,6 +105,15 @@ fn main() -> anyhow::Result<()> {
     // OS blurs and translucency is on.
     let glass_window =
         settings.translucency == settings::Translucency::Auto && theme::blur_supported();
+    // In the log so a "no translucency" report says why (iced_wgpu logs the
+    // surface's alpha mode right after: Opaque means the driver can't).
+    tracing::info!(
+        glass_window,
+        translucency = ?settings.translucency,
+        desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+        "window surface"
+    );
     let options = Options {
         data_dir,
         cache_dir,

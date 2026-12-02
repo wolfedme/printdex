@@ -1,6 +1,6 @@
 //! The virtualized model grid: only visible rows get widgets.
 
-use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, stack, text};
+use iced::widget::{Space, column, container, mouse_area, row, scrollable, stack, text};
 use iced::{Alignment, Element, Length};
 use printdex_core::{ModelHit, ThumbTarget, format_number};
 
@@ -191,14 +191,13 @@ fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'
         ..iced::Padding::ZERO
     });
 
-    mouse_area(
-        button(card)
-            .padding(0)
-            .style(move |_, _| p.bare())
-            .on_press(Message::Select(id)),
-    )
-    .on_double_click(Message::OpenModel(id))
-    .on_enter(Message::Hover(Some(id)))
-    .on_exit(Message::Hover(None))
-    .into()
+    // One mouse area handles both: a button inside would take the press,
+    // and the double click would never arrive.
+    mouse_area(card)
+        .on_press(Message::Select(id))
+        .on_double_click(Message::OpenModel(id))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .on_enter(Message::Hover(Some(id)))
+        .on_exit(Message::Hover(None))
+        .into()
 }

@@ -176,7 +176,6 @@ settings-title = Settings
 settings-libraries = Libraries
 settings-libraries-body = Folders Printdex catalogues. Model files are only read, never changed.
 settings-col-library = Library
-settings-col-location = Location
 settings-col-status = Status
 settings-col-models = Models
 settings-status-ok = Up to date
