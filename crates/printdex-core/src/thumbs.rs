@@ -720,24 +720,82 @@ pub(crate) fn image_weight(width: u32, height: u32) -> u32 {
 }
 
 /// The image's declared size, read from its header without decoding.
-fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32), ThumbFailure> {
-    image::ImageReader::new(Cursor::new(bytes))
+fn image_dimensions<R: std::io::BufRead + std::io::Seek>(
+    src: R,
+) -> Result<(u32, u32), ThumbFailure> {
+    image::ImageReader::new(src)
         .with_guessed_format()
         .map_err(|_| ThumbFailure::Invalid)?
         .into_dimensions()
         .map_err(|_| ThumbFailure::Invalid)
 }
 
-/// Decodes `bytes` into a thumbnail PNG on the CPU pool while holding
-/// permits from the shared budget for the declared pixel count.
-async fn budgeted_image(budget: &Semaphore, bytes: Vec<u8>) -> Result<Vec<u8>, ThumbFailure> {
-    let (w, h) = image_dimensions(&bytes)?;
-    let Ok(permit) = budget.acquire_many(image_weight(w, h)).await else {
+/// Reads at most [`MAX_IMAGE_BYTES`] of `path`; a file that grew past it
+/// since it was listed is too large, not read in full.
+fn read_image_capped(path: &Path) -> Result<Vec<u8>, ThumbFailure> {
+    use std::io::Read as _;
+    crate::fsx::faults::check(crate::fsx::faults::Op::Read, path)
+        .map_err(|_| ThumbFailure::Unreadable)?;
+    let file = std::fs::File::open(path).map_err(|_| ThumbFailure::Unreadable)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ThumbFailure::Unreadable)?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(ThumbFailure::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Decodes an image of declared size `dims` into a thumbnail PNG on the
+/// CPU pool while holding permits from the shared budget: the decoded
+/// pixels plus `encoded` bytes of file data. `read` runs only once the
+/// permits are held, so queued images keep no file data in memory.
+async fn budgeted_image<R>(
+    budget: &Semaphore,
+    dims: (u32, u32),
+    encoded: u64,
+    read: R,
+) -> Result<Vec<u8>, ThumbFailure>
+where
+    R: FnOnce() -> Result<Vec<u8>, ThumbFailure> + Send + 'static,
+{
+    let mib = image_weight(dims.0, dims.1)
+        .saturating_add(mib(encoded as f64))
+        .min(BUDGET_MIB);
+    let Ok(permit) = budget.acquire_many(mib).await else {
         return Err(ThumbFailure::Unreadable);
     };
-    let result = run_cpu(move || crate::diagnostics::recovering(|| image_to_png(&bytes))).await;
+    let result = run_cpu(move || crate::diagnostics::recovering(|| image_to_png(&read()?))).await;
     drop(permit);
     result
+}
+
+/// The thumbnail PNG of the image file at `path` (`size` bytes when
+/// listed), its header read before anything is decoded or held.
+async fn budgeted_image_file(
+    budget: &Semaphore,
+    path: PathBuf,
+    size: u64,
+) -> Result<Vec<u8>, ThumbFailure> {
+    let head = path.clone();
+    let dims = run_cpu(move || {
+        crate::diagnostics::recovering(|| {
+            crate::fsx::faults::check(crate::fsx::faults::Op::Read, &head)
+                .map_err(|_| ThumbFailure::Unreadable)?;
+            let file = std::fs::File::open(&head).map_err(|_| ThumbFailure::Unreadable)?;
+            image_dimensions(std::io::BufReader::new(file))
+        })
+    })
+    .await?;
+    budgeted_image(budget, dims, size, move || read_image_capped(&path)).await
+}
+
+/// The thumbnail PNG of an image already in memory.
+async fn budgeted_image_bytes(budget: &Semaphore, bytes: Vec<u8>) -> Result<Vec<u8>, ThumbFailure> {
+    let dims = image_dimensions(Cursor::new(&bytes))?;
+    let len = bytes.len() as u64;
+    budgeted_image(budget, dims, len, move || Ok(bytes)).await
 }
 
 /// Scales any image down to fit the thumbnail box and encodes it as PNG.
@@ -1009,7 +1067,7 @@ impl Inner {
         })
         .await;
         let png = match bytes {
-            Ok(bytes) => budgeted_image(&self.budget, bytes).await,
+            Ok(bytes) => budgeted_image_bytes(&self.budget, bytes).await,
             Err(e) => Err(e),
         };
         match png {
@@ -1062,19 +1120,7 @@ impl Inner {
         if img.size > MAX_IMAGE_BYTES {
             return Outcome::Failed(ThumbFailure::TooLarge);
         }
-        let path = img.path.clone();
-        let bytes = run_cpu(move || {
-            crate::diagnostics::recovering(|| {
-                crate::fsx::faults::check(crate::fsx::faults::Op::Read, &path)
-                    .map_err(|_| ThumbFailure::Unreadable)?;
-                std::fs::read(&path).map_err(|_| ThumbFailure::Unreadable)
-            })
-        })
-        .await;
-        let png = match bytes {
-            Ok(bytes) => budgeted_image(&self.budget, bytes).await,
-            Err(e) => Err(e),
-        };
+        let png = budgeted_image_file(&self.budget, img.path.clone(), img.size).await;
         match png {
             Ok(png) => match self.keep(&key, png).await {
                 Some(source) => Outcome::Ready(source, ThumbKind::Image),
@@ -1305,11 +1351,11 @@ mod tests {
         assert_eq!(image_weight(1, 1), 1);
         assert!(image_weight(4000, 3000) > 40 && image_weight(4000, 3000) < 60);
         let bytes = png_header(16_000, 16_000);
-        assert_eq!(image_dimensions(&bytes), Ok((16_000, 16_000)));
+        assert_eq!(image_dimensions(Cursor::new(&bytes)), Ok((16_000, 16_000)));
         // Another load holds some budget: the huge image must wait for it.
         let budget = Semaphore::new(BUDGET_MIB as usize);
         let held = budget.acquire_many(1).await.unwrap();
-        let waiting = budgeted_image(&budget, bytes.clone());
+        let waiting = budgeted_image_bytes(&budget, bytes.clone());
         let timed = tokio::time::timeout(std::time::Duration::from_millis(100), waiting).await;
         assert!(timed.is_err(), "decode started without its permits");
         assert_eq!(budget.available_permits(), BUDGET_MIB as usize - 1);
@@ -1317,10 +1363,90 @@ mod tests {
         // With the budget free it acquires, fails to decode the truncated
         // data, and gives every permit back.
         assert_eq!(
-            budgeted_image(&budget, bytes).await,
+            budgeted_image_bytes(&budget, bytes).await,
             Err(ThumbFailure::Invalid)
         );
         assert_eq!(budget.available_permits(), BUDGET_MIB as usize);
+    }
+
+    async fn service(dir: &Path) -> ThumbnailService {
+        let db = Db::open(&dir.join("t.db")).await.unwrap();
+        let (tx, _) = broadcast::channel(8);
+        ThumbnailService::start(db, tx.clone(), dir, Arc::new(DiskFullNotice::new(tx)))
+    }
+
+    fn png_file(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        image::RgbaImage::new(8, 8).save(&path).unwrap();
+        path
+    }
+
+    async fn stays_pending_until_released<T>(
+        svc: &ThumbnailService,
+        fut: impl std::future::Future<Output = T>,
+    ) -> T {
+        let all = svc.inner.budget.acquire_many(BUDGET_MIB).await.unwrap();
+        let mut fut = Box::pin(fut);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut fut).await;
+        assert!(early.is_err(), "decoded without holding budget permits");
+        drop(all);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(30), fut)
+            .await
+            .unwrap();
+        assert_eq!(svc.inner.budget.available_permits(), BUDGET_MIB as usize);
+        out
+    }
+
+    #[tokio::test]
+    async fn image_thumbnail_waits_for_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service(dir.path()).await;
+        let path = png_file(dir.path(), "a.png");
+        let src = ImageSource {
+            size: std::fs::metadata(&path).unwrap().len(),
+            path,
+            rel_path: "a.png".into(),
+            mtime_ns: 1,
+        };
+        let out = stays_pending_until_released(&svc, svc.inner.image(&src)).await;
+        assert!(matches!(out, Outcome::Ready(..)));
+    }
+
+    #[tokio::test]
+    async fn embedded_thumbnail_waits_for_the_budget() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service(dir.path()).await;
+        let png = std::fs::read(png_file(dir.path(), "p.png")).unwrap();
+        let path = dir.path().join("m.3mf");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file(
+            "Metadata/thumbnail.png",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&png).unwrap();
+        zip.finish().unwrap();
+        let src = PartSource {
+            id: PartId::new(),
+            path,
+            format: PrintableFormat::ThreeMf,
+            size: 10,
+            mtime_ns: 5,
+            fp_hash: Some(7),
+            material: printdex_render::Material::Unknown,
+        };
+        let out = stays_pending_until_released(&svc, svc.inner.embedded(&src)).await;
+        assert!(out.is_some());
+    }
+
+    #[test]
+    fn image_read_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_IMAGE_BYTES + 10).unwrap();
+        assert_eq!(read_image_capped(&path), Err(ThumbFailure::TooLarge));
     }
 
     #[tokio::test]
