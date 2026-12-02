@@ -665,6 +665,8 @@ struct Rendered {
 
 fn load_mesh(path: &Path, format: PrintableFormat) -> Result<printdex_mesh::Mesh, ThumbFailure> {
     use printdex_mesh::MeshError;
+    crate::fsx::faults::check(crate::fsx::faults::Op::Read, path)
+        .map_err(|_| ThumbFailure::Unreadable)?;
     printdex_mesh::load(path, mesh_format(format), printdex_mesh::Limits::default()).map_err(|e| {
         match e {
             MeshError::Io(_) => ThumbFailure::Unreadable,
@@ -859,6 +861,8 @@ impl Inner {
         let path = src.path.clone();
         let png = run_cpu(move || {
             crate::diagnostics::recovering(|| {
+                crate::fsx::faults::check(crate::fsx::faults::Op::Read, &path)
+                    .map_err(|_| ThumbFailure::Unreadable)?;
                 let bytes =
                     printdex_mesh::threemf_thumbnail(&path, printdex_mesh::Limits::default())
                         .map_err(|_| ThumbFailure::Invalid)?
@@ -922,6 +926,8 @@ impl Inner {
         let path = img.path.clone();
         let png = run_cpu(move || {
             crate::diagnostics::recovering(|| {
+                crate::fsx::faults::check(crate::fsx::faults::Op::Read, &path)
+                    .map_err(|_| ThumbFailure::Unreadable)?;
                 let bytes = std::fs::read(&path).map_err(|_| ThumbFailure::Unreadable)?;
                 image_to_png(&bytes)
             })

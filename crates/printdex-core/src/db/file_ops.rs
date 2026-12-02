@@ -172,6 +172,33 @@ impl Db {
         Ok(())
     }
 
+    /// After a failed action: keeps only steps `seqs` of op `id` (the
+    /// models that could not be put back and stayed at their new place)
+    /// and marks it done, so undo can put those back once their folder is
+    /// reachable again.
+    pub async fn keep_stuck_steps(&self, id: i64, seqs: &[usize]) -> Result<()> {
+        let mut tx = self.writer().begin().await?;
+        let all: Vec<i64> = sqlx::query_scalar("SELECT seq FROM file_op_steps WHERE op_id = ?")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let keep: Vec<i64> = seqs.iter().map(|s| super::index_to_db(*s)).collect();
+        for seq in all.into_iter().filter(|s| !keep.contains(s)) {
+            sqlx::query("DELETE FROM file_op_steps WHERE op_id = ? AND seq = ?")
+                .bind(id)
+                .bind(seq)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("UPDATE file_ops SET state = ? WHERE id = ?")
+            .bind(OpState::Done.as_str())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn op_steps(&self, id: i64) -> Result<Vec<Step>> {
         let rows = sqlx::query(
             "SELECT model_id, model_kind, name, new_name, from_lib, from_rel, to_lib, to_rel, how

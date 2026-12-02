@@ -157,6 +157,8 @@ pub struct SnapshotInfo {
     /// New data this snapshot added to the repository (after dedup and
     /// compression).
     pub bytes_added: u64,
+    /// Files and folders the backup could not read (they are left out).
+    pub errors: u64,
 }
 
 impl SnapshotInfo {
@@ -170,6 +172,7 @@ impl SnapshotInfo {
             files: summary.map_or(0, |m| m.total_files_processed),
             bytes: summary.map_or(0, |m| m.total_bytes_processed),
             bytes_added: summary.map_or(0, |m| m.data_added_packed),
+            errors: summary.map_or(0, |m| m.error_count),
         }
     }
 }
@@ -660,6 +663,10 @@ impl Repo {
                 .map_err(|_| BackupError::TargetInvalid)?;
             let _ = snap.add_tags(vec![list]);
         }
+        // Fault injection: a test can drop the share here, after rustic
+        // resolved the folder and before it walks it.
+        crate::fsx::faults::check(crate::fsx::faults::Op::Read, job.source)
+            .map_err(|e| classify_io(&e))?;
         let mut opts = BackupOptions::default().as_path(PathBuf::from(as_path));
         opts.excludes = Excludes::default()
             .globs(filter.globs.clone())
@@ -857,6 +864,15 @@ impl Repo {
             self.repo()?.delete_snapshots(&ids).map_err(classify)?;
         }
         Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+    }
+
+    /// Deletes snapshot `id` (its data stays until the next prune).
+    pub fn delete_snapshot(&mut self, id: &str) -> Result<()> {
+        let snap = self
+            .repo()?
+            .get_snapshot_from_str(id, |_| true)
+            .map_err(|_| BackupError::SnapshotNotFound)?;
+        self.repo()?.delete_snapshots(&[snap.id]).map_err(classify)
     }
 
     /// Removes data no snapshot uses any more. Returns the bytes freed.

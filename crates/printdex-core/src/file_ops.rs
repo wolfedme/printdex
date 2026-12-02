@@ -530,7 +530,14 @@ impl Engine {
                         .relocate_model(s.model, &s.from_rel, s.to_lib, &s.to_rel, &s.new_name)
                         .await?;
                 }
-                self.db.set_op_state(op, OpState::Failed).await?;
+                if stuck.is_empty() {
+                    self.db.set_op_state(op, OpState::Failed).await?;
+                } else {
+                    // What could not be put back (say, the share dropped
+                    // mid-move) stays undoable, for when it is back.
+                    let seqs: Vec<usize> = stuck.iter().map(|(j, _)| *j).collect();
+                    self.db.keep_stuck_steps(op, &seqs).await?;
+                }
                 if stuck.is_empty() {
                     tracing::warn!(path = %path.display(), error = %e, "file action failed; undone");
                 } else {

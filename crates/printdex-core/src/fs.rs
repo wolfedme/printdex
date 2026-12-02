@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::fsx::faults::{self, Op};
 use crate::time::system_time_to_ns;
 
 /// What a directory entry is, without following symlinks.
@@ -48,12 +49,15 @@ pub trait Fs: Send + Sync + fmt::Debug + 'static {
     fn open(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>>;
 }
 
-/// The operating system's filesystem.
+/// The operating system's filesystem. Each call passes
+/// [`crate::fsx::faults::check`] with [`Op::Read`] first, so tests can drop
+/// or stall a share under the engine (a no-op in release builds).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RealFs;
 
 impl Fs for RealFs {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        faults::check(Op::Read, path)?;
         let mut out = Vec::new();
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
@@ -73,6 +77,7 @@ impl Fs for RealFs {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<Meta> {
+        faults::check(Op::Read, path)?;
         let m = std::fs::metadata(path)?;
         Ok(Meta {
             len: m.len(),
@@ -82,6 +87,7 @@ impl Fs for RealFs {
     }
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
+        faults::check(Op::Read, path)?;
         Ok(Box::new(std::fs::File::open(path)?))
     }
 }
