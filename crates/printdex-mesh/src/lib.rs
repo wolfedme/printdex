@@ -199,6 +199,39 @@ pub(crate) fn reserve_within<T>(
     v.try_reserve_exact(grow).map_err(|_| too_large)
 }
 
+/// [`reserve_within`] for `v` while `other` is also held, counting
+/// `other` by its capacity. When there is no room, `other`'s growth slack
+/// is given back first and the reservation tried once more.
+pub(crate) fn reserve_beside<T, U>(
+    v: &mut Vec<T>,
+    need: usize,
+    other: &mut Vec<U>,
+    held: u64,
+    max_bytes: u64,
+    triangles: u64,
+) -> Result<()> {
+    let bytes = |o: &Vec<U>| (o.capacity() as u64).saturating_mul(std::mem::size_of::<U>() as u64);
+    if reserve_within(
+        v,
+        need,
+        held.saturating_add(bytes(other)),
+        max_bytes,
+        triangles,
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    other.shrink_to_fit();
+    reserve_within(
+        v,
+        need,
+        held.saturating_add(bytes(other)),
+        max_bytes,
+        triangles,
+    )
+}
+
 /// Loads the mesh in the file at `path`. Blocking; run it on a worker.
 pub fn load(path: &Path, format: Format, limits: Limits) -> Result<Mesh> {
     match format {

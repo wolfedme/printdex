@@ -11,7 +11,7 @@ use std::path::Path;
 
 use quick_xml::events::{BytesStart, Event};
 
-use crate::{Limits, Mesh, MeshError, READ_BUFFER, Result, malformed};
+use crate::{Limits, Mesh, MeshError, READ_BUFFER, Result, malformed, reserve_beside};
 
 /// Component nesting deeper than this is treated as a cycle.
 const MAX_DEPTH: u32 = 16;
@@ -222,8 +222,10 @@ struct ParseBudget {
     xml_left: u64,
     /// Triangles read so far.
     triangles: u64,
-    /// Bytes of vertices (12 each) and triangles (36 each) read so far,
-    /// against [`Limits::max_bytes`].
+    /// Bytes held by finished mesh objects (12 per vertex, 12 per
+    /// triangle). The object being read adds its buffers' capacity, and
+    /// the flattened mesh 36 bytes a triangle; all of it stays within
+    /// [`Limits::max_bytes`].
     bytes: u64,
 }
 
@@ -234,17 +236,6 @@ impl ParseBudget {
             triangles: 0,
             bytes: 0,
         }
-    }
-
-    /// Counts `bytes` more of mesh data.
-    fn hold(&mut self, bytes: u64, limits: Limits) -> Result<()> {
-        self.bytes = self.bytes.saturating_add(bytes);
-        if self.bytes > limits.max_bytes() {
-            return Err(MeshError::TooLarge {
-                triangles: self.triangles,
-            });
-        }
-        Ok(())
     }
 }
 
@@ -305,7 +296,9 @@ fn parse_xml<B: std::io::BufRead>(
                     let v = [num(e, b"x"), num(e, b"y"), num(e, b"z")];
                     match v {
                         [Some(x), Some(y), Some(z)] => {
-                            budget.hold(12, limits)?;
+                            let (held, max) = (budget.bytes, limits.max_bytes());
+                            let n = budget.triangles;
+                            reserve_beside(&mut verts, 1, &mut tris, held, max, n)?;
                             verts.push([x, y, z]);
                         }
                         _ => return Err(malformed("bad vertex in 3MF")),
@@ -322,7 +315,9 @@ fn parse_xml<B: std::io::BufRead>(
                             triangles: budget.triangles,
                         });
                     }
-                    budget.hold(36, limits)?;
+                    let (held, max) = (budget.bytes, limits.max_bytes());
+                    let n = budget.triangles;
+                    reserve_beside(&mut tris, 1, &mut verts, held, max, n)?;
                     tris.push([a, b, c]);
                 }
                 b"component" if current.is_some() => {
@@ -356,6 +351,8 @@ fn parse_xml<B: std::io::BufRead>(
                                 (std::mem::take(&mut verts), std::mem::take(&mut tris));
                             v.shrink_to_fit();
                             t.shrink_to_fit();
+                            let held = (v.len() as u64 + t.len() as u64).saturating_mul(12);
+                            budget.bytes = budget.bytes.saturating_add(held);
                             Object::Mesh { verts: v, tris: t }
                         } else {
                             Object::Components(std::mem::take(&mut comps))
@@ -462,7 +459,6 @@ fn flatten(
                 let v = verts.get(i as usize)?;
                 Some(apply(mat, [v[0] * s, v[1] * s, v[2] * s]))
             };
-            out.positions.reserve(tris.len() * 3);
             for t in tris {
                 if let (Some(a), Some(b), Some(c)) = (p(t[0]), p(t[1]), p(t[2])) {
                     out.push_triangle(a, b, c);
@@ -544,7 +540,9 @@ fn read_from<R: Read + Seek>(mut zip: zip::ZipArchive<R>, limits: Limits) -> Res
         total = total.saturating_add(t);
         instances = instances.saturating_add(i);
     }
-    if total > limits.max_triangles {
+    // The parsed objects stay alive while the output is built.
+    let output = total.saturating_mul(36);
+    if total > limits.max_triangles || budget.bytes.saturating_add(output) > limits.max_bytes() {
         return Err(MeshError::TooLarge { triangles: total });
     }
     // Empty objects cost nothing to count but still take a walk each.
@@ -552,6 +550,11 @@ fn read_from<R: Read + Seek>(mut zip: zip::ZipArchive<R>, limits: Limits) -> Res
         return Err(malformed("too many component instances in 3MF"));
     }
     let mut mesh = Mesh::default();
+    let positions = usize::try_from(total.saturating_mul(3))
+        .map_err(|_| MeshError::TooLarge { triangles: total })?;
+    mesh.positions
+        .try_reserve_exact(positions)
+        .map_err(|_| MeshError::TooLarge { triangles: total })?;
     for (id, mat) in build {
         flatten(&files, &root, id, &mat, 0, limits, &mut mesh)?;
     }
@@ -1046,6 +1049,30 @@ mod tests {
         };
         let r = read_from(simple(&model(&res, r#"<item objectid="1"/>"#)), limits);
         assert!(matches!(r, Err(MeshError::TooLarge { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn flattened_output_counts_against_the_byte_budget() {
+        // 200 vertices and 4 triangles (2448 bytes parsed), placed 25
+        // times: 100 triangles, within the count, but their 3600 bytes of
+        // positions on top of the parsed data pass 4800.
+        let verts = r#"<vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/>"#.repeat(100);
+        let tris = r#"<triangle v1="0" v2="1" v3="2"/>"#.repeat(4);
+        let comps = r#"<component objectid="1"/>"#.repeat(25);
+        let res = format!(
+            r#"<object id="1" type="model"><mesh><vertices>{verts}</vertices><triangles>{tris}</triangles></mesh></object><object id="2"><components>{comps}</components></object>"#
+        );
+        let limits = Limits {
+            max_triangles: 100,
+            ..Limits::default()
+        };
+        let pkg = || simple(&model(&res, r#"<item objectid="2"/>"#));
+        let r = read_from(pkg(), limits);
+        assert!(matches!(r, Err(MeshError::TooLarge { .. })), "{r:?}");
+        let m = read_from(pkg(), Limits::default()).unwrap();
+        assert_eq!(m.triangles(), 100);
+        // Built to the exact size, with no growth slack.
+        assert_eq!(m.positions.capacity(), 300);
     }
 
     #[test]

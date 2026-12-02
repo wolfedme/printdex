@@ -4,7 +4,7 @@
 
 use std::io::BufRead;
 
-use crate::{Limits, Mesh, MeshError, Result, malformed, reserve_within};
+use crate::{Limits, Mesh, MeshError, Result, malformed, reserve_beside};
 
 pub(crate) fn read<R: BufRead>(mut r: R, limits: Limits) -> Result<Mesh> {
     let mut verts: Vec<[f32; 3]> = Vec::new();
@@ -28,10 +28,11 @@ pub(crate) fn read<R: BufRead>(mut r: R, limits: Limits) -> Result<Mesh> {
                         .and_then(|t| t.parse().ok())
                         .ok_or_else(|| malformed("bad vertex in OBJ"))?;
                 }
-                // Vertices and triangle positions share the byte budget.
-                let held = (mesh.positions.len() as u64).saturating_mul(12);
+                // Vertices and triangle positions share the byte budget,
+                // counted by what they have allocated.
                 let tris = mesh.triangles() as u64;
-                reserve_within(&mut verts, 1, held, limits.max_bytes(), tris)?;
+                let max = limits.max_bytes();
+                reserve_beside(&mut verts, 1, &mut mesh.positions, 0, max, tris)?;
                 verts.push(v);
             }
             Some("f") => {
@@ -66,8 +67,8 @@ pub(crate) fn read<R: BufRead>(mut r: R, limits: Limits) -> Result<Mesh> {
                     if n >= limits.max_triangles {
                         return Err(MeshError::TooLarge { triangles: n + 1 });
                     }
-                    let held = (verts.len() as u64).saturating_mul(12);
-                    reserve_within(&mut mesh.positions, 3, held, limits.max_bytes(), n + 1)?;
+                    let max = limits.max_bytes();
+                    reserve_beside(&mut mesh.positions, 3, &mut verts, 0, max, n + 1)?;
                     if let [b, c] = *pair {
                         mesh.push_triangle(first, b, c);
                     }
