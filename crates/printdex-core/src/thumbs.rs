@@ -13,6 +13,12 @@
 //! fingerprint, or image path, size and mtime), so a moved file reuses its
 //! thumbnail and a changed file gets a new one. The cache folder is safe to
 //! delete.
+//!
+//! A full disk pauses the cache: after a write fails with `StorageFull`, no
+//! cache file is written for [`CACHE_PAUSE`], and the disk is reported once
+//! ([`crate::disk_full`]). Thumbnails still render and are delivered in
+//! memory ([`ThumbSource::Memory`]), so the app shows them and doesn't ask
+//! again; nothing is retried per file.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::Cursor;
@@ -26,7 +32,8 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cpu::run_cpu;
 use crate::db::{Db, ImageSource, ModelSources, PartSource};
-use crate::events::EngineEvent;
+use crate::disk_full::DiskFullNotice;
+use crate::events::{EngineEvent, ThumbSource};
 use crate::ids::{ModelId, PartId};
 use crate::supervise::{TaskName, spawn_supervised};
 use crate::walk::PrintableFormat;
@@ -50,6 +57,8 @@ const EVICT_TO_PERCENT: u64 = 90;
 /// A cache hit refreshes the file's time (for least-recently-used
 /// eviction) at most this often.
 const TOUCH_AFTER: Duration = Duration::from_secs(3600);
+/// How long the cache writes nothing after a write found the disk full.
+pub const CACHE_PAUSE: Duration = Duration::from_secs(5 * 60);
 /// Triangle budget of the "full detail" 3D preview. Beyond this, even full
 /// detail is decimated, so a 50M-triangle file can't exhaust GPU memory.
 pub const FULL_DETAIL_TRIANGLES: usize = 8_000_000;
@@ -235,6 +244,10 @@ struct Inner {
     limit: AtomicU64,
     /// Something was written since the last eviction check.
     dirty: AtomicBool,
+    /// Held for each cache write, so only one write at a time can find
+    /// the disk full. Holds the end of the pause after one did.
+    paused_until: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    disk_full: Arc<DiskFullNotice>,
 }
 
 /// The thumbnail GPU, opened on first use. A render that fails on the GPU
@@ -292,10 +305,10 @@ impl Gpu {
 
 /// What a job produced.
 enum Outcome {
-    Ready(PathBuf),
+    Ready(ThumbSource, ThumbKind),
     /// Just rendered (not from the cache), with the model's top edge as a
     /// fraction of the image height.
-    Rendered(PathBuf, f32),
+    Rendered(ThumbSource, f32),
     Failed(ThumbFailure),
     /// The model or part no longer exists.
     Gone,
@@ -307,6 +320,7 @@ impl ThumbnailService {
         db: Db,
         events: broadcast::Sender<EngineEvent>,
         cache_dir: &Path,
+        disk_full: Arc<DiskFullNotice>,
     ) -> ThumbnailService {
         let inner = Arc::new(Inner {
             db,
@@ -318,6 +332,8 @@ impl ThumbnailService {
             gpu: Arc::new(Gpu::default()),
             limit: AtomicU64::new(DEFAULT_CACHE_LIMIT),
             dirty: AtomicBool::new(true),
+            paused_until: tokio::sync::Mutex::new(None),
+            disk_full,
         });
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         let workers = (cores / 2).clamp(1, 4);
@@ -538,16 +554,16 @@ async fn worker(inner: Arc<Inner>) {
             inner.evict_if_needed().await;
         }
         let event = match outcome {
-            Outcome::Ready(path) => EngineEvent::ThumbnailReady {
+            Outcome::Ready(source, kind) => EngineEvent::ThumbnailReady {
                 target,
-                kind: ThumbKind::of(&path),
-                path,
+                kind,
+                source,
                 print_in: None,
             },
-            Outcome::Rendered(path, top) => EngineEvent::ThumbnailReady {
+            Outcome::Rendered(source, top) => EngineEvent::ThumbnailReady {
                 target,
                 kind: ThumbKind::Render,
-                path,
+                source,
                 print_in: Some(top),
             },
             Outcome::Failed(reason) => EngineEvent::ThumbnailFailed { target, reason },
@@ -727,7 +743,8 @@ impl Inner {
         tokio::task::spawn_blocking(move || {
             if png.is_file() {
                 touch(&png);
-                Some(Outcome::Ready(png))
+                let kind = ThumbKind::of(&png);
+                Some(Outcome::Ready(ThumbSource::File(png), kind))
             } else {
                 std::fs::read_to_string(&fail)
                     .ok()
@@ -739,25 +756,59 @@ impl Inner {
         .flatten()
     }
 
-    /// Writes `bytes` under `key` with extension `ext`, atomically.
-    async fn store(&self, key: &str, ext: &str, bytes: Vec<u8>) -> Option<PathBuf> {
+    /// Writes `bytes` under `key` with extension `ext`, atomically, and
+    /// returns the file; `None` when it wasn't written. While the cache is
+    /// paused (see the module docs) nothing is tried.
+    async fn store(&self, key: &str, ext: &str, bytes: &Arc<[u8]>) -> Option<PathBuf> {
+        let mut paused = self.paused_until.lock().await;
+        let now = tokio::time::Instant::now();
+        if paused.is_some_and(|until| now < until) {
+            return None;
+        }
         let path = self.path_for(key, ext);
-        self.dirty.store(true, Ordering::Relaxed);
-        tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(path.parent()?).ok()?;
-            crate::fsx::durable_write(&path, &bytes, crate::fsx::Durability::Cache).ok()?;
-            Some(path)
+        let (p, b) = (path.clone(), bytes.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            let dir = p
+                .parent()
+                .ok_or_else(|| std::io::Error::other("no cache folder"))?;
+            std::fs::create_dir_all(dir)?;
+            crate::fsx::durable_write(&p, &b, crate::fsx::Durability::Cache)
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+        match written {
+            Ok(()) => {
+                *paused = None;
+                self.dirty.store(true, Ordering::Relaxed);
+                Some(path)
+            }
+            Err(e) if crate::fsx::is_storage_full(&e) => {
+                *paused = Some(tokio::time::Instant::now() + CACHE_PAUSE);
+                self.disk_full.report(self.root());
+                None
+            }
+            Err(e) => {
+                tracing::debug!(path = %path.display(), error = %e, "cannot write to the thumbnail cache");
+                None
+            }
+        }
+    }
+
+    /// Stores a rendered PNG: the cache file, or the PNG itself when the
+    /// cache can't take it.
+    async fn keep(&self, key: &str, png: Vec<u8>) -> ThumbSource {
+        let png: Arc<[u8]> = png.into();
+        match self.store(key, "png", &png).await {
+            Some(path) => ThumbSource::File(path),
+            None => ThumbSource::Memory(png),
+        }
     }
 
     /// Remembers a failure that will not go away until the file changes.
     async fn remember(&self, key: &str, reason: &ThumbFailure) {
         if *reason != ThumbFailure::Unreadable {
-            self.store(key, "fail", reason.code().as_bytes().to_vec())
-                .await;
+            let code: Arc<[u8]> = reason.code().as_bytes().into();
+            self.store(key, "fail", &code).await;
         }
     }
 
@@ -775,18 +826,18 @@ impl Inner {
     /// A part's thumbnail: its embedded one for 3MF, else a render.
     async fn part_from(&self, src: &PartSource) -> Outcome {
         if src.format == PrintableFormat::ThreeMf
-            && let Some(path) = self.embedded(src).await
+            && let Some(source) = self.embedded(src).await
         {
-            return Outcome::Ready(path);
+            return Outcome::Ready(source, ThumbKind::Embedded);
         }
         self.rendered(src).await
     }
 
     /// The embedded 3MF thumbnail of `src`, extracting it on first use.
-    async fn embedded(&self, src: &PartSource) -> Option<PathBuf> {
+    async fn embedded(&self, src: &PartSource) -> Option<ThumbSource> {
         let key = format!("e{}", &part_key(src)[1..]);
         match self.cached(&key).await {
-            Some(Outcome::Ready(p)) => return Some(p),
+            Some(Outcome::Ready(p, _)) => return Some(p),
             Some(_) => return None,
             None => {}
         }
@@ -802,7 +853,7 @@ impl Inner {
         })
         .await;
         match png {
-            Ok(png) => self.store(&key, "png", png).await,
+            Ok(png) => Some(self.keep(&key, png).await),
             Err(reason) => {
                 self.remember(&key, &reason).await;
                 None
@@ -833,10 +884,7 @@ impl Inner {
                 {
                     tracing::warn!(error = %e, "storing part measurements failed");
                 }
-                match self.store(&key, "png", r.png).await {
-                    Some(p) => Outcome::Rendered(p, r.top),
-                    None => Outcome::Failed(ThumbFailure::Unreadable),
-                }
+                Outcome::Rendered(self.keep(&key, r.png).await, r.top)
             }
             Err(reason) => {
                 self.remember(&key, &reason).await;
@@ -862,10 +910,7 @@ impl Inner {
         })
         .await;
         match png {
-            Ok(png) => match self.store(&key, "png", png).await {
-                Some(p) => Outcome::Ready(p),
-                None => Outcome::Failed(ThumbFailure::Unreadable),
-            },
+            Ok(png) => Outcome::Ready(self.keep(&key, png).await, ThumbKind::Image),
             Err(reason) => {
                 self.remember(&key, &reason).await;
                 Outcome::Failed(reason)
@@ -892,14 +937,14 @@ impl Inner {
             .iter()
             .filter(|p| p.format == PrintableFormat::ThreeMf)
         {
-            if let Some(path) = self.embedded(p).await {
-                return Outcome::Ready(path);
+            if let Some(source) = self.embedded(p).await {
+                return Outcome::Ready(source, ThumbKind::Embedded);
             }
         }
         if let Some(img) = best_image(&s.images)
-            && let Outcome::Ready(p) = self.image(img).await
+            && let Outcome::Ready(source, kind) = self.image(img).await
         {
-            return Outcome::Ready(p);
+            return Outcome::Ready(source, kind);
         }
         match s.parts.first() {
             Some(p) => self.rendered(p).await,

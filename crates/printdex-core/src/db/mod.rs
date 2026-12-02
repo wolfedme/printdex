@@ -67,6 +67,8 @@ pub struct Db {
     reader: SqlitePool,
     /// Where attempt photos live: `photos/` next to the database.
     photo_dir: PathBuf,
+    /// The database file, which a full-disk error names.
+    path: PathBuf,
 }
 
 impl Db {
@@ -141,6 +143,7 @@ impl Db {
             writer,
             reader,
             photo_dir,
+            path: path.to_path_buf(),
         };
         let ready = async {
             // Parts from before path materials were stored (migration 0009).
@@ -165,6 +168,17 @@ impl Db {
     /// The folder attempt photos are stored in.
     pub fn photo_dir(&self) -> &Path {
         &self.photo_dir
+    }
+
+    /// The database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `e` as [`classify_query_error`] sees it for this database: a full
+    /// disk becomes [`CoreError::DiskFull`] with the database file.
+    pub(crate) fn classify(&self, e: CoreError) -> CoreError {
+        classify_query_error(e, &self.path)
     }
 
     /// The reader pool, so searches never wait behind a scan's writes.
@@ -272,6 +286,26 @@ fn io_failure(e: &std::io::Error) -> Option<fn(PathBuf) -> CoreError> {
             Some(CoreError::DataReadOnly)
         }
         _ => None,
+    }
+}
+
+/// What a failed query means for the user when the disk is full
+/// (`SQLITE_FULL`, or an I/O error of kind `StorageFull`):
+/// [`CoreError::DiskFull`] with `db`, the database file. Anything else is
+/// returned unchanged.
+pub(crate) fn classify_query_error(e: CoreError, db: &Path) -> CoreError {
+    let full = match &e {
+        CoreError::Db(sqlx::Error::Io(io)) => crate::fsx::is_storage_full(io),
+        CoreError::Db(sqlx::Error::Database(d)) => d
+            .code()
+            .and_then(|c| c.parse::<i32>().ok())
+            .is_some_and(|c| c & 0xff == SQLITE_FULL),
+        _ => false,
+    };
+    if full {
+        CoreError::DiskFull(db.to_path_buf())
+    } else {
+        e
     }
 }
 
@@ -466,6 +500,47 @@ mod open_error_tests {
             matches!(e, CoreError::Db(sqlx::Error::Database(_))),
             "{e:?}"
         );
+    }
+
+    /// A real `SQLITE_FULL` from an insert (not from opening): the
+    /// database may not grow past two pages, like a disk with no room.
+    #[tokio::test]
+    async fn db_write_full_is_disk_full() {
+        use sqlx::{ConnectOptions, Connection};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("printdex.db");
+        let mut conn = SqliteConnectOptions::from_str("sqlite://")
+            .unwrap()
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE t (b BLOB)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA max_page_count = 2")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let err = sqlx::query("INSERT INTO t VALUES (zeroblob(100000))")
+            .execute(&mut conn)
+            .await
+            .unwrap_err();
+        let _ = conn.close().await;
+        let e = classify_query_error(CoreError::from(err), &path);
+        assert!(matches!(&e, CoreError::DiskFull(p) if *p == path), "{e:?}");
+        // Other query errors are left alone.
+        assert!(matches!(
+            classify_query_error(plain(), &path),
+            CoreError::Db(sqlx::Error::Database(_))
+        ));
+        let io = CoreError::Db(sqlx::Error::Io(std::io::ErrorKind::StorageFull.into()));
+        assert!(matches!(
+            classify_query_error(io, &path),
+            CoreError::DiskFull(_)
+        ));
     }
 
     #[test]

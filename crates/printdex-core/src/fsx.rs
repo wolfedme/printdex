@@ -445,6 +445,11 @@ impl std::fmt::Display for LinksError {
 
 impl std::error::Error for LinksError {}
 
+/// Whether `e` says the disk (or the user's quota on it) is full.
+pub fn is_storage_full(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded)
+}
+
 /// Whether `e` is [`copy_tree_verified`]'s refusal of a tree holding links
 /// or special files (not just any `Unsupported` error).
 pub fn is_links_error(e: &io::Error) -> bool {

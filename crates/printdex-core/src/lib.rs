@@ -19,6 +19,7 @@ pub mod backup;
 pub mod cpu;
 pub mod db;
 pub mod diagnostics;
+pub mod disk_full;
 pub mod engine;
 pub mod error;
 pub mod events;
@@ -50,7 +51,7 @@ pub use db::{
 };
 pub use engine::{Engine, LibraryStatus};
 pub use error::{BackupError, CoreError, Result, SyncError};
-pub use events::{EngineEvent, ScanPhase};
+pub use events::{EngineEvent, ScanPhase, ThumbSource};
 pub use file_ops::{OpKind, OpState, OpSummary};
 pub use grouping::ModelKind;
 pub use ids::{AssetId, AttemptId, CollectionId, LibraryId, ModelId, PartId, PhotoId, TagId};

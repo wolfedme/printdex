@@ -309,6 +309,9 @@ pub struct App {
     /// Engine tasks that stopped after repeated errors, each with a toast
     /// until dismissed, oldest first.
     pub stopped: Vec<TaskName>,
+    /// Folders on a full disk that a background writer reported, each with
+    /// a toast until dismissed, oldest first.
+    pub disk_full: Vec<PathBuf>,
     /// A startup note (a config file was set aside), shown once at boot.
     pub config_notice: Option<String>,
     /// Never save over `settings.toml`: it is broken and couldn't be set
@@ -359,6 +362,14 @@ pub(crate) fn task_stopped_text(task: TaskName) -> String {
     t_args("task-stopped", &[("task", Arg::str(label))])
 }
 
+/// The toast text for a background writer that found the disk full.
+pub(crate) fn disk_full_text(path: &std::path::Path) -> String {
+    t_args(
+        "disk-full",
+        &[("path", Arg::str(path.display().to_string()))],
+    )
+}
+
 /// Libraries and their present-model counts.
 pub type LibrarySnapshot = (Vec<Library>, HashMap<LibraryId, u64>);
 
@@ -376,6 +387,8 @@ pub enum Message {
     CrashNotice(CrashUx),
     /// Hide the "stopped after repeated errors" toast of this task.
     DismissTaskStopped(TaskName),
+    /// Hide the "disk is full" toast of this folder.
+    DismissDiskFull(PathBuf),
     Report(ReportUx),
     Updates(crate::updates::Ux),
     Backup(crate::backup_ui::Bx),
@@ -515,6 +528,7 @@ impl App {
             settings_section: SettingsSection::default(),
             crash,
             stopped: Vec::new(),
+            disk_full: Vec::new(),
             config_notice,
             settings_kept,
             apps_kept,
@@ -1286,6 +1300,10 @@ impl App {
                 self.stopped.retain(|t| *t != task);
                 Task::none()
             }
+            Message::DismissDiskFull(path) => {
+                self.disk_full.retain(|p| *p != path);
+                Task::none()
+            }
             Message::Report(ux) => self.on_report(ux),
             Message::OpenSettings => {
                 self.screen = Screen::Settings;
@@ -1592,14 +1610,21 @@ impl App {
             }
             EngineEvent::ThumbnailReady {
                 target,
-                path,
+                source,
                 kind,
                 print_in,
             } => {
                 if let Some(top) = print_in {
                     self.motion.print_in(target, top, std::time::Instant::now());
                 }
-                self.thumbs.ready(target, path, kind);
+                self.thumbs.ready(target, source, kind);
+                Task::none()
+            }
+            EngineEvent::DiskFull { path } => {
+                // One toast per folder; the engine already throttles.
+                if !self.disk_full.contains(&path) {
+                    self.disk_full.push(path);
+                }
                 Task::none()
             }
             EngineEvent::ThumbnailFailed { target, reason } => {
@@ -2026,6 +2051,10 @@ pub fn error_text(e: &CoreError) -> String {
         CoreError::CollectionExists => t("error-collection-exists"),
         CoreError::CollectionNameInvalid => t("error-collection-name"),
         CoreError::TextTooLong => t("error-text-too-long"),
+        CoreError::DiskFull(path) => t_args(
+            "error-disk-full",
+            &[("path", Arg::str(path.display().to_string()))],
+        ),
         CoreError::Backup(b) => crate::backup_ui::backup_error_text(b),
         CoreError::Sync(s) => crate::sync_ui::sync_error_text(s),
         _ => t("error-other"),
@@ -2271,6 +2300,32 @@ mod tests {
         assert_eq!(a.stopped, [TaskName::Thumbnails]);
         let _ = a.update(Message::DismissTaskStopped(TaskName::Thumbnails));
         assert!(a.stopped.is_empty());
+        assert!(crate::view::task_stopped(&a, palette()).is_none());
+    }
+
+    #[test]
+    fn disk_full_shows_one_persistent_toast() {
+        let mut a = app();
+        let palette = || Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid);
+        let lib = PathBuf::from("/models");
+        for _ in 0..2 {
+            let _ = a.update(Message::Engine(EngineEvent::DiskFull { path: lib.clone() }));
+        }
+        assert_eq!(
+            a.disk_full,
+            std::slice::from_ref(&lib),
+            "one toast per folder"
+        );
+        assert_eq!(
+            disk_full_text(&lib),
+            "The disk holding /models is full. Printdex will keep your changes and finish writing once there is space."
+        );
+        assert!(crate::view::task_stopped(&a, palette()).is_some());
+        // It stays until dismissed.
+        let _ = a.update(Message::Engine(EngineEvent::OrganizeChanged));
+        assert_eq!(a.disk_full, std::slice::from_ref(&lib));
+        let _ = a.update(Message::DismissDiskFull(lib));
+        assert!(a.disk_full.is_empty());
         assert!(crate::view::task_stopped(&a, palette()).is_none());
     }
 
@@ -2885,7 +2940,7 @@ mod tests {
         let id = open_with_data(&mut a, ModelData::default());
         a.thumbs.ready(
             ThumbTarget::Model(id),
-            "/x/a.png".into(),
+            printdex_core::ThumbSource::File("/x/a.png".into()),
             printdex_core::ThumbKind::Render,
         );
         let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(id)));
@@ -3286,7 +3341,7 @@ mod tests {
         assert!(a.thumbs.pending(t));
         let _ = a.update(Message::Engine(EngineEvent::ThumbnailReady {
             target: t,
-            path: "/cache/p00.png".into(),
+            source: printdex_core::ThumbSource::File("/cache/p00.png".into()),
             kind: printdex_core::ThumbKind::Render,
             print_in: None,
         }));

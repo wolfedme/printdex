@@ -226,12 +226,15 @@ impl Engine {
             Err(e) => return Err(crate::db::diagnose_open_error(e, &db_path).await),
         };
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        let thumbs = ThumbnailService::start(db.clone(), events.clone(), cache_dir);
+        let disk_full = Arc::new(crate::disk_full::DiskFullNotice::new(events.clone()));
+        let thumbs =
+            ThumbnailService::start(db.clone(), events.clone(), cache_dir, disk_full.clone());
         let sidecars = SidecarWriter::start(
             db.clone(),
             install,
             crate::sidecar::DEBOUNCE,
             events.clone(),
+            disk_full,
         );
         let engine = Engine {
             db,

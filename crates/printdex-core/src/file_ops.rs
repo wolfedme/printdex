@@ -292,7 +292,10 @@ impl Engine {
             }
             OpKind::Trash => self.restore_trashed(&row).await?,
         }
-        self.db.set_op_state(row.id, OpState::Undone).await?;
+        self.db
+            .set_op_state(row.id, OpState::Undone)
+            .await
+            .map_err(|e| self.db.classify(e))?;
         let summary = OpSummary {
             state: OpState::Undone,
             undoable: false,
@@ -400,11 +403,24 @@ impl Engine {
 
     /// Checks, journals and performs `steps`, then moves the rows. With
     /// `reverse`, the new journal entry is an undo (not undoable itself).
+    /// A full disk, under the models or the database, is
+    /// [`CoreError::DiskFull`].
+    async fn execute(&self, kind: OpKind, steps: Vec<Step>, reverse: bool) -> Result<OpSummary> {
+        self.execute_steps(kind, steps, reverse)
+            .await
+            .map_err(|e| self.db.classify(e))
+    }
+
     #[expect(
         clippy::indexing_slicing,
         reason = "roots holds an entry for every library named by the steps, since Engine::roots builds it from those same steps; step indexes come from enumerating steps or work (built from steps), and libs is non-empty because steps is"
     )]
-    async fn execute(&self, kind: OpKind, steps: Vec<Step>, reverse: bool) -> Result<OpSummary> {
+    async fn execute_steps(
+        &self,
+        kind: OpKind,
+        steps: Vec<Step>,
+        reverse: bool,
+    ) -> Result<OpSummary> {
         if steps.is_empty() {
             return Ok(OpSummary::nothing(kind));
         }
@@ -698,8 +714,11 @@ impl From<(PathBuf, io::Error)> for StepFailure {
 }
 
 /// The error for a failed step: a taken name, links that can't be copied
-/// between drives, or the I/O error.
+/// between drives, a full disk, or the I/O error.
 fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
+    if fsx::is_storage_full(&e) {
+        return CoreError::DiskFull(path.parent().unwrap_or(path).to_path_buf());
+    }
     match e.kind() {
         io::ErrorKind::AlreadyExists => CoreError::NameTaken(path.file_name().map_or_else(
             || base(&s.to_rel).to_owned(),

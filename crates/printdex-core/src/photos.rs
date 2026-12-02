@@ -1,7 +1,7 @@
 //! Attempt photos: copied into Printdex's data folder, never left in the
 //! library (v1 design §6, §8).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{CoreError, Result};
 use crate::ids::{AttemptId, PhotoId};
@@ -20,7 +20,9 @@ pub fn photo_extension(head: &[u8]) -> Option<&'static str> {
 }
 
 /// Copies `src` into `<photo_dir>/<attempt>/<photo>.<ext>`. Blocking.
-/// Returns the stored file name.
+/// Returns the stored file name. A full disk is
+/// [`CoreError::DiskFull`] with `photo_dir`, and leaves no file (nor a new,
+/// empty attempt folder) behind.
 pub fn store_photo(
     photo_dir: &Path,
     attempt: AttemptId,
@@ -42,14 +44,21 @@ pub fn store_photo(
         .map_err(io)?;
     let ext = photo_extension(head.get(..n).unwrap_or_default()).ok_or(CoreError::PhotoInvalid)?;
     let dir = photo_dir.join(attempt.to_string());
-    std::fs::create_dir_all(&dir).map_err(|source| CoreError::Io {
-        path: dir.clone(),
-        source,
-    })?;
+    let full = |path: PathBuf, source: std::io::Error| {
+        if crate::fsx::is_storage_full(&source) {
+            CoreError::DiskFull(photo_dir.to_path_buf())
+        } else {
+            CoreError::Io { path, source }
+        }
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| full(dir.clone(), e))?;
     let name = format!("{photo}.{ext}");
     let dest = dir.join(&name);
-    crate::fsx::copy_file_durable(src, &dest)
-        .map_err(|source| CoreError::Io { path: dest, source })?;
+    if let Err(e) = crate::fsx::copy_file_durable(src, &dest) {
+        // Only goes when empty: the attempt's other photos stay.
+        let _ = std::fs::remove_dir(&dir);
+        return Err(full(dest, e));
+    }
     Ok(name)
 }
 
