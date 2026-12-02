@@ -25,7 +25,7 @@
 
 ## Review Focus
 
-- A print logged late (printed before the last weigh-in) must not change remaining. Test in Task 2.
+- A print logged late (printed before the last weigh-in) must not change remaining. Test in Task 3.
 - Editing an attempt's `printed_at` across a weigh-in moves its usage across it. Test in Task 3.
 - Deleting a spool that prints reference is refused; Mark used up works. Test in Task 2.
 - A 3MF with several plates or filaments, or no slice info, gives sensible prefill or none (never an error dialog). Test in Task 4.
