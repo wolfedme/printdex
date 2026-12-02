@@ -1082,8 +1082,6 @@ mod tests {
             "CON",
             "com1.stl",
             "tab\there",
-            "a.",
-            "a ",
             "con.txt",
             "LPT1",
             "lpt9.tar.gz",

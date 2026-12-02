@@ -127,6 +127,11 @@ const RESTORED_INFIX: &str = ".restored-";
 /// [`sweep_temp_files`] removes.
 const TEMP_INFIX: &str = ".tmp-";
 
+/// Start of the name of the file a scan creates (and its temporary sibling,
+/// which starts the same way) to see whether a library can be written to.
+/// The watcher ignores these names.
+pub const PROBE_PREFIX: &str = ".printdex-probe-";
+
 /// Infix of the name a case-only rename parks the user's own entry under
 /// between its two steps. [`sweep_temp_files`] never matches it: a leftover
 /// is the user's file or folder, not a temporary.

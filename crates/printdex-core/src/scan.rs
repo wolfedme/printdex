@@ -212,15 +212,34 @@ fn threemf_material(fs: &dyn Fs, path: &Path) -> Option<String> {
 }
 
 /// Whether a file can be created in `root`: writes a tiny hidden file and
-/// removes it again. Nothing stays behind either way. A refusal is
-/// information, not an error.
-fn probe_writable(root: &Path) -> bool {
-    let probe = root.join(format!(".printdex-probe-{}", std::process::id()));
-    let ok = crate::fsx::durable_write(&probe, b"probe", crate::fsx::Durability::Cache).is_ok();
-    if ok {
-        let _ = std::fs::remove_file(&probe);
+/// removes it again. Nothing stays behind either way. `None` when the probe
+/// failed for a reason that says nothing about permissions (full disk, a
+/// flaky share): the flag then keeps what it was.
+fn probe_writable(root: &Path) -> Option<bool> {
+    use std::io::ErrorKind;
+    let probe = root.join(format!(
+        "{}{}",
+        crate::fsx::PROBE_PREFIX,
+        std::process::id()
+    ));
+    match crate::fsx::durable_write(&probe, b"probe", crate::fsx::Durability::Cache) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            Some(true)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Some(false)
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "write probe failed for another reason; read-only flag kept");
+            None
+        }
     }
-    ok
 }
 
 /// Scans `lib` and writes the result. Emits `ScanStarted`, `ScanProgress`
@@ -550,8 +569,11 @@ async fn run_scan_with(
         let root = lib.path.clone();
         let writable = tokio::task::spawn_blocking(move || probe_writable(&root))
             .await
-            .unwrap_or(true);
-        if let Err(e) = db.set_library_read_only(lib.id, !writable).await {
+            .ok()
+            .flatten();
+        if let Some(writable) = writable
+            && let Err(e) = db.set_library_read_only(lib.id, !writable).await
+        {
             tracing::warn!(error = %e, "could not record whether the library is writable");
         }
         // The scan reached the folder: rows missing longer than the grace

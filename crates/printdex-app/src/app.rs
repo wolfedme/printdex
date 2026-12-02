@@ -3105,6 +3105,31 @@ mod tests {
     }
 
     #[test]
+    fn read_only_library_turns_file_actions_off() {
+        let mut a = app();
+        let (mut ro, rw) = (library("Locked"), library("Open"));
+        ro.read_only = true;
+        let (mut in_ro, mut in_rw) = (hit("a"), hit("b"));
+        in_ro.library_id = ro.id;
+        in_rw.library_id = rw.id;
+        a.libraries = vec![ro, rw];
+        a.search.hits = vec![in_ro.clone(), in_rw.clone()];
+        a.selected = Some(in_rw.id);
+        assert!(!a.targets_read_only());
+        a.selected = Some(in_ro.id);
+        assert!(a.targets_read_only());
+        // One model in a read-only library is enough.
+        a.files.picked = vec![in_rw.id, in_ro.id];
+        assert!(a.targets_read_only());
+        a.files.picked = vec![in_rw.id];
+        assert!(!a.targets_read_only());
+        // And the actions do nothing there.
+        a.files.picked = vec![in_ro.id];
+        let _ = a.update(Message::Files(crate::files::Fx::AskTrash));
+        assert!(a.files.dialog.is_none());
+    }
+
+    #[test]
     fn monitor_events_mark_libraries_offline_and_back() {
         let mut a = app();
         let lib = library("NAS");

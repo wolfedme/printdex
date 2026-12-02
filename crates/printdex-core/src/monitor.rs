@@ -274,7 +274,11 @@ fn relevant(root: &Path, path: &Path) -> Option<String> {
         };
         parts.push(name);
     }
-    if !cut && parts.last().is_some_and(|n| is_sidecar_name(n)) {
+    if !cut
+        && parts
+            .last()
+            .is_some_and(|n| is_sidecar_name(n) || n.starts_with(crate::fsx::PROBE_PREFIX))
+    {
         return None;
     }
     Some(parts.join("/"))
@@ -497,6 +501,12 @@ mod tests {
         assert_eq!(relevant(root, Path::new("/elsewhere/x")), None);
         assert_eq!(relevant(root, Path::new("/lib/a/.printdex.toml")), None);
         assert_eq!(relevant(root, Path::new("/lib/.b.stl.printdex.toml")), None);
+        // The write probe a full scan makes, and its temporary file.
+        assert_eq!(relevant(root, Path::new("/lib/.printdex-probe-42")), None);
+        assert_eq!(
+            relevant(root, Path::new("/lib/.printdex-probe-42.tmp-0123abcd")),
+            None
+        );
     }
 
     #[cfg(unix)]

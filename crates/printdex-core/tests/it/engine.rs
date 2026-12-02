@@ -575,3 +575,23 @@ async fn same_folder_twice_via_symlink_is_refused() {
     ));
     assert_eq!(f.engine.libraries().await.unwrap().len(), 1);
 }
+
+/// A probe that fails for a reason other than permissions (a full disk)
+/// says nothing about the folder: the flag stays as it was.
+#[tokio::test]
+async fn probe_failing_for_another_reason_keeps_the_flag() {
+    use printdex_core::fsx::faults::{self, Action, Op};
+    use std::io::ErrorKind;
+    let f = Fx::new().await;
+    let root = f.lib(&["Hook/hook.stl"]);
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    let _g = faults::arm(&root, Op::Write, 0, Action::Fail(ErrorKind::StorageFull));
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    assert!(!read_only(&f.engine, lib.id).await);
+    // Nothing is left behind.
+    let names: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+}
