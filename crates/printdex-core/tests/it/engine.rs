@@ -411,31 +411,36 @@ async fn skipped_files_are_recorded() {
         return;
     }
     let root = f.lib(&["Dragon/a.stl", "Orc/orc.stl", "Locked/b.stl"]);
-    fs::write(root.join(OsStr::from_bytes(b"Bad\xff.stl")), b"x").unwrap();
+    // APFS refuses names that aren't UTF-8, so only Linux gets the bad name;
+    // the permission half runs on every unix.
+    let non_utf8 = cfg!(target_os = "linux");
+    if non_utf8 {
+        fs::write(root.join(OsStr::from_bytes(b"Bad\xff.stl")), b"x").unwrap();
+    }
     fs::set_permissions(root.join("Locked"), fs::Permissions::from_mode(0o000)).unwrap();
     let lib = f.engine.add_library(&root, None).await.unwrap();
     let scanned = f.engine.rescan(lib.id, go()).await;
     fs::set_permissions(root.join("Locked"), fs::Permissions::from_mode(0o755)).unwrap();
     let summary = scanned.unwrap();
-    assert_eq!(summary.skipped, 2);
+    let mut want = vec![("Locked", SkipReason::Unreadable)];
+    if non_utf8 {
+        want.insert(0, ("Bad\u{fffd}.stl", SkipReason::NonUtf8));
+    }
+    let n = want.len() as u64;
+    assert_eq!(summary.skipped, n);
     let (total, list) = f.engine.skipped_files(lib.id, 50).await.unwrap();
-    assert_eq!(total, 2);
+    assert_eq!(total, n);
     let got: Vec<(&str, SkipReason)> = list.iter().map(|s| (s.path.as_str(), s.reason)).collect();
-    assert_eq!(
-        got,
-        vec![
-            ("Bad\u{fffd}.stl", SkipReason::NonUtf8),
-            ("Locked", SkipReason::Unreadable)
-        ]
-    );
+    assert_eq!(got, want);
     // Siblings are indexed, and the list can be cut short.
     assert_eq!(f.engine.search("dragon", 10).await.unwrap().len(), 1);
     assert_eq!(f.engine.search("orc", 10).await.unwrap().len(), 1);
     let (total, list) = f.engine.skipped_files(lib.id, 1).await.unwrap();
-    assert_eq!((total, list.len()), (2, 1));
+    assert_eq!((total, list.len()), (n, 1));
 }
 
-#[cfg(unix)]
+// APFS refuses names that aren't UTF-8 (os error 92), as in walk.rs.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn skips_are_replaced_on_rescan() {
     use std::ffi::OsStr;
@@ -453,7 +458,8 @@ async fn skips_are_replaced_on_rescan() {
     assert_eq!((total, list.len()), (0, 0));
 }
 
-#[cfg(unix)]
+// APFS refuses names that aren't UTF-8 (os error 92), as in walk.rs.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn subtree_scan_replaces_only_its_own_skips() {
     use std::ffi::OsStr;
