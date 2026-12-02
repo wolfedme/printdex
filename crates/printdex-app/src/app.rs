@@ -160,6 +160,7 @@ pub enum Screen {
     Library,
     Model(ModelId),
     Settings,
+    Filament,
 }
 
 /// Startup state.
@@ -273,6 +274,8 @@ pub struct App {
     /// Settings › Sync, the sidebar sync line and the model view's
     /// "Edited elsewhere".
     pub sync: crate::sync_ui::SyncUi,
+    /// The Filament screen and its forms.
+    pub filament: crate::filament_ui::FilamentUi,
     /// Restore wizard, library relinks and single-model restore.
     pub restore: crate::restore_ui::RestoreUi,
     /// Watches libraries for changes and offline shares while the app runs.
@@ -369,6 +372,8 @@ pub enum Message {
     Updates(crate::updates::Ux),
     Backup(crate::backup_ui::Bx),
     Sync(crate::sync_ui::Sx),
+    Filament(crate::filament_ui::Fx),
+    OpenFilament,
     Restore(crate::restore_ui::Rx),
     Libraries(Result<LibrarySnapshot, Arc<CoreError>>),
     Engine(EngineEvent),
@@ -474,6 +479,7 @@ impl App {
             updates: crate::updates::Updates::default(),
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
+            filament: crate::filament_ui::FilamentUi::default(),
             restore: crate::restore_ui::RestoreUi::default(),
             files: crate::files::FilesUi {
                 apps,
@@ -683,7 +689,7 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Screen::Settings => Vec::new(),
+            Screen::Settings | Screen::Filament => Vec::new(),
             Screen::Library => {
                 let hits = &self.search.hits;
                 let vp = self.grid_viewport();
@@ -738,12 +744,16 @@ impl App {
                     self.start_backups(),
                     self.start_sync(),
                     self.load_pending(),
+                    // The sidebar shows how many filaments to reorder.
+                    self.load_filament(),
                 ])
             }
             Message::Files(f) => self.on_files(f),
             Message::Updates(u) => self.on_updates(u),
             Message::Backup(b) => self.on_backup(b),
             Message::Sync(m) => self.on_sync(m),
+            Message::Filament(m) => self.on_filament(m),
+            Message::OpenFilament => self.open_filament(),
             Message::Restore(r) => self.on_restore(r),
             Message::MonitorStarted(monitor) => {
                 self.monitor = Some(monitor);
@@ -931,7 +941,9 @@ impl App {
                 self.step_part(mv);
                 Task::none()
             }
-            Message::Nav(_) if self.screen == Screen::Settings => Task::none(),
+            Message::Nav(_) if matches!(self.screen, Screen::Settings | Screen::Filament) => {
+                Task::none()
+            }
             Message::Nav(mv) => self.navigate(mv),
             Message::FocusMove(forward) => {
                 if forward {
@@ -971,6 +983,15 @@ impl App {
             }
             Message::Escape if self.renaming.is_some() => self.update(Message::CancelRename),
             Message::Escape if self.confirm_remove.is_some() => self.update(Message::CancelRemove),
+            Message::Escape
+                if self.screen == Screen::Filament
+                    && (self.filament.panel.is_some() || self.filament.selected.is_some()) =>
+            {
+                if self.filament.panel.take().is_none() {
+                    self.filament.selected = None;
+                }
+                Task::none()
+            }
             Message::Escape if self.screen != Screen::Library => self.update(Message::Back),
             Message::Escape if self.filter_menu => {
                 self.filter_menu = false;
@@ -1526,7 +1547,7 @@ impl App {
                 let ticket = self.search.refresh();
                 Task::batch([self.load_lists(), self.run_search(ticket)])
             }
-            EngineEvent::FilamentChanged => Task::none(),
+            EngineEvent::FilamentChanged => self.load_filament(),
             EngineEvent::SidecarForeign { library } => {
                 let name = self
                     .library(library)

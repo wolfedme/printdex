@@ -316,7 +316,7 @@ async fn unknown_spool_refused() {
         e.model_data(m)
             .await
             .unwrap()
-            .map_or(true, |d| d.attempts.is_empty())
+            .is_none_or(|d| d.attempts.is_empty())
     );
 }
 

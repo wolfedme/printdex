@@ -161,6 +161,9 @@ impl Engine {
     pub async fn log_attempt(&self, id: ModelId, attempt: &NewAttempt) -> Result<AttemptId> {
         let a = self.db.log_attempt(id, attempt).await?;
         self.changed(id);
+        if !attempt.spools.is_empty() {
+            let _ = self.events.send(EngineEvent::FilamentChanged);
+        }
         Ok(a)
     }
 
@@ -168,6 +171,8 @@ impl Engine {
     pub async fn update_attempt(&self, attempt: &Attempt) -> Result<()> {
         let model = self.db.update_attempt(attempt).await?;
         self.changed(model);
+        // Its spool use may have changed or gone.
+        let _ = self.events.send(EngineEvent::FilamentChanged);
         Ok(())
     }
 
@@ -177,6 +182,8 @@ impl Engine {
         let paths: Vec<_> = photos.into_iter().map(|p| p.path).collect();
         let _ = tokio::task::spawn_blocking(move || crate::photos::delete_files(&paths)).await;
         self.changed(model);
+        // Grams it took go back to its spools.
+        let _ = self.events.send(EngineEvent::FilamentChanged);
         Ok(())
     }
 

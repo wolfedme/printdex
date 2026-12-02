@@ -9,7 +9,8 @@ use std::time::Duration;
 use iced::Task;
 use iced::widget::{operation, text_editor};
 use printdex_core::{
-    Adhesion, AttemptId, AttemptResult, CoreError, Engine, ModelId, PhotoId, Supports,
+    Adhesion, AttemptId, AttemptResult, CoreError, Engine, FilamentId, ModelId, PhotoId,
+    PrefillRow, SpoolId, Supports,
 };
 
 use crate::app::{App, Message, Screen};
@@ -176,6 +177,14 @@ pub enum Pr {
     Done(Result<(), Arc<CoreError>>),
     HideToast(u64),
     Unmark(AttemptId),
+    /// Spool rows worked out from the sliced file and the drawer.
+    Prefill(Vec<PrefillRow>),
+    SpoolPick(usize, SpoolId),
+    SpoolGrams(usize, String),
+    AddSpoolRow,
+    RemoveSpoolRow(usize),
+    /// Recipe editor: the filament it is printed with.
+    RecipeFilament(Option<FilamentId>),
 }
 
 impl From<Pr> for Message {
@@ -252,6 +261,7 @@ impl App {
                 };
                 let data = self.org.data_for(id);
                 let recipe = data.and_then(|d| d.recipe.as_ref());
+                let msg_is_log = matches!(msg, Pr::OpenLog);
                 let form = match msg {
                     Pr::OpenLog => {
                         let last = data
@@ -279,7 +289,18 @@ impl App {
                 self.prints.note_for = None;
                 self.prints.form = Some(form);
                 self.motion.panel_opened(std::time::Instant::now());
-                Task::batch([self.load_printers(), operation::focus(printer_input_id())])
+                let prefill = match (msg_is_log, self.engine.clone()) {
+                    (true, Some(engine)) => Task::perform(
+                        async move { engine.usage_prefill(id, &[]).await.unwrap_or_default() },
+                        |rows| Message::Prints(Pr::Prefill(rows)),
+                    ),
+                    _ => Task::none(),
+                };
+                Task::batch([
+                    self.load_printers(),
+                    operation::focus(printer_input_id()),
+                    prefill,
+                ])
             }
             Pr::Close => {
                 self.prints.form = None;
@@ -344,6 +365,65 @@ impl App {
             Pr::Notes(action) => {
                 if let Some(f) = &mut self.prints.form {
                     f.notes.perform(action);
+                }
+                Task::none()
+            }
+            Pr::Prefill(rows) => {
+                if let Some(f) = &mut self.prints.form {
+                    f.apply_prefill(&rows);
+                }
+                Task::none()
+            }
+            Pr::SpoolPick(i, spool) => {
+                if let Some(f) = &mut self.prints.form {
+                    if f.spools.is_empty() {
+                        f.spools.push(crate::log_form::SpoolRow::blank());
+                    }
+                    if let Some(r) = f.spools.get_mut(i) {
+                        r.spool = Some(spool);
+                        r.wanted = None;
+                    }
+                    f.spools_touched = true;
+                }
+                Task::none()
+            }
+            Pr::SpoolGrams(i, g) => {
+                if let Some(f) = &mut self.prints.form {
+                    if f.spools.is_empty() {
+                        f.spools.push(crate::log_form::SpoolRow::blank());
+                    }
+                    if let Some(r) = f.spools.get_mut(i) {
+                        r.grams = g;
+                    }
+                    f.spools_touched = true;
+                    if f.error.as_ref().is_some_and(|(x, _)| *x == Field::Spools) {
+                        f.error = None;
+                    }
+                }
+                Task::none()
+            }
+            Pr::AddSpoolRow => {
+                if let Some(f) = &mut self.prints.form {
+                    if f.spools.is_empty() {
+                        f.spools.push(crate::log_form::SpoolRow::blank());
+                    }
+                    f.spools.push(crate::log_form::SpoolRow::blank());
+                    f.spools_touched = true;
+                }
+                Task::none()
+            }
+            Pr::RemoveSpoolRow(i) => {
+                if let Some(f) = &mut self.prints.form
+                    && i < f.spools.len()
+                {
+                    f.spools.remove(i);
+                    f.spools_touched = true;
+                }
+                Task::none()
+            }
+            Pr::RecipeFilament(id) => {
+                if let Some(f) = &mut self.prints.form {
+                    f.recipe_filament = id;
                 }
                 Task::none()
             }
@@ -614,6 +694,7 @@ mod tests {
             photos: vec![],
             number: 1,
             updated_at: 0,
+            spools: vec![],
         }
     }
 

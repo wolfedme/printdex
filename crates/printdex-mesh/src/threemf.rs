@@ -507,7 +507,7 @@ pub fn filament_usage<R: Read + Seek>(reader: R, limits: Limits) -> Result<Vec<F
     let mut zip =
         zip::ZipArchive::new(BufReader::with_capacity(1 << 16, reader)).map_err(zip_err)?;
     let cap = limits.max_entry_bytes.min(MAX_CONFIG);
-    let Some(name) = entry_name(&mut zip, "Metadata/slice_info.config") else {
+    let Some(name) = entry_name(&zip, "Metadata/slice_info.config") else {
         return Ok(Vec::new());
     };
     let bytes = read_entry(&mut zip, &name, cap)?;

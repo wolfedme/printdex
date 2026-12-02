@@ -15,7 +15,7 @@ use crate::theme::{self, Palette};
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     // The scope is highlighted only while the library is on screen.
-    let on_library = app.screen != Screen::Settings;
+    let on_library = !matches!(app.screen, Screen::Settings | Screen::Filament);
     let scope = &app.search.query.scope;
     let active = |s: &Scope| on_library && scope == s;
 
@@ -223,6 +223,62 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         foot = foot.push(line);
     }
 
+    let on_filament = app.screen == Screen::Filament;
+    let low = app.filament.low_count();
+    let mut filament_row = row![
+        icons::icon(
+            Icon::Spool,
+            theme::ICON,
+            if on_filament {
+                p.t.accent_ink
+            } else {
+                p.n.on_rail_2
+            }
+        ),
+        text(t("sidebar-filament"))
+            .size(theme::SIZE_BODY)
+            .width(Length::Fill),
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
+    if low > 0 {
+        filament_row = filament_row.push(
+            container(
+                text(low.to_string())
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.status.partial),
+            )
+            .padding([0.0, theme::S3])
+            .style(move |_| container::Style {
+                background: Some(p.status.partial_soft.into()),
+                border: iced::Border {
+                    radius: theme::RADIUS_CHIP.into(),
+                    ..iced::Border::default()
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+    let filament = super::widgets::with_tip(
+        p,
+        button(filament_row)
+            .width(Length::Fill)
+            .height(theme::RAIL_ITEM_HEIGHT)
+            .padding([5, 8])
+            .style(move |_, status| p.rail_item(on_filament, status))
+            .on_press(if on_filament {
+                Message::Back
+            } else {
+                Message::OpenFilament
+            }),
+        if low > 0 {
+            t_args("sidebar-filament-low", &[("n", Arg::count(low as u64))])
+        } else {
+            t("sidebar-filament-tip")
+        },
+    );
+
     let on_settings = app.screen == Screen::Settings;
     let settings = button(
         row![
@@ -257,7 +313,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     });
 
     container(
-        column![groups, foot, settings]
+        column![groups, foot, filament, settings]
             .spacing(theme::S4)
             .height(Length::Fill),
     )

@@ -296,12 +296,13 @@ pub fn format_color(c: [u8; 3]) -> String {
 
 /// Rough distance between two colours (0 same, ~442 black to white).
 pub fn color_distance(a: [u8; 3], b: [u8; 3]) -> f32 {
-    let d = |i: usize| f32::from(a[i]) - f32::from(b[i]);
+    let [ar, ag, ab] = a.map(f32::from);
+    let [br, bg, bb] = b.map(f32::from);
     // Weighted for how the eye sees it ("redmean" approximation).
-    let r = (f32::from(a[0]) + f32::from(b[0])) / 2.0;
-    ((2.0 + r / 256.0) * d(0).powi(2)
-        + 4.0 * d(1).powi(2)
-        + (2.0 + (255.0 - r) / 256.0) * d(2).powi(2))
+    let r = (ar + br) / 2.0;
+    ((2.0 + r / 256.0) * (ar - br).powi(2)
+        + 4.0 * (ag - bg).powi(2)
+        + (2.0 + (255.0 - r) / 256.0) * (ab - bb).powi(2))
     .sqrt()
         / 3.0
 }
