@@ -484,7 +484,12 @@ impl Engine {
                 let journal_copy = || {
                     handle
                         .block_on(db.set_step_how(op, i, How::Copy))
-                        .map_err(|e| io::Error::other(e.to_string()))
+                        .map_err(|e| match db.classify(e) {
+                            CoreError::DiskFull(path) => {
+                                io::Error::new(io::ErrorKind::StorageFull, DatabaseFull(path))
+                            }
+                            e => io::Error::other(e.to_string()),
+                        })
                 };
                 match do_step(
                     &work_roots[&s.from_lib],
@@ -713,9 +718,24 @@ impl From<(PathBuf, io::Error)> for StepFailure {
     }
 }
 
+/// The database (this file) could not journal a step: its disk is full.
+#[derive(Debug)]
+struct DatabaseFull(PathBuf);
+
+impl std::fmt::Display for DatabaseFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the disk holding {} is full", self.0.display())
+    }
+}
+
+impl std::error::Error for DatabaseFull {}
+
 /// The error for a failed step: a taken name, links that can't be copied
 /// between drives, a full disk, or the I/O error.
 fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
+    if let Some(DatabaseFull(db)) = e.get_ref().and_then(|r| r.downcast_ref::<DatabaseFull>()) {
+        return CoreError::DiskFull(db.clone());
+    }
     if fsx::is_storage_full(&e) {
         return CoreError::DiskFull(path.parent().unwrap_or(path).to_path_buf());
     }

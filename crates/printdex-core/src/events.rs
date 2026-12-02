@@ -128,8 +128,9 @@ pub enum EngineEvent {
     },
     /// A background writer (sidecars, thumbnail cache) hit a full disk.
     /// `path` is the folder it writes to (a library root, the thumbnail
-    /// cache, the data folder). Sent at most once per 10 minutes per
-    /// folder; the writer keeps its work and finishes once there is space.
+    /// cache, the database file). Sent at most once per 10 minutes per
+    /// folder (not per volume: two folders on one disk can each send it);
+    /// the writer keeps its work and finishes once there is space.
     DiskFull {
         path: PathBuf,
     },

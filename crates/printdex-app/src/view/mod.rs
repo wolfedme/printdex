@@ -279,10 +279,10 @@ fn update_banner(app: &App, p: Palette) -> Option<Element<'_, Message>> {
 
 /// Bottom right, notes that stay until dismissed: one per engine task that
 /// stopped after repeated errors (with the crash notice's "Report a bug"),
-/// one per folder on a full disk, and where a damaged database was set
+/// one for a full disk (the last folder reported), and where a damaged database was set
 /// aside.
 pub fn task_stopped(app: &App, p: Palette) -> Option<Element<'_, Message>> {
-    if app.stopped.is_empty() && app.disk_full.is_empty() && app.boot_note.is_none() {
+    if app.stopped.is_empty() && app.disk_full.is_none() && app.boot_note.is_none() {
         return None;
     }
     let dismiss = |msg: Message| {
@@ -307,13 +307,13 @@ pub fn task_stopped(app: &App, p: Palette) -> Option<Element<'_, Message>> {
             dismiss(Message::DismissBootNote),
         ]));
     }
-    for path in &app.disk_full {
+    if let Some(path) = &app.disk_full {
         cards = cards.push(card(row![
             icons::icon(Icon::Alert, theme::ICON_DENSE, p.status.fail),
             text(disk_full_text(path))
                 .size(theme::SIZE_CAPTION)
                 .width(Length::Fill),
-            dismiss(Message::DismissDiskFull(path.clone())),
+            dismiss(Message::DismissDiskFull),
         ]));
     }
     for &task in &app.stopped {

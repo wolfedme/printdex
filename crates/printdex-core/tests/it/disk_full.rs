@@ -174,6 +174,76 @@ async fn sidecar_disk_full_keeps_queue_and_reports_once() {
     assert!(f.disk_full_events().is_empty());
 }
 
+/// A write a full disk deferred is still owed after the engine closes:
+/// the next open writes it.
+#[tokio::test]
+async fn sidecar_owed_across_restart_is_written() {
+    let f = Fx::new(&[("Bin/bin.stl", b"solid")]).await;
+    let id = f.find("Bin").await;
+    let full: Vec<FaultGuard> = (0..8)
+        .map(|k| faults::arm(f.root(), Op::Write, k, Action::Fail(ErrorKind::StorageFull)))
+        .collect();
+    f.engine.add_tag(id, "keeper").await.unwrap();
+    f.engine.flush_sidecars().await;
+    f.engine.close().await;
+    assert!(full.iter().map(FaultGuard::fired).sum::<usize>() >= 1);
+    let Fx {
+        dir, engine, lib, ..
+    } = f;
+    drop(engine);
+    drop(full);
+    let side = lib.path.join("Bin/.printdex.toml");
+    assert!(!side.exists());
+    let engine = Engine::open_with_cache(&dir.path().join("data"), &dir.path().join("cache"))
+        .await
+        .unwrap();
+    engine.flush_sidecars().await;
+    let file = SidecarFile::parse(&fs::read_to_string(&side).unwrap()).unwrap();
+    assert_eq!(file.tags, ["keeper"]);
+    // Written: no longer owed, so a third open has nothing to do.
+    engine.close().await;
+    drop(engine);
+    fs::remove_file(&side).unwrap();
+    let engine = Engine::open_with_cache(&dir.path().join("data"), &dir.path().join("cache"))
+        .await
+        .unwrap();
+    engine.flush_sidecars().await;
+    assert!(!side.exists(), "the owed flag was cleared");
+}
+
+/// Without a flush, the writer tries again on its own once the backoff has
+/// passed. The clock is paused only to jump over the wait: SQLite runs on
+/// its own threads, and paused time would also fire the pool's timeouts.
+#[tokio::test]
+async fn sidecar_disk_full_retries_after_backoff() {
+    let mut f = Fx::new(&[("Bin/bin.stl", b"solid")]).await;
+    let id = f.find("Bin").await;
+    let full: Vec<FaultGuard> = (0..2)
+        .map(|k| faults::arm(f.root(), Op::Write, k, Action::Fail(ErrorKind::StorageFull)))
+        .collect();
+    f.engine.add_tag(id, "keeper").await.unwrap();
+    // Two failed tries: the next waits the second backoff step, 5 s.
+    f.engine.flush_sidecars().await;
+    f.engine.flush_sidecars().await;
+    assert_eq!(full.iter().map(FaultGuard::fired).sum::<usize>(), 2);
+    let side = f.root().join("Bin/.printdex.toml");
+    assert!(!side.exists());
+    let real = std::time::Instant::now();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5) + Duration::from_millis(10)).await;
+    tokio::time::resume();
+    while !side.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            real.elapsed() < Duration::from_secs(5),
+            "the write waited for real time, not for the backoff"
+        );
+    }
+    let file = SidecarFile::parse(&fs::read_to_string(&side).unwrap()).unwrap();
+    assert_eq!(file.tags, ["keeper"]);
+    assert_eq!(f.disk_full_events().len(), 1);
+}
+
 #[tokio::test]
 async fn thumb_cache_full_pauses_cache_not_rendering() {
     let names = ["a", "b", "c", "d", "e"];
@@ -189,10 +259,13 @@ async fn thumb_cache_full_pauses_cache_not_rendering() {
         targets.push(ThumbTarget::Model(f.find(n).await));
     }
     let cache = f.dir.path().join("cache");
-    // The first cache write finds the disk full; any later one would be
-    // counted by the other guards.
-    let full = faults::arm(&cache, Op::Write, 0, Action::Fail(ErrorKind::StorageFull));
-    let later: Vec<FaultGuard> = (1..16)
+    // The disk is full for the first writes; the workers may each have
+    // one write under way when the first fails (at most 4 workers), and any
+    // write after that would be counted by the other guards.
+    let full: Vec<FaultGuard> = (0..4)
+        .map(|k| faults::arm(&cache, Op::Write, k, Action::Fail(ErrorKind::StorageFull)))
+        .collect();
+    let later: Vec<FaultGuard> = (4..16)
         .map(|k| faults::arm(&cache, Op::Write, k, Action::Before(Box::new(|_| {}))))
         .collect();
     f.engine.thumbnails().request_visible(targets.clone());
@@ -222,8 +295,11 @@ async fn thumb_cache_full_pauses_cache_not_rendering() {
         );
     }
     assert_eq!(disk_full.len(), 1, "{disk_full:?}");
-    let attempts = full.fired() + later.iter().map(FaultGuard::fired).sum::<usize>();
-    assert_eq!(attempts, 1, "one write attempt, then the cache pauses");
+    let attempts: usize = full.iter().chain(&later).map(FaultGuard::fired).sum();
+    assert!(
+        (1..=4).contains(&attempts),
+        "at most one write per worker, then the cache pauses ({attempts})"
+    );
     let left = files_under(&cache);
     assert!(left.is_empty(), "{left:?}");
 }

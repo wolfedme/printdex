@@ -236,6 +236,8 @@ impl Engine {
             events.clone(),
             disk_full,
         );
+        // Writes a full disk kept from finishing last time.
+        sidecars.queue_owed(&db).await;
         let engine = Engine {
             db,
             events,
@@ -349,48 +351,63 @@ impl Engine {
         self.events.subscribe()
     }
 
+    /// Runs a command the user started that writes the database. Every
+    /// public command that writes (here, in `user_data.rs`, and file
+    /// actions through `execute`) goes through it, so a full disk under the
+    /// database is [`CoreError::DiskFull`] with the database file rather
+    /// than a raw `SQLITE_FULL`. Background work classifies its own errors.
+    pub(crate) async fn user_write<T>(
+        &self,
+        f: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        f.await.map_err(|e| self.db.classify(e))
+    }
+
     /// Registers a library folder. The path must be an existing directory
     /// with a UTF-8 path that neither contains nor lies inside another library.
     pub async fn add_library(&self, path: &Path, display_name: Option<String>) -> Result<Library> {
-        let path = match dunce::canonicalize(path) {
-            Ok(p) => p,
-            // A symlink (or mount point) whose target is unreachable is an
-            // offline share, not a bad path.
-            Err(_) if std::fs::symlink_metadata(path).is_ok() => {
-                return Err(CoreError::LibraryOffline(path.to_path_buf()));
+        self.user_write(async {
+            let path = match dunce::canonicalize(path) {
+                Ok(p) => p,
+                // A symlink (or mount point) whose target is unreachable is an
+                // offline share, not a bad path.
+                Err(_) if std::fs::symlink_metadata(path).is_ok() => {
+                    return Err(CoreError::LibraryOffline(path.to_path_buf()));
+                }
+                Err(_) => return Err(CoreError::LibraryPathInvalid(path.to_path_buf())),
+            };
+            if !path.is_dir() || path.to_str().is_none() {
+                return Err(CoreError::LibraryPathInvalid(path));
             }
-            Err(_) => return Err(CoreError::LibraryPathInvalid(path.to_path_buf())),
-        };
-        if !path.is_dir() || path.to_str().is_none() {
-            return Err(CoreError::LibraryPathInvalid(path));
-        }
-        for existing in self.db.libraries().await? {
-            if path.starts_with(&existing.path) || existing.path.starts_with(&path) {
-                return Err(CoreError::LibraryOverlaps {
-                    existing: existing.path,
-                });
+            for existing in self.db.libraries().await? {
+                if path.starts_with(&existing.path) || existing.path.starts_with(&path) {
+                    return Err(CoreError::LibraryOverlaps {
+                        existing: existing.path,
+                    });
+                }
             }
-        }
-        let display_name = display_name
-            .filter(|n| !n.trim().is_empty())
-            .or_else(|| path.file_name().and_then(|n| n.to_str()).map(str::to_owned))
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let probe = path.clone();
-        let kind = tokio::task::spawn_blocking(move || crate::volume::detect(&probe))
-            .await
-            .unwrap_or(LibraryKind::Local);
-        let lib = Library {
-            id: LibraryId::new(),
-            path,
-            display_name,
-            kind,
-            change_mode: ChangeMode::Auto,
-            sidecar_enabled: true,
-            last_full_scan_at: None,
-        };
-        self.db.insert_library(&lib).await?;
-        let _ = self.events.send(EngineEvent::LibraryAdded(lib.clone()));
-        Ok(lib)
+            let display_name = display_name
+                .filter(|n| !n.trim().is_empty())
+                .or_else(|| path.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let probe = path.clone();
+            let kind = tokio::task::spawn_blocking(move || crate::volume::detect(&probe))
+                .await
+                .unwrap_or(LibraryKind::Local);
+            let lib = Library {
+                id: LibraryId::new(),
+                path,
+                display_name,
+                kind,
+                change_mode: ChangeMode::Auto,
+                sidecar_enabled: true,
+                last_full_scan_at: None,
+            };
+            self.db.insert_library(&lib).await?;
+            let _ = self.events.send(EngineEvent::LibraryAdded(lib.clone()));
+            Ok(lib)
+        })
+        .await
     }
 
     /// All libraries, oldest first.
@@ -515,10 +532,13 @@ impl Engine {
     /// Sets how library `id` notices changes; a running monitor picks it
     /// up at once.
     pub async fn set_change_mode(&self, id: LibraryId, mode: ChangeMode) -> Result<Library> {
-        self.db.set_change_mode(id, mode).await?;
-        let lib = self.db.library(id).await?;
-        let _ = self.events.send(EngineEvent::LibraryChanged(lib.clone()));
-        Ok(lib)
+        self.user_write(async {
+            self.db.set_change_mode(id, mode).await?;
+            let lib = self.db.library(id).await?;
+            let _ = self.events.send(EngineEvent::LibraryChanged(lib.clone()));
+            Ok(lib)
+        })
+        .await
     }
 
     /// Searches models; see [`Db::search_models`].
@@ -554,26 +574,32 @@ impl Engine {
     /// Removes library `id` and everything Printdex knows about it. Files
     /// on disk are never touched. Fails while the library is scanning.
     pub async fn remove_library(&self, id: LibraryId) -> Result<()> {
-        if lock(&self.scanning).contains(&id) {
-            return Err(CoreError::AlreadyScanning(id));
-        }
-        if !self.db.delete_library(id).await? {
-            return Err(CoreError::LibraryNotFound(id));
-        }
-        let _ = self.events.send(EngineEvent::LibraryRemoved(id));
-        Ok(())
+        self.user_write(async {
+            if lock(&self.scanning).contains(&id) {
+                return Err(CoreError::AlreadyScanning(id));
+            }
+            if !self.db.delete_library(id).await? {
+                return Err(CoreError::LibraryNotFound(id));
+            }
+            let _ = self.events.send(EngineEvent::LibraryRemoved(id));
+            Ok(())
+        })
+        .await
     }
 
     /// Renames library `id`. Blank names are rejected.
     pub async fn rename_library(&self, id: LibraryId, name: &str) -> Result<Library> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(CoreError::LibraryNameInvalid);
-        }
-        self.db.rename_library(id, name).await?;
-        let lib = self.db.library(id).await?;
-        let _ = self.events.send(EngineEvent::LibraryRenamed(lib.clone()));
-        Ok(lib)
+        self.user_write(async {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(CoreError::LibraryNameInvalid);
+            }
+            self.db.rename_library(id, name).await?;
+            let lib = self.db.library(id).await?;
+            let _ = self.events.send(EngineEvent::LibraryRenamed(lib.clone()));
+            Ok(lib)
+        })
+        .await
     }
 
     /// Whether library `id`'s folder can be listed right now. Gives up
@@ -596,5 +622,41 @@ impl Engine {
     /// Row counts.
     pub async fn stats(&self) -> Result<Stats> {
         self.db.stats().await
+    }
+}
+
+#[cfg(test)]
+mod disk_full_tests {
+    use super::*;
+
+    /// A user command that writes the database on a full disk: the
+    /// database may not grow (`max_page_count` at its current size), so a
+    /// long new name can't be stored.
+    #[tokio::test]
+    async fn rename_library_on_full_database_is_disk_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        std::fs::create_dir_all(&root).unwrap();
+        let data = dir.path().join("data");
+        let engine = Engine::open_with_cache(&data, &dir.path().join("cache"))
+            .await
+            .unwrap();
+        let lib = engine.add_library(&root, None).await.unwrap();
+        let (pages,): (i64,) = sqlx::query_as("PRAGMA page_count")
+            .fetch_one(engine.db.writer())
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA max_page_count = {pages}"
+        )))
+        .execute(engine.db.writer())
+        .await
+        .unwrap();
+        let name = "n".repeat(512 * 1024);
+        let r = engine.rename_library(lib.id, &name).await;
+        assert!(
+            matches!(&r, Err(CoreError::DiskFull(p)) if *p == data.join(DB_FILE)),
+            "{r:?}"
+        );
     }
 }

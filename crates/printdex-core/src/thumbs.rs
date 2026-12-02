@@ -244,9 +244,10 @@ struct Inner {
     limit: AtomicU64,
     /// Something was written since the last eviction check.
     dirty: AtomicBool,
-    /// Held for each cache write, so only one write at a time can find
-    /// the disk full. Holds the end of the pause after one did.
-    paused_until: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// The end of the pause after a cache write found the disk full.
+    /// Checked before each write but not held during it, so the workers
+    /// already writing when the disk fills (at most one each) still try.
+    paused_until: Mutex<Option<tokio::time::Instant>>,
     disk_full: Arc<DiskFullNotice>,
 }
 
@@ -303,6 +304,15 @@ impl Gpu {
     }
 }
 
+/// What [`Inner::store`] did.
+enum Stored {
+    File(PathBuf),
+    /// The disk is full, now or recently (the cache is paused).
+    Full,
+    /// Not written for another reason.
+    Failed,
+}
+
 /// What a job produced.
 enum Outcome {
     Ready(ThumbSource, ThumbKind),
@@ -332,7 +342,7 @@ impl ThumbnailService {
             gpu: Arc::new(Gpu::default()),
             limit: AtomicU64::new(DEFAULT_CACHE_LIMIT),
             dirty: AtomicBool::new(true),
-            paused_until: tokio::sync::Mutex::new(None),
+            paused_until: Mutex::new(None),
             disk_full,
         });
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -756,14 +766,17 @@ impl Inner {
         .flatten()
     }
 
+    fn paused(&self) -> std::sync::MutexGuard<'_, Option<tokio::time::Instant>> {
+        self.paused_until.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Writes `bytes` under `key` with extension `ext`, atomically, and
-    /// returns the file; `None` when it wasn't written. While the cache is
-    /// paused (see the module docs) nothing is tried.
-    async fn store(&self, key: &str, ext: &str, bytes: &Arc<[u8]>) -> Option<PathBuf> {
-        let mut paused = self.paused_until.lock().await;
+    /// returns the file. While the cache is paused (see the module docs)
+    /// nothing is tried and the result is [`Stored::Full`].
+    async fn store(&self, key: &str, ext: &str, bytes: &Arc<[u8]>) -> Stored {
         let now = tokio::time::Instant::now();
-        if paused.is_some_and(|until| now < until) {
-            return None;
+        if self.paused().is_some_and(|until| now < until) {
+            return Stored::Full;
         }
         let path = self.path_for(key, ext);
         let (p, b) = (path.clone(), bytes.clone());
@@ -778,29 +791,31 @@ impl Inner {
         .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
         match written {
             Ok(()) => {
-                *paused = None;
                 self.dirty.store(true, Ordering::Relaxed);
-                Some(path)
+                Stored::File(path)
             }
             Err(e) if crate::fsx::is_storage_full(&e) => {
-                *paused = Some(tokio::time::Instant::now() + CACHE_PAUSE);
+                *self.paused() = Some(tokio::time::Instant::now() + CACHE_PAUSE);
                 self.disk_full.report(self.root());
-                None
+                Stored::Full
             }
             Err(e) => {
                 tracing::debug!(path = %path.display(), error = %e, "cannot write to the thumbnail cache");
-                None
+                Stored::Failed
             }
         }
     }
 
-    /// Stores a rendered PNG: the cache file, or the PNG itself when the
-    /// cache can't take it.
-    async fn keep(&self, key: &str, png: Vec<u8>) -> ThumbSource {
+    /// Stores a rendered PNG: the cache file, or, while the disk is full,
+    /// the PNG itself. `None` when the cache can't be written for another
+    /// reason (as before the pause existed: no unbounded PNGs in memory
+    /// for, say, a read-only cache).
+    async fn keep(&self, key: &str, png: Vec<u8>) -> Option<ThumbSource> {
         let png: Arc<[u8]> = png.into();
         match self.store(key, "png", &png).await {
-            Some(path) => ThumbSource::File(path),
-            None => ThumbSource::Memory(png),
+            Stored::File(path) => Some(ThumbSource::File(path)),
+            Stored::Full => Some(ThumbSource::Memory(png)),
+            Stored::Failed => None,
         }
     }
 
@@ -853,7 +868,7 @@ impl Inner {
         })
         .await;
         match png {
-            Ok(png) => Some(self.keep(&key, png).await),
+            Ok(png) => self.keep(&key, png).await,
             Err(reason) => {
                 self.remember(&key, &reason).await;
                 None
@@ -884,7 +899,10 @@ impl Inner {
                 {
                     tracing::warn!(error = %e, "storing part measurements failed");
                 }
-                Outcome::Rendered(self.keep(&key, r.png).await, r.top)
+                match self.keep(&key, r.png).await {
+                    Some(source) => Outcome::Rendered(source, r.top),
+                    None => Outcome::Failed(ThumbFailure::Unreadable),
+                }
             }
             Err(reason) => {
                 self.remember(&key, &reason).await;
@@ -910,7 +928,10 @@ impl Inner {
         })
         .await;
         match png {
-            Ok(png) => Outcome::Ready(self.keep(&key, png).await, ThumbKind::Image),
+            Ok(png) => match self.keep(&key, png).await {
+                Some(source) => Outcome::Ready(source, ThumbKind::Image),
+                None => Outcome::Failed(ThumbFailure::Unreadable),
+            },
             Err(reason) => {
                 self.remember(&key, &reason).await;
                 Outcome::Failed(reason)

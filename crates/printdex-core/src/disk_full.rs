@@ -8,9 +8,10 @@
 //! root, the thumbnail cache), not by the mount point of its volume:
 //! finding the mount means listing every disk, and `sysinfo` asks each of
 //! them for its size, which can hang on a share that dropped. That is too
-//! much for an error path. So two libraries on one full disk can each show
-//! the toast once; one library never shows it more than once per ten
-//! minutes. Each engine has its own throttle.
+//! much for an error path. So two libraries on one full disk can each send
+//! the event once (the app shows a single toast and keeps the newest path);
+//! one folder never sends it more than once per ten minutes. Each engine
+//! has its own throttle.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

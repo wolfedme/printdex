@@ -24,13 +24,6 @@ impl Engine {
         let _ = self.events.send(EngineEvent::ModelDataChanged(id));
     }
 
-    /// Runs a command that writes what the user entered: a full disk
-    /// under the database is [`CoreError::DiskFull`] with the database
-    /// file.
-    async fn user_write<T>(&self, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-        f.await.map_err(|e| self.db.classify(e))
-    }
-
     fn lists_changed(&self) {
         self.sync.poke.notify_one();
         let _ = self.events.send(EngineEvent::OrganizeChanged);

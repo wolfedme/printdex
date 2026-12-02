@@ -561,6 +561,8 @@ pub async fn import_library(
 
 enum Cmd {
     Queue(ModelId),
+    /// A write owed from an earlier session (the disk was full).
+    Owed(ModelId),
     Flush(oneshot::Sender<()>),
 }
 
@@ -577,6 +579,7 @@ impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Cmd::Queue(id) => write!(f, "Queue({id})"),
+            Cmd::Owed(id) => write!(f, "Owed({id})"),
             Cmd::Flush(_) => f.write_str("Flush"),
         }
     }
@@ -624,6 +627,19 @@ impl SidecarWriter {
         let _ = self.tx.send(Cmd::Queue(id));
     }
 
+    /// Queues the writes a full disk kept from finishing in an earlier
+    /// session (flagged in the database). Called once at engine open.
+    pub(crate) async fn queue_owed(&self, db: &Db) {
+        match db.sidecar_pending_models().await {
+            Ok(ids) => {
+                for id in ids {
+                    let _ = self.tx.send(Cmd::Owed(id));
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot list owed sidecar writes"),
+        }
+    }
+
     /// Writes everything queued now and waits until it is done.
     pub async fn flush(&self) {
         let (done, wait) = oneshot::channel();
@@ -639,7 +655,9 @@ struct WriterState {
     rx: mpsc::UnboundedReceiver<Cmd>,
     pending: HashMap<ModelId, Instant>,
     /// Models whose last write found the disk full: how many times in a
-    /// row, which picks the wait before the next try.
+    /// row, which picks the wait before the next try. These are flagged as
+    /// owed in the database (`sidecar_pending`) until written, so a write
+    /// still waiting at close is queued again at the next open.
     full: HashMap<ModelId, usize>,
 }
 
@@ -663,6 +681,10 @@ async fn run(w: Writer, delay: Duration, state: Arc<tokio::sync::Mutex<WriterSta
             cmd = state.rx.recv() => match cmd {
                 Some(Cmd::Queue(id)) => {
                     state.pending.insert(id, Instant::now() + delay);
+                }
+                Some(Cmd::Owed(id)) => {
+                    state.full.entry(id).or_insert(0);
+                    state.pending.entry(id).or_insert(Instant::now() + delay);
                 }
                 Some(Cmd::Flush(done)) => {
                     w.write_due(state, None).await;
@@ -694,13 +716,18 @@ impl Writer {
             state.pending.remove(&id);
             let _gate = self.gate.lock().await;
             match write_now(&self.db, id, self.install).await {
-                Ok(_) => {
-                    state.full.remove(&id);
-                }
+                Ok(_) => self.settled(state, id).await,
                 Err(CoreError::DiskFull(folder)) => {
                     self.disk_full.report(&folder);
                     let tries = state.full.entry(id).or_insert(0);
                     *tries += 1;
+                    if *tries == 1
+                        && let Err(e) = self.db.set_sidecar_pending(id, true).await
+                    {
+                        // The database is likely on the full disk too; the
+                        // write is still retried while Printdex runs.
+                        tracing::warn!(model = %id, error = %e, "cannot mark a sidecar write as owed");
+                    }
                     let wait = RESTART_BACKOFF
                         .get(tries.saturating_sub(1))
                         .or(RESTART_BACKOFF.last())
@@ -711,10 +738,20 @@ impl Writer {
                     state.pending.entry(id).or_insert(Instant::now() + wait);
                 }
                 Err(e) => {
-                    state.full.remove(&id);
                     tracing::warn!(model = %id, error = %e, "cannot write sidecar; keeping data in the database only");
+                    self.settled(state, id).await;
                 }
             }
+        }
+    }
+
+    /// Model `id`'s write is done with (written, or failed for a reason
+    /// other than a full disk): it is no longer owed.
+    async fn settled(&self, state: &mut WriterState, id: ModelId) {
+        if state.full.remove(&id).is_some()
+            && let Err(e) = self.db.set_sidecar_pending(id, false).await
+        {
+            tracing::warn!(model = %id, error = %e, "cannot clear an owed sidecar write");
         }
     }
 }

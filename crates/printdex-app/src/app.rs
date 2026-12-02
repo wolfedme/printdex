@@ -309,9 +309,10 @@ pub struct App {
     /// Engine tasks that stopped after repeated errors, each with a toast
     /// until dismissed, oldest first.
     pub stopped: Vec<TaskName>,
-    /// Folders on a full disk that a background writer reported, each with
-    /// a toast until dismissed, oldest first.
-    pub disk_full: Vec<PathBuf>,
+    /// The folder on a full disk a background writer reported last: one
+    /// toast until dismissed, whatever the number of folders (a newer
+    /// report replaces the path).
+    pub disk_full: Option<PathBuf>,
     /// A startup note (a config file was set aside), shown once at boot.
     pub config_notice: Option<String>,
     /// Never save over `settings.toml`: it is broken and couldn't be set
@@ -387,8 +388,8 @@ pub enum Message {
     CrashNotice(CrashUx),
     /// Hide the "stopped after repeated errors" toast of this task.
     DismissTaskStopped(TaskName),
-    /// Hide the "disk is full" toast of this folder.
-    DismissDiskFull(PathBuf),
+    /// Hide the "disk is full" toast.
+    DismissDiskFull,
     Report(ReportUx),
     Updates(crate::updates::Ux),
     Backup(crate::backup_ui::Bx),
@@ -528,7 +529,7 @@ impl App {
             settings_section: SettingsSection::default(),
             crash,
             stopped: Vec::new(),
-            disk_full: Vec::new(),
+            disk_full: None,
             config_notice,
             settings_kept,
             apps_kept,
@@ -1300,8 +1301,8 @@ impl App {
                 self.stopped.retain(|t| *t != task);
                 Task::none()
             }
-            Message::DismissDiskFull(path) => {
-                self.disk_full.retain(|p| *p != path);
+            Message::DismissDiskFull => {
+                self.disk_full = None;
                 Task::none()
             }
             Message::Report(ux) => self.on_report(ux),
@@ -1621,10 +1622,8 @@ impl App {
                 Task::none()
             }
             EngineEvent::DiskFull { path } => {
-                // One toast per folder; the engine already throttles.
-                if !self.disk_full.contains(&path) {
-                    self.disk_full.push(path);
-                }
+                // One toast at most; the newest folder replaces the path.
+                self.disk_full = Some(path);
                 Task::none()
             }
             EngineEvent::ThumbnailFailed { target, reason } => {
@@ -2308,24 +2307,27 @@ mod tests {
         let mut a = app();
         let palette = || Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid);
         let lib = PathBuf::from("/models");
+        let cache = PathBuf::from("/cache/thumbs");
         for _ in 0..2 {
             let _ = a.update(Message::Engine(EngineEvent::DiskFull { path: lib.clone() }));
         }
-        assert_eq!(
-            a.disk_full,
-            std::slice::from_ref(&lib),
-            "one toast per folder"
-        );
+        assert_eq!(a.disk_full.as_ref(), Some(&lib));
         assert_eq!(
             disk_full_text(&lib),
             "The disk holding /models is full. Printdex will keep your changes and finish writing once there is space."
         );
+        // Another folder (the engine throttles per folder) replaces the
+        // path: still one toast.
+        let _ = a.update(Message::Engine(EngineEvent::DiskFull {
+            path: cache.clone(),
+        }));
+        assert_eq!(a.disk_full.as_ref(), Some(&cache), "one toast at most");
         assert!(crate::view::task_stopped(&a, palette()).is_some());
         // It stays until dismissed.
         let _ = a.update(Message::Engine(EngineEvent::OrganizeChanged));
-        assert_eq!(a.disk_full, std::slice::from_ref(&lib));
-        let _ = a.update(Message::DismissDiskFull(lib));
-        assert!(a.disk_full.is_empty());
+        assert_eq!(a.disk_full.as_ref(), Some(&cache));
+        let _ = a.update(Message::DismissDiskFull);
+        assert!(a.disk_full.is_none());
         assert!(crate::view::task_stopped(&a, palette()).is_none());
     }
 
