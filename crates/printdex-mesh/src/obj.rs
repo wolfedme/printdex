@@ -4,7 +4,7 @@
 
 use std::io::BufRead;
 
-use crate::{Limits, Mesh, MeshError, Result, malformed};
+use crate::{Limits, Mesh, MeshError, Result, malformed, reserve_within};
 
 pub(crate) fn read<R: BufRead>(mut r: R, limits: Limits) -> Result<Mesh> {
     let mut verts: Vec<[f32; 3]> = Vec::new();
@@ -28,11 +28,10 @@ pub(crate) fn read<R: BufRead>(mut r: R, limits: Limits) -> Result<Mesh> {
                         .and_then(|t| t.parse().ok())
                         .ok_or_else(|| malformed("bad vertex in OBJ"))?;
                 }
-                if verts.len() as u64 >= limits.max_triangles.saturating_mul(3) {
-                    return Err(MeshError::TooLarge {
-                        triangles: limits.max_triangles + 1,
-                    });
-                }
+                // Vertices and triangle positions share the byte budget.
+                let held = (mesh.positions.len() as u64).saturating_mul(12);
+                let tris = mesh.triangles() as u64;
+                reserve_within(&mut verts, 1, held, limits.max_bytes(), tris)?;
                 verts.push(v);
             }
             Some("f") => {
@@ -63,11 +62,12 @@ pub(crate) fn read<R: BufRead>(mut r: R, limits: Limits) -> Result<Mesh> {
                     continue;
                 };
                 for pair in rest.windows(2) {
-                    if mesh.triangles() as u64 >= limits.max_triangles {
-                        return Err(MeshError::TooLarge {
-                            triangles: mesh.triangles() as u64 + 1,
-                        });
+                    let n = mesh.triangles() as u64;
+                    if n >= limits.max_triangles {
+                        return Err(MeshError::TooLarge { triangles: n + 1 });
                     }
+                    let held = (verts.len() as u64).saturating_mul(12);
+                    reserve_within(&mut mesh.positions, 3, held, limits.max_bytes(), n + 1)?;
                     if let [b, c] = *pair {
                         mesh.push_triangle(first, b, c);
                     }
@@ -126,6 +126,27 @@ mod tests {
         let m = load(b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv -1 1 0\nf 1 2 3 4 5\n").unwrap();
         assert_eq!(m.triangles(), 3);
         assert!(m.positions.chunks(3).all(|t| t[0] == [0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn vertices_count_against_the_byte_budget() {
+        // 100 triangles allow 4800 bytes: 300 vertices (3600) and 40
+        // faces (1440) are over it, though each count alone is within.
+        let limits = Limits {
+            max_triangles: 100,
+            ..Limits::default()
+        };
+        let mut s = "v 0 0 0\nv 1 0 0\nv 0 1 0\n".repeat(100);
+        s += &"f 1 2 3\n".repeat(40);
+        assert!(matches!(
+            read(s.as_bytes(), limits),
+            Err(MeshError::TooLarge { .. })
+        ));
+        // Within budget it loads.
+        let mut s = "v 0 0 0\nv 1 0 0\nv 0 1 0\n".repeat(50);
+        s += &"f 1 2 3\n".repeat(80);
+        let m = read(s.as_bytes(), limits).unwrap();
+        assert_eq!(m.triangles(), 80);
     }
 
     #[test]

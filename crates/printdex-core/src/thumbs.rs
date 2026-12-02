@@ -312,6 +312,9 @@ where
             Err(ThumbFailure::TooLarge)
                 if mib < BUDGET_MIB && budget_limits(BUDGET_MIB, max_triangles) != limits =>
             {
+                // The semaphore is FIFO: this waits until every load
+                // queued ahead of it has finished, and loads queued after
+                // it wait for this one.
                 mib = BUDGET_MIB;
             }
             other => return other,
@@ -1151,7 +1154,7 @@ mod tests {
         assert_eq!(weight_of(PrintableFormat::Stl, &junk, 10), 1);
     }
 
-    fn cube_stl(dir: &Path) -> PathBuf {
+    fn twelve_triangle_stl(dir: &Path) -> PathBuf {
         let mut m = printdex_mesh::Mesh::default();
         for _ in 0..12 {
             m.positions
@@ -1168,7 +1171,7 @@ mod tests {
             }
             bytes.extend_from_slice(&[0u8; 2]);
         }
-        let path = dir.join("cube.stl");
+        let path = dir.join("twelve.stl");
         std::fs::write(&path, bytes).unwrap();
         path
     }
@@ -1176,7 +1179,7 @@ mod tests {
     #[test]
     fn preview_refuses_over_viewer_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let path = cube_stl(dir.path());
+        let path = twelve_triangle_stl(dir.path());
         let build = |cap| {
             build_preview(
                 &path,

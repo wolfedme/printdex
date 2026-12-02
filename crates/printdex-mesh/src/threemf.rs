@@ -81,12 +81,15 @@ struct ModelFile {
 struct Capped<R> {
     inner: R,
     left: u64,
+    /// Set when a read went past the cap.
+    over: bool,
 }
 
 impl<R: Read> Read for Capped<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n as u64 > self.left {
+            self.over = true;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "archive entry larger than the limit",
@@ -131,6 +134,7 @@ fn read_entry<R: Read + Seek>(
     Capped {
         inner: entry,
         left: cap,
+        over: false,
     }
     .read_to_end(&mut out)
     .map_err(|e| malformed(e.to_string()))?;
@@ -210,18 +214,69 @@ fn unit_scale(unit: Option<String>) -> f32 {
     }
 }
 
+/// What the model files of one package may still use, shared by all of
+/// them: one model file each under the entry cap must not add up to more
+/// than it.
+struct ParseBudget {
+    /// Decompressed model XML still allowed, in bytes.
+    xml_left: u64,
+    /// Triangles read so far.
+    triangles: u64,
+    /// Bytes of vertices (12 each) and triangles (36 each) read so far,
+    /// against [`Limits::max_bytes`].
+    bytes: u64,
+}
+
+impl ParseBudget {
+    fn new(limits: Limits) -> ParseBudget {
+        ParseBudget {
+            xml_left: limits.max_entry_bytes,
+            triangles: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Counts `bytes` more of mesh data.
+    fn hold(&mut self, bytes: u64, limits: Limits) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > limits.max_bytes() {
+            return Err(MeshError::TooLarge {
+                triangles: self.triangles,
+            });
+        }
+        Ok(())
+    }
+}
+
 fn parse_model<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
     limits: Limits,
-    triangles: &mut u64,
+    budget: &mut ParseBudget,
 ) -> Result<ModelFile> {
     let entry = zip.by_name(name).map_err(zip_err)?;
     let capped = Capped {
         inner: entry,
-        left: limits.max_entry_bytes,
+        left: budget.xml_left,
+        over: false,
     };
     let mut reader = quick_xml::Reader::from_reader(BufReader::with_capacity(1 << 16, capped));
+    let result = parse_xml(&mut reader, limits, budget);
+    let capped = reader.get_ref().get_ref();
+    budget.xml_left = capped.left;
+    if capped.over {
+        return Err(MeshError::TooLarge {
+            triangles: budget.triangles,
+        });
+    }
+    result
+}
+
+fn parse_xml<B: std::io::BufRead>(
+    reader: &mut quick_xml::Reader<B>,
+    limits: Limits,
+    budget: &mut ParseBudget,
+) -> Result<ModelFile> {
     let mut buf = Vec::new();
     let mut file = ModelFile {
         scale: 1.0,
@@ -249,7 +304,10 @@ fn parse_model<R: Read + Seek>(
                 b"vertex" if current.is_some() => {
                     let v = [num(e, b"x"), num(e, b"y"), num(e, b"z")];
                     match v {
-                        [Some(x), Some(y), Some(z)] => verts.push([x, y, z]),
+                        [Some(x), Some(y), Some(z)] => {
+                            budget.hold(12, limits)?;
+                            verts.push([x, y, z]);
+                        }
                         _ => return Err(malformed("bad vertex in 3MF")),
                     }
                 }
@@ -258,12 +316,13 @@ fn parse_model<R: Read + Seek>(
                     let [Some(a), Some(b), Some(c)] = t else {
                         return Err(malformed("bad triangle in 3MF"));
                     };
-                    *triangles += 1;
-                    if *triangles > limits.max_triangles {
+                    budget.triangles += 1;
+                    if budget.triangles > limits.max_triangles {
                         return Err(MeshError::TooLarge {
-                            triangles: *triangles,
+                            triangles: budget.triangles,
                         });
                     }
+                    budget.hold(36, limits)?;
                     tris.push([a, b, c]);
                 }
                 b"component" if current.is_some() => {
@@ -292,10 +351,12 @@ fn parse_model<R: Read + Seek>(
                             return Err(malformed("triangle index out of range in 3MF"));
                         }
                         let obj = if comps.is_empty() {
-                            Object::Mesh {
-                                verts: std::mem::take(&mut verts),
-                                tris: std::mem::take(&mut tris),
-                            }
+                            // Kept objects hold no growth slack.
+                            let (mut v, mut t) =
+                                (std::mem::take(&mut verts), std::mem::take(&mut tris));
+                            v.shrink_to_fit();
+                            t.shrink_to_fit();
+                            Object::Mesh { verts: v, tris: t }
                         } else {
                             Object::Components(std::mem::take(&mut comps))
                         };
@@ -445,7 +506,7 @@ fn read_from<R: Read + Seek>(mut zip: zip::ZipArchive<R>, limits: Limits) -> Res
         .or_else(|| entry_name(&zip, "3D/3dmodel.model"))
         .ok_or_else(|| malformed("3MF has no model part"))?;
 
-    let mut triangles = 0u64;
+    let mut budget = ParseBudget::new(limits);
     let mut files: HashMap<String, ModelFile> = HashMap::new();
     let mut queue = VecDeque::from([root.clone()]);
     while let Some(name) = queue.pop_front() {
@@ -458,7 +519,7 @@ fn read_from<R: Read + Seek>(mut zip: zip::ZipArchive<R>, limits: Limits) -> Res
         let Some(entry) = entry_name(&zip, &name) else {
             return Err(malformed(format!("missing model file {name}")));
         };
-        let file = parse_model(&mut zip, &entry, limits, &mut triangles)?;
+        let file = parse_model(&mut zip, &entry, limits, &mut budget)?;
         for obj in file.objects.values() {
             if let Object::Components(comps) = obj {
                 for c in comps {
@@ -883,8 +944,9 @@ mod tests {
             max_entry_bytes: 10_000,
             ..Limits::default()
         };
-        let err = read_from(simple(&big), limits).unwrap_err();
-        assert!(err.to_string().contains("limit"), "{err}");
+        // Model XML past the budget is too large, not broken.
+        let r = read_from(simple(&big), limits);
+        assert!(matches!(r, Err(MeshError::TooLarge { .. })), "{r:?}");
     }
 
     #[test]
@@ -935,6 +997,55 @@ mod tests {
         let r = read_from(zip, Limits::default());
         assert!(matches!(r, Err(MeshError::TooLarge { .. })), "{r:?}");
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn model_files_share_the_decompressed_budget() {
+        // Three model files of about 4 KB each: every one fits a 10 KB
+        // entry cap, together they don't.
+        let pad = " ".repeat(4000);
+        let child = model(&tetra(1), "") + &pad;
+        let comps: String = (0..3)
+            .map(|i| format!(r#"<component p:path="/3D/Objects/o{i}.model" objectid="1"/>"#))
+            .collect();
+        let root = model(
+            &format!(r#"<object id="5"><components>{comps}</components></object>"#),
+            r#"<item objectid="5"/>"#,
+        );
+        let names: Vec<String> = (0..3).map(|i| format!("3D/Objects/o{i}.model")).collect();
+        let pkg = || {
+            let mut entries: Vec<(&str, &[u8])> = vec![
+                ("_rels/.rels", RELS.as_bytes()),
+                ("3D/3dmodel.model", root.as_bytes()),
+            ];
+            for n in &names {
+                entries.push((n, child.as_bytes()));
+            }
+            package(&entries)
+        };
+        let limits = Limits {
+            max_entry_bytes: 10_000,
+            ..Limits::default()
+        };
+        let r = read_from(pkg(), limits);
+        assert!(matches!(r, Err(MeshError::TooLarge { .. })), "{r:?}");
+        assert_eq!(read_from(pkg(), Limits::default()).unwrap().triangles(), 12);
+    }
+
+    #[test]
+    fn vertices_count_against_the_byte_budget() {
+        // One triangle but 2000 vertices: 24 KB against the 4800 bytes
+        // that 100 triangles allow.
+        let verts = r#"<vertex x="0" y="0" z="0"/>"#.repeat(2000);
+        let res = format!(
+            r#"<object id="1" type="model"><mesh><vertices>{verts}</vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>"#
+        );
+        let limits = Limits {
+            max_triangles: 100,
+            ..Limits::default()
+        };
+        let r = read_from(simple(&model(&res, r#"<item objectid="1"/>"#)), limits);
+        assert!(matches!(r, Err(MeshError::TooLarge { .. })), "{r:?}");
     }
 
     #[test]

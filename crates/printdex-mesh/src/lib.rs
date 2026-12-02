@@ -138,6 +138,13 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Memory a load may hold, in bytes: [`BYTES_PER_TRIANGLE`] for each
+    /// allowed triangle. Loaders count 12 bytes per vertex they keep and
+    /// 36 per triangle against it.
+    pub fn max_bytes(&self) -> u64 {
+        self.max_triangles.saturating_mul(BYTES_PER_TRIANGLE)
+    }
+
     /// Limits that keep a load within `budget_bytes` of memory (and never
     /// above the defaults).
     pub fn for_bytes(budget_bytes: u64) -> Limits {
@@ -164,6 +171,32 @@ pub type Result<T> = std::result::Result<T, MeshError>;
 
 pub(crate) fn malformed(msg: impl Into<String>) -> MeshError {
     MeshError::Malformed(msg.into())
+}
+
+/// Makes room for `need` more items in `v`, growing by doubling but never
+/// past `max_bytes` less `held` bytes kept elsewhere, so a growing buffer
+/// can't overshoot the budget by half. `TooLarge { triangles }` when
+/// there is no room.
+pub(crate) fn reserve_within<T>(
+    v: &mut Vec<T>,
+    need: usize,
+    held: u64,
+    max_bytes: u64,
+    triangles: u64,
+) -> Result<()> {
+    if v.capacity() - v.len() >= need {
+        return Ok(());
+    }
+    let item = (std::mem::size_of::<T>() as u64).max(1);
+    let room = max_bytes.saturating_sub(held) / item;
+    let (len, need) = (v.len() as u64, need as u64);
+    let too_large = MeshError::TooLarge { triangles };
+    if len.saturating_add(need) > room {
+        return Err(too_large);
+    }
+    let grow = len.max(64).max(need).min(room - len);
+    let grow = usize::try_from(grow).map_err(|_| MeshError::TooLarge { triangles })?;
+    v.try_reserve_exact(grow).map_err(|_| too_large)
 }
 
 /// Loads the mesh in the file at `path`. Blocking; run it on a worker.
