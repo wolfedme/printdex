@@ -827,22 +827,68 @@ fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
     }
 }
 
-/// The I/O error for a failed trash call. A system that has no trash (or
-/// whose trash can't be reached) is `Unsupported`, which [`step_error`]
-/// turns into [`CoreError::TrashUnavailable`]; a refused permission or a
-/// vanished file keeps its own kind.
-fn trash_error(e: trash::Error) -> io::Error {
-    let denied = std::error::Error::source(&e)
-        .and_then(|s| s.downcast_ref::<io::Error>())
-        .is_some_and(|s| s.kind() == io::ErrorKind::PermissionDenied);
+/// The I/O error for a failed trash call. Only what positively means "no
+/// trash here" is `Unsupported`, which [`step_error`] turns into
+/// [`CoreError::TrashUnavailable`]:
+/// - `Unknown` from the freedesktop code that finds no usable trash: no
+///   "home trash" folder (or it is not a directory), neither `XDG_DATA_HOME`
+///   nor `HOME` set, or no mount points to look for a trash on;
+/// - `FileSystem` (freedesktop) whose source is `NotFound`: the trash folder
+///   could not be created or reached.
+///
+/// Everything else keeps its own kind: a `FileSystem` source's kind (a full
+/// disk is `StorageFull`, so it becomes [`CoreError::DiskFull`]; a refused
+/// permission stays `PermissionDenied`), a vanished item is `NotFound`, and
+/// any other error (`Os`, other `Unknown`, root, path and string errors) is
+/// `Other`.
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+fn file_system_kind(e: &trash::Error) -> Option<io::ErrorKind> {
+    // `FileSystem` exists with the crate's default `freedesktop` feature,
+    // which the workspace keeps on.
     match e {
-        trash::Error::CouldNotAccess { .. } => io::Error::new(io::ErrorKind::NotFound, e),
-        _ if denied => io::Error::new(io::ErrorKind::PermissionDenied, e),
-        trash::Error::TargetedRoot
-        | trash::Error::CanonicalizePath { .. }
-        | trash::Error::ConvertOsString { .. } => io::Error::other(e.to_string()),
-        e => io::Error::new(io::ErrorKind::Unsupported, e),
+        trash::Error::FileSystem { source, .. } => Some(source.kind()),
+        _ => None,
     }
+}
+
+#[cfg(not(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+)))]
+fn file_system_kind(_: &trash::Error) -> Option<io::ErrorKind> {
+    None
+}
+
+fn trash_error(e: trash::Error) -> io::Error {
+    if let trash::Error::CouldNotAccess { .. } = e {
+        return io::Error::new(io::ErrorKind::NotFound, e);
+    }
+    if let Some(kind) = file_system_kind(&e) {
+        let kind = match kind {
+            io::ErrorKind::NotFound => io::ErrorKind::Unsupported,
+            other => other,
+        };
+        return io::Error::new(kind, e);
+    }
+    if let trash::Error::Unknown { description } = &e {
+        const NO_TRASH: [&str; 4] = [
+            "'home trash'",
+            "XDG_DATA_HOME",
+            "mount point",
+            "/proc/mounts",
+        ];
+        if NO_TRASH.iter().any(|m| description.contains(m)) {
+            return io::Error::new(io::ErrorKind::Unsupported, e);
+        }
+    }
+    io::Error::other(e.to_string())
 }
 
 fn file_name(p: &Path) -> String {
@@ -1082,6 +1128,89 @@ fn remove_path(p: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kind_of(e: trash::Error) -> io::ErrorKind {
+        trash_error(e).kind()
+    }
+
+    #[test]
+    fn trash_errors_map_by_what_they_mean() {
+        use io::ErrorKind as K;
+        let unknown = |d: &str| trash::Error::Unknown {
+            description: d.into(),
+        };
+        // No trash anywhere.
+        for d in [
+            "Could not find a valid 'home trash' nor valid trashes on other mount points",
+            "The 'home trash' either does not exist or is not a directory (or a link pointing to a dir)",
+            "Neither the XDG_DATA_HOME nor the HOME environment variable was found",
+            "Neither '/proc/mounts' nor '/etc/mtab' could be opened.",
+        ] {
+            assert_eq!(kind_of(unknown(d)), K::Unsupported, "{d}");
+        }
+        // Anything else is not "no trash".
+        assert_eq!(kind_of(unknown("something broke")), K::Other);
+        assert_eq!(
+            kind_of(trash::Error::Os {
+                code: 32,
+                description: "in use".into()
+            }),
+            K::Other
+        );
+        assert_eq!(
+            kind_of(trash::Error::CouldNotAccess { target: "x".into() }),
+            K::NotFound
+        );
+        assert_eq!(kind_of(trash::Error::TargetedRoot), K::Other);
+        assert_eq!(
+            kind_of(trash::Error::CanonicalizePath {
+                original: PathBuf::from("x")
+            }),
+            K::Other
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trash_file_system_errors_keep_their_cause() {
+        use io::ErrorKind as K;
+        let fs = |k: K| trash::Error::FileSystem {
+            path: PathBuf::from("x"),
+            source: io::Error::from(k),
+        };
+        assert_eq!(kind_of(fs(K::NotFound)), K::Unsupported);
+        assert_eq!(kind_of(fs(K::PermissionDenied)), K::PermissionDenied);
+        assert_eq!(kind_of(fs(K::StorageFull)), K::StorageFull);
+        let full = step_error(
+            Path::new("/a/b"),
+            trash_error(fs(K::StorageFull)),
+            &trash_step(),
+        );
+        assert!(matches!(full, CoreError::DiskFull(_)), "{full:?}");
+        let gone = step_error(
+            Path::new("/a/b"),
+            trash_error(fs(K::NotFound)),
+            &trash_step(),
+        );
+        assert!(matches!(gone, CoreError::TrashUnavailable), "{gone:?}");
+        let other = step_error(Path::new("/a/b"), trash_error(fs(K::Other)), &trash_step());
+        assert!(!matches!(other, CoreError::TrashUnavailable), "{other:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn trash_step() -> Step {
+        Step {
+            model: crate::ModelId::new(),
+            name: "a".into(),
+            kind: ModelKind::Folder,
+            from_lib: crate::LibraryId::new(),
+            from_rel: "a".into(),
+            to_lib: crate::LibraryId::new(),
+            to_rel: "a".into(),
+            new_name: "a".into(),
+            how: How::Trash,
+        }
+    }
 
     #[test]
     fn names_that_work_everywhere() {

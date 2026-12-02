@@ -301,6 +301,7 @@ async fn keyring_unavailable_keeps_passphrase_for_session() {
         .await
         .unwrap();
     assert_eq!(runs.len(), 1);
+    assert!(runs[0].snapshot.is_some(), "the backup ran, not skipped");
     // A new session does not.
     drop(e);
     let e = engine(

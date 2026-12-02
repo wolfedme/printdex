@@ -141,10 +141,11 @@ pub fn due(now: i64, s: &SchedState) -> Vec<Job> {
     }
     let mut jobs = Vec::new();
     let last_data_ok = past(s.last_data_ok, now);
-    // A change stamped in the future is as old as the quiet time.
-    let changed = s.data_changed_at.is_some_and(|c| {
-        last_data_ok.is_none_or(|ok| c > ok) && (in_future(c, now) || now - c >= DATA_DEBOUNCE)
-    });
+    // A change stamped in the future (the clock went back) is no change:
+    // it would stay newer than the backup just made and loop. The daily
+    // backup covers it.
+    let changed = past(s.data_changed_at, now)
+        .is_some_and(|c| last_data_ok.is_none_or(|ok| c > ok) && now - c >= DATA_DEBOUNCE);
     if changed || older_than(s.last_data_ok, now, DATA_EVERY) {
         jobs.push(Job::Data);
     }
@@ -524,11 +525,26 @@ mod tests {
         s.launched_at = NOW - DAY;
         s.last_data_ok = Some(NOW - HOUR);
         s.data_changed_at = Some(NOW + 3 * DAY);
-        assert_eq!(due(NOW, &s), [Job::Data], "a change stamped in the future");
+        assert!(due(NOW, &s).is_empty(), "a future change is not a change");
         // Stale warnings follow the same rule.
         s.last_data_ok = Some(NOW + 30 * DAY);
         s.configured_at = NOW - 30 * DAY;
         assert!(attention(NOW, &s).contains(&Attention::DataStale));
+    }
+
+    #[test]
+    fn future_change_does_not_loop_after_a_backup() {
+        let mut s = state();
+        s.last_data_ok = Some(NOW);
+        s.data_changed_at = Some(NOW + 3 * DAY);
+        assert!(!due(NOW, &s).contains(&Job::Data));
+    }
+
+    #[test]
+    fn retry_backoff_is_never_taken_for_a_clock_jump() {
+        for n in 0..100 {
+            assert!(!in_future(NOW + backoff(n), NOW), "{n}");
+        }
     }
 
     #[test]
