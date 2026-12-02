@@ -314,10 +314,17 @@ impl MoveFx {
             let d = engine.model(*id).await.unwrap().unwrap();
             assert_eq!(d.rel_path, format!("{dir}/{n}.stl"), "database disagrees");
         }
-        let s = engine
-            .rescan(self.lib.id, CancellationToken::new())
-            .await
-            .unwrap();
+        // A monitor's own rescan (after the share came back) may still be
+        // running: wait for it, then rescan.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let s = loop {
+            match engine.rescan(self.lib.id, CancellationToken::new()).await {
+                Err(CoreError::AlreadyScanning(_)) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                r => break r.unwrap(),
+            }
+        };
         assert_eq!((s.models_added, s.models_missing), (0, 0), "{s:?}");
         moved
     }
