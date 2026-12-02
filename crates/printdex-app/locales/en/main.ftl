@@ -500,7 +500,7 @@ files-error-trash = The system trash can't be used for this folder.
 files-error-no-trash = This system has no trash for { $library }. Nothing was deleted.
 files-error-undo = There is nothing to undo.
 files-error-gone = The model's files are no longer where Printdex saw them.
-files-error-read-only = This library is read-only, so its files can't be changed from Printdex.
+files-error-read-only = This library is read-only, so its files can't be changed from Printdex. Once the folder can be written to, press Rescan to check it again.
 files-error-outside = That folder is not in one of your libraries.
 files-error-other = The files could not be changed. Nothing was lost; see the log for details.
 
