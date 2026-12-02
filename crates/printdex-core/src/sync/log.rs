@@ -101,6 +101,8 @@ pub enum RecipeField {
     Notes,
     Parts,
     FromAttempt,
+    /// The drawer filament it is printed with.
+    Filament,
     /// `true` when the model has no recipe.
     Deleted,
 }
@@ -117,24 +119,83 @@ pub enum AttemptField {
     Deleted,
 }
 
+/// Fields of a drawer filament.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilamentField {
+    Brand,
+    Name,
+    Material,
+    Color,
+    DiameterMm,
+    NetG,
+    TareG,
+    Notes,
+    /// `{"kind", "value"}` or `null`.
+    Rule,
+    Archived,
+    Deleted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpoolField {
+    Filament,
+    Number,
+    NetG,
+    TareG,
+    Location,
+    AddedAt,
+    Opened,
+    LastDried,
+    UsedUpAt,
+    Deleted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpoolEventField {
+    Spool,
+    At,
+    Kind,
+    Grams,
+    Attempt,
+    Note,
+    Deleted,
+}
+
 /// What a record changes. Model keys carry the library's and the model's
 /// sync ids.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Key {
     /// Where the model is and what it holds: `{"path", "fps"}`.
-    Identity { lib: Uuid, model: Uuid },
+    Identity {
+        lib: Uuid,
+        model: Uuid,
+    },
     Model {
         lib: Uuid,
         model: Uuid,
         field: ModelField,
     },
     /// Value: the tag as typed, or `null` once removed.
-    Tag { lib: Uuid, model: Uuid, tag: String },
+    Tag {
+        lib: Uuid,
+        model: Uuid,
+        tag: String,
+    },
     /// A collection (all libraries share them).
-    Collection { id: Uuid, field: CollectionField },
+    Collection {
+        id: Uuid,
+        field: CollectionField,
+    },
     /// Value: `true`, or `null` once removed.
-    Member { id: Uuid, lib: Uuid, model: Uuid },
+    Member {
+        id: Uuid,
+        lib: Uuid,
+        model: Uuid,
+    },
     Recipe {
         lib: Uuid,
         model: Uuid,
@@ -152,6 +213,19 @@ pub enum Key {
         model: Uuid,
         attempt: Uuid,
         photo: Uuid,
+    },
+    /// The filament drawer (install-wide, in every space).
+    Filament {
+        id: Uuid,
+        field: FilamentField,
+    },
+    Spool {
+        id: Uuid,
+        field: SpoolField,
+    },
+    SpoolEvent {
+        id: Uuid,
+        field: SpoolEventField,
     },
 }
 
@@ -179,7 +253,10 @@ impl Key {
             | Key::Recipe { lib, model, .. }
             | Key::Attempt { lib, model, .. }
             | Key::Photo { lib, model, .. } => Some((lib, model)),
-            Key::Collection { .. } => None,
+            Key::Collection { .. }
+            | Key::Filament { .. }
+            | Key::Spool { .. }
+            | Key::SpoolEvent { .. } => None,
         }
     }
 
@@ -194,7 +271,10 @@ impl Key {
             | Key::Recipe { model, .. }
             | Key::Attempt { model, .. }
             | Key::Photo { model, .. } => *model = to,
-            Key::Collection { .. } => {}
+            Key::Collection { .. }
+            | Key::Filament { .. }
+            | Key::Spool { .. }
+            | Key::SpoolEvent { .. } => {}
         }
         k
     }
@@ -214,6 +294,14 @@ impl Key {
                 field: AttemptField::Notes,
                 ..
             }
+        )
+    }
+
+    /// Part of the filament drawer.
+    pub fn is_drawer(&self) -> bool {
+        matches!(
+            self,
+            Key::Filament { .. } | Key::Spool { .. } | Key::SpoolEvent { .. }
         )
     }
 }

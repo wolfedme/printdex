@@ -34,6 +34,17 @@ pub enum CoreError {
     ModelNotFound,
     #[error("attempt not found")]
     AttemptNotFound,
+    #[error("filament not found")]
+    FilamentNotFound,
+    #[error("spool not found")]
+    SpoolNotFound,
+    /// Logged prints used this spool (or a spool of this filament); mark
+    /// it used up instead.
+    #[error("prints used this spool")]
+    SpoolInUse,
+    /// A filament or spool field is empty, too long or out of range.
+    #[error("filament {0} is not valid")]
+    FilamentValueInvalid(&'static str),
     #[error("source link must start with http:// or https://")]
     SourceInvalid,
     #[error("text is too long")]

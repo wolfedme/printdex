@@ -57,6 +57,8 @@ pub enum EngineEvent {
     ModelDataChanged(ModelId),
     /// The list of tags or collections changed (names or counts).
     OrganizeChanged,
+    /// The filament drawer changed (filaments, spools, weigh-ins, usage).
+    FilamentChanged,
     /// A missing model was forgotten.
     ModelForgotten(ModelId),
     /// A file action (rename, move, trash) finished or was undone.

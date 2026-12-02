@@ -140,6 +140,7 @@ fn attempt() -> NewAttempt {
         duration_min: Some(30),
         notes: "Clean".into(),
         parts: vec![],
+        spools: vec![],
     }
 }
 

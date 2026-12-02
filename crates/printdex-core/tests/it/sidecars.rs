@@ -85,6 +85,7 @@ fn attempt(result: AttemptResult) -> NewAttempt {
         duration_min: Some(90),
         notes: "Corners lifted".into(),
         parts: vec![],
+        spools: vec![],
     }
 }
 

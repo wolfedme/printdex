@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id as \"id!: SpoolEventId\" FROM spool_events WHERE attempt_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: SpoolEventId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "4fc38533a7729b34b09cd969f9b8ba8cf219ba22b2f1b91a978345616a5aa8be"
+}

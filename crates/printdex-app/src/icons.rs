@@ -65,6 +65,12 @@ icon_files! {
     Sync => "arrow-left-right.svg",
     Lock => "lock.svg",
     Device => "monitor.svg",
+    Spool => "disc-3.svg",
+    Weigh => "scale.svg",
+    Dried => "wind.svg",
+    UsedUp => "circle-slash.svg",
+    OnHand => "archive-restore.svg",
+    Adjust => "diff.svg",
 }
 
 /// `icon` at `size` px, tinted `color`.

@@ -1,0 +1,110 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id as \"id!: SpoolEventId\", spool_id as \"spool_id: SpoolId\", at, kind, grams,\n                  attempt_id as \"attempt_id: AttemptId\", note, updated_at\n           FROM spool_events WHERE ?1 IS NULL OR spool_id = ?1 ORDER BY at DESC, created_at DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: SpoolEventId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "spool_id: SpoolId",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "spool_id"
+          }
+        }
+      },
+      {
+        "name": "at",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "name": "kind",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "grams",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "grams"
+          }
+        }
+      },
+      {
+        "name": "attempt_id: AttemptId",
+        "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "attempt_id"
+          }
+        }
+      },
+      {
+        "name": "note",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "note"
+          }
+        }
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spool_events",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "a5ea7134170df0fa7dc8909d386f7b74ff4b7c9ec251e6dc7c31e22525cd47b8"
+}

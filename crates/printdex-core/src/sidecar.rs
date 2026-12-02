@@ -423,7 +423,10 @@ pub async fn import(
     }
     if let Some(r) = &file.recipe {
         let existing = db.model_data(id).await?.and_then(|d| d.recipe);
-        if existing.is_none_or(|e| r.updated_at > e.updated_at) {
+        if existing
+            .as_ref()
+            .is_none_or(|e| r.updated_at > e.updated_at)
+        {
             let recipe = Recipe {
                 settings: r.settings.clone(),
                 required: r.required.clone(),
@@ -434,6 +437,8 @@ pub async fn import(
                     .as_deref()
                     .and_then(|s| Uuid::parse_str(s).ok())
                     .map(AttemptId),
+                // Sidecars don't name drawer filaments; keep the link.
+                filament: existing.and_then(|e| e.filament),
                 updated_at: r.updated_at,
             };
             if let Err(e) = db.import_recipe(id, &recipe).await {
@@ -453,6 +458,7 @@ pub async fn import(
             duration_min: a.duration_min,
             notes: a.notes.clone(),
             parts: a.parts.clone(),
+            spools: Vec::new(),
             photos: Vec::new(),
             number: 0,
             updated_at: a.updated_at,

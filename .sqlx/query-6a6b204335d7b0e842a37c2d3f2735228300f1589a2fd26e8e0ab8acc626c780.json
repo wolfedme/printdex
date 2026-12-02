@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO spool_events (id, spool_id, at, kind, grams, attempt_id, note,\n                           created_at, updated_at)\n                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\n                         ON CONFLICT(id) DO UPDATE SET spool_id = excluded.spool_id, at = excluded.at,\n                           kind = excluded.kind, grams = excluded.grams,\n                           attempt_id = excluded.attempt_id, note = excluded.note,\n                           updated_at = excluded.updated_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "6a6b204335d7b0e842a37c2d3f2735228300f1589a2fd26e8e0ab8acc626c780"
+}

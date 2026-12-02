@@ -1,0 +1,146 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id as \"id!: SpoolId\", filament_id as \"filament_id: FilamentId\", number, net_g,\n                  tare_g, location, added_at, opened as \"opened: bool\", last_dried, used_up_at,\n                  updated_at\n           FROM spools ORDER BY number",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: SpoolId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "filament_id: FilamentId",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "filament_id"
+          }
+        }
+      },
+      {
+        "name": "number",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "number"
+          }
+        }
+      },
+      {
+        "name": "net_g",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "net_g"
+          }
+        }
+      },
+      {
+        "name": "tare_g",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "tare_g"
+          }
+        }
+      },
+      {
+        "name": "location",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "location"
+          }
+        }
+      },
+      {
+        "name": "added_at",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "added_at"
+          }
+        }
+      },
+      {
+        "name": "opened: bool",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "opened"
+          }
+        }
+      },
+      {
+        "name": "last_dried",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "last_dried"
+          }
+        }
+      },
+      {
+        "name": "used_up_at",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "used_up_at"
+          }
+        }
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 10,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "0245b47b86fee66a994a5db4c2d9a73baa78ef237a1af786085869131d99ad40"
+}
