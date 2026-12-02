@@ -406,6 +406,82 @@ async fn later_action_does_not_strand_a_split_sidecar() {
     assert!(!f.root.join("Box/.m1.stl.printdex.toml").exists());
 }
 
+/// The newest file action's state, read from the database directly.
+async fn last_op_state(f: &MoveFx) -> printdex_core::OpState {
+    let db = printdex_core::db::Db::open(&f.dir.path().join("data/printdex.db"))
+        .await
+        .unwrap();
+    db.last_op().await.unwrap().unwrap().state
+}
+
+/// A split left Planned on a share that now hangs (not cleanly offline):
+/// a file action in another library still completes, after at most the
+/// reachability timeout, and the split stays for later.
+#[tokio::test(flavor = "multi_thread")]
+async fn hung_share_does_not_block_other_actions() {
+    use printdex_core::engine::STATUS_TIMEOUT;
+    let f = MoveFx::new().await;
+    f.move_with_drop(3).await;
+    assert_eq!(last_op_state(&f).await, printdex_core::OpState::Planned);
+    let other = f.dir.path().join("other");
+    touch(&other, "Hook/hook.stl");
+    touch(&other, "Bin/bin.stl");
+    let lib2 = f.engine.add_library(&other, None).await.unwrap();
+    f.engine
+        .rescan(lib2.id, CancellationToken::new())
+        .await
+        .unwrap();
+    let hook = find(&f.engine, "Hook").await;
+
+    // Every read under the first library hangs well past the timeout.
+    let hang = STATUS_TIMEOUT + Duration::from_secs(2);
+    let _stalls: Vec<_> = (0..8)
+        .map(|k| faults::arm(&f.root, Op::Read, k, Action::Stall(hang)))
+        .collect();
+    let started = std::time::Instant::now();
+    f.engine.rename_model(hook, "Wall hook").await.unwrap();
+    let took = started.elapsed();
+    assert!(
+        took < STATUS_TIMEOUT + Duration::from_secs(1),
+        "the action waited {took:?} for the hung share"
+    );
+    assert!(other.join("Wall hook/hook.stl").exists());
+    assert!(f.place("m1").is_none(), "settled against a hung share");
+}
+
+/// A Planned split whose library was then removed doesn't make settling
+/// fail forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn removed_library_does_not_wedge_settling() {
+    let f = MoveFx::new().await;
+    f.move_with_drop(3).await;
+    f.engine.remove_library(f.lib.id).await.unwrap();
+    f.engine.reconcile_ops().await.unwrap();
+    assert_eq!(last_op_state(&f).await, printdex_core::OpState::Failed);
+    f.engine.reconcile_ops().await.unwrap();
+}
+
+/// The share is still down when Printdex reopens and when another action
+/// runs: the split is left Planned, untouched, and settles once the share
+/// is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn split_waits_while_the_share_is_down() {
+    let f = MoveFx::new().await;
+    let share = faults::arm_unmount_at(&f.root, Op::Rename, 3);
+    let r = f.engine.move_models(&f.ids, f.lib.id, "Shelf").await;
+    assert!(r.is_err(), "{r:?}");
+    f.engine.close().await;
+    let engine = Engine::open(&f.dir.path().join("data")).await.unwrap();
+    assert_eq!(last_op_state(&f).await, printdex_core::OpState::Planned);
+    // A later action (refused: its library is offline) settles nothing.
+    assert!(engine.rename_model(f.ids[4], "m4b").await.is_err());
+    assert_eq!(last_op_state(&f).await, printdex_core::OpState::Planned);
+    drop(share);
+    assert!(f.place("m1").is_none(), "nothing moved while it was down");
+    engine.reconcile_ops().await.unwrap();
+    assert_eq!(f.assert_whole(&engine).await, 2);
+}
+
 async fn wait_for(
     events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
     pick: impl Fn(&EngineEvent) -> bool,

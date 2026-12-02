@@ -319,20 +319,46 @@ impl Engine {
         reason = "roots holds an entry for every library named by the steps, since Engine::roots builds it from those same steps"
     )]
     pub async fn reconcile_ops(&self) -> Result<Vec<String>> {
+        // Probed before taking the sidecar gate, each root with the
+        // reachability timeout: a hung share counts as offline, and the
+        // gate (which every file action and sidecar write needs) is never
+        // held while waiting on it. Settling against an offline share would
+        // read it as "nothing happened" and forget where the files are.
+        let mut ready = Vec::new();
+        for op in self.db.planned_ops().await? {
+            let roots = match self.roots(&op.steps).await {
+                Ok(roots) => roots,
+                Err(CoreError::LibraryNotFound(lib)) => {
+                    tracing::warn!(op = op.id, %lib, "a file action's library was removed; dropping it");
+                    self.db.set_op_state(op.id, OpState::Failed).await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut reachable = true;
+            for root in roots.into_values() {
+                if crate::engine::folder_status(self.fs.clone(), root).await
+                    == crate::engine::LibraryStatus::Offline
+                {
+                    reachable = false;
+                    break;
+                }
+            }
+            if reachable {
+                ready.push(op.id);
+            }
+        }
+        if ready.is_empty() {
+            return Ok(Vec::new());
+        }
         let _writes = self.sidecars.hold().await;
         let mut finished = Vec::new();
+        // Read again under the gate: another call may have settled them.
         for op in self.db.planned_ops().await? {
-            let roots = self.roots(&op.steps).await?;
-            let (fs, all) = (self.fs.clone(), roots.values().cloned().collect::<Vec<_>>());
-            let reachable =
-                tokio::task::spawn_blocking(move || all.iter().all(|r| root_readable(&*fs, r)))
-                    .await
-                    .unwrap_or(false);
-            if !reachable {
-                // Settling against an offline share would read it as
-                // "nothing happened" and forget where the files are.
+            if !ready.contains(&op.id) {
                 continue;
             }
+            let roots = self.roots(&op.steps).await?;
             let mut applied = 0;
             let mut rescans: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
             for s in &op.steps {
