@@ -1463,6 +1463,10 @@ impl App {
             EngineEvent::LibraryRemoved(id) => {
                 self.libraries.retain(|l| l.id != id);
                 self.counts.remove(&id);
+                self.skips.remove(&id);
+                if self.skips_open == Some(id) {
+                    self.skips_open = None;
+                }
                 let selected_there = self.selected_index().and_then(|i| self.search.hits.get(i));
                 if selected_there.is_some_and(|h| h.library_id == id) {
                     self.set_selected(None);
@@ -1499,6 +1503,8 @@ impl App {
                     self.run_search(ticket),
                     model,
                     self.load_lists(),
+                    // A watcher rescan may have fixed or found skipped paths.
+                    self.load_skips(library),
                 ])
             }
             EngineEvent::ModelDataChanged(id) => {
@@ -2645,6 +2651,37 @@ mod tests {
             summary: ScanSummary::default(),
         }));
         assert!(a.scans.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_finished_reloads_skipped_files_and_removal_forgets_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.engine = Some(printdex_core::Engine::open(dir.path()).await.unwrap());
+        let lib = LibraryId::new();
+        let finished = || {
+            Message::Engine(EngineEvent::ScanFinished {
+                library: lib,
+                summary: ScanSummary::default(),
+            })
+        };
+        // Everything the arm starts, counted without the skips reload.
+        let ticket = a.search.refresh();
+        let others =
+            a.load_libraries().units() + a.run_search(ticket).units() + a.load_lists().units();
+        let with_skips = a.update(finished()).units();
+        assert_eq!(with_skips, others + a.load_skips(lib).units());
+        let skipped = printdex_core::SkippedFile {
+            path: "x".into(),
+            reason: printdex_core::SkipReason::NonUtf8,
+        };
+        let _ = a.update(Message::Skips(lib, Box::new((1, vec![skipped]))));
+        // Unknown library: nothing stored.
+        assert!(a.skips.is_empty());
+        a.skips.insert(lib, (1, Vec::new()));
+        a.skips_open = Some(lib);
+        let _ = a.update(Message::Engine(EngineEvent::LibraryRemoved(lib)));
+        assert!(a.skips.is_empty() && a.skips_open.is_none());
     }
 
     #[test]

@@ -526,7 +526,10 @@ async fn run_scan_with(
             },
         )
         .await?;
-    db.replace_skips(lib.id, subtrees, &skip_rows).await?;
+    // The scan itself is done; a failed list update must not undo that.
+    if let Err(e) = db.replace_skips(lib.id, subtrees, &skip_rows).await {
+        tracing::warn!(error = %e, "could not record the skipped files");
+    }
     if subtrees.is_none() {
         db.set_last_full_scan(lib.id, now_ms()).await?;
         // The scan reached the folder: rows missing longer than the grace
