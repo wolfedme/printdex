@@ -12,6 +12,7 @@ use crate::engine::Engine;
 use crate::error::{BackupError, CoreError, Result};
 use crate::grouping::ModelKind;
 use crate::ids::{LibraryId, ModelId, Uuid};
+use crate::paths::path_key;
 use crate::scan::ScanSummary;
 use crate::time::now_ms;
 
@@ -69,6 +70,29 @@ struct ModelPlace {
     subpaths: Vec<String>,
     /// The folder the subpaths' files go into, relative to the library.
     base: String,
+}
+
+/// Where `rel` (as a snapshot spells it) is under `base` on this computer.
+/// A snapshot from another system may spell a name decomposed (NFD) where
+/// the file here is composed (NFC), or the reverse; the existing spelling
+/// wins so the file is replaced rather than duplicated. A path that isn't
+/// there stays as the snapshot spells it.
+fn local_spelling(base: &Path, rel: &str) -> PathBuf {
+    let direct = base.join(rel);
+    if direct.exists() {
+        return direct;
+    }
+    let mut at = base.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        let key = path_key(part);
+        let found = std::fs::read_dir(&at).ok().and_then(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name())
+                .find(|n| n.to_str().is_some_and(|n| path_key(n) == key))
+        });
+        at.push(found.as_deref().unwrap_or_else(|| part.as_ref()));
+    }
+    at
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> CoreError {
@@ -629,7 +653,7 @@ impl Engine {
             let out = files
                 .into_iter()
                 .map(|rel| {
-                    let local = here.join(&rel);
+                    let local = local_spelling(&here, &rel);
                     let change = if !local.exists() {
                         FileChange::Missing
                     } else if same_content(&tmp.join(&rel), &local).unwrap_or(false) {
@@ -684,7 +708,7 @@ impl Engine {
         let written = tokio::task::spawn_blocking(move || -> Result<Vec<FileDiff>> {
             let mut out = Vec::new();
             for rel in files {
-                let (from, to) = (stage.join(&rel), target.join(&rel));
+                let (from, to) = (stage.join(&rel), local_spelling(&target, &rel));
                 let change = if !to.exists() {
                     FileChange::Missing
                 } else if same_content(&from, &to).map_err(|e| io_err(&to, e))? {

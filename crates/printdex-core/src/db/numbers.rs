@@ -41,7 +41,10 @@ pub fn parse_number_query(input: &str) -> Option<NumberQuery> {
 
 impl Db {
     /// Gives every present model of `lib` without a number the next ones,
-    /// oldest first. Returns how many were numbered.
+    /// oldest first. Returns how many were numbered. Numbers come from the
+    /// library's `next_number` counter and never from the clock, so a clock
+    /// change can't reuse one (test `catalogue_numbers_are_never_reused` in
+    /// tests/it/sidecars.rs).
     pub async fn assign_numbers(&self, lib: LibraryId) -> Result<u64> {
         let mut tx = self.writer().begin().await?;
         let ids = sqlx::query_scalar!(

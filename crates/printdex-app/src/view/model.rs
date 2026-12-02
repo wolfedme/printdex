@@ -300,7 +300,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                         reveal,
                     )
                 },
-                file_actions(p, gone),
+                file_actions(p, gone, app.targets_read_only()),
                 restore_button(app, p, d.id),
                 open_button(app, p, open),
                 log_button(p, app.prints.form.is_none()),
@@ -678,12 +678,20 @@ fn detail_row<'a>(p: Palette, label: String, value: String, mono: bool) -> Eleme
 }
 
 /// Rename, Move to…, Move to trash: icon buttons with tooltips.
-fn file_actions<'a>(p: Palette, gone: bool) -> Element<'a, Message> {
-    let msg = |f: Fx| (!gone).then_some(Message::Files(f));
+/// In a read-only library they are off, and say why.
+fn file_actions<'a>(p: Palette, gone: bool, read_only: bool) -> Element<'a, Message> {
+    let msg = |f: Fx| (!gone && !read_only).then_some(Message::Files(f));
+    let label = |key: &str| {
+        if read_only {
+            t("files-read-only")
+        } else {
+            t(key)
+        }
+    };
     row![
-        tip(p, Icon::Rename, t("files-rename"), msg(Fx::AskRename)),
-        tip(p, Icon::Move, t("files-move"), msg(Fx::AskMove)),
-        tip(p, Icon::Remove, t("files-trash"), msg(Fx::AskTrash)),
+        tip(p, Icon::Rename, label("files-rename"), msg(Fx::AskRename)),
+        tip(p, Icon::Move, label("files-move"), msg(Fx::AskMove)),
+        tip(p, Icon::Remove, label("files-trash"), msg(Fx::AskTrash)),
     ]
     .spacing(theme::S1)
     .into()

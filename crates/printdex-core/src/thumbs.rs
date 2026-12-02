@@ -13,6 +13,12 @@
 //! fingerprint, or image path, size and mtime), so a moved file reuses its
 //! thumbnail and a changed file gets a new one. The cache folder is safe to
 //! delete.
+//!
+//! A full disk pauses the cache: after a write fails with `StorageFull`, no
+//! cache file is written for [`CACHE_PAUSE`], and the disk is reported once
+//! ([`crate::disk_full`]). Thumbnails still render and are delivered in
+//! memory ([`ThumbSource::Memory`]), so the app shows them and doesn't ask
+//! again; nothing is retried per file.
 
 use std::collections::{HashSet, VecDeque};
 use std::io::Cursor;
@@ -26,7 +32,8 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::cpu::run_cpu;
 use crate::db::{Db, ImageSource, ModelSources, PartSource};
-use crate::events::EngineEvent;
+use crate::disk_full::DiskFullNotice;
+use crate::events::{EngineEvent, ThumbSource};
 use crate::ids::{ModelId, PartId};
 use crate::supervise::{TaskName, spawn_supervised};
 use crate::walk::PrintableFormat;
@@ -50,6 +57,8 @@ const EVICT_TO_PERCENT: u64 = 90;
 /// A cache hit refreshes the file's time (for least-recently-used
 /// eviction) at most this often.
 const TOUCH_AFTER: Duration = Duration::from_secs(3600);
+/// How long the cache writes nothing after a write found the disk full.
+pub const CACHE_PAUSE: Duration = Duration::from_secs(5 * 60);
 /// Triangle budget of the "full detail" 3D preview. Beyond this, even full
 /// detail is decimated, so a 50M-triangle file can't exhaust GPU memory.
 pub const FULL_DETAIL_TRIANGLES: usize = 8_000_000;
@@ -233,6 +242,11 @@ struct Inner {
     limit: AtomicU64,
     /// Something was written since the last eviction check.
     dirty: AtomicBool,
+    /// The end of the pause after a cache write found the disk full.
+    /// Checked before each write but not held during it, so the workers
+    /// already writing when the disk fills (at most one each) still try.
+    paused_until: Mutex<Option<tokio::time::Instant>>,
+    disk_full: Arc<DiskFullNotice>,
 }
 
 /// The thumbnail GPU, opened on first use. A render that fails on the GPU
@@ -288,12 +302,21 @@ impl Gpu {
     }
 }
 
+/// What [`Inner::store`] did.
+enum Stored {
+    File(PathBuf),
+    /// The disk is full, now or recently (the cache is paused).
+    Full,
+    /// Not written for another reason.
+    Failed,
+}
+
 /// What a job produced.
 enum Outcome {
-    Ready(PathBuf),
+    Ready(ThumbSource, ThumbKind),
     /// Just rendered (not from the cache), with the model's top edge as a
     /// fraction of the image height.
-    Rendered(PathBuf, f32),
+    Rendered(ThumbSource, f32),
     Failed(ThumbFailure),
     /// The model or part no longer exists.
     Gone,
@@ -305,6 +328,7 @@ impl ThumbnailService {
         db: Db,
         events: broadcast::Sender<EngineEvent>,
         cache_dir: &Path,
+        disk_full: Arc<DiskFullNotice>,
     ) -> ThumbnailService {
         let inner = Arc::new(Inner {
             db,
@@ -316,6 +340,8 @@ impl ThumbnailService {
             gpu: Arc::new(Gpu::default()),
             limit: AtomicU64::new(DEFAULT_CACHE_LIMIT),
             dirty: AtomicBool::new(true),
+            paused_until: Mutex::new(None),
+            disk_full,
         });
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         let workers = (cores / 2).clamp(1, 4);
@@ -536,16 +562,16 @@ async fn worker(inner: Arc<Inner>) {
             inner.evict_if_needed().await;
         }
         let event = match outcome {
-            Outcome::Ready(path) => EngineEvent::ThumbnailReady {
+            Outcome::Ready(source, kind) => EngineEvent::ThumbnailReady {
                 target,
-                kind: ThumbKind::of(&path),
-                path,
+                kind,
+                source,
                 print_in: None,
             },
-            Outcome::Rendered(path, top) => EngineEvent::ThumbnailReady {
+            Outcome::Rendered(source, top) => EngineEvent::ThumbnailReady {
                 target,
                 kind: ThumbKind::Render,
-                path,
+                source,
                 print_in: Some(top),
             },
             Outcome::Failed(reason) => EngineEvent::ThumbnailFailed { target, reason },
@@ -637,6 +663,8 @@ struct Rendered {
 
 fn load_mesh(path: &Path, format: PrintableFormat) -> Result<printdex_mesh::Mesh, ThumbFailure> {
     use printdex_mesh::MeshError;
+    crate::fsx::faults::check(crate::fsx::faults::Op::Read, path)
+        .map_err(|_| ThumbFailure::Unreadable)?;
     printdex_mesh::load(path, mesh_format(format), printdex_mesh::Limits::default()).map_err(|e| {
         match e {
             MeshError::Io(_) => ThumbFailure::Unreadable,
@@ -725,7 +753,8 @@ impl Inner {
         tokio::task::spawn_blocking(move || {
             if png.is_file() {
                 touch(&png);
-                Some(Outcome::Ready(png))
+                let kind = ThumbKind::of(&png);
+                Some(Outcome::Ready(ThumbSource::File(png), kind))
             } else {
                 std::fs::read_to_string(&fail)
                     .ok()
@@ -737,25 +766,64 @@ impl Inner {
         .flatten()
     }
 
-    /// Writes `bytes` under `key` with extension `ext`, atomically.
-    async fn store(&self, key: &str, ext: &str, bytes: Vec<u8>) -> Option<PathBuf> {
+    fn paused(&self) -> std::sync::MutexGuard<'_, Option<tokio::time::Instant>> {
+        self.paused_until.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Writes `bytes` under `key` with extension `ext`, atomically, and
+    /// returns the file. While the cache is paused (see the module docs)
+    /// nothing is tried and the result is [`Stored::Full`].
+    async fn store(&self, key: &str, ext: &str, bytes: &Arc<[u8]>) -> Stored {
+        let now = tokio::time::Instant::now();
+        if self.paused().is_some_and(|until| now < until) {
+            return Stored::Full;
+        }
         let path = self.path_for(key, ext);
-        self.dirty.store(true, Ordering::Relaxed);
-        tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(path.parent()?).ok()?;
-            crate::fsx::durable_write(&path, &bytes, crate::fsx::Durability::Cache).ok()?;
-            Some(path)
+        let (p, b) = (path.clone(), bytes.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            let dir = p
+                .parent()
+                .ok_or_else(|| std::io::Error::other("no cache folder"))?;
+            std::fs::create_dir_all(dir)?;
+            crate::fsx::durable_write(&p, &b, crate::fsx::Durability::Cache)
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+        match written {
+            Ok(()) => {
+                self.dirty.store(true, Ordering::Relaxed);
+                Stored::File(path)
+            }
+            Err(e) if crate::fsx::is_storage_full(&e) => {
+                *self.paused() = Some(tokio::time::Instant::now() + CACHE_PAUSE);
+                self.disk_full.report(self.root());
+                Stored::Full
+            }
+            Err(e) => {
+                tracing::debug!(path = %path.display(), error = %e, "cannot write to the thumbnail cache");
+                Stored::Failed
+            }
+        }
+    }
+
+    /// Stores a rendered PNG: the cache file, or, while the disk is full,
+    /// the PNG itself. `None` when the cache can't be written for another
+    /// reason (as before the pause existed: no unbounded PNGs in memory
+    /// for, say, a read-only cache).
+    async fn keep(&self, key: &str, png: Vec<u8>) -> Option<ThumbSource> {
+        let png: Arc<[u8]> = png.into();
+        match self.store(key, "png", &png).await {
+            Stored::File(path) => Some(ThumbSource::File(path)),
+            Stored::Full => Some(ThumbSource::Memory(png)),
+            Stored::Failed => None,
+        }
     }
 
     /// Remembers a failure that will not go away until the file changes.
     async fn remember(&self, key: &str, reason: &ThumbFailure) {
         if *reason != ThumbFailure::Unreadable {
-            self.store(key, "fail", reason.code().as_bytes().to_vec())
-                .await;
+            let code: Arc<[u8]> = reason.code().as_bytes().into();
+            self.store(key, "fail", &code).await;
         }
     }
 
@@ -798,8 +866,8 @@ impl Inner {
                 {
                     tracing::warn!(error = %e, "storing part measurements failed");
                 }
-                match self.store(&key, "png", r.png).await {
-                    Some(p) => Outcome::Rendered(p, r.top),
+                match self.keep(&key, r.png).await {
+                    Some(source) => Outcome::Rendered(source, r.top),
                     None => Outcome::Failed(ThumbFailure::Unreadable),
                 }
             }
@@ -821,14 +889,16 @@ impl Inner {
         let path = img.path.clone();
         let png = run_cpu(move || {
             crate::diagnostics::recovering(|| {
+                crate::fsx::faults::check(crate::fsx::faults::Op::Read, &path)
+                    .map_err(|_| ThumbFailure::Unreadable)?;
                 let bytes = std::fs::read(&path).map_err(|_| ThumbFailure::Unreadable)?;
                 image_to_png(&bytes)
             })
         })
         .await;
         match png {
-            Ok(png) => match self.store(&key, "png", png).await {
-                Some(p) => Outcome::Ready(p),
+            Ok(png) => match self.keep(&key, png).await {
+                Some(source) => Outcome::Ready(source, ThumbKind::Image),
                 None => Outcome::Failed(ThumbFailure::Unreadable),
             },
             Err(reason) => {
@@ -853,9 +923,9 @@ impl Inner {
     /// A model's cover: folder image, else a render.
     async fn cover(&self, s: &ModelSources) -> Outcome {
         if let Some(img) = best_image(&s.images)
-            && let Outcome::Ready(p) = self.image(img).await
+            && let Outcome::Ready(source, kind) = self.image(img).await
         {
-            return Outcome::Ready(p);
+            return Outcome::Ready(source, kind);
         }
         match s.parts.first() {
             Some(p) => self.rendered(p).await,

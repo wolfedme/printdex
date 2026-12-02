@@ -7,6 +7,10 @@
 //! * Writes are debounced per model and atomic (temp file + rename). A
 //!   folder that can't be written (read-only, offline) keeps the model
 //!   database-only.
+//! * A full disk keeps the write queued: it is tried again after the
+//!   supervisor's backoff ([`crate::supervise::RESTART_BACKOFF`]: 1, 5, then
+//!   every 30 seconds) and on every flush, and the disk is reported once
+//!   ([`crate::disk_full`]).
 //! * On scan, a sidecar whose mtime differs from the one Printdex recorded is
 //!   imported record by record; the newest `updated_at` wins and nothing is
 //!   deleted.
@@ -21,6 +25,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::db::{Db, Organize, SidecarTarget};
+use crate::disk_full::DiskFullNotice;
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
 use crate::grouping::ModelKind;
@@ -28,7 +33,7 @@ use crate::ids::{AttemptId, ModelId, Uuid};
 use crate::model_data::{
     Attempt, AttemptResult, ModelData, PartOverride, PrintSettings, Recipe, RecipeNote,
 };
-use crate::supervise::{TaskName, spawn_supervised};
+use crate::supervise::{RESTART_BACKOFF, TaskName, spawn_supervised};
 use crate::time::system_time_to_ns;
 
 /// File name of a folder model's sidecar; single-file models use
@@ -339,7 +344,8 @@ fn read_capped(path: &Path) -> std::io::Result<(String, i64)> {
 
 /// Writes the sidecar of model `id` now, when its library writes sidecars.
 /// `Ok(false)` when nothing was written (sidecars off, no data and no
-/// earlier sidecar, unknown model).
+/// earlier sidecar, unknown model). A full disk is
+/// [`CoreError::DiskFull`] with the library's root (or the database file).
 pub async fn write_now(db: &Db, id: ModelId, install: Uuid) -> Result<bool> {
     let Some(target) = db.sidecar_target(id).await? else {
         return Ok(false);
@@ -371,11 +377,19 @@ pub async fn write_now(db: &Db, id: ModelId, install: Uuid) -> Result<bool> {
         path: path.clone(),
         source: std::io::Error::other(e.to_string()),
     })?
-    .map_err(|source| CoreError::Io { path, source })?;
+    .map_err(|source| {
+        if crate::fsx::is_storage_full(&source) {
+            CoreError::DiskFull(target.root.clone())
+        } else {
+            CoreError::Io { path, source }
+        }
+    })?;
     let Some(mtime) = mtime else {
         return Ok(false);
     };
-    db.set_sidecar_mtime(id, Some(mtime)).await?;
+    db.set_sidecar_mtime(id, Some(mtime))
+        .await
+        .map_err(|e| db.classify(e))?;
     Ok(true)
 }
 
@@ -553,6 +567,8 @@ pub async fn import_library(
 
 enum Cmd {
     Queue(ModelId),
+    /// A write owed from an earlier session (the disk was full).
+    Owed(ModelId),
     Flush(oneshot::Sender<()>),
 }
 
@@ -569,6 +585,7 @@ impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Cmd::Queue(id) => write!(f, "Queue({id})"),
+            Cmd::Owed(id) => write!(f, "Owed({id})"),
             Cmd::Flush(_) => f.write_str("Flush"),
         }
     }
@@ -582,16 +599,24 @@ impl SidecarWriter {
         install: Uuid,
         delay: Duration,
         events: broadcast::Sender<EngineEvent>,
+        disk_full: Arc<DiskFullNotice>,
     ) -> SidecarWriter {
         let (tx, rx) = mpsc::unbounded_channel();
         let gate = Arc::new(tokio::sync::Mutex::new(()));
         let state = Arc::new(tokio::sync::Mutex::new(WriterState {
             rx,
             pending: HashMap::new(),
+            full: HashMap::new(),
         }));
         let run_gate = gate.clone();
         spawn_supervised(TaskName::SidecarWriter, events, move || {
-            run(db.clone(), install, delay, state.clone(), run_gate.clone())
+            let w = Writer {
+                db: db.clone(),
+                install,
+                gate: run_gate.clone(),
+                disk_full: disk_full.clone(),
+            };
+            run(w, delay, state.clone())
         });
         SidecarWriter { tx, gate }
     }
@@ -608,6 +633,19 @@ impl SidecarWriter {
         let _ = self.tx.send(Cmd::Queue(id));
     }
 
+    /// Queues the writes a full disk kept from finishing in an earlier
+    /// session (flagged in the database). Called once at engine open.
+    pub(crate) async fn queue_owed(&self, db: &Db) {
+        match db.sidecar_pending_models().await {
+            Ok(ids) => {
+                for id in ids {
+                    let _ = self.tx.send(Cmd::Owed(id));
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot list owed sidecar writes"),
+        }
+    }
+
     /// Writes everything queued now and waits until it is done.
     pub async fn flush(&self) {
         let (done, wait) = oneshot::channel();
@@ -622,64 +660,104 @@ impl SidecarWriter {
 struct WriterState {
     rx: mpsc::UnboundedReceiver<Cmd>,
     pending: HashMap<ModelId, Instant>,
+    /// Models whose last write found the disk full: how many times in a
+    /// row, which picks the wait before the next try. These are flagged as
+    /// owed in the database (`sidecar_pending`) until written, so a write
+    /// still waiting at close is queued again at the next open.
+    full: HashMap<ModelId, usize>,
 }
 
-async fn run(
+/// What each run of the writer works with.
+struct Writer {
     db: Db,
     install: Uuid,
-    delay: Duration,
-    state: Arc<tokio::sync::Mutex<WriterState>>,
     gate: Arc<tokio::sync::Mutex<()>>,
-) {
+    disk_full: Arc<DiskFullNotice>,
+}
+
+async fn run(w: Writer, delay: Duration, state: Arc<tokio::sync::Mutex<WriterState>>) {
     // Held for the whole run; a panic releases it (a tokio mutex is not
     // poisoned) for the next run.
     let mut state = state.lock().await;
-    let WriterState { rx, pending } = &mut *state;
+    let state = &mut *state;
     loop {
         crate::fsx::faults::checkpoint(TaskName::SidecarWriter);
-        let next = pending.values().min().copied();
+        let next = state.pending.values().min().copied();
         tokio::select! {
-            cmd = rx.recv() => match cmd {
+            cmd = state.rx.recv() => match cmd {
                 Some(Cmd::Queue(id)) => {
-                    pending.insert(id, Instant::now() + delay);
+                    state.pending.insert(id, Instant::now() + delay);
+                }
+                Some(Cmd::Owed(id)) => {
+                    state.full.entry(id).or_insert(0);
+                    state.pending.entry(id).or_insert(Instant::now() + delay);
                 }
                 Some(Cmd::Flush(done)) => {
-                    write_due(&db, install, pending, None, &gate).await;
+                    w.write_due(state, None).await;
                     let _ = done.send(());
                 }
                 None => {
-                    write_due(&db, install, pending, None, &gate).await;
+                    w.write_due(state, None).await;
                     return;
                 }
             },
             () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
-                write_due(&db, install, pending, Some(Instant::now()), &gate).await;
+                w.write_due(state, Some(Instant::now())).await;
             }
         }
     }
 }
 
-/// Writes pending models due by `now` (all of them with `None`).
-async fn write_due(
-    db: &Db,
-    install: Uuid,
-    pending: &mut HashMap<ModelId, Instant>,
-    now: Option<Instant>,
-    gate: &tokio::sync::Mutex<()>,
-) {
-    let due: Vec<ModelId> = pending
-        .iter()
-        .filter(|(_, at)| now.is_none_or(|n| **at <= n))
-        .map(|(id, _)| *id)
-        .collect();
-    for id in due {
-        pending.remove(&id);
-        let _gate = gate.lock().await;
-        match write_now(db, id, install).await {
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(model = %id, error = %e, "cannot write sidecar; keeping data in the database only");
+impl Writer {
+    /// Writes pending models due by `now` (all of them with `None`). A
+    /// write that finds the disk full stays queued, for after the backoff.
+    async fn write_due(&self, state: &mut WriterState, now: Option<Instant>) {
+        let due: Vec<ModelId> = state
+            .pending
+            .iter()
+            .filter(|(_, at)| now.is_none_or(|n| **at <= n))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            state.pending.remove(&id);
+            let _gate = self.gate.lock().await;
+            match write_now(&self.db, id, self.install).await {
+                Ok(_) => self.settled(state, id).await,
+                Err(CoreError::DiskFull(folder)) => {
+                    self.disk_full.report(&folder);
+                    let tries = state.full.entry(id).or_insert(0);
+                    *tries += 1;
+                    if *tries == 1
+                        && let Err(e) = self.db.set_sidecar_pending(id, true).await
+                    {
+                        // The database is likely on the full disk too; the
+                        // write is still retried while Printdex runs.
+                        tracing::warn!(model = %id, error = %e, "cannot mark a sidecar write as owed");
+                    }
+                    let wait = RESTART_BACKOFF
+                        .get(tries.saturating_sub(1))
+                        .or(RESTART_BACKOFF.last())
+                        .copied()
+                        .unwrap_or(Duration::from_secs(30));
+                    tracing::debug!(model = %id, ?wait, "disk full; sidecar write kept for later");
+                    // A newer change queued meanwhile keeps its own time.
+                    state.pending.entry(id).or_insert(Instant::now() + wait);
+                }
+                Err(e) => {
+                    tracing::warn!(model = %id, error = %e, "cannot write sidecar; keeping data in the database only");
+                    self.settled(state, id).await;
+                }
             }
+        }
+    }
+
+    /// Model `id`'s write is done with (written, or failed for a reason
+    /// other than a full disk): it is no longer owed.
+    async fn settled(&self, state: &mut WriterState, id: ModelId) {
+        if state.full.remove(&id).is_some()
+            && let Err(e) = self.db.set_sidecar_pending(id, false).await
+        {
+            tracing::warn!(model = %id, error = %e, "cannot clear an owed sidecar write");
         }
     }
 }

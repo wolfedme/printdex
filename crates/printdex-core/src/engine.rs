@@ -63,11 +63,14 @@ pub struct Engine {
     pub(crate) secrets: Arc<crate::backup::secrets::Store>,
     /// Sync jobs, keys and the changes waiting to be published.
     pub(crate) sync: Arc<crate::sync::run::SyncState>,
+    /// Holds `locks/instance.lock` until `close` or the last clone drops, so only
+    /// one Printdex runs on a data folder.
+    pub(crate) instance: Arc<Mutex<Option<std::fs::File>>>,
+    data_on_share: bool,
 }
 
 /// Removes a library from the "scanning" set on every exit path. Holds the
-/// library's lock file, so another Printdex process (the CLI next to the
-/// app) cannot scan it at the same time; the OS drops the lock if the
+/// library's lock file, so another process cannot scan it at the same time; the OS drops the lock if the
 /// process dies.
 pub(crate) struct ScanGuard<'a> {
     scanning: &'a Mutex<HashSet<LibraryId>>,
@@ -93,14 +96,15 @@ async fn sweep_data_dir(data_dir: &Path) {
     .await;
 }
 
-/// Takes the cross-process scan lock for library `id`.
-fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
+/// Opens (creating it, and `locks/`, when missing) the lock file `name`
+/// in the data folder, without locking it.
+fn lock_file(data_dir: &Path, name: &str) -> Result<(std::fs::File, PathBuf)> {
     let dir = data_dir.join("locks");
     std::fs::create_dir_all(&dir).map_err(|source| CoreError::Io {
         path: dir.clone(),
         source,
     })?;
-    let path = dir.join(format!("scan-{id}.lock"));
+    let path = dir.join(name);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -110,10 +114,62 @@ fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
             path: path.clone(),
             source,
         })?;
+    Ok((file, path))
+}
+
+/// Whether a lock failure means the file system can't lock at all (an
+/// NFSv3 mount without lockd gives ENOLCK, some SMB mounts ENOTSUP), not
+/// that the lock is held or the folder is broken.
+fn lock_unsupported(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = e.raw_os_error() {
+        use rustix::io::Errno;
+        return [Errno::NOLCK, Errno::NOTSUP, Errno::OPNOTSUPP]
+            .iter()
+            .any(|n| n.raw_os_error() == code);
+    }
+    false
+}
+
+/// Takes the cross-process scan lock for library `id`. On a file system
+/// that can't lock, goes on without it (the in-process claim still holds).
+fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
+    let (file, path) = lock_file(data_dir, &format!("scan-{id}.lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::AlreadyScanning(id)),
+        Err(std::fs::TryLockError::Error(source)) if lock_unsupported(&source) => {
+            tracing::warn!(path = %path.display(), error = %source, "this file system can't lock; scanning without the cross-process lock");
+            Ok(file)
+        }
         Err(std::fs::TryLockError::Error(source)) => Err(CoreError::Io { path, source }),
+    }
+}
+
+/// Takes the lock that keeps a second Printdex off this data folder. The OS
+/// drops it if the process dies. A folder that can't be written or a full
+/// disk is reported like the database's own failures (`db` is the database
+/// file the errors carry). On a file system that can't lock at all,
+/// Printdex opens without the lock and logs a warning rather than refusing.
+fn instance_lock(data_dir: &Path, db: &Path) -> Result<std::fs::File> {
+    let (file, path) =
+        lock_file(data_dir, "instance.lock").map_err(|e| crate::db::classify_open_error(e, db))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(CoreError::AlreadyRunning(data_dir.to_path_buf()))
+        }
+        Err(std::fs::TryLockError::Error(source)) if lock_unsupported(&source) => {
+            tracing::warn!(path = %path.display(), error = %source, "this file system can't lock; opening without the single-instance lock");
+            Ok(file)
+        }
+        Err(std::fs::TryLockError::Error(source)) => Err(crate::db::classify_open_error(
+            CoreError::Io { path, source },
+            db,
+        )),
     }
 }
 
@@ -125,6 +181,15 @@ impl Drop for ScanGuard<'_> {
 
 fn lock(m: &Mutex<HashSet<LibraryId>>) -> std::sync::MutexGuard<'_, HashSet<LibraryId>> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Knobs for [`Engine::open_with_options`]. The default is what production
+/// uses: everything detected.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenOptions {
+    /// Treat the data folder as this kind of storage instead of detecting
+    /// it (tests only).
+    pub force_data_kind: Option<LibraryKind>,
 }
 
 impl Engine {
@@ -148,15 +213,38 @@ impl Engine {
         cache_dir: &Path,
         fs: Arc<dyn Fs>,
     ) -> Result<Engine> {
-        std::fs::create_dir_all(data_dir).map_err(|source| CoreError::Io {
-            path: data_dir.to_path_buf(),
-            source,
+        Engine::open_with_options(data_dir, cache_dir, fs, OpenOptions::default()).await
+    }
+
+    /// Like [`Engine::open_with_fs`], with `options` (tests force the
+    /// storage kind of the data folder).
+    pub async fn open_with_options(
+        data_dir: &Path,
+        cache_dir: &Path,
+        fs: Arc<dyn Fs>,
+        options: OpenOptions,
+    ) -> Result<Engine> {
+        let db_path = data_dir.join(DB_FILE);
+        std::fs::create_dir_all(data_dir).map_err(|source| {
+            crate::db::classify_open_error(
+                CoreError::Io {
+                    path: data_dir.to_path_buf(),
+                    source,
+                },
+                &db_path,
+            )
         })?;
+        // First, before anything touches the database or staged restores.
+        let instance = instance_lock(data_dir, &db_path)?;
         crate::backup::restore::apply_staged(data_dir)?;
         sweep_data_dir(data_dir).await;
-        let db_path = data_dir.join(DB_FILE);
+        // A share has no shared memory for WAL: use the rollback journal.
+        let kind = options
+            .force_data_kind
+            .unwrap_or_else(|| crate::volume::data_kind(data_dir, &crate::volume::mounts()));
+        let data_on_share = kind == LibraryKind::Network;
         let opened = async {
-            let db = Db::open(&db_path).await?;
+            let db = Db::open_with(&db_path, crate::db::journal_mode_for(kind)).await?;
             let install = db.install_id().await?;
             Ok::<_, CoreError>((db, install))
         };
@@ -165,13 +253,18 @@ impl Engine {
             Err(e) => return Err(crate::db::diagnose_open_error(e, &db_path).await),
         };
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
-        let thumbs = ThumbnailService::start(db.clone(), events.clone(), cache_dir);
+        let disk_full = Arc::new(crate::disk_full::DiskFullNotice::new(events.clone()));
+        let thumbs =
+            ThumbnailService::start(db.clone(), events.clone(), cache_dir, disk_full.clone());
         let sidecars = SidecarWriter::start(
             db.clone(),
             install,
             crate::sidecar::DEBOUNCE,
             events.clone(),
+            disk_full,
         );
+        // Writes a full disk kept from finishing last time.
+        sidecars.queue_owed(&db).await;
         let engine = Engine {
             db,
             events,
@@ -186,6 +279,8 @@ impl Engine {
             cache_dir: cache_dir.to_path_buf(),
             secrets: Arc::new(crate::backup::secrets::Store::default()),
             sync: Arc::new(crate::sync::run::SyncState::default()),
+            instance: Arc::new(Mutex::new(Some(instance))),
+            data_on_share,
         };
         match engine.reconcile_ops().await {
             Ok(names) => *engine.recovered.lock().unwrap_or_else(|p| p.into_inner()) = names,
@@ -206,13 +301,6 @@ impl Engine {
     pub fn set_aside_database(data_dir: &Path) -> Result<PathBuf> {
         let db = data_dir.join(DB_FILE);
         let io = |path: &Path, source: std::io::Error| {
-            let read_only = matches!(
-                source.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            );
-            if read_only {
-                return CoreError::DataReadOnly(db.clone());
-            }
             crate::db::classify_open_error(
                 CoreError::Io {
                     path: path.to_path_buf(),
@@ -253,6 +341,12 @@ impl Engine {
         Ok(aside)
     }
 
+    /// Whether the data folder is on a network share (it then uses the
+    /// slower rollback journal instead of WAL).
+    pub fn data_on_share(&self) -> bool {
+        self.data_on_share
+    }
+
     /// This install's id (the host name of its backups).
     pub fn install_id(&self) -> crate::ids::Uuid {
         self.install
@@ -284,53 +378,81 @@ impl Engine {
         self.events.subscribe()
     }
 
+    /// Runs a command the user started that writes the database. Every
+    /// public command that writes (here, in `user_data.rs`,
+    /// `filament_api.rs`, `backup/config.rs` and `sync/api.rs`, and file
+    /// actions through `execute`) goes through it, so a full disk under the
+    /// database is [`CoreError::DiskFull`] with the database file rather
+    /// than a raw `SQLITE_FULL`. Background work classifies its own errors.
+    pub(crate) async fn user_write<T>(
+        &self,
+        f: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        f.await.map_err(|e| self.db.classify(e))
+    }
+
     /// Registers a library folder. The path must be an existing directory
     /// with a UTF-8 path that neither contains nor lies inside another library.
     pub async fn add_library(&self, path: &Path, display_name: Option<String>) -> Result<Library> {
-        let path = match dunce::canonicalize(path) {
-            Ok(p) => p,
-            // A symlink (or mount point) whose target is unreachable is an
-            // offline share, not a bad path.
-            Err(_) if std::fs::symlink_metadata(path).is_ok() => {
-                return Err(CoreError::LibraryOffline(path.to_path_buf()));
+        self.user_write(async {
+            let path = match dunce::canonicalize(path) {
+                Ok(p) => p,
+                // A symlink (or mount point) whose target is unreachable is an
+                // offline share, not a bad path.
+                Err(_) if std::fs::symlink_metadata(path).is_ok() => {
+                    return Err(CoreError::LibraryOffline(path.to_path_buf()));
+                }
+                Err(_) => return Err(CoreError::LibraryPathInvalid(path.to_path_buf())),
+            };
+            if !path.is_dir() || path.to_str().is_none() {
+                return Err(CoreError::LibraryPathInvalid(path));
             }
-            Err(_) => return Err(CoreError::LibraryPathInvalid(path.to_path_buf())),
-        };
-        if !path.is_dir() || path.to_str().is_none() {
-            return Err(CoreError::LibraryPathInvalid(path));
-        }
-        for existing in self.db.libraries().await? {
-            if path.starts_with(&existing.path) || existing.path.starts_with(&path) {
-                return Err(CoreError::LibraryOverlaps {
-                    existing: existing.path,
-                });
+            for existing in self.db.libraries().await? {
+                if path.starts_with(&existing.path) || existing.path.starts_with(&path) {
+                    return Err(CoreError::LibraryOverlaps {
+                        existing: existing.path,
+                    });
+                }
             }
-        }
-        let display_name = display_name
-            .filter(|n| !n.trim().is_empty())
-            .or_else(|| path.file_name().and_then(|n| n.to_str()).map(str::to_owned))
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let probe = path.clone();
-        let kind = tokio::task::spawn_blocking(move || crate::volume::detect(&probe))
-            .await
-            .unwrap_or(LibraryKind::Local);
-        let lib = Library {
-            id: LibraryId::new(),
-            path,
-            display_name,
-            kind,
-            change_mode: ChangeMode::Auto,
-            sidecar_enabled: true,
-            last_full_scan_at: None,
-        };
-        self.db.insert_library(&lib).await?;
-        let _ = self.events.send(EngineEvent::LibraryAdded(lib.clone()));
-        Ok(lib)
+            let display_name = display_name
+                .filter(|n| !n.trim().is_empty())
+                .or_else(|| path.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let probe = path.clone();
+            let kind = tokio::task::spawn_blocking(move || crate::volume::detect(&probe))
+                .await
+                .unwrap_or(LibraryKind::Local);
+            let lib = Library {
+                id: LibraryId::new(),
+                path,
+                display_name,
+                kind,
+                change_mode: ChangeMode::Auto,
+                sidecar_enabled: true,
+                last_full_scan_at: None,
+                read_only: false,
+            };
+            self.db.insert_library(&lib).await?;
+            let _ = self.events.send(EngineEvent::LibraryAdded(lib.clone()));
+            Ok(lib)
+        })
+        .await
     }
 
     /// All libraries, oldest first.
     pub async fn libraries(&self) -> Result<Vec<Library>> {
         self.db.libraries().await
+    }
+
+    /// How many paths scans skipped in library `lib` (names that are not
+    /// UTF-8, folders that could not be read), and the first `limit` of
+    /// them by path.
+    pub async fn skipped_files(
+        &self,
+        lib: LibraryId,
+        limit: u32,
+    ) -> Result<(u64, Vec<crate::db::SkippedFile>)> {
+        self.db.skipped_files(lib, limit).await
     }
 
     /// The library registered at `path`, if any.
@@ -439,10 +561,13 @@ impl Engine {
     /// Sets how library `id` notices changes; a running monitor picks it
     /// up at once.
     pub async fn set_change_mode(&self, id: LibraryId, mode: ChangeMode) -> Result<Library> {
-        self.db.set_change_mode(id, mode).await?;
-        let lib = self.db.library(id).await?;
-        let _ = self.events.send(EngineEvent::LibraryChanged(lib.clone()));
-        Ok(lib)
+        self.user_write(async {
+            self.db.set_change_mode(id, mode).await?;
+            let lib = self.db.library(id).await?;
+            let _ = self.events.send(EngineEvent::LibraryChanged(lib.clone()));
+            Ok(lib)
+        })
+        .await
     }
 
     /// Searches models; see [`Db::search_models`].
@@ -478,26 +603,32 @@ impl Engine {
     /// Removes library `id` and everything Printdex knows about it. Files
     /// on disk are never touched. Fails while the library is scanning.
     pub async fn remove_library(&self, id: LibraryId) -> Result<()> {
-        if lock(&self.scanning).contains(&id) {
-            return Err(CoreError::AlreadyScanning(id));
-        }
-        if !self.db.delete_library(id).await? {
-            return Err(CoreError::LibraryNotFound(id));
-        }
-        let _ = self.events.send(EngineEvent::LibraryRemoved(id));
-        Ok(())
+        self.user_write(async {
+            if lock(&self.scanning).contains(&id) {
+                return Err(CoreError::AlreadyScanning(id));
+            }
+            if !self.db.delete_library(id).await? {
+                return Err(CoreError::LibraryNotFound(id));
+            }
+            let _ = self.events.send(EngineEvent::LibraryRemoved(id));
+            Ok(())
+        })
+        .await
     }
 
     /// Renames library `id`. Blank names are rejected.
     pub async fn rename_library(&self, id: LibraryId, name: &str) -> Result<Library> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(CoreError::LibraryNameInvalid);
-        }
-        self.db.rename_library(id, name).await?;
-        let lib = self.db.library(id).await?;
-        let _ = self.events.send(EngineEvent::LibraryRenamed(lib.clone()));
-        Ok(lib)
+        self.user_write(async {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(CoreError::LibraryNameInvalid);
+            }
+            self.db.rename_library(id, name).await?;
+            let lib = self.db.library(id).await?;
+            let _ = self.events.send(EngineEvent::LibraryRenamed(lib.clone()));
+            Ok(lib)
+        })
+        .await
     }
 
     /// Whether library `id`'s folder can be listed right now. Gives up
@@ -520,5 +651,100 @@ impl Engine {
     /// Row counts.
     pub async fn stats(&self) -> Result<Stats> {
         self.db.stats().await
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::io;
+
+    /// A file system that can't lock (NFSv3 without lockd, some SMB
+    /// mounts) is told apart from a lock someone holds or a real failure.
+    #[test]
+    fn unsupported_locks_are_recognized() {
+        assert!(lock_unsupported(&io::Error::from(
+            io::ErrorKind::Unsupported
+        )));
+        #[cfg(unix)]
+        for e in [
+            rustix::io::Errno::NOLCK,
+            rustix::io::Errno::NOTSUP,
+            rustix::io::Errno::OPNOTSUPP,
+        ] {
+            assert!(
+                lock_unsupported(&io::Error::from_raw_os_error(e.raw_os_error())),
+                "{e:?}"
+            );
+        }
+        assert!(!lock_unsupported(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!lock_unsupported(&io::Error::from(
+            io::ErrorKind::StorageFull
+        )));
+    }
+}
+
+#[cfg(test)]
+mod disk_full_tests {
+    use super::*;
+
+    /// A user command that writes the database on a full disk: the
+    /// database may not grow (`max_page_count` at its current size), so a
+    /// long new name can't be stored.
+    #[tokio::test]
+    async fn rename_library_on_full_database_is_disk_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        std::fs::create_dir_all(&root).unwrap();
+        let data = dir.path().join("data");
+        let engine = Engine::open_with_cache(&data, &dir.path().join("cache"))
+            .await
+            .unwrap();
+        let lib = engine.add_library(&root, None).await.unwrap();
+        let (pages,): (i64,) = sqlx::query_as("PRAGMA page_count")
+            .fetch_one(engine.db.writer())
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA max_page_count = {pages}"
+        )))
+        .execute(engine.db.writer())
+        .await
+        .unwrap();
+        let name = "n".repeat(512 * 1024);
+        let r = engine.rename_library(lib.id, &name).await;
+        assert!(
+            matches!(&r, Err(CoreError::DiskFull(p)) if *p == data.join(DB_FILE)),
+            "{r:?}"
+        );
+    }
+
+    /// The filament drawer's writes are user commands too.
+    #[tokio::test]
+    async fn save_filament_on_full_database_is_disk_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let engine = Engine::open_with_cache(&data, &dir.path().join("cache"))
+            .await
+            .unwrap();
+        let (pages,): (i64,) = sqlx::query_as("PRAGMA page_count")
+            .fetch_one(engine.db.writer())
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA max_page_count = {pages}"
+        )))
+        .execute(engine.db.writer())
+        .await
+        .unwrap();
+        let mut f = crate::filament::Filament::new(crate::model_data::Material::Petg);
+        f.notes = "n".repeat(512 * 1024);
+        let r = engine.save_filament(&f).await;
+        assert!(
+            matches!(&r, Err(CoreError::DiskFull(p)) if *p == data.join(DB_FILE)),
+            "{r:?}"
+        );
     }
 }

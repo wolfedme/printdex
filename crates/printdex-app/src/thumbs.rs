@@ -3,10 +3,9 @@
 //! for what is visible.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 
 use iced::widget::image;
-use printdex_core::{ThumbFailure, ThumbKind, ThumbTarget};
+use printdex_core::{ThumbFailure, ThumbKind, ThumbSource, ThumbTarget};
 
 /// Most thumbnails kept around. Each holds a decoded image only while iced
 /// draws it, so this bounds bookkeeping, not texture memory.
@@ -50,14 +49,13 @@ impl Thumbs {
         self.requested.clear();
     }
 
-    pub fn ready(&mut self, target: ThumbTarget, path: PathBuf, kind: ThumbKind) {
-        self.insert(
-            target,
-            Thumb::Ready {
-                handle: image::Handle::from_path(path),
-                kind,
-            },
-        );
+    pub fn ready(&mut self, target: ThumbTarget, source: ThumbSource, kind: ThumbKind) {
+        let handle = match source {
+            ThumbSource::File(path) => image::Handle::from_path(path),
+            // The engine's cache is paused (full disk): the PNG came along.
+            ThumbSource::Memory(png) => image::Handle::from_bytes(png.to_vec()),
+        };
+        self.insert(target, Thumb::Ready { handle, kind });
     }
 
     pub fn failed(&mut self, target: ThumbTarget, reason: ThumbFailure) {
@@ -119,7 +117,11 @@ mod tests {
         let mut t = Thumbs::default();
         assert_eq!(t.request_for(vec![m(1), m(2)]), Some(vec![m(1), m(2)]));
         assert_eq!(t.request_for(vec![m(1), m(2)]), None);
-        t.ready(m(1), "/x/p1.png".into(), ThumbKind::Render);
+        t.ready(
+            m(1),
+            ThumbSource::File("/x/p1.png".into()),
+            ThumbKind::Render,
+        );
         assert_eq!(t.request_for(vec![m(1), m(2)]), Some(vec![m(2)]));
         t.failed(m(2), ThumbFailure::Invalid);
         assert_eq!(t.request_for(vec![m(1), m(2)]), Some(vec![]));
@@ -129,12 +131,20 @@ mod tests {
     #[test]
     fn refreshed_thumbs_stay_shown_and_are_asked_again() {
         let mut t = Thumbs::default();
-        t.ready(m(1), "/x/p1.png".into(), ThumbKind::Render);
+        t.ready(
+            m(1),
+            ThumbSource::File("/x/p1.png".into()),
+            ThumbKind::Render,
+        );
         assert_eq!(t.request_for(vec![m(1)]), None);
         t.refresh([m(1)]);
         assert!(t.get(m(1)).is_some());
         assert_eq!(t.request_for(vec![m(1)]), Some(vec![m(1)]));
-        t.ready(m(1), "/x/p2.png".into(), ThumbKind::Render);
+        t.ready(
+            m(1),
+            ThumbSource::File("/x/p2.png".into()),
+            ThumbKind::Render,
+        );
         assert_eq!(t.request_for(vec![m(1)]), Some(vec![]));
     }
 

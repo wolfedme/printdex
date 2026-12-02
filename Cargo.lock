@@ -4899,6 +4899,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "trash",
+ "unicode-normalization",
  "uuid",
  "xxhash-rust",
  "zip",

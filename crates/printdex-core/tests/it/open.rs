@@ -118,6 +118,26 @@ async fn read_only_data_folder_is_reported() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_read_only_data_folder_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o555)).unwrap();
+    let r = Engine::open(&data).await;
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(&r, Err(CoreError::DataReadOnly(p)) if p == &data.join("printdex.db")),
+        "{:?}",
+        r.err()
+    );
+}
+
 #[tokio::test]
 async fn set_aside_keeps_old_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -252,4 +272,118 @@ async fn newer_schema_with_wal_is_untouched() {
     assert_eq!(hash(&db), db_hash, "main file unchanged");
     assert!(wal.exists(), "-wal kept");
     assert_eq!(hash(&wal), wal_hash, "-wal unchanged");
+}
+
+#[tokio::test]
+async fn second_engine_on_same_folder_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let first = Engine::open(&data).await.unwrap();
+    let second = Engine::open(&data).await;
+    assert!(
+        matches!(&second, Err(CoreError::AlreadyRunning(p)) if p == &data),
+        "{:?}",
+        second.err()
+    );
+    assert!(first.libraries().await.unwrap().is_empty());
+    first.close().await;
+}
+
+#[tokio::test]
+async fn lock_is_released_on_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let first = Engine::open(&data).await.unwrap();
+    first.close().await;
+    drop(first);
+    let again = Engine::open(&data).await.unwrap();
+    again.close().await;
+}
+
+#[tokio::test]
+async fn set_aside_works_while_lock_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let first = Engine::open(&data).await.unwrap();
+    first.close().await;
+    assert!(Engine::set_aside_database(&data).is_ok());
+    first.close().await;
+}
+
+async fn journal_mode(db: &Path) -> String {
+    let opts = SqliteConnectOptions::from_str("sqlite://")
+        .unwrap()
+        .filename(db)
+        .read_only(true);
+    let mut conn = SqliteConnection::connect_with(&opts).await.unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    mode
+}
+
+fn on_share() -> printdex_core::engine::OpenOptions {
+    printdex_core::engine::OpenOptions {
+        force_data_kind: Some(printdex_core::LibraryKind::Network),
+    }
+}
+
+#[tokio::test]
+async fn forced_share_opens_without_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let lib = dir.path().join("lib");
+    fs::create_dir_all(&lib).unwrap();
+    let engine = Engine::open_with_options(
+        &data,
+        &data.join("cache"),
+        std::sync::Arc::new(printdex_core::fs::RealFs),
+        on_share(),
+    )
+    .await
+    .unwrap();
+    assert!(engine.data_on_share());
+    // A write followed by a read works.
+    engine.add_library(&lib, None).await.unwrap();
+    assert_eq!(engine.libraries().await.unwrap().len(), 1);
+    assert!(!data.join("printdex.db-wal").exists());
+    engine.close().await;
+    assert!(!data.join("printdex.db-wal").exists());
+    assert_eq!(journal_mode(&data.join("printdex.db")).await, "delete");
+}
+
+#[tokio::test]
+async fn local_folder_is_not_on_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let engine = Engine::open(&data).await.unwrap();
+    assert!(!engine.data_on_share());
+    engine.close().await;
+}
+
+#[tokio::test]
+async fn wal_database_moved_to_share_still_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let lib = dir.path().join("lib");
+    fs::create_dir_all(&lib).unwrap();
+    let engine = Engine::open(&data).await.unwrap();
+    engine.add_library(&lib, None).await.unwrap();
+    engine.close().await;
+    assert_eq!(journal_mode(&data.join("printdex.db")).await, "wal");
+
+    let engine = Engine::open_with_options(
+        &data,
+        &data.join("cache"),
+        std::sync::Arc::new(printdex_core::fs::RealFs),
+        on_share(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(engine.libraries().await.unwrap().len(), 1);
+    engine.close().await;
+    assert_eq!(journal_mode(&data.join("printdex.db")).await, "delete");
+    assert!(!data.join("printdex.db-wal").exists());
 }

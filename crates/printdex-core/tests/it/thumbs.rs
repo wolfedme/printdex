@@ -6,7 +6,7 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use printdex_core::{Engine, EngineEvent, ModelId, ThumbFailure, ThumbTarget};
+use printdex_core::{Engine, EngineEvent, ModelId, ThumbFailure, ThumbSource, ThumbTarget};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -67,9 +67,12 @@ impl Fx {
             loop {
                 match self.events.recv().await.unwrap() {
                     EngineEvent::ThumbnailReady {
-                        target: t, path, ..
+                        target: t, source, ..
                     } if t == target => {
-                        return Ok(path);
+                        return Ok(match source {
+                            ThumbSource::File(path) => path,
+                            ThumbSource::Memory(_) => panic!("not cached"),
+                        });
                     }
                     EngineEvent::ThumbnailFailed { target: t, reason } if t == target => {
                         return Err(reason);

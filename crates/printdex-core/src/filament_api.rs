@@ -117,23 +117,32 @@ impl Engine {
 
     /// Adds or updates a filament.
     pub async fn save_filament(&self, f: &Filament) -> Result<FilamentId> {
-        self.db.save_filament(f).await?;
-        self.drawer_changed();
-        Ok(f.id)
+        self.user_write(async {
+            self.db.save_filament(f).await?;
+            self.drawer_changed();
+            Ok(f.id)
+        })
+        .await
     }
 
     /// Adds `count` new spools of a filament (1 to 50).
     pub async fn add_spools(&self, id: FilamentId, count: u32) -> Result<Vec<Spool>> {
-        let s = self.db.add_spools(id, count).await?;
-        self.drawer_changed();
-        Ok(s)
+        self.user_write(async {
+            let s = self.db.add_spools(id, count).await?;
+            self.drawer_changed();
+            Ok(s)
+        })
+        .await
     }
 
     /// Saves a spool's location, weights, dried date or used-up state.
     pub async fn save_spool(&self, s: &Spool) -> Result<()> {
-        self.db.save_spool(s).await?;
-        self.drawer_changed();
-        Ok(())
+        self.user_write(async {
+            self.db.save_spool(s).await?;
+            self.drawer_changed();
+            Ok(())
+        })
+        .await
     }
 
     /// Marks a spool used up (`true`) or back on hand.
@@ -144,18 +153,21 @@ impl Engine {
     }
 
     async fn event(&self, spool: SpoolId, at: i64, kind: EventKind, note: &str) -> Result<()> {
-        self.db
-            .add_spool_event(&SpoolEvent {
-                id: SpoolEventId::new(),
-                spool,
-                at,
-                kind,
-                note: note.to_owned(),
-                updated_at: now_ms(),
-            })
-            .await?;
-        self.drawer_changed();
-        Ok(())
+        self.user_write(async {
+            self.db
+                .add_spool_event(&SpoolEvent {
+                    id: SpoolEventId::new(),
+                    spool,
+                    at,
+                    kind,
+                    note: note.to_owned(),
+                    updated_at: now_ms(),
+                })
+                .await?;
+            self.drawer_changed();
+            Ok(())
+        })
+        .await
     }
 
     /// The spool was weighed at `at`: `remaining_g` of filament were left.
@@ -183,9 +195,12 @@ impl Engine {
 
     /// Removes a weigh-in, adjustment or drying from a spool's history.
     pub async fn delete_spool_event(&self, id: SpoolEventId) -> Result<()> {
-        self.db.delete_spool_event(id).await?;
-        self.drawer_changed();
-        Ok(())
+        self.user_write(async {
+            self.db.delete_spool_event(id).await?;
+            self.drawer_changed();
+            Ok(())
+        })
+        .await
     }
 
     /// Everything that happened to a spool, newest first.
@@ -196,9 +211,12 @@ impl Engine {
     /// Deletes a spool no print used ([`crate::CoreError::SpoolInUse`]
     /// otherwise: mark it used up instead).
     pub async fn delete_spool(&self, id: SpoolId) -> Result<()> {
-        self.db.delete_spool(id).await?;
-        self.drawer_changed();
-        Ok(())
+        self.user_write(async {
+            self.db.delete_spool(id).await?;
+            self.drawer_changed();
+            Ok(())
+        })
+        .await
     }
 
     /// Spool rows to start Log a print with, for model `model` printing
@@ -295,8 +313,11 @@ impl Engine {
 
     /// Deletes a filament and its spools, if no print used them.
     pub async fn delete_filament(&self, id: FilamentId) -> Result<()> {
-        self.db.delete_filament(id).await?;
-        self.drawer_changed();
-        Ok(())
+        self.user_write(async {
+            self.db.delete_filament(id).await?;
+            self.drawer_changed();
+            Ok(())
+        })
+        .await
     }
 }

@@ -259,15 +259,26 @@ fn start_watcher(
 }
 
 /// `path` relative to `root`, `/`-joined: `Some("")` for the root itself,
-/// `None` for paths outside it, non-UTF-8 paths, and Printdex's own
-/// sidecars (writing one must not trigger a rescan).
+/// `None` for paths outside it and Printdex's own sidecars (writing one
+/// must not trigger a rescan). A path with a non-UTF-8 component maps to
+/// its nearest UTF-8 ancestor (`""` for the root), so the folder is
+/// rescanned and the rest of it stays watched.
 fn relevant(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
+    let mut cut = false;
     for c in rel.components() {
-        parts.push(c.as_os_str().to_str()?);
+        let Some(name) = c.as_os_str().to_str() else {
+            cut = true;
+            break;
+        };
+        parts.push(name);
     }
-    if parts.last().is_some_and(|n| is_sidecar_name(n)) {
+    if !cut
+        && parts.last().is_some_and(|n| {
+            is_sidecar_name(n) || crate::fsx::is_probe_name(n) || crate::fsx::is_temp_name(n)
+        })
+    {
         return None;
     }
     Some(parts.join("/"))
@@ -409,6 +420,11 @@ async fn run_library(
                     let _ = engine.events.send(event);
                     if online == Some(false) && now_online {
                         tracing::info!(library = %lib.display_name, "library is back online; rescanning");
+                        // A file action the drop interrupted is settled
+                        // first (a sidecar joins its model).
+                        if let Err(e) = engine.reconcile_ops().await {
+                            tracing::warn!(error = %e, "could not settle interrupted file actions");
+                        }
                         pending.now_full();
                     }
                     online = Some(now_online);
@@ -485,6 +501,37 @@ mod tests {
         assert_eq!(relevant(root, Path::new("/elsewhere/x")), None);
         assert_eq!(relevant(root, Path::new("/lib/a/.printdex.toml")), None);
         assert_eq!(relevant(root, Path::new("/lib/.b.stl.printdex.toml")), None);
+        // The write probe a full scan makes, and its temporary file, and
+        // the temporary file of a sidecar write: named the way fsx names them.
+        let probe = root.join(format!("{}42", crate::fsx::PROBE_PREFIX));
+        assert_eq!(relevant(root, &probe), None);
+        for target in [
+            probe,
+            root.join("a/.printdex.toml"),
+            root.join("a/.b.stl.printdex.toml"),
+        ] {
+            let tmp = crate::fsx::temp_path(&target).unwrap();
+            assert_eq!(relevant(root, &tmp), None, "{tmp:?}");
+        }
+        assert_eq!(
+            relevant(root, Path::new("/lib/.tmp-notatemp")).as_deref(),
+            Some(".tmp-notatemp")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_change_triggers_parent_rescan() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new("/lib");
+        let bad = |rel: &[u8]| Path::new("/lib").join(OsStr::from_bytes(rel));
+        assert_eq!(
+            relevant(root, &bad(b"a/b/bad\xff/x.stl")).as_deref(),
+            Some("a/b")
+        );
+        assert_eq!(relevant(root, &bad(b"a/bad\xff.stl")).as_deref(), Some("a"));
+        assert_eq!(relevant(root, &bad(b"bad\xff.stl")).as_deref(), Some(""));
     }
 
     #[test]

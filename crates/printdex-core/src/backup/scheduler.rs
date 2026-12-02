@@ -113,8 +113,20 @@ impl SchedState {
     }
 }
 
+/// Whether `t` lies more than an hour ahead of `now`: the clock was set
+/// back since. Such a time counts as never happened, so it can't hold
+/// work off until the clock catches up.
+fn in_future(t: i64, now: i64) -> bool {
+    t - now > HOUR
+}
+
+/// `t`, unless it is in the future.
+fn past(t: Option<i64>, now: i64) -> Option<i64> {
+    t.filter(|t| !in_future(*t, now))
+}
+
 fn older_than(last: Option<i64>, now: i64, span: i64) -> bool {
-    last.is_none_or(|t| now - t >= span)
+    past(last, now).is_none_or(|t| now - t >= span)
 }
 
 /// The jobs due at `now`, in the order to run them.
@@ -122,15 +134,18 @@ pub fn due(now: i64, s: &SchedState) -> Vec<Job> {
     if !s.configured
         || s.scanning
         || s.blocked.is_some()
-        || now - s.launched_at < s.launch_grace
-        || s.retry_at.is_some_and(|t| now < t)
+        || (!in_future(s.launched_at, now) && now - s.launched_at < s.launch_grace)
+        || past(s.retry_at, now).is_some_and(|t| now < t)
     {
         return Vec::new();
     }
     let mut jobs = Vec::new();
-    let changed = s
-        .data_changed_at
-        .is_some_and(|c| s.last_data_ok.is_none_or(|ok| c > ok) && now - c >= DATA_DEBOUNCE);
+    let last_data_ok = past(s.last_data_ok, now);
+    // A change stamped in the future (the clock went back) is no change:
+    // it would stay newer than the backup just made and loop. The daily
+    // backup covers it.
+    let changed = past(s.data_changed_at, now)
+        .is_some_and(|c| last_data_ok.is_none_or(|ok| c > ok) && now - c >= DATA_DEBOUNCE);
     if changed || older_than(s.last_data_ok, now, DATA_EVERY) {
         jobs.push(Job::Data);
     }
@@ -147,7 +162,7 @@ pub fn due(now: i64, s: &SchedState) -> Vec<Job> {
         }
     }
     // Maintenance only once there is something to maintain.
-    if s.last_data_ok.is_some() {
+    if last_data_ok.is_some() {
         if older_than(s.last_prune, now, PRUNE_EVERY) {
             jobs.push(Job::Prune);
         }
@@ -175,7 +190,7 @@ pub fn attention(now: i64, s: &SchedState) -> Vec<Attention> {
     if s.failures >= UNREACHABLE_AFTER {
         out.push(Attention::TargetUnreachable);
     }
-    let since = |last: Option<i64>| now - last.unwrap_or(s.configured_at);
+    let since = |last: Option<i64>| now - past(last, now).unwrap_or(s.configured_at);
     if since(s.last_data_ok) > DATA_STALE {
         out.push(Attention::DataStale);
     }
@@ -471,6 +486,65 @@ mod tests {
         s.last_prune = Some(NOW - HOUR);
         s.last_check = Some(NOW - HOUR);
         s
+    }
+
+    #[test]
+    fn future_last_run_counts_as_due() {
+        // The clock jumped back: a last run in the future is no run.
+        let lib = LibraryId::new();
+        let mut s = state();
+        s.last_data_ok = Some(NOW + 3 * DAY);
+        assert_eq!(due(NOW, &s), [Job::Data]);
+        s.last_data_ok = Some(NOW - HOUR);
+        s.libraries = vec![LibState {
+            id: lib,
+            on: true,
+            online: true,
+            last_ok: Some(NOW + 3 * DAY),
+        }];
+        assert_eq!(due(NOW, &s), [Job::Models(lib)]);
+        s.models = ModelSchedule::Weekly;
+        assert_eq!(due(NOW, &s), [Job::Models(lib)]);
+        // A little skew (under an hour) is not a jump.
+        s.libraries[0].last_ok = Some(NOW + 10 * MINUTE);
+        assert!(due(NOW, &s).is_empty());
+    }
+
+    #[test]
+    fn future_times_never_stall_the_other_gates() {
+        let mut s = state();
+        s.retry_at = Some(NOW + 3 * DAY);
+        assert!(due(NOW, &s).is_empty(), "nothing else is due");
+        s.last_data_ok = Some(NOW - DAY);
+        assert_eq!(due(NOW, &s), [Job::Data], "a retry far ahead is ignored");
+        s.retry_at = Some(NOW + 5 * MINUTE);
+        assert!(due(NOW, &s).is_empty(), "a near retry is waited for");
+        s.retry_at = None;
+        s.launched_at = NOW + 3 * DAY;
+        assert_eq!(due(NOW, &s), [Job::Data], "launch grace after a jump back");
+        s.launched_at = NOW - DAY;
+        s.last_data_ok = Some(NOW - HOUR);
+        s.data_changed_at = Some(NOW + 3 * DAY);
+        assert!(due(NOW, &s).is_empty(), "a future change is not a change");
+        // Stale warnings follow the same rule.
+        s.last_data_ok = Some(NOW + 30 * DAY);
+        s.configured_at = NOW - 30 * DAY;
+        assert!(attention(NOW, &s).contains(&Attention::DataStale));
+    }
+
+    #[test]
+    fn future_change_does_not_loop_after_a_backup() {
+        let mut s = state();
+        s.last_data_ok = Some(NOW);
+        s.data_changed_at = Some(NOW + 3 * DAY);
+        assert!(!due(NOW, &s).contains(&Job::Data));
+    }
+
+    #[test]
+    fn retry_backoff_is_never_taken_for_a_clock_jump() {
+        for n in 0..100 {
+            assert!(!in_future(NOW + backoff(n), NOW), "{n}");
+        }
     }
 
     #[test]

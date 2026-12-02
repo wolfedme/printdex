@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::cpu::run_cpu;
-use crate::db::{Db, KnownFile, Library};
+use crate::db::{Db, KnownFile, Library, SkippedFile};
 use crate::error::{CoreError, Result};
 use crate::events::{EngineEvent, ScanPhase};
 use crate::fingerprint::{Fingerprint, fingerprint_with};
@@ -211,6 +211,37 @@ fn threemf_material(fs: &dyn Fs, path: &Path) -> Option<String> {
     }
 }
 
+/// Whether a file can be created in `root`: writes a tiny hidden file and
+/// removes it again. Nothing stays behind either way. `None` when the probe
+/// failed for a reason that says nothing about permissions (full disk, a
+/// flaky share): the flag then keeps what it was.
+fn probe_writable(root: &Path) -> Option<bool> {
+    use std::io::ErrorKind;
+    let probe = root.join(format!(
+        "{}{}",
+        crate::fsx::PROBE_PREFIX,
+        std::process::id()
+    ));
+    match crate::fsx::durable_write(&probe, b"probe", crate::fsx::Durability::Cache) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            Some(true)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Some(false)
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "write probe failed for another reason; read-only flag kept");
+            None
+        }
+    }
+}
+
 /// Scans `lib` and writes the result. Emits `ScanStarted`, `ScanProgress`
 /// and `ScanFinished`, or `ScanFailed` on error. Nothing is written when the
 /// scan is cancelled or the library is offline.
@@ -279,6 +310,7 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
             existing: existing.clone(),
         },
         CoreError::LibraryOffline(p) => CoreError::LibraryOffline(p.clone()),
+        CoreError::LibraryReadOnly(id) => CoreError::LibraryReadOnly(*id),
         CoreError::AlreadyScanning(id) => CoreError::AlreadyScanning(*id),
         CoreError::Cancelled => CoreError::Cancelled,
         CoreError::Backup(b) => CoreError::Backup(b.clone()),
@@ -311,6 +343,7 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
         CoreError::DataTooNew(p) => CoreError::DataTooNew(p.clone()),
         CoreError::DataCorrupt(p) => CoreError::DataCorrupt(p.clone()),
         CoreError::DataReadOnly(p) => CoreError::DataReadOnly(p.clone()),
+        CoreError::AlreadyRunning(p) => CoreError::AlreadyRunning(p.clone()),
         CoreError::DiskFull(p) => CoreError::DiskFull(p.clone()),
         CoreError::Io { path, source } => CoreError::Io {
             path: path.clone(),
@@ -407,16 +440,19 @@ async fn run_scan_with(
         return Err(CoreError::LibraryOffline(lib.path.clone()));
     }
     let mut keep = Vec::new();
+    let mut skip_rows = Vec::with_capacity(walked.skipped.len());
     for skipped in &walked.skipped {
+        let rel = skipped.path.strip_prefix(&lib.path).ok();
+        if let Some(display) = rel.map(rel_lossy) {
+            skip_rows.push(SkippedFile {
+                path: display,
+                reason: skipped.reason,
+            });
+        }
         if skipped.reason != SkipReason::Unreadable {
             continue;
         }
-        match skipped
-            .path
-            .strip_prefix(&lib.path)
-            .ok()
-            .and_then(rel_string)
-        {
+        match rel.and_then(rel_string) {
             Some(rel) if !rel.is_empty() => keep.push(rel),
             // The root itself (or something outside it) failed.
             _ => return Err(CoreError::LibraryOffline(lib.path.clone())),
@@ -450,6 +486,15 @@ async fn run_scan_with(
     // Drop files that vanished or changed mid-scan; re-key fingerprints to
     // the new indices.
     if !failed.is_empty() {
+        skip_rows.extend(
+            failed
+                .iter()
+                .filter_map(|&i| files.get(i))
+                .map(|f| SkippedFile {
+                    path: f.rel_path.clone(),
+                    reason: SkipReason::Unreadable,
+                }),
+        );
         keep.extend(
             failed
                 .iter()
@@ -517,8 +562,24 @@ async fn run_scan_with(
             },
         )
         .await?;
+    // The scan itself is done; a failed list update must not undo that.
+    if let Err(e) = db.replace_skips(lib.id, subtrees, &skip_rows).await {
+        tracing::warn!(error = %e, "could not record the skipped files");
+    }
     if subtrees.is_none() {
         db.set_last_full_scan(lib.id, now_ms()).await?;
+        // Only a library that was just read is probed; an offline one never
+        // gets here, so its flag keeps what the last scan found.
+        let root = lib.path.clone();
+        let writable = tokio::task::spawn_blocking(move || probe_writable(&root))
+            .await
+            .ok()
+            .flatten();
+        if let Some(writable) = writable
+            && let Err(e) = db.set_library_read_only(lib.id, !writable).await
+        {
+            tracing::warn!(error = %e, "could not record whether the library is writable");
+        }
         // The scan reached the folder: rows missing longer than the grace
         // period can go. (An offline library never gets here, so its rows
         // never age out.)
@@ -629,6 +690,16 @@ fn scope_of(subtrees: &[String]) -> Option<Vec<String>> {
     Some(tops)
 }
 
+/// `/`-joined relative path for display; a name that is not UTF-8 shows
+/// with replacement characters.
+fn rel_lossy(rel: &Path) -> String {
+    let parts: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    parts.join("/")
+}
+
 /// `/`-joined UTF-8 relative path, or `None` if not representable.
 fn rel_string(rel: &Path) -> Option<String> {
     let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
@@ -672,6 +743,7 @@ mod tests {
                 change_mode: crate::db::ChangeMode::Auto,
                 sidecar_enabled: true,
                 last_full_scan_at: None,
+                read_only: false,
             };
             db.insert_library(&lib).await.unwrap();
             let (tx, _) = broadcast::channel(256);

@@ -18,6 +18,18 @@ use tokio_util::sync::CancellationToken;
 
 const PASS: &str = "orbit violin zebra";
 
+/// The entries of `dir` that are `name` up to Unicode normalization.
+/// APFS is normalization-insensitive, so `exists()` on the other spelling
+/// can't tell whether a second one was made; listing the folder can.
+fn spellings(dir: &Path, name: &str) -> Vec<String> {
+    let key = printdex_core::paths::path_key(name);
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| printdex_core::paths::path_key(n) == key)
+        .collect()
+}
+
 fn write(root: &Path, rel: &str, body: &str) {
     let p = root.join(rel);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -554,6 +566,88 @@ async fn restored_copy_is_kept_when_the_last_rename_fails() {
     assert!(err.contains(".a.stl.restored-"), "{err}");
     printdex_core::fsx::sweep_temp_files(&bin_dir, std::time::Duration::ZERO);
     assert!(kept[0].is_file(), "the sweep leaves it alone");
+}
+
+#[tokio::test]
+async fn restore_finds_nfd_snapshot_path_for_nfc_model() {
+    let fx = Fx::new().await;
+    // The snapshot is made while the folder is spelled decomposed (as a
+    // Mac does), then this install sees it composed.
+    let (nfd, nfc) = ("Bu\u{0308}cher", "B\u{fc}cher");
+    write(&fx.root(), &format!("{nfd}/a.stl"), "solid a\nendsolid a\n");
+    fx.engine
+        .rescan(fx.lib, CancellationToken::new())
+        .await
+        .unwrap();
+    fx.backup().await;
+    let before = Fx::model(&fx.engine, nfd).await;
+    fs::rename(fx.root().join(nfd), fx.root().join(nfc)).unwrap();
+    fx.engine
+        .rescan(fx.lib, CancellationToken::new())
+        .await
+        .unwrap();
+    let model = Fx::model(&fx.engine, nfc).await;
+    assert_eq!(
+        model, before,
+        "a rescan reconnects the model by fingerprints"
+    );
+    let snaps = fx.engine.model_snapshots(model).await.unwrap();
+    assert_eq!(
+        snaps.len(),
+        1,
+        "the snapshot has the folder under its NFD name"
+    );
+    fs::remove_file(fx.root().join(nfc).join("a.stl")).unwrap();
+    let written = fx
+        .engine
+        .restore_model(model, &snaps[0].id, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    assert_eq!(written.len(), 1);
+    let found = spellings(&fx.root(), nfc);
+    assert_eq!(found.len(), 1, "no second spelling is created: {found:?}");
+    assert!(fx.root().join(&found[0]).join("a.stl").is_file());
+}
+
+#[tokio::test]
+async fn restore_overwrites_nfc_file_for_nfd_snapshot_file() {
+    let fx = Fx::new().await;
+    let (nfd, nfc) = ("Fu\u{0308}ller.stl", "F\u{fc}ller.stl");
+    write(
+        &fx.root(),
+        &format!("Bin/{nfd}"),
+        "solid old\nendsolid old\n",
+    );
+    fx.engine
+        .rescan(fx.lib, CancellationToken::new())
+        .await
+        .unwrap();
+    fx.backup().await;
+    fs::remove_file(fx.root().join("Bin").join(nfd)).unwrap();
+    write(
+        &fx.root(),
+        &format!("Bin/{nfc}"),
+        "solid new\nendsolid new\n",
+    );
+    let model = Fx::model(&fx.engine, "Bin").await;
+    let snap = fx.engine.model_snapshots(model).await.unwrap().remove(0);
+    let diff = fx
+        .engine
+        .model_restore_preview(model, &snap.id)
+        .await
+        .unwrap();
+    let f = diff.iter().find(|d| d.rel.contains("ller")).unwrap();
+    assert_eq!(f.change, FileChange::Changed, "same file, other spelling");
+    fx.engine
+        .restore_model(model, &snap.id, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    let names = spellings(&fx.root().join("Bin"), nfc);
+    assert_eq!(names.len(), 1, "no second spelling is created: {names:?}");
+    assert_eq!(
+        fs::read_to_string(fx.root().join("Bin").join(&names[0])).unwrap(),
+        "solid old\nendsolid old\n"
+    );
 }
 
 #[tokio::test]
