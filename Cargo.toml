@@ -33,6 +33,7 @@ directories = "6"
 clap = { version = "4", features = ["derive"] }
 fastrand = "2"
 dunce = "1"
+unicode-normalization = "0.1"
 tempfile = "3"
 iced = { version = "0.14", features = ["tokio", "svg", "image-without-codecs", "advanced", "markdown"] }
 fluent-bundle = "0.16"

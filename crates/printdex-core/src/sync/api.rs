@@ -20,6 +20,7 @@ use crate::engine::Engine;
 use crate::error::{CoreError, Result, SyncError};
 use crate::events::EngineEvent;
 use crate::ids::{AttemptId, LibraryId, ModelId};
+use crate::paths::path_key;
 use crate::supervise::{TaskName, spawn_supervised};
 use crate::time::now_ms;
 
@@ -67,6 +68,12 @@ pub struct RemoteLibrary {
 pub struct ParkedModel {
     pub path: String,
     pub device: String,
+}
+
+/// Sorts parked models by path and shows each once.
+fn dedup_parked(out: &mut Vec<ParkedModel>) {
+    out.sort_by(|a, b| path_key(&a.path).cmp(&path_key(&b.path)));
+    out.dedup_by(|a, b| path_key(&a.path) == path_key(&b.path));
 }
 
 /// Which device last changed a model's notes and attempts, when it wasn't
@@ -444,8 +451,7 @@ impl Engine {
             });
         }
         // A model two installs published under two ids shows once.
-        out.sort_by(|a, b| a.path.cmp(&b.path));
-        out.dedup_by(|a, b| a.path == b.path);
+        dedup_parked(&mut out);
         Ok(out)
     }
 
@@ -688,6 +694,18 @@ fn space_name(target: &Target) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parked_dedup_ignores_unicode_spelling() {
+        let p = |path: &str| ParkedModel {
+            path: path.into(),
+            device: "d".into(),
+        };
+        let mut v = vec![p("Bu\u{0308}cher"), p("B\u{fc}cher"), p("Zwilling")];
+        dedup_parked(&mut v);
+        assert_eq!(v.len(), 2, "{v:?}");
+    }
+
     use std::path::PathBuf;
 
     #[test]

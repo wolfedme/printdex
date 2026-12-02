@@ -31,6 +31,7 @@ pub mod identity;
 pub mod ids;
 pub mod model_data;
 pub mod monitor;
+pub mod paths;
 pub mod photos;
 pub mod scan;
 pub mod sidecar;

@@ -12,19 +12,61 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use rustic_backend::local::LocalBackend;
-use rustic_core::repofile::SnapshotFile;
+use rustic_core::repofile::{SnapshotFile, Tree};
 use rustic_core::{
     BackupOptions, BytesList, CheckOptions, ConfigOptions, Credentials, ErrorKind, Excludes,
     FileType, Id, KeepOptions, KeyOptions, LocalDestination, LsOptions, OpenStatus, PathList,
     Progress, ProgressBars, ProgressType, PruneOptions, ReadBackend, ReadSubsetOption, Repository,
     RepositoryBackends, RepositoryOptions, RestoreOptions, RusticError, RusticProgress,
-    RusticResult, SnapshotOptions, StringList, WriteBackend,
+    RusticResult, SnapshotOptions, StringList, TreeId, WriteBackend,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::remote::{RemoteBackend, Throttle, layered_operator};
 use crate::error::{BackupError, CoreError, Result};
+use crate::paths::path_key;
+
+/// `inner` (a path inside a snapshot, using `/`) spelled the way the
+/// snapshot spells it. A snapshot another install or system made may hold
+/// a folder decomposed (NFD) where this install knows it composed (NFC),
+/// or the reverse. Components are matched exactly first, then by
+/// [`path_key`]. `None` when some component is missing either way.
+fn snapshot_spelling(
+    tree: TreeId,
+    inner: &str,
+    get_tree: impl Fn(&TreeId) -> RusticResult<Tree>,
+) -> Option<String> {
+    let mut id = tree;
+    let mut spelled = String::new();
+    let mut names = Path::new(inner)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => n.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .peekable();
+    while let Some(want) = names.next() {
+        let nodes = get_tree(&id).ok()?.nodes;
+        let key = path_key(&want);
+        let found = nodes
+            .iter()
+            .find(|n| n.name().to_str() == Some(want.as_str()))
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .find(|n| n.name().to_str().is_some_and(|x| path_key(x) == key))
+            })?;
+        spelled.push('/');
+        spelled.push_str(found.name().to_str()?);
+        match (found.subtree, names.peek()) {
+            (Some(next), _) => id = next,
+            (None, Some(_)) => return None,
+            (None, None) => {}
+        }
+    }
+    Some(spelled)
+}
 
 /// A file in a snapshot: path (relative to what was asked for) and size.
 pub type FileEntry = (String, u64);
@@ -673,7 +715,14 @@ impl Repo {
             let repo = me.take()?;
             let indexed = repo.to_indexed()?;
             let out = (|| {
-                let node = indexed.node_from_snapshot_and_path(&snap, &inner)?;
+                let node = match indexed.node_from_snapshot_and_path(&snap, &inner) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let spelled = snapshot_spelling(snap.tree, &inner, |t| indexed.get_tree(t))
+                            .ok_or(e)?;
+                        indexed.node_from_snapshot_and_path(&snap, &spelled)?
+                    }
+                };
                 let ls = LsOptions::default().recursive(true);
                 let dest = LocalDestination::new(&dest_str, true, !node.is_dir())?;
                 let opts = RestoreOptions::default();
@@ -715,8 +764,18 @@ impl Repo {
             };
             let inner = Path::new(root).join(subpath);
             let inner = inner.to_string_lossy().replace('\\', "/");
-            let Ok(node) = indexed.node_from_snapshot_and_path(snap, &inner) else {
-                continue;
+            let node = match indexed.node_from_snapshot_and_path(snap, &inner) {
+                Ok(n) => n,
+                Err(_) => {
+                    let Some(node) = snapshot_spelling(snap.tree, &inner, |t| indexed.get_tree(t))
+                        .and_then(|spelled| {
+                            indexed.node_from_snapshot_and_path(snap, &spelled).ok()
+                        })
+                    else {
+                        continue;
+                    };
+                    node
+                }
             };
             if !node.is_dir() {
                 out.push((

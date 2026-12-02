@@ -556,6 +556,94 @@ async fn restored_copy_is_kept_when_the_last_rename_fails() {
 }
 
 #[tokio::test]
+async fn restore_finds_nfd_snapshot_path_for_nfc_model() {
+    let fx = Fx::new().await;
+    // The snapshot is made while the folder is spelled decomposed (as a
+    // Mac does), then this install sees it composed.
+    let (nfd, nfc) = ("Bu\u{0308}cher", "B\u{fc}cher");
+    write(&fx.root(), &format!("{nfd}/a.stl"), "solid a\nendsolid a\n");
+    fx.engine
+        .rescan(fx.lib, CancellationToken::new())
+        .await
+        .unwrap();
+    fx.backup().await;
+    let before = Fx::model(&fx.engine, nfd).await;
+    fs::rename(fx.root().join(nfd), fx.root().join(nfc)).unwrap();
+    fx.engine
+        .rescan(fx.lib, CancellationToken::new())
+        .await
+        .unwrap();
+    let model = Fx::model(&fx.engine, nfc).await;
+    assert_eq!(
+        model, before,
+        "a rescan reconnects the model by fingerprints"
+    );
+    let snaps = fx.engine.model_snapshots(model).await.unwrap();
+    assert_eq!(
+        snaps.len(),
+        1,
+        "the snapshot has the folder under its NFD name"
+    );
+    fs::remove_file(fx.root().join(nfc).join("a.stl")).unwrap();
+    let written = fx
+        .engine
+        .restore_model(model, &snaps[0].id, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    assert_eq!(written.len(), 1);
+    assert!(fx.root().join(nfc).join("a.stl").is_file());
+    assert!(
+        !fx.root().join(nfd).exists(),
+        "no second spelling is created"
+    );
+}
+
+#[tokio::test]
+async fn restore_overwrites_nfc_file_for_nfd_snapshot_file() {
+    let fx = Fx::new().await;
+    let (nfd, nfc) = ("Fu\u{0308}ller.stl", "F\u{fc}ller.stl");
+    write(
+        &fx.root(),
+        &format!("Bin/{nfd}"),
+        "solid old\nendsolid old\n",
+    );
+    fx.engine
+        .rescan(fx.lib, CancellationToken::new())
+        .await
+        .unwrap();
+    fx.backup().await;
+    fs::remove_file(fx.root().join("Bin").join(nfd)).unwrap();
+    write(
+        &fx.root(),
+        &format!("Bin/{nfc}"),
+        "solid new\nendsolid new\n",
+    );
+    let model = Fx::model(&fx.engine, "Bin").await;
+    let snap = fx.engine.model_snapshots(model).await.unwrap().remove(0);
+    let diff = fx
+        .engine
+        .model_restore_preview(model, &snap.id)
+        .await
+        .unwrap();
+    let f = diff.iter().find(|d| d.rel.contains("ller")).unwrap();
+    assert_eq!(f.change, FileChange::Changed, "same file, other spelling");
+    fx.engine
+        .restore_model(model, &snap.id, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    let names: Vec<_> = fs::read_dir(fx.root().join("Bin"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains("ller"))
+        .collect();
+    assert_eq!(names, [nfc], "no second spelling is created");
+    assert_eq!(
+        fs::read_to_string(fx.root().join("Bin").join(nfc)).unwrap(),
+        "solid old\nendsolid old\n"
+    );
+}
+
+#[tokio::test]
 async fn deleted_model_restores_from_backup() {
     let fx = Fx::new().await;
     let hook = Fx::model(&fx.engine, "hook").await;

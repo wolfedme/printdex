@@ -461,6 +461,28 @@ async fn photo_travels() {
 }
 
 #[tokio::test]
+async fn nfd_published_path_matches_nfc_local_folder() {
+    let fx = OwnCopies::new("").await;
+    // B has two folders with identical content, so fingerprints alone
+    // can't tell them apart; the path has to.
+    for rel in ["B\u{fc}cher/a.stl", "Zwilling/a.stl"] {
+        fs::create_dir_all(fx.b.lib.path.join(rel).parent().unwrap()).unwrap();
+        fs::write(fx.b.lib.path.join(rel), "same bytes").unwrap();
+    }
+    fx.b.rescan().await;
+    // A (say, a Mac) spells the same folder decomposed.
+    let nfd = "Bu\u{0308}cher/a.stl";
+    fs::create_dir_all(fx.a.lib.path.join(nfd).parent().unwrap()).unwrap();
+    fs::write(fx.a.lib.path.join(nfd), "same bytes").unwrap();
+    fx.a.rescan().await;
+    let sa = fx.a.model("Bu\u{0308}cher").await;
+    fx.a.engine.set_notes(sa, "from the mac").await.unwrap();
+    fx.round().await;
+    assert_eq!(fx.b.notes("B\u{fc}cher").await, "from the mac");
+    assert_eq!(fx.b.notes("Zwilling").await, "");
+}
+
+#[tokio::test]
 async fn parked_until_scan() {
     let fx = OwnCopies::new("").await;
     // A gets a model B doesn't have yet.

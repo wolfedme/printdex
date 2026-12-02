@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::state::Identity;
 use crate::ids::ModelId;
+use crate::paths::path_key;
 
 /// Share of the smaller fingerprint set two libraries have in common at
 /// which Printdex suggests linking them.
@@ -24,8 +25,10 @@ impl LocalIndex {
     pub fn new(models: &[(ModelId, String, Vec<u64>)]) -> LocalIndex {
         let mut idx = LocalIndex::default();
         for (id, path, fps) in models {
-            idx.by_path
-                .insert(path.clone(), (*id, fps.iter().copied().collect()));
+            idx.by_path.insert(
+                path_key(path).into_owned(),
+                (*id, fps.iter().copied().collect()),
+            );
             if !fps.is_empty() {
                 idx.by_fps.entry(fps.clone()).or_default().push(*id);
             }
@@ -37,7 +40,7 @@ impl LocalIndex {
     /// part fingerprint, else 2) exactly the same fingerprints somewhere
     /// else (a moved or renamed folder; only when that is unambiguous).
     pub fn match_model(&self, remote: &Identity) -> Option<ModelId> {
-        if let Some((id, fps)) = self.by_path.get(&remote.path)
+        if let Some((id, fps)) = self.by_path.get(path_key(&remote.path).as_ref())
             && remote.fps.iter().any(|f| fps.contains(f))
         {
             return Some(*id);
@@ -98,6 +101,22 @@ mod tests {
     #[test]
     fn same_path_matches() {
         assert_eq!(idx().match_model(&remote("dragon", &[11, 99])), Some(m(1)));
+    }
+
+    #[test]
+    fn nfd_remote_matches_nfc_local() {
+        let local = LocalIndex::new(&[(m(1), "Modelle/B\u{fc}cher".into(), vec![10, 11])]);
+        // Another install (a Mac) published the same folder decomposed.
+        assert_eq!(
+            local.match_model(&remote("Modelle/Bu\u{0308}cher", &[11, 99])),
+            Some(m(1))
+        );
+        // And the other way round.
+        let local = LocalIndex::new(&[(m(1), "Modelle/Bu\u{0308}cher".into(), vec![10, 11])]);
+        assert_eq!(
+            local.match_model(&remote("Modelle/B\u{fc}cher", &[11, 99])),
+            Some(m(1))
+        );
     }
 
     #[test]

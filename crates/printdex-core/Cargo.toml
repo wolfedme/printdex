@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 directories.workspace = true
+unicode-normalization.workspace = true
 fastrand.workspace = true
 image.workspace = true
 notify.workspace = true
