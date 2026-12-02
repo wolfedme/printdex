@@ -18,6 +18,18 @@ use tokio_util::sync::CancellationToken;
 
 const PASS: &str = "orbit violin zebra";
 
+/// The entries of `dir` that are `name` up to Unicode normalization.
+/// APFS is normalization-insensitive, so `exists()` on the other spelling
+/// can't tell whether a second one was made; listing the folder can.
+fn spellings(dir: &Path, name: &str) -> Vec<String> {
+    let key = printdex_core::paths::path_key(name);
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| printdex_core::paths::path_key(n) == key)
+        .collect()
+}
+
 fn write(root: &Path, rel: &str, body: &str) {
     let p = root.join(rel);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -592,11 +604,9 @@ async fn restore_finds_nfd_snapshot_path_for_nfc_model() {
         .await
         .unwrap();
     assert_eq!(written.len(), 1);
-    assert!(fx.root().join(nfc).join("a.stl").is_file());
-    assert!(
-        !fx.root().join(nfd).exists(),
-        "no second spelling is created"
-    );
+    let found = spellings(&fx.root(), nfc);
+    assert_eq!(found.len(), 1, "no second spelling is created: {found:?}");
+    assert!(fx.root().join(&found[0]).join("a.stl").is_file());
 }
 
 #[tokio::test]
@@ -632,14 +642,10 @@ async fn restore_overwrites_nfc_file_for_nfd_snapshot_file() {
         .restore_model(model, &snap.id, ModelRestoreDest::Original)
         .await
         .unwrap();
-    let names: Vec<_> = fs::read_dir(fx.root().join("Bin"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.contains("ller"))
-        .collect();
-    assert_eq!(names, [nfc], "no second spelling is created");
+    let names = spellings(&fx.root().join("Bin"), nfc);
+    assert_eq!(names.len(), 1, "no second spelling is created: {names:?}");
     assert_eq!(
-        fs::read_to_string(fx.root().join("Bin").join(nfc)).unwrap(),
+        fs::read_to_string(fx.root().join("Bin").join(&names[0])).unwrap(),
         "solid old\nendsolid old\n"
     );
 }
