@@ -2535,9 +2535,7 @@ mod tests {
                 reason: BootFailure::AlreadyRunning,
             }
         );
-        let p = Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid);
         let _ = crate::view::view(&b);
-        let _ = p;
         let _ = b.update(Message::BootAction(BootUx::Retry));
         assert_eq!(b.boot, Boot::Opening);
     }

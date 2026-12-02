@@ -69,8 +69,7 @@ pub struct Engine {
 }
 
 /// Removes a library from the "scanning" set on every exit path. Holds the
-/// library's lock file, so another Printdex process (the CLI next to the
-/// app) cannot scan it at the same time; the OS drops the lock if the
+/// library's lock file, so another process cannot scan it at the same time; the OS drops the lock if the
 /// process dies.
 pub(crate) struct ScanGuard<'a> {
     scanning: &'a Mutex<HashSet<LibraryId>>,
@@ -96,14 +95,15 @@ async fn sweep_data_dir(data_dir: &Path) {
     .await;
 }
 
-/// Takes the cross-process scan lock for library `id`.
-fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
+/// Opens (creating it, and `locks/`, when missing) the lock file `name`
+/// in the data folder, without locking it.
+fn lock_file(data_dir: &Path, name: &str) -> Result<(std::fs::File, PathBuf)> {
     let dir = data_dir.join("locks");
     std::fs::create_dir_all(&dir).map_err(|source| CoreError::Io {
         path: dir.clone(),
         source,
     })?;
-    let path = dir.join(format!("scan-{id}.lock"));
+    let path = dir.join(name);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -113,6 +113,12 @@ fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
             path: path.clone(),
             source,
         })?;
+    Ok((file, path))
+}
+
+/// Takes the cross-process scan lock for library `id`.
+fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
+    let (file, path) = lock_file(data_dir, &format!("scan-{id}.lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::AlreadyScanning(id)),
@@ -121,29 +127,21 @@ fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
 }
 
 /// Takes the lock that keeps a second Printdex off this data folder. The OS
-/// drops it if the process dies.
-fn instance_lock(data_dir: &Path) -> Result<std::fs::File> {
-    let dir = data_dir.join("locks");
-    std::fs::create_dir_all(&dir).map_err(|source| CoreError::Io {
-        path: dir.clone(),
-        source,
-    })?;
-    let path = dir.join("instance.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|source| CoreError::Io {
-            path: path.clone(),
-            source,
-        })?;
+/// drops it if the process dies. A folder that can't be written or a full
+/// disk is reported like the database's own failures (`db` is the database
+/// file the errors carry).
+fn instance_lock(data_dir: &Path, db: &Path) -> Result<std::fs::File> {
+    let (file, path) =
+        lock_file(data_dir, "instance.lock").map_err(|e| crate::db::classify_open_error(e, db))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => {
             Err(CoreError::AlreadyRunning(data_dir.to_path_buf()))
         }
-        Err(std::fs::TryLockError::Error(source)) => Err(CoreError::Io { path, source }),
+        Err(std::fs::TryLockError::Error(source)) => Err(crate::db::classify_open_error(
+            CoreError::Io { path, source },
+            db,
+        )),
     }
 }
 
@@ -178,15 +176,20 @@ impl Engine {
         cache_dir: &Path,
         fs: Arc<dyn Fs>,
     ) -> Result<Engine> {
-        std::fs::create_dir_all(data_dir).map_err(|source| CoreError::Io {
-            path: data_dir.to_path_buf(),
-            source,
+        let db_path = data_dir.join(DB_FILE);
+        std::fs::create_dir_all(data_dir).map_err(|source| {
+            crate::db::classify_open_error(
+                CoreError::Io {
+                    path: data_dir.to_path_buf(),
+                    source,
+                },
+                &db_path,
+            )
         })?;
         // First, before anything touches the database or staged restores.
-        let instance = instance_lock(data_dir)?;
+        let instance = instance_lock(data_dir, &db_path)?;
         crate::backup::restore::apply_staged(data_dir)?;
         sweep_data_dir(data_dir).await;
-        let db_path = data_dir.join(DB_FILE);
         let opened = async {
             let db = Db::open(&db_path).await?;
             let install = db.install_id().await?;
@@ -239,13 +242,6 @@ impl Engine {
     pub fn set_aside_database(data_dir: &Path) -> Result<PathBuf> {
         let db = data_dir.join(DB_FILE);
         let io = |path: &Path, source: std::io::Error| {
-            let read_only = matches!(
-                source.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            );
-            if read_only {
-                return CoreError::DataReadOnly(db.clone());
-            }
             crate::db::classify_open_error(
                 CoreError::Io {
                     path: path.to_path_buf(),

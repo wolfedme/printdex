@@ -29,8 +29,7 @@ async fn scan_lock_file_blocks_second_process() {
     let data = dir.path().join("data");
     let a = Engine::open(&data).await.unwrap();
     let lib = a.add_library(&root, None).await.unwrap();
-    // Another process (the CLI can't open the folder at the same time, but a
-    // scan lock can still be held elsewhere) holds this library's lock file.
+    // Stand in for another process holding this library's scan lock file.
     let lock_path = data.join("locks").join(format!("scan-{}.lock", lib.id));
     let other = fs::OpenOptions::new()
         .create(true)

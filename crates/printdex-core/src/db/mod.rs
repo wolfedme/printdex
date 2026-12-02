@@ -239,7 +239,13 @@ fn sqlx_failure(e: &sqlx::Error, db: &Path) -> Option<fn(PathBuf) -> CoreError> 
 }
 
 fn io_failure(e: &std::io::Error) -> Option<fn(PathBuf) -> CoreError> {
-    (e.kind() == std::io::ErrorKind::StorageFull).then_some(CoreError::DiskFull)
+    match e.kind() {
+        std::io::ErrorKind::StorageFull => Some(CoreError::DiskFull),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            Some(CoreError::DataReadOnly)
+        }
+        _ => None,
+    }
 }
 
 // SQLite primary result codes (https://www.sqlite.org/rescode.html).
@@ -320,6 +326,26 @@ mod open_error_tests {
 
     fn db() -> PathBuf {
         PathBuf::from("/data/printdex.db")
+    }
+
+    #[test]
+    fn classify_maps_lock_setup_io_errors() {
+        use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, StorageFull};
+        for (kind, full) in [
+            (PermissionDenied, false),
+            (ReadOnlyFilesystem, false),
+            (StorageFull, true),
+        ] {
+            let e = CoreError::Io {
+                path: PathBuf::from("/data/locks"),
+                source: std::io::Error::from(kind),
+            };
+            match classify_open_error(e, &db()) {
+                CoreError::DiskFull(p) if full => assert_eq!(p, db()),
+                CoreError::DataReadOnly(p) if !full => assert_eq!(p, db()),
+                other => panic!("{kind:?} became {other:?}"),
+            }
+        }
     }
 
     #[test]

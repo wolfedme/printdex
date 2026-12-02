@@ -118,6 +118,26 @@ async fn read_only_data_folder_is_reported() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_read_only_data_folder_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o555)).unwrap();
+    let r = Engine::open(&data).await;
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(&r, Err(CoreError::DataReadOnly(p)) if p == &data.join("printdex.db")),
+        "{:?}",
+        r.err()
+    );
+}
+
 #[tokio::test]
 async fn set_aside_keeps_old_file() {
     let dir = tempfile::tempdir().unwrap();
