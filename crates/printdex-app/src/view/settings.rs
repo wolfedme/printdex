@@ -850,11 +850,22 @@ fn about(app: &App, p: Palette) -> Element<'_, Message> {
             .color(p.n.ink),
         container(
             column![
-                line(
-                    t("settings-version"),
-                    env!("CARGO_PKG_VERSION").to_owned(),
-                    true
-                ),
+                row![
+                    line(
+                        t("settings-version"),
+                        env!("CARGO_PKG_VERSION").to_owned(),
+                        true
+                    ),
+                    Space::new().width(Length::Fill),
+                    widgets::icon_button(
+                        p,
+                        Icon::Sparkle,
+                        t("whats-new-button"),
+                        Palette::button_secondary,
+                        Some(Message::WhatsNew(crate::whats_new::Wx::Show)),
+                    ),
+                ]
+                .align_y(Alignment::Center),
                 line(
                     t("settings-data-folder"),
                     app.options.data_dir.display().to_string(),

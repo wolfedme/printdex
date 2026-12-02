@@ -38,6 +38,7 @@ mod thumbs;
 mod updates;
 mod view;
 mod viewer;
+mod whats_new;
 
 use std::path::PathBuf;
 

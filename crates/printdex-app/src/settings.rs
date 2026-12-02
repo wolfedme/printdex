@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use printdex_core::SortOrder;
 
 use crate::theme::ColorTheme;
+use crate::whats_new::Version;
 
 /// File name inside the config folder.
 pub const FILE_NAME: &str = "settings.toml";
@@ -55,6 +56,8 @@ pub struct Settings {
     pub cache_mb: u32,
     /// Check for updates automatically: `None` until the user answered.
     pub update_checks: Option<bool>,
+    /// The last version the user ran, for "What's new" after an update.
+    pub last_version: Option<Version>,
 }
 
 impl Default for Settings {
@@ -68,6 +71,7 @@ impl Default for Settings {
             reduce_motion: false,
             cache_mb: DEFAULT_CACHE_MB,
             update_checks: None,
+            last_version: None,
         }
     }
 }
@@ -241,6 +245,7 @@ impl Settings {
             s.cache_mb = v;
         }
         s.update_checks = table.get("update-checks").and_then(toml::Value::as_bool);
+        s.last_version = str_field("last-version").and_then(Version::parse);
         s
     }
 
@@ -259,6 +264,9 @@ impl Settings {
         t.insert("cache-limit-mb".into(), i64::from(self.cache_mb).into());
         if let Some(v) = self.update_checks {
             t.insert("update-checks".into(), v.into());
+        }
+        if let Some(v) = self.last_version {
+            t.insert("last-version".into(), v.to_string().into());
         }
         t.to_string()
     }
@@ -315,6 +323,7 @@ mod tests {
             reduce_motion: true,
             cache_mb: 5000,
             update_checks: Some(true),
+            last_version: Version::parse("0.2.1"),
         }
     }
 
