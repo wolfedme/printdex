@@ -1,12 +1,13 @@
 name: release tag
 
 # Step 2 of a release (#127). When the release PR from release-prepare.yml
-# merges into main, this tags vX.Y.Z (the version is already in Cargo.toml)
-# on the release commit itself, not on the merge commit, so the tag is in
-# dev's history too and git-cliff on dev knows where the last release was.
-# This starts release.yml for the tag (installers, signed
-# update feeds, draft GitHub release) and, for hotfixes, merges main back
-# into dev. It only pushes a tag, never a commit to main.
+# (head `release/vX.Y.Z`) merges into main, this tags vX.Y.Z (the version is
+# already in Cargo.toml) on the release commit itself, not on the merge
+# commit, starts release.yml for the tag (installers, signed update feeds,
+# draft GitHub release) and opens a PR that brings the release branch into
+# dev, so dev gets the version bump, the changelog and the tag in its
+# history (git-cliff on dev needs it to know where the last release was).
+# It only pushes a tag, never a commit to main or dev (#168).
 #
 # No tests run here: the release PR already ran the full set on this merge.
 
@@ -20,8 +21,9 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write # push the tag (and dev after a hotfix)
-  actions: write # start release.yml (a tag pushed with this token can't)
+  contents: write # push the tag
+  actions: write # start release.yml and ci.yml (pushes/PRs by this token can't)
+  pull-requests: write # open the back-merge PR into dev
 
 jobs:
   tag:
@@ -41,7 +43,7 @@ jobs:
           first="${MESSAGE%%$'\n'*}"
           branch=$(sed -n 's|^Merge pull request #[0-9]* from [^/]*/||p' <<< "$first")
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$branch" != dev && "$branch" != hotfix/* ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$branch" != release/* && "$branch" != dev && "$branch" != hotfix/* ]]; then
             echo "Not a release merge: '$first'" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -68,13 +70,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run release.yml --ref "${{ steps.tag.outputs.tag }}"
-      - name: Merge a hotfix back into dev
-        if: steps.tag.outputs.tag != '' && startsWith(steps.tag.outputs.branch, 'hotfix/')
+      - name: Bring the release into dev
+        if: steps.tag.outputs.tag != '' && startsWith(steps.tag.outputs.branch, 'release/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.tag.outputs.branch }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          git fetch origin dev
-          git checkout -B dev origin/dev
-          if ! git merge --no-edit origin/main; then
-            echo "::error::main does not merge cleanly into dev; merge it by hand"
-            exit 1
+          if [[ -n "$(gh pr list --base dev --head "$BRANCH" --state open --json number --jq '.[0].number')" ]]; then
+            exit 0
           fi
-          git push origin dev
+          gh pr create --base dev --head "$BRANCH" --title "Bring $TAG into dev" \
+            --body "Merges the $TAG release commit (version bump, CHANGELOG.md) into dev so dev's history has the tag. Merge with **Create a merge commit**. For a hotfix release this also brings the fix into dev; if it conflicts, resolve on a branch through a PR."
+          gh workflow run ci.yml --ref "$BRANCH"

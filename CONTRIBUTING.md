@@ -46,7 +46,8 @@ Step-by-step guide: [docs/releasing.md](docs/releasing.md).
 - `dev` is the default branch. Feature and fix PRs go into `dev`; CI runs
   the Linux job (fmt, clippy, tests) on the PR and again on the push to
   `dev`, which also saves the build cache every PR starts from.
-- A release is a PR from `dev` into `main`. That PR runs the heavy jobs
+- A release is a PR from a `release/vX.Y.Z` branch (cut from `dev`) into
+  `main`. That PR runs the heavy jobs
   once: Windows, macOS, MSRV and the bench smoke. Merge it with "Create a
   merge commit", not squash.
 - Releasing takes two steps, and nothing is ever pushed to `main` directly:
@@ -55,16 +56,17 @@ Step-by-step guide: [docs/releasing.md](docs/releasing.md).
      lets git-cliff pick the next version from the conventional commits
      since the last tag (`feat` bumps the minor while we're on 0.x,
      `fix`/`perf`/`build` the patch), bumps `Cargo.toml`, rewrites
-     `CHANGELOG.md` and commits `chore(release): vX.Y.Z` to `dev`. It then
-     opens the release PR into `main` with the release notes and starts the
-     full CI on it.
+     `CHANGELOG.md` and commits `chore(release): vX.Y.Z` on a
+     `release/vX.Y.Z` branch. It then opens the release PR into `main` with
+     the release notes and starts the full CI on it.
   2. Merge the release PR. `.github/workflows/release-tag.yml` tags the
-     merge commit `vX.Y.Z` and starts `release.yml` (installers, signed
-     update feeds, a draft GitHub release with the notes). Publishing the
-     draft is a manual step.
+     release commit `vX.Y.Z`, starts `release.yml` (installers, signed
+     update feeds, a draft GitHub release with the notes) and opens a PR
+     bringing the release branch back into `dev`. Publishing the draft and
+     merging that PR are manual steps.
 - Hotfix: branch `hotfix/<name>` from `main`, run **release prepare** on
-  it, merge the PR it opens; the tag workflow also merges `main` back into
-  `dev`.
+  it, merge the PR it opens; the tag workflow then opens the PR that
+  brings the fix into `dev`.
 - Commit messages follow Conventional Commits (`feat(app): …`,
   `fix(core): …`); `docs`, `ci`, `chore`, `refactor`, `test` and `style`
   commits stay out of the changelog.
