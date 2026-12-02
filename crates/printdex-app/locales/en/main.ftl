@@ -3,6 +3,10 @@
 # number already formatted with digit grouping, for display).
 
 app-title = Printdex
+window-minimize = Minimize
+window-maximize = Maximize
+window-restore = Restore
+window-close = Close
 app-opening = Opening your library…
 app-open-failed = Printdex could not open its data folder at { $path }.
 
@@ -189,7 +193,6 @@ settings-title = Settings
 settings-libraries = Libraries
 settings-libraries-body = Folders Printdex catalogues. Model files are only read, never changed.
 settings-col-library = Library
-settings-col-location = Location
 settings-col-status = Status
 settings-col-models = Models
 settings-status-ok = Up to date
@@ -216,6 +219,8 @@ settings-translucency-unsupported = Your desktop can’t blur windows, so Printd
 settings-translucency-restart = Takes effect the next time Printdex starts.
 settings-translucency-auto = Automatic
 settings-translucency-off = Off
+settings-title-bar = Printdex title bar
+settings-title-bar-body = Use Printdex’s own title bar with its window buttons. Off uses your system’s title bar.
 settings-reduce-motion = Reduce motion
 settings-reduce-motion-body = No lifting or scaling. Colour fades stay.
 settings-about = About

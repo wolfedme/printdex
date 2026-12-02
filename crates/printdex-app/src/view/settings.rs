@@ -19,7 +19,9 @@ use crate::theme::{self, Badge, ColorTheme, Palette, Surface};
 
 const SECTION_LIST_WIDTH: f32 = 200.0;
 const CONTENT_MAX: f32 = 760.0;
-const LOCATION_WIDTH: f32 = 200.0;
+/// Mono characters of a library's path that fit beside the other columns
+/// at the default window size; the rest is clipped.
+const LOCATION_CHARS: usize = 40;
 const STATUS_WIDTH: f32 = 140.0;
 const MODELS_WIDTH: f32 = 70.0;
 
@@ -150,7 +152,6 @@ fn libraries(app: &App, p: Palette) -> Element<'_, Message> {
         container(
             row![
                 col_label(p, t("settings-col-library")).width(Length::Fill),
-                col_label(p, t("settings-col-location")).width(LOCATION_WIDTH),
                 col_label(p, t("settings-col-status")).width(STATUS_WIDTH),
                 col_label(p, t("settings-col-models"))
                     .width(MODELS_WIDTH)
@@ -440,17 +441,14 @@ fn library_row<'a>(app: &'a App, p: Palette, lib: &'a Library) -> Element<'a, Me
                     theme::ICON,
                     p.n.ink_2
                 ),
-                container(name).width(Length::Fill),
+                column![name, location(p, lib)]
+                    .spacing(theme::S1)
+                    .width(Length::Fill)
+                    .clip(true),
             ]
             .spacing(theme::S4)
             .align_y(Alignment::Center)
             .width(Length::Fill),
-            text(lib.path.display().to_string())
-                .size(theme::SIZE_DATA)
-                .font(theme::FONT_DATA)
-                .color(p.n.ink_2)
-                .wrapping(text::Wrapping::None)
-                .width(LOCATION_WIDTH),
             container(status).width(STATUS_WIDTH),
             text(group(app.counts.get(&lib.id).copied().unwrap_or(0)))
                 .size(theme::SIZE_BODY)
@@ -465,9 +463,36 @@ fn library_row<'a>(app: &'a App, p: Palette, lib: &'a Library) -> Element<'a, Me
         .align_y(Alignment::Center),
     )
     .padding([theme::S4, theme::S5])
-    .height(48)
+    .height(58)
     .align_y(Alignment::Center)
     .clip(true)
+    .into()
+}
+
+/// The library's folder under its name, shortened in the middle (full path
+/// in a tooltip) so a long path never runs into the status badge.
+fn location<'a>(p: Palette, lib: &Library) -> Element<'a, Message> {
+    let full = lib.path.display().to_string();
+    let shown = crate::format::elide_middle(&full, LOCATION_CHARS);
+    let label = container(
+        text(shown.clone())
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_2)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Length::Fill)
+    .clip(true);
+    if shown == full {
+        return label.into();
+    }
+    tooltip(
+        label,
+        container(text(full).size(theme::SIZE_CAPTION))
+            .padding([3.0, theme::S3])
+            .style(move |_| p.tooltip()),
+        tooltip::Position::Bottom,
+    )
     .into()
 }
 
@@ -740,6 +765,11 @@ fn appearance(app: &App, p: Palette) -> Element<'_, Message> {
         move |translucency| Message::SettingsChanged(Settings { translucency, ..s }),
     );
 
+    let title_bar = toggler(s.own_title_bar)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(move |own_title_bar| Message::SettingsChanged(Settings { own_title_bar, ..s }));
+
     let motion = toggler(s.reduce_motion)
         .size(20)
         .style(move |_, status| p.toggler(status))
@@ -770,6 +800,12 @@ fn appearance(app: &App, p: Palette) -> Element<'_, Message> {
             t("settings-translucency"),
             translucency_note,
             translucency
+        ),
+        setting(
+            p,
+            t("settings-title-bar"),
+            t("settings-title-bar-body"),
+            title_bar.into()
         ),
         setting(
             p,

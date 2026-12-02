@@ -341,6 +341,10 @@ pub struct App {
     /// The OS's light/dark preference, used when the mode is System.
     pub system_mode: Mode,
     pub window: Size,
+    /// Whether the window is maximised (own title bar only).
+    pub maximized: bool,
+    /// The mouse went down on the own title bar and hasn't moved yet.
+    pub bar_pressed: bool,
     pub viewport: Option<GridViewport>,
     pub thumbs: Thumbs,
     /// The model view's 3D preview.
@@ -421,6 +425,7 @@ pub enum Message {
     Rescan,
     Scrolled(GridViewport),
     WindowResized(Size),
+    Window(crate::chrome::Wx),
     Select(ModelId),
     Hover(Option<ModelId>),
     Nav(Move),
@@ -551,6 +556,8 @@ impl App {
             settings,
             system_mode: Mode::default(),
             window: INITIAL_WINDOW,
+            maximized: false,
+            bar_pressed: false,
             viewport: None,
             thumbs: Thumbs::default(),
             viewer: Viewer::default(),
@@ -977,8 +984,9 @@ impl App {
             }
             Message::WindowResized(size) => {
                 self.window = size;
-                Task::none()
+                self.query_maximized()
             }
+            Message::Window(wx) => self.on_window(wx),
             Message::Select(id) => {
                 self.motion.pressed(id, std::time::Instant::now());
                 self.click_select(id);
@@ -1370,12 +1378,17 @@ impl App {
                         None => Task::none(),
                     }
                 };
+                let title_bar = if old.own_title_bar == settings.own_title_bar {
+                    Task::none()
+                } else {
+                    self.switch_title_bar()
+                };
                 let cache = if old.cache_mb == settings.cache_mb {
                     Task::none()
                 } else {
                     self.apply_cache_limit()
                 };
-                Task::batch([search, cache, self.save_settings()])
+                Task::batch([search, cache, title_bar, self.save_settings()])
             }
             Message::Viewer(msg) => self
                 .viewer

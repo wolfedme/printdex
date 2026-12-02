@@ -49,6 +49,12 @@ pub fn check_due(consent: Option<bool>, last: Option<SystemTime>, now: SystemTim
         && last.is_none_or(|l| now.duration_since(l).unwrap_or_default() >= CHECK_EVERY)
 }
 
+/// Whether a download failed with HTTP 404.
+fn is_not_found(e: &velopack::Error) -> bool {
+    matches!(e, velopack::Error::Network(n)
+        if matches!(**n, velopack::NetworkError::Http(ureq::Error::StatusCode(404))))
+}
+
 /// An [`HttpSource`] whose feed must be signed by the release key.
 struct SignedSource {
     base: String,
@@ -64,7 +70,15 @@ impl UpdateSource for SignedSource {
         _staged_user_id: &str,
     ) -> Result<VelopackAssetFeed, velopack::Error> {
         let url = format!("{}/releases.{channel}.json", self.base);
-        let json = velopack::download::download_url_as_string(&url, None)?;
+        let json = match velopack::download::download_url_as_string(&url, None) {
+            // No published release yet (only drafts, or a release without
+            // this platform's feed): nothing newer to install.
+            Err(e) if is_not_found(&e) => {
+                tracing::info!(%url, "no published update feed");
+                return Ok(VelopackAssetFeed::default());
+            }
+            r => r?,
+        };
         let sig = velopack::download::download_url_as_string(&format!("{url}.minisig"), None)?;
         verify(&self.key, json.as_bytes(), &sig)
             .map_err(|e| velopack::Error::InvalidPackage(format!("update feed signature: {e}")))?;
@@ -341,6 +355,18 @@ mod tests {
         a.settings.update_checks = Some(true);
         let _ = a.on_updates(Ux::Tick);
         assert!(matches!(a.updates.state, UpdateState::Ready(_)));
+    }
+
+    #[test]
+    fn missing_feed_is_not_found() {
+        let e = |code| {
+            velopack::Error::Network(Box::new(velopack::NetworkError::Http(
+                ureq::Error::StatusCode(code),
+            )))
+        };
+        assert!(is_not_found(&e(404)));
+        assert!(!is_not_found(&e(500)));
+        assert!(!is_not_found(&velopack::Error::Other("x".into())));
     }
 
     #[test]
