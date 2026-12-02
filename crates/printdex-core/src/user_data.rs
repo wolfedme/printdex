@@ -281,5 +281,13 @@ impl Engine {
     pub async fn close(&self) {
         self.sidecars.flush().await;
         self.db.close().await;
+        // Hand the data folder over: the next open may come before every
+        // clone of this engine is dropped.
+        drop(
+            self.instance
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take(),
+        );
     }
 }

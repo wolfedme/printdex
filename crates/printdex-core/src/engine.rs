@@ -63,6 +63,9 @@ pub struct Engine {
     pub(crate) secrets: Arc<crate::backup::secrets::Store>,
     /// Sync jobs, keys and the changes waiting to be published.
     pub(crate) sync: Arc<crate::sync::run::SyncState>,
+    /// Holds `locks/instance.lock` until `close` or the last clone drops, so only
+    /// one Printdex runs on a data folder.
+    pub(crate) instance: Arc<Mutex<Option<std::fs::File>>>,
 }
 
 /// Removes a library from the "scanning" set on every exit path. Holds the
@@ -117,6 +120,33 @@ fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
     }
 }
 
+/// Takes the lock that keeps a second Printdex off this data folder. The OS
+/// drops it if the process dies.
+fn instance_lock(data_dir: &Path) -> Result<std::fs::File> {
+    let dir = data_dir.join("locks");
+    std::fs::create_dir_all(&dir).map_err(|source| CoreError::Io {
+        path: dir.clone(),
+        source,
+    })?;
+    let path = dir.join("instance.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|source| CoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(CoreError::AlreadyRunning(data_dir.to_path_buf()))
+        }
+        Err(std::fs::TryLockError::Error(source)) => Err(CoreError::Io { path, source }),
+    }
+}
+
 impl Drop for ScanGuard<'_> {
     fn drop(&mut self) {
         lock(self.scanning).remove(&self.id);
@@ -152,6 +182,8 @@ impl Engine {
             path: data_dir.to_path_buf(),
             source,
         })?;
+        // First, before anything touches the database or staged restores.
+        let instance = instance_lock(data_dir)?;
         crate::backup::restore::apply_staged(data_dir)?;
         sweep_data_dir(data_dir).await;
         let db_path = data_dir.join(DB_FILE);
@@ -186,6 +218,7 @@ impl Engine {
             cache_dir: cache_dir.to_path_buf(),
             secrets: Arc::new(crate::backup::secrets::Store::default()),
             sync: Arc::new(crate::sync::run::SyncState::default()),
+            instance: Arc::new(Mutex::new(Some(instance))),
         };
         match engine.reconcile_ops().await {
             Ok(names) => *engine.recovered.lock().unwrap_or_else(|p| p.into_inner()) = names,

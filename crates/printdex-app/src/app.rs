@@ -185,6 +185,8 @@ pub enum BootFailure {
     ReadOnly,
     /// The disk is full: free space and try again.
     DiskFull,
+    /// Another Printdex has the folder open: close it, then try again.
+    AlreadyRunning,
     Other,
 }
 
@@ -195,6 +197,7 @@ impl BootFailure {
             CoreError::DataCorrupt(_) => BootFailure::Corrupt,
             CoreError::DataReadOnly(_) => BootFailure::ReadOnly,
             CoreError::DiskFull(_) => BootFailure::DiskFull,
+            CoreError::AlreadyRunning(_) => BootFailure::AlreadyRunning,
             _ => BootFailure::Other,
         }
     }
@@ -221,6 +224,10 @@ pub(crate) fn boot_failure_text(reason: BootFailure, dir: &std::path::Path) -> (
         BootFailure::Corrupt => (t("boot-corrupt-title"), t_args("boot-corrupt", &path())),
         BootFailure::ReadOnly => (t("boot-read-only-title"), t_args("boot-read-only", &path())),
         BootFailure::DiskFull => (t("boot-disk-full-title"), t_args("boot-disk-full", &path())),
+        BootFailure::AlreadyRunning => (
+            t("boot-already-running-title"),
+            t_args("boot-already-running", &path()),
+        ),
         BootFailure::Other => (t("boot-other-title"), t_args("app-open-failed", &path())),
     }
 }
@@ -2403,6 +2410,10 @@ mod tests {
             (CoreError::DataCorrupt(db.clone()), BootFailure::Corrupt),
             (CoreError::DataReadOnly(db.clone()), BootFailure::ReadOnly),
             (CoreError::DiskFull(db.clone()), BootFailure::DiskFull),
+            (
+                CoreError::AlreadyRunning(db.clone()),
+                BootFailure::AlreadyRunning,
+            ),
             (CoreError::Cancelled, BootFailure::Other),
         ];
         for (e, reason) in cases {
@@ -2427,6 +2438,7 @@ mod tests {
             BootFailure::Corrupt,
             BootFailure::ReadOnly,
             BootFailure::DiskFull,
+            BootFailure::AlreadyRunning,
             BootFailure::Other,
         ]
         .into_iter()
@@ -2503,6 +2515,31 @@ mod tests {
         let msg = open_engine(dir.path().to_path_buf(), dir.path().join("cache")).await;
         let _ = a.update(msg);
         assert_eq!(a.boot, Boot::Ready);
+    }
+
+    #[tokio::test]
+    async fn already_running_shows_try_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let first = open_engine(data.clone(), data.join("cache")).await;
+        let mut a = App::new(Options::in_memory(data.clone()));
+        let _ = a.update(first);
+        assert_eq!(a.boot, Boot::Ready);
+        let mut b = App::new(Options::in_memory(data.clone()));
+        let msg = open_engine(data.clone(), data.join("cache")).await;
+        let _ = b.update(msg);
+        assert_eq!(
+            b.boot,
+            Boot::Failed {
+                dir: data.clone(),
+                reason: BootFailure::AlreadyRunning,
+            }
+        );
+        let p = Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid);
+        let _ = crate::view::view(&b);
+        let _ = p;
+        let _ = b.update(Message::BootAction(BootUx::Retry));
+        assert_eq!(b.boot, Boot::Opening);
     }
 
     #[test]

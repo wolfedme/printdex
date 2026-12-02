@@ -25,31 +25,26 @@ fn many(root: &Path, n: usize) {
 async fn scan_lock_file_blocks_second_process() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("lib");
-    many(&root, 400);
+    many(&root, 40);
     let data = dir.path().join("data");
-    let slow = Arc::new(ChaosFs::new().with_latency(Duration::from_millis(2)));
-    let a = Engine::open_with_fs(&data, &data.join("cache"), slow)
-        .await
-        .unwrap();
-    // A second engine on the same data folder stands in for the CLI.
-    let b = Engine::open(&data).await.unwrap();
+    let a = Engine::open(&data).await.unwrap();
     let lib = a.add_library(&root, None).await.unwrap();
-    let mut rx = a.subscribe();
-    let first = tokio::spawn({
-        let a = a.clone();
-        async move { a.rescan(lib.id, CancellationToken::new()).await }
-    });
-    loop {
-        if let printdex_core::EngineEvent::ScanStarted { .. } = rx.recv().await.unwrap() {
-            break;
-        }
-    }
+    // Another process (the CLI can't open the folder at the same time, but a
+    // scan lock can still be held elsewhere) holds this library's lock file.
+    let lock_path = data.join("locks").join(format!("scan-{}.lock", lib.id));
+    let other = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    other.try_lock().unwrap();
     assert!(matches!(
-        b.rescan(lib.id, CancellationToken::new()).await,
+        a.rescan(lib.id, CancellationToken::new()).await,
         Err(CoreError::AlreadyScanning(_))
     ));
-    first.await.unwrap().unwrap();
-    b.rescan(lib.id, CancellationToken::new()).await.unwrap();
+    drop(other);
+    a.rescan(lib.id, CancellationToken::new()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

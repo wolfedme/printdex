@@ -70,6 +70,9 @@ pub enum CoreError {
     /// The database file or its folder can't be written.
     #[error("the database at {} can't be written", .0.display())]
     DataReadOnly(PathBuf),
+    /// Another Printdex already has this data folder open.
+    #[error("Printdex is already open on {}", .0.display())]
+    AlreadyRunning(PathBuf),
     /// The disk holding the database is full.
     #[error("the disk holding {} is full", .0.display())]
     DiskFull(PathBuf),

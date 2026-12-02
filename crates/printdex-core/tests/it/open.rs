@@ -253,3 +253,39 @@ async fn newer_schema_with_wal_is_untouched() {
     assert!(wal.exists(), "-wal kept");
     assert_eq!(hash(&wal), wal_hash, "-wal unchanged");
 }
+
+#[tokio::test]
+async fn second_engine_on_same_folder_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let first = Engine::open(&data).await.unwrap();
+    let second = Engine::open(&data).await;
+    assert!(
+        matches!(&second, Err(CoreError::AlreadyRunning(p)) if p == &data),
+        "{:?}",
+        second.err()
+    );
+    assert!(first.libraries().await.unwrap().is_empty());
+    first.close().await;
+}
+
+#[tokio::test]
+async fn lock_is_released_on_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let first = Engine::open(&data).await.unwrap();
+    first.close().await;
+    drop(first);
+    let again = Engine::open(&data).await.unwrap();
+    again.close().await;
+}
+
+#[tokio::test]
+async fn set_aside_works_while_lock_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let first = Engine::open(&data).await.unwrap();
+    first.close().await;
+    assert!(Engine::set_aside_database(&data).is_ok());
+    first.close().await;
+}

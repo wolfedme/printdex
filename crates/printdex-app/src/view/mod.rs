@@ -153,7 +153,7 @@ fn boot_failed<'a>(p: Palette, dir: &std::path::Path, reason: BootFailure) -> El
             button_for("boot-show-folder", BootUx::ShowFolder, false),
             button_for("crash-report", BootUx::Report, false),
         ],
-        BootFailure::DiskFull => vec![
+        BootFailure::DiskFull | BootFailure::AlreadyRunning => vec![
             button_for("boot-try-again", BootUx::Retry, true),
             button_for("boot-show-folder", BootUx::ShowFolder, false),
         ],
