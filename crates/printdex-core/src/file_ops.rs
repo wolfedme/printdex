@@ -833,8 +833,16 @@ fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
 /// - `Unknown` from the freedesktop code that finds no usable trash: no
 ///   "home trash" folder (or it is not a directory), neither `XDG_DATA_HOME`
 ///   nor `HOME` set, or no mount points to look for a trash on;
-/// - `FileSystem` (freedesktop) whose source is `NotFound`: the trash folder
-///   could not be created or reached.
+/// - `FileSystem` (freedesktop) whose source is `NotFound` on a path that is
+///   not one of `items` (nor inside one): the trash folder could not be
+///   created or reached. On an item, it is a plain `NotFound`: the item
+///   vanished.
+///
+/// The `Unknown` descriptions are matched by substring and pinned to trash
+/// 5.4.0 (freedesktop.rs: `trash_folders`, `eval_trash_folders`,
+/// `home_trash`, `get_mount_points`); they are inline literals there, so
+/// there is nothing to test them against. Recheck them when the crate is
+/// upgraded.
 ///
 /// Everything else keeps its own kind: a `FileSystem` source's kind (a full
 /// disk is `StorageFull`, so it becomes [`CoreError::DiskFull`]; a refused
@@ -847,11 +855,23 @@ fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
     not(target_os = "ios"),
     not(target_os = "android")
 ))]
-fn file_system_kind(e: &trash::Error) -> Option<io::ErrorKind> {
+fn file_system_kind(e: &trash::Error, items: &[PathBuf]) -> Option<io::ErrorKind> {
     // `FileSystem` exists with the crate's default `freedesktop` feature,
     // which the workspace keeps on.
     match e {
-        trash::Error::FileSystem { source, .. } => Some(source.kind()),
+        // trash 5.4.0 reports a vanished item (its `symlink_metadata`, the
+        // move into the trash) as `FileSystem { path: item, NotFound }`:
+        // that is a missing file, not a missing trash.
+        trash::Error::FileSystem { path, source }
+            if source.kind() == io::ErrorKind::NotFound
+                && items.iter().any(|i| path.starts_with(i)) =>
+        {
+            Some(io::ErrorKind::NotFound)
+        }
+        trash::Error::FileSystem { source, .. } => Some(match source.kind() {
+            io::ErrorKind::NotFound => io::ErrorKind::Unsupported,
+            k => k,
+        }),
         _ => None,
     }
 }
@@ -862,19 +882,15 @@ fn file_system_kind(e: &trash::Error) -> Option<io::ErrorKind> {
     not(target_os = "ios"),
     not(target_os = "android")
 )))]
-fn file_system_kind(_: &trash::Error) -> Option<io::ErrorKind> {
+fn file_system_kind(_: &trash::Error, _: &[PathBuf]) -> Option<io::ErrorKind> {
     None
 }
 
-fn trash_error(e: trash::Error) -> io::Error {
+fn trash_error(e: trash::Error, items: &[PathBuf]) -> io::Error {
     if let trash::Error::CouldNotAccess { .. } = e {
         return io::Error::new(io::ErrorKind::NotFound, e);
     }
-    if let Some(kind) = file_system_kind(&e) {
-        let kind = match kind {
-            io::ErrorKind::NotFound => io::ErrorKind::Unsupported,
-            other => other,
-        };
+    if let Some(kind) = file_system_kind(&e, items) {
         return io::Error::new(kind, e);
     }
     if let trash::Error::Unknown { description } = &e {
@@ -927,7 +943,7 @@ fn do_step(
         }
         if !real.is_empty() {
             // Safe because the trash keeps them and the step is journaled (undo restores them).
-            trash::delete_all(&real).map_err(|e| (from.clone(), trash_error(e)))?;
+            trash::delete_all(&real).map_err(|e| (from.clone(), trash_error(e, &real)))?;
         }
         return Ok(How::Trash);
     }
@@ -1130,7 +1146,7 @@ mod tests {
     use super::*;
 
     fn kind_of(e: trash::Error) -> io::ErrorKind {
-        trash_error(e).kind()
+        trash_error(e, &[PathBuf::from("/lib/item")]).kind()
     }
 
     #[test]
@@ -1174,26 +1190,34 @@ mod tests {
     #[test]
     fn trash_file_system_errors_keep_their_cause() {
         use io::ErrorKind as K;
-        let fs = |k: K| trash::Error::FileSystem {
-            path: PathBuf::from("x"),
+        let fs_at = |p: &str, k: K| trash::Error::FileSystem {
+            path: PathBuf::from(p),
             source: io::Error::from(k),
         };
+        let fs = |k: K| fs_at("/home/u/.local/share/Trash", k);
+        // The item itself (or something in it) vanished: not a missing trash.
+        assert_eq!(kind_of(fs_at("/lib/item", K::NotFound)), K::NotFound);
+        assert_eq!(kind_of(fs_at("/lib/item/a.stl", K::NotFound)), K::NotFound);
         assert_eq!(kind_of(fs(K::NotFound)), K::Unsupported);
         assert_eq!(kind_of(fs(K::PermissionDenied)), K::PermissionDenied);
         assert_eq!(kind_of(fs(K::StorageFull)), K::StorageFull);
         let full = step_error(
             Path::new("/a/b"),
-            trash_error(fs(K::StorageFull)),
+            trash_error(fs(K::StorageFull), &[]),
             &trash_step(),
         );
         assert!(matches!(full, CoreError::DiskFull(_)), "{full:?}");
         let gone = step_error(
             Path::new("/a/b"),
-            trash_error(fs(K::NotFound)),
+            trash_error(fs(K::NotFound), &[]),
             &trash_step(),
         );
         assert!(matches!(gone, CoreError::TrashUnavailable), "{gone:?}");
-        let other = step_error(Path::new("/a/b"), trash_error(fs(K::Other)), &trash_step());
+        let other = step_error(
+            Path::new("/a/b"),
+            trash_error(fs(K::Other), &[]),
+            &trash_step(),
+        );
         assert!(!matches!(other, CoreError::TrashUnavailable), "{other:?}");
     }
 
