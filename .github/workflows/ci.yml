@@ -11,8 +11,8 @@ name: CI
 # - Push to dev: the same jobs plus bench smoke. Its runs save the build
 #   cache of every OS; PRs can only restore the default branch's, so this
 #   is what keeps the Windows and macOS PR jobs fast.
-# - PR into main: the same plus bench smoke. The Linux job is skipped for
-#   the release PR (head `dev`), which dev's push already tested.
+# - PR into main: the same plus bench smoke. (The Linux job skip for a PR
+#   with head `dev` is from before release/vX.Y.Z branches, #168.)
 # - Push to main: nothing here; the PR tested that exact merge, and
 #   release-tag.yml tags the release.
 # - The release PR is opened by release-prepare.yml, whose token can't
