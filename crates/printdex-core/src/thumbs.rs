@@ -706,6 +706,40 @@ fn mesh_format(f: PrintableFormat) -> printdex_mesh::Format {
     }
 }
 
+/// Memory weight in MiB of decoding a `width` x `height` image: the RGBA8
+/// pixels plus the thumbnail, clamped to [1, BUDGET_MIB].
+pub(crate) fn image_weight(width: u32, height: u32) -> u32 {
+    let pixels =
+        u64::from(width) * u64::from(height) + u64::from(THUMB_WIDTH) * u64::from(THUMB_HEIGHT);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "an estimate in MiB; precision beyond f64's 53 bits is irrelevant"
+    )]
+    let bytes = pixels.saturating_mul(4) as f64;
+    mib(bytes)
+}
+
+/// The image's declared size, read from its header without decoding.
+fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32), ThumbFailure> {
+    image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| ThumbFailure::Invalid)?
+        .into_dimensions()
+        .map_err(|_| ThumbFailure::Invalid)
+}
+
+/// Decodes `bytes` into a thumbnail PNG on the CPU pool while holding
+/// permits from the shared budget for the declared pixel count.
+async fn budgeted_image(budget: &Semaphore, bytes: Vec<u8>) -> Result<Vec<u8>, ThumbFailure> {
+    let (w, h) = image_dimensions(&bytes)?;
+    let Ok(permit) = budget.acquire_many(image_weight(w, h)).await else {
+        return Err(ThumbFailure::Unreadable);
+    };
+    let result = run_cpu(move || crate::diagnostics::recovering(|| image_to_png(&bytes))).await;
+    drop(permit);
+    result
+}
+
 /// Scales any image down to fit the thumbnail box and encodes it as PNG.
 fn image_to_png(bytes: &[u8]) -> Result<Vec<u8>, ThumbFailure> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
@@ -964,18 +998,20 @@ impl Inner {
             None => {}
         }
         let path = src.path.clone();
-        let png = run_cpu(move || {
+        let bytes = run_cpu(move || {
             crate::diagnostics::recovering(|| {
                 crate::fsx::faults::check(crate::fsx::faults::Op::Read, &path)
                     .map_err(|_| ThumbFailure::Unreadable)?;
-                let bytes =
-                    printdex_mesh::threemf_thumbnail(&path, printdex_mesh::Limits::default())
-                        .map_err(|_| ThumbFailure::Invalid)?
-                        .ok_or(ThumbFailure::NoSource)?;
-                image_to_png(&bytes)
+                printdex_mesh::threemf_thumbnail(&path, printdex_mesh::Limits::default())
+                    .map_err(|_| ThumbFailure::Invalid)?
+                    .ok_or(ThumbFailure::NoSource)
             })
         })
         .await;
+        let png = match bytes {
+            Ok(bytes) => budgeted_image(&self.budget, bytes).await,
+            Err(e) => Err(e),
+        };
         match png {
             Ok(png) => self.keep(&key, png).await,
             Err(reason) => {
@@ -1027,15 +1063,18 @@ impl Inner {
             return Outcome::Failed(ThumbFailure::TooLarge);
         }
         let path = img.path.clone();
-        let png = run_cpu(move || {
+        let bytes = run_cpu(move || {
             crate::diagnostics::recovering(|| {
                 crate::fsx::faults::check(crate::fsx::faults::Op::Read, &path)
                     .map_err(|_| ThumbFailure::Unreadable)?;
-                let bytes = std::fs::read(&path).map_err(|_| ThumbFailure::Unreadable)?;
-                image_to_png(&bytes)
+                std::fs::read(&path).map_err(|_| ThumbFailure::Unreadable)
             })
         })
         .await;
+        let png = match bytes {
+            Ok(bytes) => budgeted_image(&self.budget, bytes).await,
+            Err(e) => Err(e),
+        };
         match png {
             Ok(png) => match self.keep(&key, png).await {
                 Some(source) => Outcome::Ready(source, ThumbKind::Image),
@@ -1226,6 +1265,60 @@ mod tests {
         assert_eq!(
             budgeted(&budget, 1, 10, need(11)).await,
             Err(ThumbFailure::TooLarge)
+        );
+        assert_eq!(budget.available_permits(), BUDGET_MIB as usize);
+    }
+
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        fn crc(data: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        (c >> 1) ^ 0xEDB8_8320
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        let mut ihdr = b"IHDR".to_vec();
+        ihdr.extend(w.to_be_bytes());
+        ihdr.extend(h.to_be_bytes());
+        ihdr.extend([8, 6, 0, 0, 0]);
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        out.extend(&ihdr);
+        out.extend(crc(&ihdr).to_be_bytes());
+        // The decoder reads up to the first IDAT before reporting a size.
+        let idat = b"IDAT".to_vec();
+        out.extend([0, 0, 0, 0]);
+        out.extend(&idat);
+        out.extend(crc(&idat).to_be_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn image_decode_takes_budget_by_pixels() {
+        assert_eq!(image_weight(16_000, 16_000), BUDGET_MIB);
+        assert_eq!(image_weight(1, 1), 1);
+        assert!(image_weight(4000, 3000) > 40 && image_weight(4000, 3000) < 60);
+        let bytes = png_header(16_000, 16_000);
+        assert_eq!(image_dimensions(&bytes), Ok((16_000, 16_000)));
+        // Another load holds some budget: the huge image must wait for it.
+        let budget = Semaphore::new(BUDGET_MIB as usize);
+        let held = budget.acquire_many(1).await.unwrap();
+        let waiting = budgeted_image(&budget, bytes.clone());
+        let timed = tokio::time::timeout(std::time::Duration::from_millis(100), waiting).await;
+        assert!(timed.is_err(), "decode started without its permits");
+        assert_eq!(budget.available_permits(), BUDGET_MIB as usize - 1);
+        drop(held);
+        // With the budget free it acquires, fails to decode the truncated
+        // data, and gives every permit back.
+        assert_eq!(
+            budgeted_image(&budget, bytes).await,
+            Err(ThumbFailure::Invalid)
         );
         assert_eq!(budget.available_permits(), BUDGET_MIB as usize);
     }
