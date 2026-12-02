@@ -15,6 +15,8 @@ boot-read-only-title = The data folder is read-only
 boot-read-only = Printdex can't write to { $path }. Check the folder's permissions.
 boot-disk-full-title = The disk is full
 boot-disk-full = The disk holding { $path } is full. Free some space, then try again.
+boot-already-running-title = Printdex is already open
+boot-already-running = Printdex is already open on { $path }. Close the other window, then try again.
 boot-other-title = Printdex couldn't start
 boot-set-aside = Set it aside and start fresh
 boot-try-again = Try again
@@ -44,6 +46,17 @@ scan-change-moved = { $count ->
 }
 scan-change-back = { $n } back
 scan-change-missing = { $n } missing
+scan-skipped = { $count ->
+    [one] 1 file skipped.
+   *[other] { $n } files skipped.
+}
+scan-skipped-library = { $count ->
+    [one] 1 file skipped
+   *[other] { $n } files skipped
+}
+scan-skipped-more = And { $n } more.
+scan-skip-non-utf8 = The name is not valid text
+scan-skip-unreadable = Printdex could not read it
 
 toolbar-search = Search models
 toolbar-rescan = Rescan
@@ -207,6 +220,7 @@ settings-reduce-motion = Reduce motion
 settings-reduce-motion-body = No lifting or scaling. Colour fades stay.
 settings-about = About
 settings-storage = Storage
+settings-data-on-share = Your Printdex data is on a network share. It works, but it is slower and only one computer should open it at a time.
 settings-apps = Apps
 settings-apps-body = Open models straight in your slicer. Pick an app per file type; Printdex hands it the files and nothing else.
 settings-apps-format = { $format } files
@@ -319,6 +333,7 @@ error-collection-exists = A collection with that name already exists.
 error-collection-name = Collection names can’t be empty or longer than 80 characters.
 error-tag-invalid = Tags can’t be empty or longer than 64 characters.
 error-text-too-long = That text is too long to save.
+error-disk-full = The disk holding { $path } is full. Free some space, then try again.
 action-close = Close
 status-key-log = Log a print
 outcome-success = Success
@@ -425,6 +440,7 @@ filter-material = Material
 files-rename = Rename
 files-move = Move to…
 files-trash = Move to trash
+files-read-only = This library is read-only
 files-clear = Clear selection
 files-selected = { $count ->
     [one] 1 model selected
@@ -481,8 +497,10 @@ files-error-offline = The destination folder can't be reached right now.
 files-error-source-offline = The model's library can't be reached right now.
 files-error-busy = The library is being scanned. Try again in a moment.
 files-error-trash = The system trash can't be used for this folder.
+files-error-no-trash = This system has no trash for { $library }. Nothing was deleted.
 files-error-undo = There is nothing to undo.
 files-error-gone = The model's files are no longer where Printdex saw them.
+files-error-read-only = This library is read-only, so its files can't be changed from Printdex. Once the folder can be written to, press Rescan to check it again.
 files-error-outside = That folder is not in one of your libraries.
 files-error-other = The files could not be changed. Nothing was lost; see the log for details.
 
@@ -820,6 +838,7 @@ crash-show = Show file
 crash-report = Report a bug
 crash-dismiss = Dismiss
 task-stopped = { $task } stopped after repeated errors. Restart Printdex to try again.
+disk-full = The disk holding { $path } is full. Printdex will keep your changes and finish writing once there is space.
 task-sidecars = Saving sidecar files
 task-thumbnails = Thumbnail rendering
 task-monitor = Watching for changes

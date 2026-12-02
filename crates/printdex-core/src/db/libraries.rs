@@ -98,6 +98,8 @@ pub struct Library {
     pub change_mode: ChangeMode,
     pub sidecar_enabled: bool,
     pub last_full_scan_at: Option<i64>,
+    /// The last full scan found the folder not writable.
+    pub read_only: bool,
 }
 
 struct LibraryRow {
@@ -108,6 +110,7 @@ struct LibraryRow {
     change_mode: String,
     sidecar_enabled: bool,
     last_full_scan_at: Option<i64>,
+    read_only: bool,
 }
 
 impl From<LibraryRow> for Library {
@@ -120,6 +123,7 @@ impl From<LibraryRow> for Library {
             change_mode: ChangeMode::from_db(&r.change_mode),
             sidecar_enabled: r.sidecar_enabled,
             last_full_scan_at: r.last_full_scan_at,
+            read_only: r.read_only,
         }
     }
 }
@@ -158,7 +162,8 @@ impl Db {
         let rows = sqlx::query_as!(
             LibraryRow,
             r#"SELECT id as "id!: LibraryId", path, display_name, kind, change_mode,
-                      sidecar_enabled as "sidecar_enabled: bool", last_full_scan_at
+                      sidecar_enabled as "sidecar_enabled: bool", last_full_scan_at,
+                      read_only as "read_only: bool"
                FROM libraries ORDER BY id"#
         )
         .fetch_all(self.reader())
@@ -171,7 +176,8 @@ impl Db {
         sqlx::query_as!(
             LibraryRow,
             r#"SELECT id as "id!: LibraryId", path, display_name, kind, change_mode,
-                      sidecar_enabled as "sidecar_enabled: bool", last_full_scan_at
+                      sidecar_enabled as "sidecar_enabled: bool", last_full_scan_at,
+                      read_only as "read_only: bool"
                FROM libraries WHERE id = ?"#,
             id
         )
@@ -241,6 +247,19 @@ impl Db {
         Ok(())
     }
 
+    /// Records whether the last full scan found library `id` not writable.
+    pub async fn set_library_read_only(&self, id: LibraryId, read_only: bool) -> Result<()> {
+        sqlx::query!(
+            "UPDATE libraries SET read_only = ? WHERE id = ? AND read_only != ?",
+            read_only,
+            id,
+            read_only
+        )
+        .execute(self.writer())
+        .await?;
+        Ok(())
+    }
+
     /// Records when a full scan of `id` finished.
     pub async fn set_last_full_scan(&self, id: LibraryId, at_ms: i64) -> Result<()> {
         let now = now_ms();
@@ -275,6 +294,7 @@ mod tests {
             change_mode: crate::db::ChangeMode::Auto,
             sidecar_enabled: true,
             last_full_scan_at: Some(42),
+            read_only: false,
         }
     }
 

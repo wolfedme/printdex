@@ -385,3 +385,219 @@ async fn library_status_offline_when_root_missing() {
         LibraryStatus::Offline
     );
 }
+
+/// Whether this process is held to file permissions (root is not).
+#[cfg(unix)]
+fn permissions_enforced(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let probe = dir.join("probe");
+    fs::create_dir_all(&probe).unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).unwrap();
+    let enforced = fs::read_dir(&probe).is_err();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir(&probe).unwrap();
+    enforced
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn skipped_files_are_recorded() {
+    use printdex_core::SkipReason;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fx::new().await;
+    if !permissions_enforced(f.dir.path()) {
+        return;
+    }
+    let root = f.lib(&["Dragon/a.stl", "Orc/orc.stl", "Locked/b.stl"]);
+    // APFS refuses names that aren't UTF-8, so only Linux gets the bad name;
+    // the permission half runs on every unix.
+    let non_utf8 = cfg!(target_os = "linux");
+    if non_utf8 {
+        fs::write(root.join(OsStr::from_bytes(b"Bad\xff.stl")), b"x").unwrap();
+    }
+    fs::set_permissions(root.join("Locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    let scanned = f.engine.rescan(lib.id, go()).await;
+    fs::set_permissions(root.join("Locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    let summary = scanned.unwrap();
+    let mut want = vec![("Locked", SkipReason::Unreadable)];
+    if non_utf8 {
+        want.insert(0, ("Bad\u{fffd}.stl", SkipReason::NonUtf8));
+    }
+    let n = want.len() as u64;
+    assert_eq!(summary.skipped, n);
+    let (total, list) = f.engine.skipped_files(lib.id, 50).await.unwrap();
+    assert_eq!(total, n);
+    let got: Vec<(&str, SkipReason)> = list.iter().map(|s| (s.path.as_str(), s.reason)).collect();
+    assert_eq!(got, want);
+    // Siblings are indexed, and the list can be cut short.
+    assert_eq!(f.engine.search("dragon", 10).await.unwrap().len(), 1);
+    assert_eq!(f.engine.search("orc", 10).await.unwrap().len(), 1);
+    let (total, list) = f.engine.skipped_files(lib.id, 1).await.unwrap();
+    assert_eq!((total, list.len()), (n, 1));
+}
+
+// APFS refuses names that aren't UTF-8 (os error 92), as in walk.rs.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn skips_are_replaced_on_rescan() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fx::new().await;
+    let root = f.lib(&["Dragon/a.stl"]);
+    let bad = root.join(OsStr::from_bytes(b"Bad\xff.stl"));
+    fs::write(&bad, b"x").unwrap();
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    assert_eq!(f.engine.skipped_files(lib.id, 50).await.unwrap().0, 1);
+    fs::rename(&bad, root.join("Good.stl")).unwrap();
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    let (total, list) = f.engine.skipped_files(lib.id, 50).await.unwrap();
+    assert_eq!((total, list.len()), (0, 0));
+}
+
+// APFS refuses names that aren't UTF-8 (os error 92), as in walk.rs.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn subtree_scan_replaces_only_its_own_skips() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fx::new().await;
+    let root = f.lib(&["A/a.stl", "B/b.stl"]);
+    let bad_a = root.join("A").join(OsStr::from_bytes(b"x\xff.stl"));
+    let bad_b = root.join("B").join(OsStr::from_bytes(b"y\xff.stl"));
+    fs::write(&bad_a, b"x").unwrap();
+    fs::write(&bad_b, b"x").unwrap();
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    assert_eq!(f.engine.skipped_files(lib.id, 50).await.unwrap().0, 2);
+    fs::remove_file(&bad_a).unwrap();
+    f.engine
+        .rescan_paths(lib.id, vec!["A".into()], go())
+        .await
+        .unwrap();
+    let (total, list) = f.engine.skipped_files(lib.id, 50).await.unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(list[0].path, "B/y\u{fffd}.stl");
+}
+
+async fn read_only(engine: &Engine, id: printdex_core::LibraryId) -> bool {
+    let libs = engine.libraries().await.unwrap();
+    libs.iter().find(|l| l.id == id).unwrap().read_only
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_library_is_flagged_and_actions_refuse() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fx::new().await;
+    if !permissions_enforced(f.dir.path()) {
+        return;
+    }
+    let root = f.lib(&["Hook/hook.stl", "plain.stl"]);
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    assert!(!lib.read_only);
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    assert!(!read_only(&f.engine, lib.id).await);
+    let hook = f.engine.search("hook", 10).await.unwrap()[0].id;
+    let plain = f.engine.search("plain", 10).await.unwrap()[0].id;
+
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    let scanned = f.engine.rescan(lib.id, go()).await;
+    let flagged = read_only(&f.engine, lib.id).await;
+    let renamed = f.engine.rename_model(plain, "other").await;
+    let moved = f.engine.move_models(&[hook], lib.id, "Sub").await;
+    let trashed = f.engine.trash_models(&[hook]).await;
+    let left = (
+        root.join("plain.stl").exists(),
+        root.join("Hook/hook.stl").exists(),
+        root.read_dir().unwrap().count(),
+    );
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    scanned.unwrap();
+    assert!(flagged, "the folder can't be written to");
+    for r in [renamed, moved, trashed] {
+        assert!(
+            matches!(r, Err(CoreError::LibraryReadOnly(id)) if id == lib.id),
+            "{r:?}"
+        );
+    }
+    assert_eq!(left, (true, true, 2));
+    // No probe file is left behind.
+    assert_eq!(root.read_dir().unwrap().count(), 2);
+
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    assert!(!read_only(&f.engine, lib.id).await);
+    f.engine.rename_model(plain, "other").await.unwrap();
+}
+
+#[tokio::test]
+async fn library_root_becomes_a_file() {
+    let f = Fx::new().await;
+    let root = f.lib(&["Hook/hook.stl", "Plain/plain.stl"]);
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    fs::write(&root, b"not a folder").unwrap();
+    assert_eq!(
+        f.engine.library_status(lib.id).await.unwrap(),
+        LibraryStatus::Offline
+    );
+    assert!(matches!(
+        f.engine.rescan(lib.id, go()).await,
+        Err(CoreError::LibraryOffline(_))
+    ));
+    assert!(!read_only(&f.engine, lib.id).await);
+    let stats = f.engine.stats().await.unwrap();
+    assert_eq!((stats.models, stats.missing_models), (2, 0));
+    // The grace period never started: nothing carries a missing date.
+    for q in ["hook", "plain"] {
+        let h = f.engine.search(q, 10).await.unwrap();
+        let d = f.engine.model(h[0].id).await.unwrap().unwrap();
+        assert_eq!(d.missing_since, None, "{}", d.name);
+    }
+    // The folder comes back and everything is as it was.
+    fs::remove_file(&root).unwrap();
+    touch(&root, "Hook/hook.stl");
+    touch(&root, "Plain/plain.stl");
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    let stats = f.engine.stats().await.unwrap();
+    assert_eq!((stats.models, stats.missing_models), (2, 0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_folder_twice_via_symlink_is_refused() {
+    let f = Fx::new().await;
+    let root = f.lib(&["Hook/hook.stl"]);
+    f.engine.add_library(&root, None).await.unwrap();
+    let link = f.dir.path().join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    assert!(matches!(
+        f.engine.add_library(&link, None).await,
+        Err(CoreError::LibraryOverlaps { .. })
+    ));
+    assert_eq!(f.engine.libraries().await.unwrap().len(), 1);
+}
+
+/// A probe that fails for a reason other than permissions (a full disk)
+/// says nothing about the folder: the flag stays as it was.
+#[tokio::test]
+async fn probe_failing_for_another_reason_keeps_the_flag() {
+    use printdex_core::fsx::faults::{self, Action, Op};
+    use std::io::ErrorKind;
+    let f = Fx::new().await;
+    let root = f.lib(&["Hook/hook.stl"]);
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    let _g = faults::arm(&root, Op::Write, 0, Action::Fail(ErrorKind::StorageFull));
+    f.engine.rescan(lib.id, go()).await.unwrap();
+    assert!(!read_only(&f.engine, lib.id).await);
+    // Nothing is left behind.
+    let names: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+}

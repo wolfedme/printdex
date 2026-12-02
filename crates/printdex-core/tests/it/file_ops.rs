@@ -1055,3 +1055,72 @@ async fn fault_at_every_step_of_rename_undo_and_trash() {
     }
     assert!(runs > 30, "only {runs} runs");
 }
+
+/// A target folder chain whose full path is over 260 characters either
+/// takes the model whole, or the action fails with a named error and the
+/// model stays where it was. Never a panic or a half-moved folder.
+#[cfg(windows)]
+#[tokio::test]
+async fn long_paths_move_on_windows() {
+    let f = Fx::new(&["Hook/hook.stl", "Hook/photo.jpg"]).await;
+    let id = f.find("Hook").await;
+    let chain: Vec<String> = (0..6).map(|i| format!("{i}{}", "d".repeat(49))).collect();
+    let folder = chain.join("/");
+    let target = chain
+        .iter()
+        .fold(f.root().to_path_buf(), |p, part| p.join(part));
+    assert!(target.to_string_lossy().len() > 260);
+    // Made with the extended prefix, which dunce-canonical roots avoid.
+    let mut prefixed = std::ffi::OsString::from(r"\\?\");
+    prefixed.push(&target);
+    fs::create_dir_all(Path::new(&prefixed)).unwrap();
+
+    let moved = f.engine.move_models(&[id], f.lib.id, &folder).await;
+    let whole_there = Path::new(&prefixed).join("Hook").join("hook.stl").exists()
+        && Path::new(&prefixed).join("Hook").join("photo.jpg").exists();
+    let whole_here =
+        f.root().join("Hook/hook.stl").exists() && f.root().join("Hook/photo.jpg").exists();
+    match moved {
+        Ok(_) => {
+            assert!(whole_there && !f.root().join("Hook").exists());
+            let d = f.engine.model(id).await.unwrap().unwrap();
+            assert_eq!(d.rel_path, format!("{folder}/Hook"));
+        }
+        Err(e) => {
+            assert!(
+                matches!(e, CoreError::Io { .. } | CoreError::NameInvalid),
+                "{e:?}"
+            );
+            assert!(whole_here && !whole_there, "a half-moved model");
+            let d = f.engine.model(id).await.unwrap().unwrap();
+            assert_eq!(d.rel_path, "Hook");
+        }
+    }
+}
+
+/// A system without a trash (a share, a minimal Linux): the models stay,
+/// the journal has nothing planned or stuck, and the error names the trash.
+/// Printdex never deletes for good instead.
+#[tokio::test]
+async fn trash_unavailable_is_named_and_leaves_files() {
+    let f = Fx::new(&["Hook/hook.stl", "Plain/plain.stl", "loose.stl"]).await;
+    let ids = [
+        f.find("Hook").await,
+        f.find("Plain").await,
+        f.find("loose").await,
+    ];
+    let _g = faults::arm(f.root(), Op::Trash, 0, Action::Fail(ErrorKind::Unsupported));
+    let r = f.engine.trash_models(&ids).await;
+    assert!(matches!(r, Err(CoreError::TrashUnavailable)), "{r:?}");
+    for rel in ["Hook/hook.stl", "Plain/plain.stl", "loose.stl"] {
+        assert!(f.root().join(rel).exists(), "{rel} is still there");
+    }
+    assert_eq!(last_op_state(&f).await, OpState::Failed);
+    let db = Db::open(&f.dir.path().join("data/printdex.db"))
+        .await
+        .unwrap();
+    assert!(db.planned_ops().await.unwrap().is_empty());
+    for id in ids {
+        assert!(f.engine.model(id).await.unwrap().is_some());
+    }
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id as \"id!: LibraryId\", path, display_name, kind, change_mode,\n                      sidecar_enabled as \"sidecar_enabled: bool\", last_full_scan_at\n               FROM libraries WHERE id = ?",
+  "query": "SELECT id as \"id!: LibraryId\", path, display_name, kind, change_mode,\n                      sidecar_enabled as \"sidecar_enabled: bool\", last_full_scan_at,\n                      read_only as \"read_only: bool\"\n               FROM libraries ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -79,10 +79,21 @@
             "name": "last_full_scan_at"
           }
         }
+      },
+      {
+        "name": "read_only: bool",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "libraries",
+            "name": "read_only"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       true,
@@ -91,8 +102,9 @@
       false,
       false,
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "fdcec45509f72a879d0187e43e0117ad1c89b0765717915ba9d9d48354a12335"
+  "hash": "9379ffacab6df9142ecc80e83bb09e85b3197c4dfea3e8a5548f444a9b2078ec"
 }

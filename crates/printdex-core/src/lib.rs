@@ -19,6 +19,7 @@ pub mod backup;
 pub mod cpu;
 pub mod db;
 pub mod diagnostics;
+pub mod disk_full;
 pub mod engine;
 pub mod error;
 pub mod events;
@@ -33,6 +34,7 @@ pub mod identity;
 pub mod ids;
 pub mod model_data;
 pub mod monitor;
+pub mod paths;
 pub mod photos;
 pub mod scan;
 pub mod sidecar;
@@ -46,11 +48,12 @@ pub mod walk;
 
 pub use db::{
     AssetInfo, ChangeMode, Library, LibraryKind, ModelDetail, ModelHit, PartInfo, RecipeFacts,
-    Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats, format_number, preview_ramp,
+    Scope, SearchFilter, SkippedFile, Smart, SmartCounts, SortOrder, Stats, format_number,
+    preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
 pub use error::{BackupError, CoreError, Result, SyncError};
-pub use events::{EngineEvent, ScanPhase};
+pub use events::{EngineEvent, ScanPhase, ThumbSource};
 pub use filament::{
     EventKind, Filament, FilamentView, Spool, SpoolEvent, SpoolUse, SpoolView, StockRule,
 };
@@ -72,7 +75,7 @@ pub use thumbs::{
     DEFAULT_CACHE_LIMIT, Detail, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure, ThumbKind,
     ThumbTarget, ThumbnailService,
 };
-pub use walk::PrintableFormat;
+pub use walk::{PrintableFormat, SkipReason};
 
 /// Version of the engine crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -56,10 +56,29 @@ pub struct FileEntry {
 }
 
 /// Why a path was left out of a walk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkipReason {
+    /// A file or folder name that is not valid UTF-8.
     NonUtf8,
+    /// A folder or file Printdex was not allowed to read, or that failed.
     Unreadable,
+}
+
+impl SkipReason {
+    /// Stable name, as stored in the database.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SkipReason::NonUtf8 => "non_utf8",
+            SkipReason::Unreadable => "unreadable",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "non_utf8" => SkipReason::NonUtf8,
+            _ => SkipReason::Unreadable,
+        }
+    }
 }
 
 /// A path the walk could not index.

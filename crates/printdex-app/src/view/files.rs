@@ -7,7 +7,7 @@ use iced::{Alignment, Element, Length};
 
 use printdex_core::Material;
 
-use super::widgets::icon_button;
+use super::widgets::{icon_button, with_tip};
 use crate::app::{App, Message};
 use crate::files::{Dialog, Fx, name_list, rename_field_id, toast_text};
 use crate::i18n::{Arg, t, t_args};
@@ -228,11 +228,20 @@ pub fn toast(app: &App, p: Palette) -> Option<Element<'_, Message>> {
 const SELECTION_BAR_HEIGHT: f32 = theme::CONTROL_HEIGHT + 2.0 * theme::S3;
 
 /// "3 selected" with the actions, while more than one model is picked.
-pub fn selection_bar(app: &App, p: Palette) -> Option<Element<'_, Message>> {
+pub fn selection_bar<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message>> {
     let n = app.files.picked.len();
     if n < 2 {
         return None;
     }
+    let read_only = app.targets_read_only();
+    let action = |fx: Fx| (!read_only).then_some(Message::Files(fx));
+    let tipped = |e: Element<'a, Message>| {
+        if read_only {
+            with_tip(p, e, t("files-read-only"))
+        } else {
+            e
+        }
+    };
     Some(
         container(
             row![
@@ -242,20 +251,20 @@ pub fn selection_bar(app: &App, p: Palette) -> Option<Element<'_, Message>> {
                     .color(p.n.ink),
                 Space::new().width(Length::Fill),
                 material_menu(app, p),
-                icon_button(
+                tipped(icon_button(
                     p,
                     Icon::Move,
                     t("files-move"),
                     Palette::button_secondary,
-                    Some(Message::Files(Fx::AskMove))
-                ),
-                icon_button(
+                    action(Fx::AskMove)
+                )),
+                tipped(icon_button(
                     p,
                     Icon::Remove,
                     t("files-trash"),
                     Palette::button_secondary,
-                    Some(Message::Files(Fx::AskTrash))
-                ),
+                    action(Fx::AskTrash)
+                )),
                 icon_button(
                     p,
                     Icon::Close,

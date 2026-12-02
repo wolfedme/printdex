@@ -8,6 +8,7 @@ mod backup_repo;
 mod backup_restore;
 mod backup_scheduler;
 mod chaos;
+mod disk_full;
 mod engine;
 mod filament;
 mod file_ops;

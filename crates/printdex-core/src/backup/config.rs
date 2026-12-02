@@ -114,27 +114,30 @@ impl Engine {
     /// Saves the backup settings and returns them as stored (new targets
     /// get their ids). Removed targets' secrets are forgotten.
     pub async fn configure_backup(&self, config: BackupConfig) -> Result<BackupConfig> {
-        let before = self.db.backup_targets().await?;
-        let rows: Vec<_> = config
-            .targets
-            .iter()
-            .map(|t| {
-                let settings =
-                    serde_json::to_string(&t.target).map_err(|_| BackupError::TargetInvalid)?;
-                Ok((t.id, kind(&t.target).to_owned(), settings, t.encrypted))
-            })
-            .collect::<Result<_>>()?;
-        let after = self.db.set_backup_targets(&rows).await?;
-        for gone in before.iter().filter(|b| after.iter().all(|a| a.id != b.id)) {
-            for what in ["secret", "passphrase"] {
-                self.secrets.delete(&self.secret_key(gone.id, what));
+        self.user_write(async {
+            let before = self.db.backup_targets().await?;
+            let rows: Vec<_> = config
+                .targets
+                .iter()
+                .map(|t| {
+                    let settings =
+                        serde_json::to_string(&t.target).map_err(|_| BackupError::TargetInvalid)?;
+                    Ok((t.id, kind(&t.target).to_owned(), settings, t.encrypted))
+                })
+                .collect::<Result<_>>()?;
+            let after = self.db.set_backup_targets(&rows).await?;
+            for gone in before.iter().filter(|b| after.iter().all(|a| a.id != b.id)) {
+                for what in ["secret", "passphrase"] {
+                    self.secrets.delete(&self.secret_key(gone.id, what));
+                }
             }
-        }
-        self.db
-            .set_meta_json(SCHEDULE_KEY, &config.schedule)
-            .await?;
-        self.db.set_backup_libraries(&config.libraries).await?;
-        self.backup_config().await
+            self.db
+                .set_meta_json(SCHEDULE_KEY, &config.schedule)
+                .await?;
+            self.db.set_backup_libraries(&config.libraries).await?;
+            self.backup_config().await
+        })
+        .await
     }
 
     /// Stores a target's secrets for this session and, with `remember`,
@@ -214,26 +217,29 @@ impl Engine {
     /// Changes target `id`'s passphrase ("" turns encryption off). Existing
     /// snapshots stay readable with the new one.
     pub async fn change_passphrase(&self, id: i64, new: &str, remember: bool) -> Result<bool> {
-        let config = self.backup_config().await?;
-        let t = config
-            .targets
-            .into_iter()
-            .find(|t| t.id == id)
-            .ok_or(BackupError::TargetInvalid)?;
-        let secrets = self
-            .target_secrets(&t)
-            .ok_or(BackupError::WrongPassphrase)?;
-        let new_owned = new.to_owned();
-        let target = t.target.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut repo = Repo::open(&target, &secrets, &RepoOptions::default())?;
-            repo.change_passphrase(&new_owned)
+        self.user_write(async {
+            let config = self.backup_config().await?;
+            let t = config
+                .targets
+                .into_iter()
+                .find(|t| t.id == id)
+                .ok_or(BackupError::TargetInvalid)?;
+            let secrets = self
+                .target_secrets(&t)
+                .ok_or(BackupError::WrongPassphrase)?;
+            let new_owned = new.to_owned();
+            let target = t.target.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut repo = Repo::open(&target, &secrets, &RepoOptions::default())?;
+                repo.change_passphrase(&new_owned)
+            })
+            .await
+            .map_err(|e| BackupError::Repository(e.to_string()))??;
+            self.db.set_target_encrypted(id, !new.is_empty()).await?;
+            Ok(self
+                .secrets
+                .set(&self.secret_key(id, "passphrase"), new, remember))
         })
         .await
-        .map_err(|e| BackupError::Repository(e.to_string()))??;
-        self.db.set_target_encrypted(id, !new.is_empty()).await?;
-        Ok(self
-            .secrets
-            .set(&self.secret_key(id, "passphrase"), new, remember))
     }
 }

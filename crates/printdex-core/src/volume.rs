@@ -98,6 +98,16 @@ pub fn mounts() -> Vec<Mount> {
     out
 }
 
+/// The kind of storage the data folder `data_dir` is on, matched against
+/// `mounts` by its canonical path: a symlink onto a share, or (Windows) a
+/// mapped drive, which canonicalizes to `\\server\share\…`, counts as
+/// Network. Falls back to the path as given when it can't be canonicalized.
+/// Blocking.
+pub fn data_kind(data_dir: &Path, mounts: &[Mount]) -> LibraryKind {
+    let path = dunce::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    kind_for(&path, mounts)
+}
+
 /// Detects the kind of the volume `path` is on. Blocking.
 pub fn detect(path: &Path) -> LibraryKind {
     kind_for(path, &mounts())
@@ -191,6 +201,41 @@ mod tests {
         assert_eq!(classify_mount("vfat", true), LibraryKind::Removable);
         // A share is a share even if the OS calls it removable.
         assert_eq!(classify_mount("cifs", true), LibraryKind::Network);
+    }
+
+    /// A data folder reached through a symlink onto a share is on the
+    /// share; one that doesn't exist yet is matched as given.
+    #[cfg(unix)]
+    #[test]
+    fn data_kind_follows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dunce::canonicalize(dir.path()).unwrap().join("nas");
+        std::fs::create_dir_all(share.join("Printdex")).unwrap();
+        let link = dir.path().join("data");
+        std::os::unix::fs::symlink(share.join("Printdex"), &link).unwrap();
+        let mounts = [
+            Mount {
+                point: PathBuf::from("/"),
+                fs_type: "ext4".into(),
+                removable: false,
+            },
+            Mount {
+                point: share.clone(),
+                fs_type: "nfs4".into(),
+                removable: false,
+            },
+        ];
+        // The raw path misses the share (what Engine::open used to do).
+        assert_eq!(kind_for(&link, &mounts), LibraryKind::Local);
+        assert_eq!(data_kind(&link, &mounts), LibraryKind::Network);
+        assert_eq!(
+            data_kind(&share.join("not-yet"), &mounts),
+            LibraryKind::Network
+        );
+        assert_eq!(
+            data_kind(Path::new("/nowhere/x"), &mounts),
+            LibraryKind::Local
+        );
     }
 
     #[test]

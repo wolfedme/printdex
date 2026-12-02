@@ -20,7 +20,15 @@
 //!   reports as fired, but is dropped: the closure never runs and the real
 //!   operation runs as usual. A `Fail` firing on the same operation wins
 //!   over it.
+//! - [`Action::Stall`] makes the operation wait, then run as usual (a share
+//!   that hangs).
 //! - Dropping the [`FaultGuard`] disarms it.
+//!
+//! [`arm_unmount`] and [`arm_unmount_at`] drop a whole share: from then on
+//! *every* operation of every kind under the root fails with
+//! `NotConnected` (what a dropped SMB or NFS mount gives), until the guard
+//! is dropped (the share is back). An operation an unmount fails is not
+//! counted by the other faults.
 //!
 //! Supervised background tasks (see `crate::supervise`) call [`checkpoint`]
 //! once per loop iteration. [`arm_panic`] makes the next `times` checkpoints
@@ -35,6 +43,10 @@
 //! - [`Op::Copy`]: the destination file about to be written.
 //! - [`Op::Remove`]: the entry about to be removed.
 //! - [`Op::Trash`]: the entry about to be moved to the trash.
+//! - [`Op::Read`]: the file or folder about to be read: every call of
+//!   [`crate::fs::RealFs`] (so the scanner, and file actions' checks), the
+//!   file a thumbnail or preview loads, and the source folder of a backup
+//!   (once, just before rustic walks it).
 
 /// A kind of file operation that [`check`] can intercept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,6 +61,8 @@ pub enum Op {
     Remove,
     /// Moving an entry to the system trash.
     Trash,
+    /// Reading a file, its metadata, or a folder's listing.
+    Read,
 }
 
 /// Called before each file operation that `fsx` performs, with the path
@@ -87,8 +101,8 @@ pub fn perform(
 
 #[cfg(any(test, feature = "fault-injection"))]
 pub use armed::{
-    Action, FaultGuard, InsteadFn, arm, arm_panic, arm_panic_at, check, checkpoint, checkpoint_at,
-    perform,
+    Action, FaultGuard, InsteadFn, arm, arm_panic, arm_panic_at, arm_unmount, arm_unmount_at,
+    check, checkpoint, checkpoint_at, perform,
 };
 
 use crate::supervise::TaskName;
@@ -118,6 +132,9 @@ mod armed {
         /// use [`perform`]; elsewhere ([`check`] only) it is dropped: the
         /// closure never runs and the operation runs as usual.
         Instead(Box<InsteadFn>),
+        /// The operation waits this long, then runs as usual (a share
+        /// that hangs). The wait happens outside every lock.
+        Stall(std::time::Duration),
     }
 
     struct Armed {
@@ -145,13 +162,88 @@ mod armed {
         fired: Arc<AtomicUsize>,
     }
 
+    /// An armed [`arm_unmount`] / [`arm_unmount_at`].
+    struct Unmount {
+        id: u64,
+        root: PathBuf,
+        canonical: Option<PathBuf>,
+        /// Whether the share is gone; until then `trigger` counts.
+        down: bool,
+        /// The share drops at the `nth` (0-based) operation of this kind.
+        trigger: Option<(Op, usize)>,
+        seen: usize,
+        fired: Arc<AtomicUsize>,
+    }
+
     static REGISTRY: Mutex<Vec<Armed>> = Mutex::new(Vec::new());
+    static UNMOUNTS: Mutex<Vec<Unmount>> = Mutex::new(Vec::new());
     static PANICS: Mutex<Vec<ArmedPanic>> = Mutex::new(Vec::new());
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
     fn registry() -> MutexGuard<'static, Vec<Armed>> {
         // A panicking test must not take the others down with it.
         REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn unmounts() -> MutexGuard<'static, Vec<Unmount>> {
+        UNMOUNTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `path` is under `root` as given or as the engine spells it.
+    fn under(path: &Path, root: &Path, canonical: Option<&PathBuf>) -> bool {
+        path.starts_with(root) || canonical.is_some_and(|c| path.starts_with(c))
+    }
+
+    /// Drops the share at `root` now: every operation under it fails with
+    /// `NotConnected` until the returned guard is dropped.
+    /// [`FaultGuard::fired`] counts the operations it failed.
+    pub fn arm_unmount(root: &Path) -> FaultGuard {
+        unmount(root, None)
+    }
+
+    /// Drops the share at `root` at the `nth` (0-based) operation of kind
+    /// `op` under it: that operation and every later one, of any kind,
+    /// fail with `NotConnected` until the returned guard is dropped.
+    pub fn arm_unmount_at(root: &Path, op: Op, nth: usize) -> FaultGuard {
+        unmount(root, Some((op, nth)))
+    }
+
+    fn unmount(root: &Path, trigger: Option<(Op, usize)>) -> FaultGuard {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let fired = Arc::new(AtomicUsize::new(0));
+        unmounts().push(Unmount {
+            id,
+            root: root.to_path_buf(),
+            canonical: dunce::canonicalize(root).ok(),
+            down: trigger.is_none(),
+            trigger,
+            seen: 0,
+            fired: fired.clone(),
+        });
+        FaultGuard { id, fired }
+    }
+
+    /// Whether an unmount fails this operation (counting it towards the
+    /// triggers of those still up).
+    fn unmounted(op: Op, path: &Path) -> bool {
+        let mut hit = false;
+        for u in unmounts()
+            .iter_mut()
+            .filter(|u| under(path, &u.root, u.canonical.as_ref()))
+        {
+            if !u.down
+                && let Some((trigger, nth)) = u.trigger
+                && trigger == op
+            {
+                u.down = u.seen == nth;
+                u.seen += 1;
+            }
+            if u.down {
+                u.fired.fetch_add(1, Ordering::SeqCst);
+                hit = true;
+            }
+        }
+        hit
     }
 
     fn panics() -> MutexGuard<'static, Vec<ArmedPanic>> {
@@ -240,6 +332,7 @@ mod armed {
     impl Drop for FaultGuard {
         fn drop(&mut self) {
             registry().retain(|a| a.id != self.id);
+            unmounts().retain(|u| u.id != self.id);
             panics().retain(|p| p.id != self.id);
         }
     }
@@ -286,14 +379,19 @@ mod armed {
     /// Counts the operation, runs `Before` closures, and returns a `Fail`
     /// error, or else the first `Instead` that fired.
     fn fire(op: Op, path: &Path) -> io::Result<Option<Arc<Action>>> {
+        if unmounted(op, path) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!(
+                    "injected fault: share dropped, {op:?} at {}",
+                    path.display()
+                ),
+            ));
+        }
         let firing: Vec<Arc<Action>> = {
             let mut reg = registry();
             reg.iter_mut()
-                .filter(|a| {
-                    a.op == op
-                        && (path.starts_with(&a.root)
-                            || a.canonical.as_ref().is_some_and(|c| path.starts_with(c)))
-                })
+                .filter(|a| a.op == op && under(path, &a.root, a.canonical.as_ref()))
                 .filter_map(|a| {
                     let hit = a.seen == a.nth;
                     a.seen += 1;
@@ -310,6 +408,7 @@ mod armed {
         for action in firing {
             match &*action {
                 Action::Before(f) => f(path),
+                Action::Stall(d) => std::thread::sleep(*d),
                 Action::Fail(kind) => fail = fail.or(Some(*kind)),
                 Action::Instead(_) => {
                     if instead.is_none() {
@@ -356,6 +455,28 @@ mod armed {
                     .iter()
                     .all(|x| !x.root.starts_with("/faults-test"))
             );
+        }
+
+        #[test]
+        fn unmount_fails_every_op_until_dropped() {
+            let a = Path::new("/faults-unmount/a");
+            let b = Path::new("/faults-unmount/b");
+            let g = arm_unmount_at(a, Op::Rename, 1);
+            check(Op::Write, &a.join("x")).unwrap();
+            check(Op::Rename, &a.join("x")).unwrap(); // nth 0
+            assert_eq!(g.fired(), 0);
+            for op in [Op::Rename, Op::Write, Op::Read, Op::Copy, Op::Trash] {
+                let err = check(op, &a.join("y")).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+            }
+            assert_eq!(g.fired(), 5);
+            check(Op::Write, &b.join("x")).unwrap();
+            drop(g);
+            check(Op::Write, &a.join("x")).unwrap();
+            let g = arm_unmount(a);
+            assert!(check(Op::Read, a).is_err());
+            drop(g);
+            assert!(check(Op::Read, a).is_ok());
         }
     }
 }

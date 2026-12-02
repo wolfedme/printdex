@@ -186,6 +186,8 @@ pub enum BootFailure {
     ReadOnly,
     /// The disk is full: free space and try again.
     DiskFull,
+    /// Another Printdex has the folder open: close it, then try again.
+    AlreadyRunning,
     Other,
 }
 
@@ -196,6 +198,7 @@ impl BootFailure {
             CoreError::DataCorrupt(_) => BootFailure::Corrupt,
             CoreError::DataReadOnly(_) => BootFailure::ReadOnly,
             CoreError::DiskFull(_) => BootFailure::DiskFull,
+            CoreError::AlreadyRunning(_) => BootFailure::AlreadyRunning,
             _ => BootFailure::Other,
         }
     }
@@ -222,6 +225,10 @@ pub(crate) fn boot_failure_text(reason: BootFailure, dir: &std::path::Path) -> (
         BootFailure::Corrupt => (t("boot-corrupt-title"), t_args("boot-corrupt", &path())),
         BootFailure::ReadOnly => (t("boot-read-only-title"), t_args("boot-read-only", &path())),
         BootFailure::DiskFull => (t("boot-disk-full-title"), t_args("boot-disk-full", &path())),
+        BootFailure::AlreadyRunning => (
+            t("boot-already-running-title"),
+            t_args("boot-already-running", &path()),
+        ),
         BootFailure::Other => (t("boot-other-title"), t_args("app-open-failed", &path())),
     }
 }
@@ -305,6 +312,10 @@ pub struct App {
     /// Engine tasks that stopped after repeated errors, each with a toast
     /// until dismissed, oldest first.
     pub stopped: Vec<TaskName>,
+    /// The folder on a full disk a background writer reported last: one
+    /// toast until dismissed, whatever the number of folders (a newer
+    /// report replaces the path).
+    pub disk_full: Option<PathBuf>,
     /// A startup note (a config file was set aside), shown once at boot.
     pub config_notice: Option<String>,
     /// Never save over `settings.toml`: it is broken and couldn't be set
@@ -314,6 +325,10 @@ pub struct App {
     pub apps_kept: bool,
     /// The library whose "Remove" asks for confirmation.
     pub confirm_remove: Option<LibraryId>,
+    /// Per library: how many paths its scans skipped, and the first few.
+    pub skips: HashMap<LibraryId, (u64, Vec<printdex_core::SkippedFile>)>,
+    /// The library whose skipped paths are showing in Settings.
+    pub skips_open: Option<LibraryId>,
     /// Libraries whose folder can't be reached, with the time it was
     /// noticed ("14:02"). Their models stay browsable.
     pub offline: HashMap<LibraryId, String>,
@@ -351,6 +366,14 @@ pub(crate) fn task_stopped_text(task: TaskName) -> String {
     t_args("task-stopped", &[("task", Arg::str(label))])
 }
 
+/// The toast text for a background writer that found the disk full.
+pub(crate) fn disk_full_text(path: &std::path::Path) -> String {
+    t_args(
+        "disk-full",
+        &[("path", Arg::str(path.display().to_string()))],
+    )
+}
+
 /// Libraries and their present-model counts.
 pub type LibrarySnapshot = (Vec<Library>, HashMap<LibraryId, u64>);
 
@@ -368,6 +391,8 @@ pub enum Message {
     CrashNotice(CrashUx),
     /// Hide the "stopped after repeated errors" toast of this task.
     DismissTaskStopped(TaskName),
+    /// Hide the "disk is full" toast.
+    DismissDiskFull,
     Report(ReportUx),
     Updates(crate::updates::Ux),
     Backup(crate::backup_ui::Bx),
@@ -408,6 +433,9 @@ pub enum Message {
     OpenSettings,
     Back,
     ShowSection(SettingsSection),
+    /// A library's skipped paths, read after a scan.
+    Skips(LibraryId, Box<(u64, Vec<printdex_core::SkippedFile>)>),
+    ToggleSkips(LibraryId),
     AskRemove(LibraryId),
     CancelRemove,
     ConfirmRemove(LibraryId),
@@ -507,10 +535,13 @@ impl App {
             settings_section: SettingsSection::default(),
             crash,
             stopped: Vec::new(),
+            disk_full: None,
             config_notice,
             settings_kept,
             apps_kept,
             confirm_remove: None,
+            skips: HashMap::new(),
+            skips_open: None,
             offline: HashMap::new(),
             renaming: None,
             settings,
@@ -790,6 +821,12 @@ impl App {
                     .filter(|l| self.library(l.id).is_none())
                     .map(|l| self.check_status(l.id, false))
                     .collect();
+                let skips: Vec<_> = libraries
+                    .iter()
+                    .filter(|l| self.library(l.id).is_none())
+                    .map(|l| self.load_skips(l.id))
+                    .collect();
+                let checks: Vec<_> = checks.into_iter().chain(skips).collect();
                 self.libraries = libraries;
                 self.counts = counts;
                 self.offline
@@ -886,13 +923,17 @@ impl App {
                 match result {
                     Ok(summary) => {
                         tracing::info!(?summary, "scan finished");
+                        let skips = self.load_skips(id);
                         if summary.partial {
-                            return Task::none();
+                            return skips;
                         }
                         let Some(name) = self.library(id).map(|l| l.display_name.clone()) else {
-                            return Task::none();
+                            return skips;
                         };
-                        self.show_info(scan_summary_text(&name, &summary, first))
+                        Task::batch([
+                            skips,
+                            self.show_info(scan_summary_text(&name, &summary, first)),
+                        ])
                     }
                     Err(e) if matches!(*e, CoreError::Cancelled) => Task::none(),
                     Err(e) if matches!(*e, CoreError::LibraryOffline(_)) => {
@@ -1053,6 +1094,21 @@ impl App {
                 // Thumbnails are rendered again as they come on screen.
                 self.thumbs.clear();
                 self.measure_cache()
+            }
+            Message::Skips(id, list) => {
+                if list.0 == 0 {
+                    self.skips.remove(&id);
+                    if self.skips_open == Some(id) {
+                        self.skips_open = None;
+                    }
+                } else if self.library(id).is_some() {
+                    self.skips.insert(id, *list);
+                }
+                Task::none()
+            }
+            Message::ToggleSkips(id) => {
+                self.skips_open = (self.skips_open != Some(id)).then_some(id);
+                Task::none()
             }
             Message::AskRemove(id) => {
                 self.confirm_remove = Some(id);
@@ -1266,6 +1322,10 @@ impl App {
                 self.stopped.retain(|t| *t != task);
                 Task::none()
             }
+            Message::DismissDiskFull => {
+                self.disk_full = None;
+                Task::none()
+            }
             Message::Report(ux) => self.on_report(ux),
             Message::OpenSettings => {
                 self.screen = Screen::Settings;
@@ -1443,6 +1503,10 @@ impl App {
             EngineEvent::LibraryRemoved(id) => {
                 self.libraries.retain(|l| l.id != id);
                 self.counts.remove(&id);
+                self.skips.remove(&id);
+                if self.skips_open == Some(id) {
+                    self.skips_open = None;
+                }
                 let selected_there = self.selected_index().and_then(|i| self.search.hits.get(i));
                 if selected_there.is_some_and(|h| h.library_id == id) {
                     self.set_selected(None);
@@ -1479,6 +1543,8 @@ impl App {
                     self.run_search(ticket),
                     model,
                     self.load_lists(),
+                    // A watcher rescan may have fixed or found skipped paths.
+                    self.load_skips(library),
                 ])
             }
             EngineEvent::ModelDataChanged(id) => {
@@ -1567,14 +1633,19 @@ impl App {
             }
             EngineEvent::ThumbnailReady {
                 target,
-                path,
+                source,
                 kind,
                 print_in,
             } => {
                 if let Some(top) = print_in {
                     self.motion.print_in(target, top, std::time::Instant::now());
                 }
-                self.thumbs.ready(target, path, kind);
+                self.thumbs.ready(target, source, kind);
+                Task::none()
+            }
+            EngineEvent::DiskFull { path } => {
+                // One toast at most; the newest folder replaces the path.
+                self.disk_full = Some(path);
                 Task::none()
             }
             EngineEvent::ThumbnailFailed { target, reason } => {
@@ -1774,6 +1845,23 @@ impl App {
         self.error = Some(error_text(e));
     }
 
+    /// Reads the paths scans skipped in library `id`.
+    fn load_skips(&self, id: LibraryId) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { engine.skipped_files(id, SKIPS_SHOWN).await },
+            move |r| match r {
+                Ok(list) => Message::Skips(id, Box::new(list)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not read the skipped files");
+                    Message::Skips(id, Box::new((0, Vec::new())))
+                }
+            },
+        )
+    }
+
     pub(crate) fn load_libraries(&self) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
@@ -1871,6 +1959,9 @@ pub(crate) fn launch(
     )
 }
 
+/// How many skipped paths Settings lists per library.
+pub const SKIPS_SHOWN: u32 = 50;
+
 /// How long the scan summary stays.
 const SCAN_NOTE: std::time::Duration = std::time::Duration::from_secs(6);
 
@@ -1878,6 +1969,21 @@ const SCAN_NOTE: std::time::Duration = std::time::Duration::from_secs(6);
 /// changed: "Workshop rescanned in 0.4 s: 3 new, 2 moved with everything
 /// you wrote". Real numbers only; speed is the feature, so the time shows.
 pub fn scan_summary_text(library: &str, s: &ScanSummary, first: bool) -> String {
+    let text = scan_summary_base(library, s, first);
+    if s.skipped == 0 {
+        return text;
+    }
+    let skipped = t_args(
+        "scan-skipped",
+        &[
+            ("count", Arg::count(s.skipped)),
+            ("n", Arg::str(crate::format::group(s.skipped))),
+        ],
+    );
+    format!("{text} {skipped}")
+}
+
+fn scan_summary_base(library: &str, s: &ScanSummary, first: bool) -> String {
     let time = scan_time(s.duration_ms);
     let lib = || Arg::str(library.to_owned());
     if first {
@@ -1966,6 +2072,10 @@ pub fn error_text(e: &CoreError) -> String {
         CoreError::CollectionExists => t("error-collection-exists"),
         CoreError::CollectionNameInvalid => t("error-collection-name"),
         CoreError::TextTooLong => t("error-text-too-long"),
+        CoreError::DiskFull(path) => t_args(
+            "error-disk-full",
+            &[("path", Arg::str(path.display().to_string()))],
+        ),
         CoreError::Backup(b) => crate::backup_ui::backup_error_text(b),
         CoreError::Sync(s) => crate::sync_ui::sync_error_text(s),
         _ => t("error-other"),
@@ -2092,6 +2202,18 @@ mod tests {
     }
 
     #[test]
+    fn scan_summary_mentions_skipped() {
+        let mut s = summary(0, 0, 0, 380);
+        let plain = scan_summary_text("Workshop", &s, false);
+        s.skipped = 3;
+        let text = scan_summary_text("Workshop", &s, false);
+        assert!(text.starts_with(&plain), "{text}");
+        assert!(text.ends_with("3 files skipped."), "{text}");
+        s.skipped = 1;
+        assert!(scan_summary_text("Workshop", &s, true).ends_with("1 file skipped."));
+    }
+
+    #[test]
     fn scan_summary_says_what_was_found_and_how_fast() {
         assert_eq!(
             scan_summary_text("Workshop", &summary(1204, 0, 0, 2140), true),
@@ -2199,6 +2321,35 @@ mod tests {
         assert_eq!(a.stopped, [TaskName::Thumbnails]);
         let _ = a.update(Message::DismissTaskStopped(TaskName::Thumbnails));
         assert!(a.stopped.is_empty());
+        assert!(crate::view::task_stopped(&a, palette()).is_none());
+    }
+
+    #[test]
+    fn disk_full_shows_one_persistent_toast() {
+        let mut a = app();
+        let palette = || Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid);
+        let lib = PathBuf::from("/models");
+        let cache = PathBuf::from("/cache/thumbs");
+        for _ in 0..2 {
+            let _ = a.update(Message::Engine(EngineEvent::DiskFull { path: lib.clone() }));
+        }
+        assert_eq!(a.disk_full.as_ref(), Some(&lib));
+        assert_eq!(
+            disk_full_text(&lib),
+            "The disk holding /models is full. Printdex will keep your changes and finish writing once there is space."
+        );
+        // Another folder (the engine throttles per folder) replaces the
+        // path: still one toast.
+        let _ = a.update(Message::Engine(EngineEvent::DiskFull {
+            path: cache.clone(),
+        }));
+        assert_eq!(a.disk_full.as_ref(), Some(&cache), "one toast at most");
+        assert!(crate::view::task_stopped(&a, palette()).is_some());
+        // It stays until dismissed.
+        let _ = a.update(Message::Engine(EngineEvent::OrganizeChanged));
+        assert_eq!(a.disk_full.as_ref(), Some(&cache));
+        let _ = a.update(Message::DismissDiskFull);
+        assert!(a.disk_full.is_none());
         assert!(crate::view::task_stopped(&a, palette()).is_none());
     }
 
@@ -2425,6 +2576,10 @@ mod tests {
             (CoreError::DataCorrupt(db.clone()), BootFailure::Corrupt),
             (CoreError::DataReadOnly(db.clone()), BootFailure::ReadOnly),
             (CoreError::DiskFull(db.clone()), BootFailure::DiskFull),
+            (
+                CoreError::AlreadyRunning(db.clone()),
+                BootFailure::AlreadyRunning,
+            ),
             (CoreError::Cancelled, BootFailure::Other),
         ];
         for (e, reason) in cases {
@@ -2449,6 +2604,7 @@ mod tests {
             BootFailure::Corrupt,
             BootFailure::ReadOnly,
             BootFailure::DiskFull,
+            BootFailure::AlreadyRunning,
             BootFailure::Other,
         ]
         .into_iter()
@@ -2527,6 +2683,29 @@ mod tests {
         assert_eq!(a.boot, Boot::Ready);
     }
 
+    #[tokio::test]
+    async fn already_running_shows_try_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let first = open_engine(data.clone(), data.join("cache")).await;
+        let mut a = App::new(Options::in_memory(data.clone()));
+        let _ = a.update(first);
+        assert_eq!(a.boot, Boot::Ready);
+        let mut b = App::new(Options::in_memory(data.clone()));
+        let msg = open_engine(data.clone(), data.join("cache")).await;
+        let _ = b.update(msg);
+        assert_eq!(
+            b.boot,
+            Boot::Failed {
+                dir: data.clone(),
+                reason: BootFailure::AlreadyRunning,
+            }
+        );
+        let _ = crate::view::view(&b);
+        let _ = b.update(Message::BootAction(BootUx::Retry));
+        assert_eq!(b.boot, Boot::Opening);
+    }
+
     #[test]
     fn search_input_starts_query() {
         let mut a = app();
@@ -2551,6 +2730,37 @@ mod tests {
             summary: ScanSummary::default(),
         }));
         assert!(a.scans.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_finished_reloads_skipped_files_and_removal_forgets_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.engine = Some(printdex_core::Engine::open(dir.path()).await.unwrap());
+        let lib = LibraryId::new();
+        let finished = || {
+            Message::Engine(EngineEvent::ScanFinished {
+                library: lib,
+                summary: ScanSummary::default(),
+            })
+        };
+        // Everything the arm starts, counted without the skips reload.
+        let ticket = a.search.refresh();
+        let others =
+            a.load_libraries().units() + a.run_search(ticket).units() + a.load_lists().units();
+        let with_skips = a.update(finished()).units();
+        assert_eq!(with_skips, others + a.load_skips(lib).units());
+        let skipped = printdex_core::SkippedFile {
+            path: "x".into(),
+            reason: printdex_core::SkipReason::NonUtf8,
+        };
+        let _ = a.update(Message::Skips(lib, Box::new((1, vec![skipped]))));
+        // Unknown library: nothing stored.
+        assert!(a.skips.is_empty());
+        a.skips.insert(lib, (1, Vec::new()));
+        a.skips_open = Some(lib);
+        let _ = a.update(Message::Engine(EngineEvent::LibraryRemoved(lib)));
+        assert!(a.skips.is_empty() && a.skips_open.is_none());
     }
 
     #[test]
@@ -2754,7 +2964,7 @@ mod tests {
         let id = open_with_data(&mut a, ModelData::default());
         a.thumbs.ready(
             ThumbTarget::Model(id),
-            "/x/a.png".into(),
+            printdex_core::ThumbSource::File("/x/a.png".into()),
             printdex_core::ThumbKind::Render,
         );
         let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(id)));
@@ -2912,7 +3122,33 @@ mod tests {
             change_mode: printdex_core::ChangeMode::Auto,
             sidecar_enabled: false,
             last_full_scan_at: None,
+            read_only: false,
         }
+    }
+
+    #[test]
+    fn read_only_library_turns_file_actions_off() {
+        let mut a = app();
+        let (mut ro, rw) = (library("Locked"), library("Open"));
+        ro.read_only = true;
+        let (mut in_ro, mut in_rw) = (hit("a"), hit("b"));
+        in_ro.library_id = ro.id;
+        in_rw.library_id = rw.id;
+        a.libraries = vec![ro, rw];
+        a.search.hits = vec![in_ro.clone(), in_rw.clone()];
+        a.selected = Some(in_rw.id);
+        assert!(!a.targets_read_only());
+        a.selected = Some(in_ro.id);
+        assert!(a.targets_read_only());
+        // One model in a read-only library is enough.
+        a.files.picked = vec![in_rw.id, in_ro.id];
+        assert!(a.targets_read_only());
+        a.files.picked = vec![in_rw.id];
+        assert!(!a.targets_read_only());
+        // And the actions do nothing there.
+        a.files.picked = vec![in_ro.id];
+        let _ = a.update(Message::Files(crate::files::Fx::AskTrash));
+        assert!(a.files.dialog.is_none());
     }
 
     #[test]
@@ -3155,7 +3391,7 @@ mod tests {
         assert!(a.thumbs.pending(t));
         let _ = a.update(Message::Engine(EngineEvent::ThumbnailReady {
             target: t,
-            path: "/cache/p00.png".into(),
+            source: printdex_core::ThumbSource::File("/cache/p00.png".into()),
             kind: printdex_core::ThumbKind::Render,
             print_in: None,
         }));
