@@ -408,30 +408,28 @@ impl<'a> From<Button<'a>> for Element<'a, Message> {
     }
 }
 
-/// `iced::widget::toggler` that Tab can reach; Space or Enter flips it.
+/// A switch ([`super::anim::Switch`]: the knob springs across) that Tab
+/// can reach; Space or Enter flips it.
+#[track_caller]
 pub fn toggler<'a>(on: bool) -> Toggler<'a> {
     Toggler {
-        inner: iced::widget::toggler(on),
-        enabled: false,
+        inner: super::anim::Switch::new(on),
     }
 }
 
 pub struct Toggler<'a> {
-    inner: iced::widget::Toggler<'a, Message>,
-    enabled: bool,
+    inner: super::anim::Switch<'a>,
 }
 
 impl<'a> Toggler<'a> {
     pub fn on_toggle(self, f: impl Fn(bool) -> Message + 'a) -> Self {
         Self {
             inner: self.inner.on_toggle(f),
-            enabled: true,
         }
     }
 
     pub fn on_toggle_maybe(self, f: Option<impl Fn(bool) -> Message + 'a>) -> Self {
         Self {
-            enabled: f.is_some(),
             inner: self.inner.on_toggle_maybe(f),
         }
     }
@@ -439,28 +437,6 @@ impl<'a> Toggler<'a> {
     pub fn size(self, size: impl Into<iced::Pixels>) -> Self {
         Self {
             inner: self.inner.size(size),
-            ..self
-        }
-    }
-
-    pub fn label(self, label: impl iced::widget::text::IntoFragment<'a>) -> Self {
-        Self {
-            inner: self.inner.label(label),
-            ..self
-        }
-    }
-
-    pub fn text_size(self, size: impl Into<iced::Pixels>) -> Self {
-        Self {
-            inner: self.inner.text_size(size),
-            ..self
-        }
-    }
-
-    pub fn spacing(self, spacing: impl Into<iced::Pixels>) -> Self {
-        Self {
-            inner: self.inner.spacing(spacing),
-            ..self
         }
     }
 
@@ -470,14 +446,13 @@ impl<'a> Toggler<'a> {
     ) -> Self {
         Self {
             inner: self.inner.style(style),
-            ..self
         }
     }
 }
 
 impl<'a> From<Toggler<'a>> for Element<'a, Message> {
     fn from(t: Toggler<'a>) -> Self {
-        if t.enabled {
+        if t.inner.enabled() {
             wrap(t.inner, theme::RADIUS_CHIP)
         } else {
             t.inner.into()

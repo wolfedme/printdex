@@ -13,6 +13,7 @@ use crate::app::{App, Message, SettingsSection, rename_id};
 use crate::format::{group, size};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::Cue;
 use crate::org::Org;
 use crate::settings::{CACHE_LIMITS_MB, Settings, ThemeMode, Translucency};
 use crate::theme::{self, Badge, ColorTheme, Palette, Surface};
@@ -90,7 +91,15 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .width(Length::Fill)
             .height(theme::RAIL_ITEM_HEIGHT + 4.0)
             .padding([6, 8])
-            .style(move |_, status| p.rail_item(active, status))
+            .style(move |_, status| {
+                // The new section's wash fades in with its page.
+                let wash = if active {
+                    app.motion.appear(Cue::Section)
+                } else {
+                    0.0
+                };
+                p.rail_item_wash(wash, status)
+            })
             .on_press(Message::ShowSection(section)),
         );
     }
@@ -112,15 +121,17 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .padding([theme::S6, theme::S4])
             .style(move |_| p.bar()),
         container(Space::new().width(1).height(Length::Fill)).style(move |_| p.hairline()),
-        container(
+        container(super::anim::veil(
             scrollable(
                 container(content)
                     .max_width(CONTENT_MAX + 2.0 * theme::S9)
                     .padding([theme::S8, theme::S9])
             )
             .height(Length::Fill)
-            .style(move |_, status| p.scrollbar(status))
-        )
+            .style(move |_, status| p.scrollbar(status)),
+            p.t.ground,
+            1.0 - app.motion.appear(Cue::Section),
+        ))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| p.ground()),

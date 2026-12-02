@@ -1,6 +1,7 @@
 //! Recipe card, print log and the "Log a print" form (DESIGN.md "Recipe
 //! card and print log").
 
+use super::anim::{Indicator, Slide};
 use super::focus::button;
 use iced::widget::{
     Space, column, container, image, mouse_area, row, text, text_editor, text_input,
@@ -575,7 +576,7 @@ fn entry<'a>(
         }
     }
     let fresh = app.prints.fresh == Some(a.id);
-    container(col)
+    let entry = container(col)
         .padding(if fresh { theme::S3 } else { 0.0 })
         .style(move |_| {
             if fresh {
@@ -583,8 +584,14 @@ fn entry<'a>(
             } else {
                 container::Style::default()
             }
-        })
-        .into()
+        });
+    // The new entry slots in: it comes up out of the ground (280ms).
+    let veil = if fresh {
+        1.0 - app.motion.appear(crate::motion::Cue::Entry)
+    } else {
+        0.0
+    };
+    super::anim::veil(entry, p.t.ground, veil)
 }
 
 /// A labelled field.
@@ -721,6 +728,26 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
             AttemptResult::Partial,
             AttemptResult::Failed,
         ];
+        let chosen = f
+            .outcome
+            .and_then(|o| outcomes.iter().position(|x| *x == o));
+        let indicator = match f.outcome {
+            Some(o) => {
+                let (_, _, color) = outcome(p, o);
+                let wash = match o {
+                    AttemptResult::Success => p.status.ok_soft,
+                    AttemptResult::Partial => p.status.partial_soft,
+                    AttemptResult::Failed => p.status.fail_soft,
+                };
+                Indicator {
+                    fill: wash,
+                    edge: color,
+                    edge_width: 1.5,
+                    radius: theme::RADIUS_CONTROL - 3.0,
+                }
+            }
+            None => p.segment_indicator(),
+        };
         let mut seg = row![].spacing(theme::S1);
         for o in outcomes {
             let (icon, word, color) = outcome(p, o);
@@ -737,19 +764,13 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
                 .width(Length::Fill)
                 .padding([4.0, theme::S4])
                 .style(move |_, status| {
-                    // The chosen outcome takes its status wash and colour
-                    // (DESIGN.md "Outcome picker"), never the accent.
+                    // The chosen outcome takes its status colour (DESIGN.md
+                    // "Outcome picker"), never the accent; its wash and
+                    // edge are the indicator sliding underneath.
                     let mut s = p.segment(false, status);
                     if on {
-                        let wash = match o {
-                            AttemptResult::Success => p.status.ok_soft,
-                            AttemptResult::Partial => p.status.partial_soft,
-                            AttemptResult::Failed => p.status.fail_soft,
-                        };
-                        s.background = Some(wash.into());
+                        s.background = None;
                         s.text_color = color;
-                        s.border.color = color;
-                        s.border.width = 1.5;
                     }
                     s
                 })
@@ -771,14 +792,16 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
                         .color(p.n.ink_3),
                 ]
                 .align_y(Alignment::Center),
-                container(seg).padding(2).style(move |_| {
-                    let mut s = p.segmented();
-                    if missing {
-                        s.border.color = p.status.fail;
-                        s.border.width = 1.5;
-                    }
-                    s
-                }),
+                container(Slide::new(seg, chosen, indicator))
+                    .padding(2)
+                    .style(move |_| {
+                        let mut s = p.segmented();
+                        if missing {
+                            s.border.color = p.status.fail;
+                            s.border.width = 1.5;
+                        }
+                        s
+                    }),
             ]
             .spacing(theme::S1),
         );
@@ -1227,7 +1250,8 @@ pub fn toast<'a>(p: Palette, msg: &str) -> Element<'a, Message> {
     .width(Length::Fill)
     .style(move |_| container::Style {
         shadow: iced::Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+            // Fades with the toast (the palette carries its opacity).
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.18 * p.fade),
             offset: iced::Vector::new(0.0, 4.0),
             blur_radius: 16.0,
         },

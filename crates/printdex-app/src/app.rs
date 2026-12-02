@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::filters::{self, Chip};
 use crate::grid::{self, GridMetrics};
 use crate::i18n::{Arg, t, t_args};
-use crate::motion::Motion;
+use crate::motion::{Cue, Motion};
 use crate::nav::{self, Move};
 use crate::org::{Org, OrgState};
 use crate::prints::{Pr, PrintsUi};
@@ -360,6 +360,122 @@ pub struct App {
     started: std::time::Instant,
 }
 
+/// What is on screen, as far as motion cares: `App::update` compares it
+/// before and after each message and cues whatever just appeared
+/// (DESIGN.md "Motion"), so every way of opening a dialog, toast or screen
+/// gets the same entrance without each handler remembering to start it.
+#[derive(PartialEq)]
+struct Seen {
+    screen: Screen,
+    section: SettingsSection,
+    dialog: bool,
+    menu: (bool, bool, bool),
+    toast: (Option<u64>, bool, bool),
+    saved_toast: bool,
+    notes: usize,
+    form: bool,
+    fresh: Option<printdex_core::AttemptId>,
+    filter_bar: bool,
+    selection_bar: bool,
+    error: bool,
+    nav: Option<Scope>,
+    /// The open model's tags.
+    tags: Option<(ModelId, Vec<String>)>,
+}
+
+impl Seen {
+    fn of(app: &App) -> Seen {
+        let on_library = !matches!(app.screen, Screen::Settings | Screen::Filament);
+        Seen {
+            screen: app.screen,
+            section: app.settings_section,
+            dialog: app.files.dialog.is_some() || app.whats_new.is_some(),
+            menu: (
+                app.files.open_menu,
+                app.files.material_menu,
+                app.sync.popover,
+            ),
+            toast: (
+                app.files.toast.as_ref().map(|(_, seq)| *seq),
+                app.files.note.is_some(),
+                app.files.info.is_some(),
+            ),
+            saved_toast: app.prints.toast.is_some(),
+            notes: app.stopped.len()
+                + usize::from(app.disk_full.is_some())
+                + usize::from(app.boot_note.is_some()),
+            form: app.prints.form.is_some(),
+            fresh: app.prints.fresh,
+            filter_bar: app.filter_menu,
+            selection_bar: app.files.picked.len() >= 2,
+            error: app.error.is_some(),
+            nav: on_library.then(|| app.search.query.scope.clone()),
+            tags: app.org.data.as_ref().map(|(id, d)| (*id, d.tags.clone())),
+        }
+    }
+
+    /// Cues what is new in `self` compared with `before`.
+    fn cue_changes(&self, before: &Seen, motion: &mut Motion) {
+        if self == before {
+            return;
+        }
+        let now = std::time::Instant::now();
+        // A screen change brings its own fade; what comes with it does
+        // not fade on top.
+        if self.screen != before.screen {
+            motion.cue(Cue::Screen, now);
+        } else if self.section != before.section && self.screen == Screen::Settings {
+            motion.cue(Cue::Section, now);
+        }
+        if self.dialog && !before.dialog {
+            motion.cue(Cue::Dialog, now);
+        }
+        let opened = |now: bool, was: bool| now && !was;
+        if opened(self.menu.0, before.menu.0)
+            || opened(self.menu.1, before.menu.1)
+            || opened(self.menu.2, before.menu.2)
+        {
+            motion.cue(Cue::Menu, now);
+        }
+        let toast_shown = self.toast.0.is_some() || self.toast.1 || self.toast.2;
+        if toast_shown && self.toast != before.toast {
+            motion.cue(Cue::Toast, now);
+        }
+        if self.saved_toast && !before.saved_toast {
+            // After the new entry has slotted in.
+            motion.cue_after(Cue::SavedToast, now, crate::motion::TOAST_DELAY);
+        }
+        if self.notes > before.notes {
+            motion.cue(Cue::Note, now);
+        }
+        if !self.form && before.form && self.screen == before.screen {
+            motion.cue(Cue::PanelOut, now);
+        }
+        if self.fresh.is_some() && self.fresh != before.fresh {
+            motion.cue(Cue::Entry, now);
+        }
+        if self.filter_bar && !before.filter_bar {
+            motion.cue(Cue::FilterBar, now);
+        }
+        if self.selection_bar && !before.selection_bar {
+            motion.cue(Cue::SelectionBar, now);
+        }
+        if self.error && !before.error {
+            motion.cue(Cue::Banner, now);
+        }
+        // A tag added to the model on show pops in.
+        if let (Some((id, tags)), Some((was_id, was))) = (&self.tags, &before.tags)
+            && id == was_id
+            && let Some(new) = tags.iter().find(|t| !was.contains(t))
+        {
+            motion.tag_added(new.clone(), now);
+        }
+        if self.nav != before.nav {
+            motion.nav_changed(before.nav.clone(), self.nav.clone(), now);
+        }
+    }
+}
+
 /// The toast text for an engine task that stopped after repeated errors.
 pub(crate) fn task_stopped_text(task: TaskName) -> String {
     let label = t(match task {
@@ -694,7 +810,9 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let before = Seen::of(self);
         let task = self.handle(message);
+        Seen::of(self).cue_changes(&before, &mut self.motion);
         self.request_thumbnails();
         let viewer = self.sync_viewer();
         Task::batch([task, viewer])
@@ -3325,6 +3443,29 @@ mod tests {
         assert_eq!(a.mode(), Mode::Light);
         let _ = a.update(Message::SystemMode(iced::theme::Mode::Dark));
         assert_eq!(a.mode(), Mode::Dark);
+    }
+
+    #[test]
+    fn whatever_appears_gets_its_entrance() {
+        use crate::motion::Cue;
+        let mut a = app();
+        let t0 = std::time::Instant::now();
+        let _ = a.update(Message::SelectScope(Scope::Smart(
+            printdex_core::Smart::NeverPrinted,
+        )));
+        assert!(a.motion.animating(t0), "the sidebar wash cross-fades");
+        let _ = a.update(Message::ToggleFilterMenu);
+        assert!(a.filter_menu);
+        assert!(
+            a.motion.appear(Cue::FilterBar) < 1.0,
+            "the filter bar fades in"
+        );
+        let _ = a.update(Message::Frame(t0 + std::time::Duration::from_secs(1)));
+        assert_eq!(a.motion.appear(Cue::FilterBar), 1.0);
+        assert!(
+            !a.motion.animating(a.motion.now),
+            "and then stops asking for frames"
+        );
     }
 
     #[test]
