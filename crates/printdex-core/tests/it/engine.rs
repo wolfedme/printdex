@@ -324,13 +324,13 @@ async fn search_in_scopes_to_library() {
 #[tokio::test]
 async fn model_detail_through_engine() {
     let f = Fx::new().await;
-    let root = f.lib(&["Bin/a.stl", "Bin/b.3mf", "Bin/photo.jpg"]);
+    let root = f.lib(&["Bin/a.stl", "Bin/b.obj", "Bin/photo.jpg"]);
     let lib = f.engine.add_library(&root, None).await.unwrap();
     f.engine.rescan(lib.id, go()).await.unwrap();
     let hit = &f.engine.search("bin", 5).await.unwrap()[0];
     let detail = f.engine.model(hit.id).await.unwrap().unwrap();
     assert_eq!(detail.parts.len(), 2);
-    assert_eq!(detail.parts[1].format, PrintableFormat::ThreeMf);
+    assert_eq!(detail.parts[1].format, PrintableFormat::Obj);
     assert_eq!(detail.assets.len(), 1);
 }
 

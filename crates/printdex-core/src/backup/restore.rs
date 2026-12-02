@@ -551,10 +551,22 @@ impl Engine {
                 let sidecar = crate::sidecar::path_for(Path::new(""), &t.rel_path, t.kind)
                     .to_string_lossy()
                     .replace('\\', "/");
+                // The part's other formats (`a.stl` beside `a.3mf`).
+                let others: Vec<String> = self
+                    .model(model)
+                    .await?
+                    .map(|d| d.parts)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| p.rel_path)
+                    .filter(|r| r != &t.rel_path)
+                    .collect();
+                let mut subpaths = vec![t.rel_path, sidecar];
+                subpaths.extend(others);
                 ModelPlace {
                     library: t.library,
                     root: t.root,
-                    subpaths: vec![t.rel_path, sidecar],
+                    subpaths,
                     base,
                 }
             }

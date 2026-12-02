@@ -122,6 +122,40 @@ fn inside(path: &str, dir: &str) -> bool {
     path == dir || (path.starts_with(dir) && path[dir.len()..].starts_with('/'))
 }
 
+/// The other formats of a single-file model at `rel` under `root`: files in
+/// the same folder with the same name (ignoring case) and another printable
+/// extension, as grouping puts them in one model. Paths relative to the
+/// library, sorted. Blocking.
+fn companions(root: &Path, rel: &str) -> Vec<String> {
+    let own = base(rel);
+    let stem = crate::grouping::stem(own).to_lowercase();
+    let Ok(dir) = std::fs::read_dir(join_rel(root, parent_rel(rel))) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = dir
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|name| {
+            name != own
+                && crate::grouping::stem(name).to_lowercase() == stem
+                && matches!(
+                    crate::walk::classify(name),
+                    crate::walk::FileKind::Printable(_)
+                )
+        })
+        .map(|name| child(parent_rel(rel), &name))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Where companion `other` (beside `from_rel`) goes when its model moves to
+/// `to_rel`: next to it, under its name, keeping its own extension.
+fn companion_target(other: &str, to_rel: &str) -> String {
+    let ext = base(other).rsplit_once('.').map_or("", |(_, e)| e);
+    let stem = crate::grouping::stem(base(to_rel));
+    child(parent_rel(to_rel), &format!("{stem}.{ext}"))
+}
+
 /// Model name for a file or folder name: a single file drops its extension.
 fn model_name(file_name: &str, kind: ModelKind) -> String {
     match kind {
@@ -386,8 +420,22 @@ impl Engine {
                             )
                         });
                         let (how, fs) = (s.how, self.fs.clone());
+                        let single = s.kind == ModelKind::SingleFile;
+                        let (from_root, to_root) =
+                            (roots[&s.from_lib].clone(), roots[&s.to_lib].clone());
+                        let (from_rel, to_rel) = (s.from_rel.clone(), s.to_rel.clone());
                         let at_target = tokio::task::spawn_blocking(move || {
-                            settle_step(&*fs, &from, &to, how, sides)
+                            let at_target = settle_step(&*fs, &from, &to, how, sides);
+                            if single {
+                                // The part's other formats join the model.
+                                let (src, dst) = if at_target {
+                                    ((&from_root, &from_rel), (&to_root, &to_rel))
+                                } else {
+                                    ((&to_root, &to_rel), (&from_root, &from_rel))
+                                };
+                                settle_formats(src, dst);
+                            }
+                            at_target
                         })
                         .await
                         .unwrap_or(false);
@@ -567,6 +615,21 @@ impl Engine {
                 let side_to = sidecar::path_for(&roots[&s.to_lib], &s.to_rel, s.kind);
                 if self.fs.metadata(&side_from).is_ok() && self.fs.metadata(&side_to).is_ok() {
                     return Err(CoreError::NameTaken(file_name(&side_to)));
+                }
+                // Nor may its other formats land on anything.
+                let (root, rel) = (from_root.clone(), s.from_rel.clone());
+                let others = tokio::task::spawn_blocking(move || companions(&root, &rel))
+                    .await
+                    .unwrap_or_default();
+                for other in others {
+                    let target = companion_target(&other, &s.to_rel);
+                    if self
+                        .fs
+                        .metadata(&join_rel(&roots[&s.to_lib], &target))
+                        .is_ok()
+                    {
+                        return Err(CoreError::NameTaken(base(&target).to_owned()));
+                    }
                 }
             }
         }
@@ -748,7 +811,14 @@ impl Engine {
                 v
             })
             .collect();
-        tokio::task::spawn_blocking(move || restore(&paths))
+        // A single file's other formats were trashed with it.
+        let formats: Vec<PathBuf> = row
+            .steps
+            .iter()
+            .filter(|s| s.kind == ModelKind::SingleFile)
+            .map(|s| join_rel(&roots[&s.from_lib], &s.from_rel))
+            .collect();
+        tokio::task::spawn_blocking(move || restore_with_formats(&paths, &formats))
             .await
             .map_err(|_| CoreError::TrashUnavailable)??;
         let mut by_lib: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
@@ -777,16 +847,64 @@ impl Engine {
     )
 ))]
 fn restore(paths: &[PathBuf]) -> Result<()> {
+    restore_with_formats(paths, &[])
+}
+
+/// [`restore`], plus for each of `files` the other formats of its part
+/// (same folder, same name, another printable extension) trashed within a
+/// minute of it.
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+fn restore_with_formats(paths: &[PathBuf], files: &[PathBuf]) -> Result<()> {
     // Safe because listing the trash changes nothing.
     let items = trash::os_limited::list().map_err(|_| CoreError::TrashUnavailable)?;
+    let newest = |p: &Path| {
+        items
+            .iter()
+            .filter(|i| i.original_path() == p)
+            .max_by_key(|i| i.time_deleted)
+    };
     let mut pick = Vec::new();
     for p in paths {
-        if let Some(item) = items
-            .iter()
-            .filter(|i| &i.original_path() == p)
-            .max_by_key(|i| i.time_deleted)
-        {
+        if let Some(item) = newest(p) {
             pick.push(item.clone());
+        }
+    }
+    for f in files {
+        let Some(own) = newest(f) else { continue };
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let Some(own_name) = name(f) else { continue };
+        let stem = crate::grouping::stem(&own_name).to_lowercase();
+        let mut others: Vec<PathBuf> = items
+            .iter()
+            .map(trash::TrashItem::original_path)
+            .filter(|p| {
+                p != f
+                    && p.parent() == f.parent()
+                    && name(p).is_some_and(|n| {
+                        crate::grouping::stem(&n).to_lowercase() == stem
+                            && matches!(
+                                crate::walk::classify(&n),
+                                crate::walk::FileKind::Printable(_)
+                            )
+                    })
+            })
+            .collect();
+        others.sort();
+        others.dedup();
+        for p in others {
+            if let Some(item) =
+                newest(&p).filter(|i| (i.time_deleted - own.time_deleted).abs() <= 60)
+            {
+                pick.push(item.clone());
+            }
         }
     }
     if pick.is_empty() {
@@ -813,6 +931,19 @@ fn restore(paths: &[PathBuf]) -> Result<()> {
     )
 )))]
 fn restore(_paths: &[PathBuf]) -> Result<()> {
+    Err(CoreError::UndoUnavailable)
+}
+
+#[cfg(not(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+)))]
+fn restore_with_formats(_paths: &[PathBuf], _files: &[PathBuf]) -> Result<()> {
     Err(CoreError::UndoUnavailable)
 }
 
@@ -995,6 +1126,12 @@ fn do_step(
         // in place (its data is in the database, and the sidecar in the
         // trash), never the other way round.
         let mut all: Vec<PathBuf> = side_from.into_iter().collect();
+        // Then the part's other formats, the model's own file last.
+        all.extend(
+            companions(from_root, &s.from_rel)
+                .iter()
+                .map(|c| join_rel(from_root, c)),
+        );
         all.push(from.clone());
         // Checked one by one, then trashed together in this order; a
         // test's `Instead` takes a path out of the batch.
@@ -1016,6 +1153,19 @@ fn do_step(
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| (parent.to_path_buf(), e))?;
     }
+    let others: Vec<(PathBuf, PathBuf)> = if s.kind == ModelKind::SingleFile {
+        companions(from_root, &s.from_rel)
+            .iter()
+            .map(|c| {
+                (
+                    join_rel(from_root, c),
+                    join_rel(to_root, &companion_target(c, &s.to_rel)),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let how = move_path(&from, &to, journal_copy)?;
     if let Some(side) = side_from {
         let side_to = sidecar::path_for(to_root, &s.to_rel, s.kind);
@@ -1030,6 +1180,37 @@ fn do_step(
                 }
             };
             return Err(StepFailure { path, err, stuck });
+        }
+    }
+    // The part's other formats follow; if one can't, everything goes back.
+    let mut moved: Vec<(&PathBuf, &PathBuf, How)> = Vec::new();
+    for (other_from, other_to) in &others {
+        match move_path(other_from, other_to, journal_copy) {
+            Ok(h) => moved.push((other_from, other_to, h)),
+            Err((path, err)) => {
+                let mut stuck = None;
+                for (f, t, h) in moved.iter().rev() {
+                    if let Err(e) = put_back(f, t, *h) {
+                        tracing::error!(from = %t.display(), to = %f.display(), error = %e.1, "could not put a part's other format back");
+                        stuck = Some(how);
+                    }
+                }
+                let side_back = sidecar::path_for(to_root, &s.to_rel, s.kind);
+                if s.kind == ModelKind::SingleFile && side_back.exists() {
+                    let side_home = sidecar::path_for(from_root, &s.from_rel, s.kind);
+                    if let Err(e) = move_path(&side_back, &side_home, &no_journal) {
+                        tracing::error!(path = %side_back.display(), error = %e.1, "could not put a sidecar back");
+                        stuck = Some(how);
+                    }
+                }
+                if stuck.is_none()
+                    && let Err(e) = put_back(&from, &to, how)
+                {
+                    tracing::error!(from = %to.display(), to = %from.display(), error = %e.1, "could not put a model back after its other format failed to move");
+                    stuck = Some(how);
+                }
+                return Err(StepFailure { path, err, stuck });
+            }
         }
     }
     Ok(how)
@@ -1111,6 +1292,16 @@ fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> Result<(),
             )
         })
         .filter(|(side_to, _)| side_to.exists());
+    // The part's other formats first.
+    if s.kind == ModelKind::SingleFile && how != How::Trash {
+        for other in companions(to_root, &s.to_rel) {
+            let back = join_rel(from_root, &companion_target(&other, &s.from_rel));
+            if let Err(e) = put_back(&back, &join_rel(to_root, &other), how) {
+                tracing::error!(from = %other, to = %back.display(), error = %e.1, "could not roll back a part's other format");
+                return Err(false);
+            }
+        }
+    }
     // The sidecar first: if it can't go back, neither does the model.
     if let Some((side_to, side_from)) = &side
         && let Err(e) = move_path(side_to, side_from, &no_journal)
@@ -1173,6 +1364,31 @@ fn settle_step(
         }
     }
     at_target
+}
+
+/// After a crash: other formats of a single file still at `src` (beside
+/// where it was) move to `dst` (beside where it is). Blocking.
+fn settle_formats(
+    (src_root, src_rel): (&PathBuf, &String),
+    (dst_root, dst_rel): (&PathBuf, &String),
+) {
+    if src_root == dst_root && src_rel == dst_rel {
+        return;
+    }
+    for other in companions(src_root, src_rel) {
+        let target = companion_target(&other, dst_rel);
+        if src_root == dst_root && (other == target || base(&other) == base(dst_rel)) {
+            continue;
+        }
+        let (a, b) = (join_rel(src_root, &other), join_rel(dst_root, &target));
+        if b.exists() {
+            drop_copy(&b, &a);
+            continue;
+        }
+        if let Err((path, e)) = move_path(&a, &b, &no_journal) {
+            tracing::warn!(path = %path.display(), error = %e, "after a crash a part's other format stays apart from its model");
+        }
+    }
 }
 
 /// With both `a` and `b` present: removes `b` if it is a whole or partial

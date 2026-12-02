@@ -394,8 +394,9 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     let n = d.parts.len() as u64;
     let tile_w = tile_width(main_width);
     let mut tiles = row![].spacing(theme::S4);
-    for (i, pt) in d.parts.iter().enumerate() {
-        tiles = tiles.push(tile(app, p, pt, app.motion.part(i, part), i, tile_w));
+    let groups = part_groups(&d.parts);
+    for members in &groups {
+        tiles = tiles.push(tile(app, p, &d.parts, members, part, tile_w));
     }
     // A heading sits close to what it names and apart from the group
     // before it.
@@ -463,7 +464,12 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             widgets::section(p, t("model-details"), None),
             detail_row(p, t("model-detail-library"), lib_name, false),
             detail_row(p, t("model-detail-folder"), format!("/{folder}"), true),
-            detail_row(p, t("model-detail-parts"), group(n), false),
+            detail_row(
+                p,
+                t("model-detail-parts"),
+                group(groups.len() as u64),
+                false
+            ),
             detail_row(p, t("model-detail-size"), size(d.total_size()), false),
             detail_row(p, t("model-detail-added"), date(d.created_at), false),
             detail_row(p, t("model-detail-kind"), kind, false),
@@ -566,17 +572,103 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     .into()
 }
 
+/// Which part files are one part saved in several formats: the same
+/// folder and name (ignoring case), another extension. Indices into
+/// `parts`, each group led by its 3MF, then STL, then OBJ; groups in the
+/// order their first file comes.
+pub(crate) fn part_groups(parts: &[PartInfo]) -> Vec<Vec<usize>> {
+    let key = |pt: &PartInfo| {
+        let name = file_name(&pt.rel_path);
+        let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+        (parent_path(&pt.rel_path).to_owned(), stem.to_lowercase())
+    };
+    let mut groups: Vec<((String, String), Vec<usize>)> = Vec::new();
+    for (i, pt) in parts.iter().enumerate() {
+        let k = key(pt);
+        match groups.iter_mut().find(|(g, _)| *g == k) {
+            Some((_, members)) => members.push(i),
+            None => groups.push((k, vec![i])),
+        }
+    }
+    let rank = |i: &usize| match parts.get(*i).map(|pt| pt.format) {
+        Some(PrintableFormat::ThreeMf) => 0,
+        Some(PrintableFormat::Stl) => 1,
+        _ => 2,
+    };
+    groups
+        .into_iter()
+        .map(|(_, mut members)| {
+            members.sort_by_key(rank);
+            members
+        })
+        .collect()
+}
+
+/// One part: its preview and name, and when it is saved in several
+/// formats, a pill per format (the selected one shows in the preview).
 fn tile<'a>(
     app: &App,
     p: Palette,
-    pt: &PartInfo,
-    selected: f32,
-    index: usize,
+    parts: &[PartInfo],
+    members: &[usize],
+    current: usize,
     width: f32,
 ) -> Element<'a, Message> {
+    let shown = members
+        .iter()
+        .copied()
+        .find(|&i| i == current)
+        .or_else(|| members.first().copied())
+        .unwrap_or(0);
+    let Some(pt) = parts.get(shown) else {
+        return Space::new().into();
+    };
+    let selected = app.motion.part(shown, current);
     let inner = width - 2.0 * theme::S3 - 2.0 * theme::S4;
     let well = (width * TILE_WELL_RATIO).round();
     let tray = part_material(app, pt);
+    let several = members.len() > 1;
+    let name = if several {
+        let n = file_name(&pt.rel_path);
+        n.rsplit_once('.').map_or(n, |(s, _)| s).to_owned()
+    } else {
+        file_name(&pt.rel_path).to_owned()
+    };
+    let meta: Element<'a, Message> = if several {
+        let mut pills = row![].spacing(theme::S1);
+        for &i in members {
+            let Some(m) = parts.get(i) else { continue };
+            let active = i == shown;
+            pills = pills.push(
+                iced::widget::button(
+                    text(format_label(m.format))
+                        .size(theme::SIZE_DATA)
+                        .font(theme::FONT_DATA),
+                )
+                .padding([1.0, theme::S3])
+                .style(move |_, status| p.segment(active, status))
+                .on_press(Message::SelectPart(i)),
+            );
+        }
+        row![
+            pills,
+            Space::new().width(Length::Fill),
+            text(size(pt.size))
+                .size(theme::SIZE_DATA)
+                .font(theme::FONT_DATA)
+                .color(p.n.ink_3)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        text(size(pt.size))
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_3)
+            .into()
+    };
     let body = column![
         container(preview::preview(
             app,
@@ -589,16 +681,13 @@ fn tile<'a>(
         .height(well)
         .style(move |_| p.material_well(tray)),
         container(
-            text(file_name(&pt.rel_path).to_owned())
+            text(name)
                 .size(theme::SIZE_CAPTION)
                 .font(theme::FONT_MEDIUM)
                 .wrapping(text::Wrapping::None)
         )
         .clip(true),
-        text(size(pt.size))
-            .size(theme::SIZE_DATA)
-            .font(theme::FONT_DATA)
-            .color(p.n.ink_3),
+        meta,
     ]
     .spacing(theme::S2);
     button(
@@ -611,7 +700,7 @@ fn tile<'a>(
     .padding(0)
     .style(move |_, _| p.bare())
     .radius(theme::RADIUS_PANE)
-    .on_press(Message::SelectPart(index))
+    .on_press(Message::SelectPart(shown))
     .into()
 }
 
@@ -904,6 +993,29 @@ fn restore_button<'a>(app: &App, p: Palette, id: printdex_core::ModelId) -> Elem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_of_one_part_share_a_tile() {
+        let part = |rel: &str, format| PartInfo {
+            id: printdex_core::PartId::new(),
+            rel_path: rel.into(),
+            format,
+            size: 1,
+            dims: None,
+            triangles: None,
+            material: None,
+        };
+        use PrintableFormat::{Obj, Stl, ThreeMf};
+        let parts = [
+            part("Kit/arm.obj", Obj),
+            part("Kit/Arm.STL", Stl),
+            part("Kit/arm.3mf", ThreeMf),
+            part("Kit/base.stl", Stl),
+            part("Kit/supported/arm.stl", Stl),
+        ];
+        // The 3MF leads; another folder is another part.
+        assert_eq!(part_groups(&parts), [vec![2, 1, 0], vec![3], vec![4]]);
+    }
 
     #[test]
     fn part_tiles_fill_the_main_column() {

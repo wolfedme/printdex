@@ -927,10 +927,21 @@ impl Inner {
         {
             return Outcome::Ready(source, kind);
         }
-        match s.parts.first() {
-            Some(p) => self.rendered(p).await,
-            None => Outcome::Failed(ThumbFailure::NoSource),
+        // The first part that renders: a part saved in several formats
+        // falls back to its next file when one can't be drawn.
+        let mut last = Outcome::Failed(ThumbFailure::NoSource);
+        for p in &s.parts {
+            last = self.rendered(p).await;
+            if !matches!(
+                last,
+                Outcome::Failed(
+                    ThumbFailure::Invalid | ThumbFailure::NoSource | ThumbFailure::TooLarge
+                )
+            ) {
+                break;
+            }
         }
+        last
     }
 }
 

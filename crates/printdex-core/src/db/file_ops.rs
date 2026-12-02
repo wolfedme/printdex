@@ -319,6 +319,29 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         }
+        // A single file's other formats (`a.3mf` with `a.stl` beside it)
+        // follow its new name and folder, keeping their own extension.
+        if let (Some((from_stem, _)), Some((to_stem, _))) =
+            (from_rel.rsplit_once('.'), to_rel.rsplit_once('.'))
+        {
+            let (from_prefix, to_prefix) = (format!("{from_stem}."), format!("{to_stem}."));
+            sqlx::query(
+                "UPDATE parts SET
+                   library_id = ?1, rel_path = ?2 || substr(rel_path, length(?3) + 1),
+                   updated_at = ?4, path_material = NULL
+                 WHERE model_id = ?5 AND rel_path != ?6
+                   AND lower(substr(rel_path, 1, length(?3))) = lower(?3)
+                   AND instr(substr(rel_path, length(?3) + 1), '/') = 0",
+            )
+            .bind(to_lib)
+            .bind(&to_prefix)
+            .bind(&from_prefix)
+            .bind(now)
+            .bind(id)
+            .bind(to_rel)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         self.fill_path_materials().await?;
         self.assign_numbers(to_lib).await?;

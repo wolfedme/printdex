@@ -180,8 +180,7 @@ async fn measurements_stored() {
 async fn cover_prefers_image_then_render_and_skips_3mf_pictures() {
     let mut f = Fx::new().await;
     f.write("A/a.stl", &cuboid_stl(1.0, 1.0, 1.0));
-    f.write("A/b.3mf", &threemf_with_thumbnail());
-    f.write("A/photo.png", &png(800, 600, [200, 0, 0]));
+    f.write("A/a.3mf", &threemf_with_thumbnail());
     f.write("B/b.stl", &cuboid_stl(1.0, 1.0, 1.0));
     f.write("B/photo.png", &png(800, 600, [200, 0, 0]));
     f.write("C/c.stl", &cuboid_stl(1.0, 1.0, 1.0));
@@ -190,12 +189,13 @@ async fn cover_prefers_image_then_render_and_skips_3mf_pictures() {
     f.write("D/d.3mf", &threemf_with_thumbnail());
     f.scan().await;
 
-    // The 3MF's own picture is never used: the folder image wins.
+    // A 3MF with an STL of the same part: the 3MF's own picture is never
+    // used, the part is rendered (from the STL, as the 3MF has no mesh).
     let a = f
-        .thumb(ThumbTarget::Model(f.model("A").await))
+        .thumb(ThumbTarget::Model(f.model("a").await))
         .await
         .unwrap();
-    assert!(file_name(&a).starts_with('i'), "{a:?}");
+    assert!(file_name(&a).starts_with('p'), "{a:?}");
 
     let b = f
         .thumb(ThumbTarget::Model(f.model("B").await))
@@ -212,7 +212,7 @@ async fn cover_prefers_image_then_render_and_skips_3mf_pictures() {
 
     // A 3MF holding only a picture gets no thumbnail: its picture is not
     // used, and there is no mesh to render.
-    let d = f.thumb(ThumbTarget::Model(f.model("D").await)).await;
+    let d = f.thumb(ThumbTarget::Model(f.model("d").await)).await;
     assert!(d.is_err(), "{d:?}");
 }
 
