@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id as \"id!: AttemptId\" FROM attempts WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: AttemptId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a743dff56e98037cccc20f07b978ddfcd32a19422535ea7cec2ae6609ff03c9a"
+}

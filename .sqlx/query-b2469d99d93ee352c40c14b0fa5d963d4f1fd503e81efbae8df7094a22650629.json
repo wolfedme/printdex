@@ -1,0 +1,170 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id as \"id!: FilamentId\", brand, name, material, color, diameter_mm,\n                  net_g, tare_g, notes, rule_kind, rule_value, archived as \"archived: bool\",\n                  updated_at\n           FROM filaments ORDER BY material, brand, name",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: FilamentId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "brand",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "brand"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "material",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "material"
+          }
+        }
+      },
+      {
+        "name": "color",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "color"
+          }
+        }
+      },
+      {
+        "name": "diameter_mm",
+        "ordinal": 5,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "diameter_mm"
+          }
+        }
+      },
+      {
+        "name": "net_g",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "net_g"
+          }
+        }
+      },
+      {
+        "name": "tare_g",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "tare_g"
+          }
+        }
+      },
+      {
+        "name": "notes",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "notes"
+          }
+        }
+      },
+      {
+        "name": "rule_kind",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "rule_kind"
+          }
+        }
+      },
+      {
+        "name": "rule_value",
+        "ordinal": 10,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "rule_value"
+          }
+        }
+      },
+      {
+        "name": "archived: bool",
+        "ordinal": 11,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "archived"
+          }
+        }
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 12,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "b2469d99d93ee352c40c14b0fa5d963d4f1fd503e81efbae8df7094a22650629"
+}

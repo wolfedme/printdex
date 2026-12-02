@@ -178,6 +178,12 @@ header-models = { $count ->
 header-match = { $shown } of { $total } models match
 
 sidebar-settings = Settings
+sidebar-filament = Filament
+sidebar-filament-tip = Your spools and how much is left
+sidebar-filament-low = { $n ->
+    [one] 1 filament to reorder
+   *[other] { $n } filaments to reorder
+}
 
 settings-title = Settings
 settings-libraries = Libraries
@@ -838,3 +844,126 @@ task-thumbnails = Thumbnail rendering
 task-monitor = Watching for changes
 task-backup = Scheduled backups
 task-sync = Sync
+
+## Filament drawer
+
+filament-title = Filament
+filament-search = Search name, #12 or place
+filament-all = All
+filament-new = Filament
+filament-new-title = New filament
+filament-edit-title = Edit filament
+filament-add = Add filament
+filament-save = Save
+filament-cancel = Cancel
+filament-close = Close
+filament-delete = Delete
+filament-today = today
+filament-low-title = { $n ->
+    [one] 1 filament to reorder
+   *[other] { $n } filaments to reorder
+}
+filament-low-grams = { $left } g left, your rule says under { $rule } g
+filament-low-spares = { $n ->
+    [0] no unopened spool
+    [one] 1 unopened spool
+   *[other] { $n } unopened spools
+}, your rule wants { $rule }
+filament-shelf-sum = { $n ->
+    [one] 1 spool
+   *[other] { $n } spools
+} · { $weight }
+filament-no-spools = No spools
+filament-show-used-up = { $n ->
+    [one] Show 1 used-up spool
+   *[other] Show { $n } used-up spools
+}
+filament-hide-used-up = Hide used-up spools
+filament-left-of = { $left } g of { $net } g
+filament-dried-ago = dried { $ago }
+filament-never-dried = never dried
+filament-opened = opened
+filament-unopened = unopened
+filament-used-up = used up
+filament-weigh = Weigh
+filament-dried-today = Dried today
+filament-adjust = Adjust
+filament-history = History
+filament-edit-spool = Edit spool
+filament-edit-filament = Edit filament
+filament-add-spool = Add a spool
+filament-mark-used-up = Mark used up
+filament-back-on-hand = Back on hand
+filament-delete-spool = Delete spool
+filament-delete-filament = Delete filament
+filament-delete-spool-confirm = Delete spool { $spool } and its history?
+filament-delete-filament-confirm = Delete { $name } { $n ->
+    [0] ?
+    [one] and its spool?
+   *[other] and its { $n } spools?
+}
+filament-weigh-title = Weigh { $spool }
+filament-weigh-scale = On the scale
+filament-weigh-left = Filament left
+filament-weigh-scale-label = Scale reading
+filament-weigh-left-label = Filament left
+filament-weigh-minus-tare = Printdex takes off the empty spool ({ $g } g).
+filament-weigh-needs-tare = Add the empty spool's weight under Edit spool first, or type the filament left.
+filament-weigh-left-hint = Just the filament, without the spool.
+filament-save-weight = Save weight
+filament-adjust-title = Adjust grams
+filament-adjust-grams = Used
+filament-adjust-note = Why
+filament-adjust-note-hint = Failed purge, test strip…
+filament-adjust-hint = For filament used outside a logged print. A minus gives grams back.
+filament-edit-spool-title = Edit spool { $spool }
+filament-location = Where it is
+filament-location-hint = Drawer, dry box, AMS slot 2
+filament-net = Filament when new
+filament-tare = Empty spool
+filament-spools-to-add = Spools to add
+filament-brand = Brand
+filament-name = Name or colour
+filament-material = Material
+filament-color = Colour
+filament-rule = Reorder warning
+filament-rule-off = Off
+filament-rule-grams = Under a weight
+filament-rule-spares = Spare spools
+filament-rule-off-hint = No warning for this filament.
+filament-rule-grams-label = Warn under
+filament-rule-grams-hint = Counts every spool of it you have.
+filament-rule-spares-label = Keep unopened
+filament-rule-spares-hint = Warns when fewer unopened spools are left.
+filament-notes = Notes
+filament-notes-hint = Temperatures, where you buy it
+filament-event-weighed = Weighed
+filament-event-used = Used by a print
+filament-event-adjusted = Adjusted
+filament-event-dried = Dried
+filament-event-remove = Remove
+filament-history-empty = Nothing yet. Weigh-ins, drying and prints show here.
+filament-empty-title = Your drawer is empty
+filament-empty-body = Add a filament and its spools. Printdex keeps track of grams left from your logged prints and weigh-ins, when each spool was dried, and when to reorder.
+filament-no-match = No spools match
+filament-clear-search = Clear search
+filament-error-grams = Type whole grams, like 640.
+filament-error-no-tare = This spool has no empty weight yet. Type the filament left instead.
+filament-error-under-tare = That's less than the empty spool weighs.
+filament-error-material = Pick a material.
+filament-error-name = Give it a brand or a name.
+filament-error-color = Use a colour like #2a2a30.
+filament-error-count = Type a number from 1 to 50.
+filament-error-in-use = Prints used this. Mark it used up instead.
+form-spools = Filament used
+form-spool-pick = Pick a spool
+form-spool-wanted = No matching { $material } spool. Pick one
+form-spool-add = Add a spool
+form-spool-remove = Remove
+form-spool-short = Needs { $need } g, about { $left } g left.
+form-error-spool-grams = Type the grams used, like 84.
+form-recipe-filament = Printed with
+form-recipe-filament-none = No filament picked
+filament-empty-q = empty?
+filament-weigh-sum-scale = { $g } g on scale − { $tare } g spool = { $left } g left
+filament-weigh-sum-left = { $was } g → { $left } g

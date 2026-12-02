@@ -159,6 +159,7 @@ fn attempt(notes: &str) -> NewAttempt {
         duration_min: Some(42),
         notes: notes.into(),
         parts: vec![],
+        spools: vec![],
     }
 }
 
@@ -693,4 +694,137 @@ async fn synced_photo_partial_write_leaves_no_file() {
         "{:?}",
         files_under(&photos)
     );
+}
+
+// ---------------------------------------------------------------------
+// Filament drawer
+// ---------------------------------------------------------------------
+
+fn drawer_filament() -> printdex_core::Filament {
+    let mut f = printdex_core::Filament::new(printdex_core::Material::Petg);
+    f.brand = "Prusament".into();
+    f.name = "Galaxy Black".into();
+    f.color = Some([0x2a, 0x2a, 0x30]);
+    f
+}
+
+async fn left(e: &Engine, s: printdex_core::SpoolId) -> Option<u32> {
+    e.filaments()
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|f| f.spools.iter())
+        .find(|v| v.spool.id == s)
+        .map(|v| v.remaining_g)
+}
+
+#[tokio::test]
+async fn drawer_syncs_between_installs() {
+    let fx = OwnCopies::new("").await;
+    let f = fx.a.engine.save_filament(&drawer_filament()).await.unwrap();
+    let s = fx.a.engine.add_spools(f, 1).await.unwrap()[0].id;
+    fx.a.engine
+        .weigh_in(s, 640, 1_763_000_000_000)
+        .await
+        .unwrap();
+    fx.round().await;
+    let v = fx.b.engine.filaments().await.unwrap();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].filament.display_name(), "Prusament PETG Galaxy Black");
+    assert_eq!(v[0].filament.color, Some([0x2a, 0x2a, 0x30]));
+    assert_eq!(v[0].spools[0].spool.number, 1);
+    assert_eq!(left(&fx.b.engine, s).await, Some(640));
+    // Deleting travels.
+    fx.b.engine.delete_spool(s).await.unwrap();
+    fx.round().await;
+    assert_eq!(left(&fx.a.engine, s).await, None);
+    assert_eq!(fx.a.engine.filaments().await.unwrap().len(), 1);
+    fx.round().await;
+    assert_eq!(left(&fx.b.engine, s).await, None, "not resurrected");
+}
+
+#[tokio::test]
+async fn offline_weigh_ins_converge() {
+    let fx = OwnCopies::new("").await;
+    let f = fx.a.engine.save_filament(&drawer_filament()).await.unwrap();
+    let s = fx.a.engine.add_spools(f, 1).await.unwrap()[0].id;
+    fx.round().await;
+    let t = 1_763_000_000_000;
+    fx.a.engine.weigh_in(s, 700, t).await.unwrap();
+    fx.b.engine.weigh_in(s, 520, t + 3_600_000).await.unwrap();
+    fx.round().await;
+    assert_eq!(left(&fx.a.engine, s).await, Some(520));
+    assert_eq!(left(&fx.b.engine, s).await, Some(520));
+}
+
+#[tokio::test]
+async fn usage_from_other_install_applies() {
+    let fx = OwnCopies::new("").await;
+    let f = fx.a.engine.save_filament(&drawer_filament()).await.unwrap();
+    let s = fx.a.engine.add_spools(f, 1).await.unwrap()[0].id;
+    fx.round().await;
+    let db = fx.b.model("dragon").await;
+    let mut a = attempt("used the black");
+    a.spools = vec![printdex_core::SpoolUse {
+        spool: s,
+        grams: 84,
+    }];
+    fx.b.engine.log_attempt(db, &a).await.unwrap();
+    fx.round().await;
+    assert_eq!(left(&fx.a.engine, s).await, Some(916));
+    let da = fx.a.model("dragon").await;
+    let got = fx.a.engine.model_data(da).await.unwrap().unwrap();
+    assert_eq!(got.attempts[0].spools.len(), 1);
+    // Deleting the print gives the grams back everywhere.
+    let id = got.attempts[0].id;
+    fx.a.engine.delete_attempt(id).await.unwrap();
+    fx.round().await;
+    assert_eq!(left(&fx.b.engine, s).await, Some(1000));
+}
+
+#[tokio::test]
+async fn spool_number_clash_renumbers_later() {
+    let fx = OwnCopies::new("").await;
+    let f = fx.a.engine.save_filament(&drawer_filament()).await.unwrap();
+    fx.round().await;
+    let sa = fx.a.engine.add_spools(f, 1).await.unwrap()[0].id;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let sb = fx.b.engine.add_spools(f, 1).await.unwrap()[0].id;
+    fx.round().await;
+    fx.round().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        let v = e.filaments().await.unwrap();
+        let num = |id| {
+            v[0].spools
+                .iter()
+                .find(|s| s.spool.id == id)
+                .map(|s| s.spool.number)
+                .unwrap()
+        };
+        assert_eq!(num(sa), 1, "the older spool keeps #1");
+        assert_eq!(num(sb), 2);
+    }
+}
+
+#[tokio::test]
+async fn recipe_filament_travels() {
+    let fx = OwnCopies::new("").await;
+    let f = fx.a.engine.save_filament(&drawer_filament()).await.unwrap();
+    let da = fx.a.model("dragon").await;
+    let r = Recipe {
+        filament: Some(f),
+        ..Recipe::default()
+    };
+    fx.a.engine.set_recipe(da, Some(&r)).await.unwrap();
+    fx.round().await;
+    let db = fx.b.model("dragon").await;
+    let got =
+        fx.b.engine
+            .model_data(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .recipe
+            .unwrap();
+    assert_eq!(got.filament, Some(f));
 }

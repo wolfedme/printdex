@@ -3,6 +3,7 @@
 mod backup;
 mod dropdown;
 mod empty;
+mod filament;
 mod files;
 mod focus;
 mod grid;
@@ -54,6 +55,7 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
     let main = match app.screen {
         Screen::Model(_) => model::view(app, p),
         Screen::Settings => settings::view(app, p),
+        Screen::Filament => filament::view(app, p),
         Screen::Library => library(app, p),
     };
     let mut r = row![

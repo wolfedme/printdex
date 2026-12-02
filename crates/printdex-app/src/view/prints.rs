@@ -450,6 +450,9 @@ fn entry<'a>(
         }
         col = col.push(chips);
     }
+    if let Some(spools) = super::filament::attempt_spools(app, p, a) {
+        col = col.push(spools);
+    }
     if !a.notes.trim().is_empty() {
         col = col.push(
             text(a.notes.clone())
@@ -981,6 +984,16 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
             .spacing(theme::S1),
         );
         body = body.push(settings);
+    }
+
+    if !is_recipe {
+        if let Some(rows) = super::filament::spool_rows(app, p, f) {
+            body = body.push(rows);
+        }
+    } else if f.scope.is_none()
+        && let Some(pick) = super::filament::recipe_filament(app, p, f)
+    {
+        body = body.push(pick);
     }
 
     if is_recipe && f.scope.is_some() {

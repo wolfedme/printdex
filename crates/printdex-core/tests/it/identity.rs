@@ -76,6 +76,7 @@ impl Fx {
                     duration_min: None,
                     notes: String::new(),
                     parts: vec![],
+                    spools: vec![],
                 },
             )
             .await

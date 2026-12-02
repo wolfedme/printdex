@@ -328,6 +328,10 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
         CoreError::CollectionNotFound => CoreError::CollectionNotFound,
         CoreError::ModelNotFound => CoreError::ModelNotFound,
         CoreError::AttemptNotFound => CoreError::AttemptNotFound,
+        CoreError::FilamentNotFound => CoreError::FilamentNotFound,
+        CoreError::SpoolNotFound => CoreError::SpoolNotFound,
+        CoreError::SpoolInUse => CoreError::SpoolInUse,
+        CoreError::FilamentValueInvalid(w) => CoreError::FilamentValueInvalid(w),
         CoreError::SourceInvalid => CoreError::SourceInvalid,
         CoreError::TextTooLong => CoreError::TextTooLong,
         CoreError::SettingOutOfRange { field, min, max } => CoreError::SettingOutOfRange {

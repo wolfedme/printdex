@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE spools SET last_dried = max(coalesce(last_dried, 0), ?), updated_at = ?\n                 WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "dc416c4565428b9e86e545c736ccb09b68f482e3f3c58ae208e16d46b6b0ac7e"
+}

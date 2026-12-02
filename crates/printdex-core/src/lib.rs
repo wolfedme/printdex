@@ -23,6 +23,8 @@ pub mod disk_full;
 pub mod engine;
 pub mod error;
 pub mod events;
+pub mod filament;
+mod filament_api;
 pub mod file_ops;
 pub mod fingerprint;
 pub mod fs;
@@ -52,9 +54,16 @@ pub use db::{
 pub use engine::{Engine, LibraryStatus};
 pub use error::{BackupError, CoreError, Result, SyncError};
 pub use events::{EngineEvent, ScanPhase, ThumbSource};
+pub use filament::{
+    EventKind, Filament, FilamentView, Spool, SpoolEvent, SpoolUse, SpoolView, StockRule,
+};
+pub use filament_api::PrefillRow;
 pub use file_ops::{OpKind, OpState, OpSummary};
 pub use grouping::ModelKind;
-pub use ids::{AssetId, AttemptId, CollectionId, LibraryId, ModelId, PartId, PhotoId, TagId};
+pub use ids::{
+    AssetId, AttemptId, CollectionId, FilamentId, LibraryId, ModelId, PartId, PhotoId,
+    SpoolEventId, SpoolId, TagId,
+};
 pub use model_data::{
     Adhesion, Attempt, AttemptResult, CollectionInfo, LastPrint, Material, ModelData, NewAttempt,
     PartOverride, PhotoRef, PrintSettings, Recipe, RecipeNote, Supports, TagCount,

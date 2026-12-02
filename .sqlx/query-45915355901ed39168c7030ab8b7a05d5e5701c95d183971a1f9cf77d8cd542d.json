@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT CAST(value AS INTEGER) as \"n!: i64\" FROM meta WHERE key = 'next_spool_number'",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "45915355901ed39168c7030ab8b7a05d5e5701c95d183971a1f9cf77d8cd542d"
+}

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id as \"id!: SpoolId\", added_at FROM spools\n                           WHERE number = ? AND id != ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: SpoolId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "added_at",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "spools",
+            "name": "added_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "d83c275d167eb748f96429ead2e4b08402979490510f04ceec3581fc2d5dace4"
+}

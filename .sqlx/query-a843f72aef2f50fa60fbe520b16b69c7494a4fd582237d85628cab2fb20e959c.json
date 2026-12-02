@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT net_g, tare_g FROM filaments WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "net_g",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "net_g"
+          }
+        }
+      },
+      {
+        "name": "tare_g",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "tare_g"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "a843f72aef2f50fa60fbe520b16b69c7494a4fd582237d85628cab2fb20e959c"
+}
