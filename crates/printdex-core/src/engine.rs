@@ -214,7 +214,7 @@ impl Engine {
         // A share has no shared memory for WAL: use the rollback journal.
         let kind = options
             .force_data_kind
-            .unwrap_or_else(|| crate::volume::kind_for(data_dir, &crate::volume::mounts()));
+            .unwrap_or_else(|| crate::volume::data_kind(data_dir, &crate::volume::mounts()));
         let data_on_share = kind == LibraryKind::Network;
         let opened = async {
             let db = Db::open_with(&db_path, crate::db::journal_mode_for(kind)).await?;
