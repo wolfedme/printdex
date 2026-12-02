@@ -416,6 +416,11 @@ async fn run_library(
                     let _ = engine.events.send(event);
                     if online == Some(false) && now_online {
                         tracing::info!(library = %lib.display_name, "library is back online; rescanning");
+                        // A file action the drop interrupted is settled
+                        // first (a sidecar joins its model).
+                        if let Err(e) = engine.reconcile_ops().await {
+                            tracing::warn!(error = %e, "could not settle interrupted file actions");
+                        }
                         pending.now_full();
                     }
                     online = Some(now_online);

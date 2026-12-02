@@ -867,7 +867,7 @@ impl Repo {
     }
 
     /// Deletes snapshot `id` (its data stays until the next prune).
-    pub fn delete_snapshot(&mut self, id: &str) -> Result<()> {
+    pub(crate) fn delete_snapshot(&mut self, id: &str) -> Result<()> {
         let snap = self
             .repo()?
             .get_snapshot_from_str(id, |_| true)

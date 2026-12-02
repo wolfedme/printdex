@@ -306,9 +306,14 @@ impl Engine {
         Ok(summary)
     }
 
-    /// Finishes or rolls back file actions a crash interrupted: whatever
-    /// the disk shows happened is written to the database. Returns the
-    /// names of the models whose action was finished. Called on open.
+    /// Finishes or rolls back file actions a crash interrupted, and
+    /// settles those a dropped share left with a model apart from its
+    /// sidecar (the sidecar joins its model): whatever the disk shows
+    /// happened is written to the database. Returns the names of the
+    /// models whose action was finished. An action with a library that
+    /// can't be read now stays as it is, for a later call. Called on open,
+    /// when the monitor sees a library back online, and before each file
+    /// action.
     #[expect(
         clippy::indexing_slicing,
         reason = "roots holds an entry for every library named by the steps, since Engine::roots builds it from those same steps"
@@ -318,6 +323,16 @@ impl Engine {
         let mut finished = Vec::new();
         for op in self.db.planned_ops().await? {
             let roots = self.roots(&op.steps).await?;
+            let (fs, all) = (self.fs.clone(), roots.values().cloned().collect::<Vec<_>>());
+            let reachable =
+                tokio::task::spawn_blocking(move || all.iter().all(|r| root_readable(&*fs, r)))
+                    .await
+                    .unwrap_or(false);
+            if !reachable {
+                // Settling against an offline share would read it as
+                // "nothing happened" and forget where the files are.
+                continue;
+            }
             let mut applied = 0;
             let mut rescans: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
             for s in &op.steps {
@@ -376,7 +391,10 @@ impl Engine {
             }
         }
         if !finished.is_empty() {
-            tracing::info!(?finished, "finished file actions interrupted by a crash");
+            tracing::info!(
+                ?finished,
+                "finished file actions a crash or a dropped share interrupted"
+            );
         }
         Ok(finished)
     }
@@ -406,6 +424,13 @@ impl Engine {
     /// A full disk, under the models or the database, is
     /// [`CoreError::DiskFull`].
     async fn execute(&self, kind: OpKind, steps: Vec<Step>, reverse: bool) -> Result<OpSummary> {
+        // A model a dropped share left apart from its sidecar is settled
+        // first, so this action can't strand the sidecar for good.
+        if !self.db.planned_ops().await?.is_empty()
+            && let Err(e) = self.reconcile_ops().await
+        {
+            tracing::warn!(error = %e, "could not settle earlier file actions");
+        }
         self.execute_steps(kind, steps, reverse)
             .await
             .map_err(|e| self.db.classify(e))
@@ -499,13 +524,16 @@ impl Engine {
                 ) {
                     Ok(how) => done.push(how),
                     Err(f) => {
-                        let mut stuck: Vec<(usize, How)> =
-                            f.stuck.map(|h| (i, h)).into_iter().collect();
+                        // A step stuck in `do_step` itself is a model whose
+                        // sidecar could not follow it: they are apart.
+                        let mut stuck: Vec<(usize, How, bool)> =
+                            f.stuck.map(|h| (i, h, true)).into_iter().collect();
                         // Put back what was already done, newest first.
                         for (j, (s, how)) in work.iter().zip(&done).enumerate().rev() {
-                            if !undo_step(&work_roots[&s.from_lib], &work_roots[&s.to_lib], s, *how)
+                            if let Err(apart) =
+                                undo_step(&work_roots[&s.from_lib], &work_roots[&s.to_lib], s, *how)
                             {
-                                stuck.push((j, *how));
+                                stuck.push((j, *how, apart));
                             }
                         }
                         return Err((i, f.path, f.err, stuck));
@@ -521,7 +549,7 @@ impl Engine {
             Err((i, path, e, stuck)) => {
                 // Steps that could not be put back stay where they went; the
                 // database follows the disk.
-                for (j, how) in &stuck {
+                for (j, how, _) in &stuck {
                     let s = &steps[*j];
                     if *how != s.how {
                         self.db.set_step_how(op, *j, *how).await?;
@@ -532,15 +560,22 @@ impl Engine {
                 }
                 if stuck.is_empty() {
                     self.db.set_op_state(op, OpState::Failed).await?;
-                } else {
-                    // What could not be put back (say, the share dropped
-                    // mid-move) stays undoable, for when it is back.
-                    let seqs: Vec<usize> = stuck.iter().map(|(j, _)| *j).collect();
-                    self.db.keep_stuck_steps(op, &seqs).await?;
-                }
-                if stuck.is_empty() {
                     tracing::warn!(path = %path.display(), error = %e, "file action failed; undone");
                 } else {
+                    // What could not be put back (say, the share dropped
+                    // mid-move) stays undoable, for when it is back. A model
+                    // apart from its sidecar keeps the action Planned, so
+                    // `reconcile_ops` brings the sidecar to it as soon as the
+                    // library is reachable (on open, when the monitor sees it
+                    // back online, or before the next file action); it then
+                    // becomes Done and undoable.
+                    let seqs: Vec<usize> = stuck.iter().map(|(j, _, _)| *j).collect();
+                    let state = if stuck.iter().any(|(_, _, apart)| *apart) {
+                        OpState::Planned
+                    } else {
+                        OpState::Done
+                    };
+                    self.db.keep_stuck_steps(op, &seqs, state).await?;
                     tracing::error!(
                         path = %path.display(),
                         error = %e,
@@ -882,10 +917,10 @@ fn put_back(from: &Path, to: &Path, how: How) -> Result<(), (PathBuf, io::Error)
     }
 }
 
-/// Reverses a finished step (rolling back a failed action). Returns false
-/// when the model could not be put back and stays at its target, with its
-/// sidecar.
-fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> bool {
+/// Reverses a finished step (rolling back a failed action). When the model
+/// could not be put back and stays at its target, returns `Err(apart)`:
+/// whether its sidecar could not stay with it (back at the source).
+fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> Result<(), bool> {
     let from = join_rel(from_root, &s.from_rel);
     let to = join_rel(to_root, &s.to_rel);
     let side = (s.kind == ModelKind::SingleFile && how != How::Trash)
@@ -901,7 +936,7 @@ fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> bool {
         && let Err(e) = move_path(side_to, side_from, &no_journal)
     {
         tracing::error!(from = %side_to.display(), to = %side_from.display(), error = %e.1, "could not roll back a sidecar");
-        return false;
+        return Err(false);
     }
     if let Err(e) = put_back(&from, &to, how) {
         tracing::error!(from = %to.display(), to = %from.display(), error = %e.1, "could not roll back a file action step");
@@ -909,10 +944,11 @@ fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> bool {
             && let Err(e) = move_path(side_from, side_to, &no_journal)
         {
             tracing::error!(path = %side_from.display(), error = %e.1, "sidecar left apart from its model");
+            return Err(true);
         }
-        return false;
+        return Err(false);
     }
-    true
+    Ok(())
 }
 
 /// After a crash, settles a rename or copy step from what the disk shows:

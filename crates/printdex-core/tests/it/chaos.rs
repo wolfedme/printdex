@@ -227,84 +227,200 @@ async fn find(engine: &Engine, name: &str) -> ModelId {
         .id
 }
 
-/// Five single-file models with sidecars move from `Box` to `Shelf`; the
-/// share drops after the 2nd rename (the first model and its sidecar).
-#[tokio::test(flavor = "multi_thread")]
-async fn share_drop_mid_move_leaves_models_whole() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("lib");
-    let names = ["m0", "m1", "m2", "m3", "m4"];
-    for n in names {
-        touch(&src, &format!("Box/{n}.stl"));
-        touch(&src, &format!("Box/.{n}.stl.printdex.toml"));
-    }
-    // A subfolder makes Box (and Shelf) a folder of models, not one model.
-    touch(&src, "Box/Keep/keep.stl");
-    touch(&src, "Shelf/Other/other.stl");
-    let engine = Engine::open(&dir.path().join("data")).await.unwrap();
-    let lib = engine.add_library(&src, None).await.unwrap();
-    engine
-        .rescan(lib.id, CancellationToken::new())
-        .await
-        .unwrap();
-    engine.set_sidecars(lib.id, false).await.unwrap();
-    let root = lib.path.clone();
-    let mut ids = Vec::new();
-    for n in names {
-        ids.push(find(&engine, n).await);
+const MOVE_NAMES: [&str; 5] = ["m0", "m1", "m2", "m3", "m4"];
+
+/// Five single-file models `Box/m0.stl`..`Box/m4.stl`, each with its
+/// sidecar, sidecar writer off; `Shelf` is where they move.
+struct MoveFx {
+    dir: tempfile::TempDir,
+    engine: Engine,
+    lib: printdex_core::Library,
+    root: std::path::PathBuf,
+    ids: Vec<ModelId>,
+}
+
+impl MoveFx {
+    async fn new() -> MoveFx {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("lib");
+        for n in MOVE_NAMES {
+            touch(&src, &format!("Box/{n}.stl"));
+            touch(&src, &format!("Box/.{n}.stl.printdex.toml"));
+        }
+        // A subfolder makes Box (and Shelf) a folder of models, not one model.
+        touch(&src, "Box/Keep/keep.stl");
+        touch(&src, "Shelf/Other/other.stl");
+        let engine = Engine::open(&dir.path().join("data")).await.unwrap();
+        let lib = engine.add_library(&src, None).await.unwrap();
+        engine
+            .rescan(lib.id, CancellationToken::new())
+            .await
+            .unwrap();
+        engine.set_sidecars(lib.id, false).await.unwrap();
+        let root = lib.path.clone();
+        let mut ids = Vec::new();
+        for n in MOVE_NAMES {
+            ids.push(find(&engine, n).await);
+        }
+        MoveFx {
+            dir,
+            engine,
+            lib,
+            root,
+            ids,
+        }
     }
 
-    let share = faults::arm_unmount_at(&root, Op::Rename, 2);
-    let r = engine.move_models(&ids, lib.id, "Shelf").await;
-    assert!(r.is_err(), "the move should fail: {r:?}");
-    assert!(share.fired() > 0, "the share never dropped");
-    drop(share); // The share is back.
+    /// Moves all five to `Shelf` while the share drops at rename `nth`
+    /// (two renames per model: the file, then its sidecar). Returns with
+    /// the share back.
+    async fn move_with_drop(&self, nth: usize) {
+        let share = faults::arm_unmount_at(&self.root, Op::Rename, nth);
+        let r = self
+            .engine
+            .move_models(&self.ids, self.lib.id, "Shelf")
+            .await;
+        assert!(r.is_err(), "the move should fail: {r:?}");
+        assert!(share.fired() > 0, "the share never dropped");
+    }
 
-    // Each model is wholly at its old or its new place, sidecar beside it.
-    let place = |n: &str| -> &'static str {
+    /// Where model `n` is with its sidecar ("Box" or "Shelf"), or `None`
+    /// while the two are apart.
+    fn place(&self, n: &str) -> Option<&'static str> {
         let at = |dir: &str| {
             (
-                root.join(format!("{dir}/{n}.stl")).exists(),
-                root.join(format!("{dir}/.{n}.stl.printdex.toml")).exists(),
+                self.root.join(format!("{dir}/{n}.stl")).exists(),
+                self.root
+                    .join(format!("{dir}/.{n}.stl.printdex.toml"))
+                    .exists(),
             )
         };
         match (at("Box"), at("Shelf")) {
-            ((true, true), (false, false)) => "Box",
-            ((false, false), (true, true)) => "Shelf",
-            other => panic!("{n} is split: (Box, Shelf) = {other:?}"),
+            ((true, true), (false, false)) => Some("Box"),
+            ((false, false), (true, true)) => Some("Shelf"),
+            _ => None,
         }
-    };
-    let mut moved = 0;
-    for (n, id) in names.iter().zip(&ids) {
-        let dir = place(n);
-        moved += usize::from(dir == "Shelf");
-        let d = engine.model(*id).await.unwrap().unwrap();
-        assert_eq!(d.rel_path, format!("{dir}/{n}.stl"), "database disagrees");
     }
-    assert_eq!(moved, 1, "m0 moved and could not be put back");
-    let s = engine
-        .rescan(lib.id, CancellationToken::new())
-        .await
-        .unwrap();
-    assert_eq!((s.models_added, s.models_missing), (0, 0), "{s:?}");
+
+    /// Every model is whole at one place, the database agrees, and so
+    /// does a rescan. Returns how many are at `Shelf`.
+    async fn assert_whole(&self, engine: &Engine) -> usize {
+        let mut moved = 0;
+        for (n, id) in MOVE_NAMES.iter().zip(&self.ids) {
+            let dir = self
+                .place(n)
+                .unwrap_or_else(|| panic!("{n} is apart from its sidecar"));
+            moved += usize::from(dir == "Shelf");
+            let d = engine.model(*id).await.unwrap().unwrap();
+            assert_eq!(d.rel_path, format!("{dir}/{n}.stl"), "database disagrees");
+        }
+        let s = engine
+            .rescan(self.lib.id, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!((s.models_added, s.models_missing), (0, 0), "{s:?}");
+        moved
+    }
+}
+
+/// The share drops after the 2nd rename (the first model and its sidecar).
+#[tokio::test(flavor = "multi_thread")]
+async fn share_drop_mid_move_leaves_models_whole() {
+    let f = MoveFx::new().await;
+    f.move_with_drop(2).await;
+    assert_eq!(
+        f.assert_whole(&f.engine).await,
+        1,
+        "m0 moved and could not be put back"
+    );
 
     // Undo puts the moved ones back.
-    let op = engine
+    let op = f
+        .engine
         .last_op()
         .await
         .unwrap()
         .expect("the half-done move can be undone");
-    engine.undo(op.id).await.unwrap();
-    for (n, id) in names.iter().zip(&ids) {
-        assert_eq!(place(n), "Box", "{n}");
-        let d = engine.model(*id).await.unwrap().unwrap();
-        assert_eq!(d.rel_path, format!("Box/{n}.stl"));
+    f.engine.undo(op.id).await.unwrap();
+    assert_eq!(f.assert_whole(&f.engine).await, 0);
+}
+
+/// The share drops on the 4th rename, m1's sidecar: m1 is at Shelf and
+/// can't come back, its sidecar is still in Box. When the monitor sees
+/// the library back online, the sidecar joins its model, without an undo.
+#[tokio::test(flavor = "multi_thread")]
+async fn share_drop_on_sidecar_rejoins_when_back_online() {
+    let f = MoveFx::new().await;
+    let mut events = f.engine.subscribe();
+    let monitor = f.engine.start_monitor_with(printdex_core::MonitorConfig {
+        probe_every: Duration::from_millis(50),
+        redetect: false,
+        ..printdex_core::MonitorConfig::default()
+    });
+    let share = faults::arm_unmount_at(&f.root, Op::Rename, 3);
+    let r = f.engine.move_models(&f.ids, f.lib.id, "Shelf").await;
+    assert!(r.is_err(), "{r:?}");
+    wait_for(&mut events, |e| matches!(e, EngineEvent::LibraryOffline(_))).await;
+    drop(share);
+    wait_for(&mut events, |e| matches!(e, EngineEvent::LibraryOnline(_))).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while f.place("m1").is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "m1's sidecar never rejoined it"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let s = engine
-        .rescan(lib.id, CancellationToken::new())
-        .await
-        .unwrap();
-    assert_eq!((s.models_added, s.models_missing), (0, 0), "{s:?}");
+    monitor.stop().await;
+    assert_eq!(f.assert_whole(&f.engine).await, 2, "m0 and m1 stay moved");
+    // And the half-done move can still be undone.
+    let op = f.engine.last_op().await.unwrap().expect("undoable");
+    f.engine.undo(op.id).await.unwrap();
+    assert_eq!(f.assert_whole(&f.engine).await, 0);
+}
+
+/// The same drop, then Printdex is closed before the share is back: the
+/// next open rejoins them.
+#[tokio::test(flavor = "multi_thread")]
+async fn share_drop_on_sidecar_rejoins_on_reopen() {
+    let f = MoveFx::new().await;
+    f.move_with_drop(3).await;
+    f.engine.close().await;
+    let engine = Engine::open(&f.dir.path().join("data")).await.unwrap();
+    assert_eq!(f.assert_whole(&engine).await, 2);
+}
+
+/// The same drop, then (share back, no monitor) the user renames m1: the
+/// split is settled first, so the sidecar goes along instead of staying
+/// behind for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn later_action_does_not_strand_a_split_sidecar() {
+    let f = MoveFx::new().await;
+    f.move_with_drop(3).await;
+    f.engine.rename_model(f.ids[1], "m1b").await.unwrap();
+    assert!(f.root.join("Shelf/m1b.stl").exists());
+    assert!(
+        f.root.join("Shelf/.m1b.stl.printdex.toml").exists(),
+        "the sidecar was left behind"
+    );
+    assert!(!f.root.join("Box/.m1.stl.printdex.toml").exists());
+}
+
+async fn wait_for(
+    events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
+    pick: impl Fn(&EngineEvent) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(e) if pick(&e) => return,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+    })
+    .await
+    .expect("event");
 }
 
 const TRIANGLE_STL: &str = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 10 5\nendloop\nendfacet\nendsolid t\n";
@@ -447,11 +563,37 @@ async fn share_drop_mid_backup_reports_offline() {
     repo.check(100.0).unwrap();
 }
 
+/// The share drops just as the backup starts reading it and rustic fails
+/// outright (rather than saving what it could): still an offline library,
+/// skipped, and the next run completes.
 #[tokio::test(flavor = "multi_thread")]
-async fn share_drop_mid_restore_resumes() {
+async fn share_drop_failing_backup_reports_offline() {
     let dir = tempfile::tempdir().unwrap();
-    let parts = ["Bin/a.stl", "Bin/b.stl", "Bin/c.stl"];
-    let (engine, lib, _) = backup_fixture(dir.path(), &parts).await;
+    let files = ["A/a.stl", "B/b.stl"];
+    let (engine, lib, _) = backup_fixture(dir.path(), &files).await;
+    // Read 0 is the offline check; read 1 is the backup's own.
+    let share = faults::arm_unmount_at(&lib.path, Op::Read, 1);
+    let runs = engine
+        .backup_now(BackupScope::Models(lib.id))
+        .await
+        .expect("a dropped share is not a failed backup");
+    assert!(share.fired() > 0, "the share never dropped");
+    drop(share);
+    assert!(runs[0].snapshot.is_none(), "{runs:?}");
+    assert_eq!(engine.backup_runs(1).await.unwrap()[0].result, "skipped");
+    let runs = engine
+        .backup_now(BackupScope::Models(lib.id))
+        .await
+        .unwrap();
+    assert_eq!(runs[0].snapshot.as_ref().unwrap().files, files.len() as u64);
+}
+
+const RESTORE_PARTS: [&str; 3] = ["Bin/a.stl", "Bin/b.stl", "Bin/c.stl"];
+
+/// Folder model `Bin` backed up, then its files deleted. Returns the
+/// engine, the library root, the model and the snapshot to restore.
+async fn restore_fixture(dir: &Path) -> (Engine, std::path::PathBuf, ModelId, String) {
+    let (engine, lib, _) = backup_fixture(dir, &RESTORE_PARTS).await;
     let root = lib.path.clone();
     let bin = find(&engine, "Bin").await;
     engine.set_sidecars(lib.id, false).await.unwrap();
@@ -460,40 +602,43 @@ async fn share_drop_mid_restore_resumes() {
         .await
         .unwrap();
     let snap = engine.model_snapshots(bin).await.unwrap()[0].id.clone();
-    for p in parts {
+    for p in RESTORE_PARTS {
         fs::remove_file(root.join(p)).unwrap();
     }
+    (engine, root, bin, snap)
+}
 
-    // Restored files are copied (another drive), and the share drops at
-    // the second copy. Each file takes three renames: into place beside
-    // its target (refused: another drive), the copy's own, and the last.
-    let cross: Vec<_> = [0, 3, 6]
+/// Makes every restored file a copy (another drive). Each file takes
+/// three renames in `put_restored`: into a temporary beside its target
+/// (refused here: another drive), `copy_file_durable`'s own rename, and
+/// the last one to its name; so renames 0, 3 and 6 are the first of each
+/// file. This pins that sequence: if it changes, these indexes must too
+/// (the tests' `fired()` checks catch it drifting).
+fn restore_by_copy(root: &Path) -> Vec<faults::FaultGuard> {
+    [0, 3, 6]
         .into_iter()
         .map(|k| {
             faults::arm(
-                &root,
+                root,
                 Op::Rename,
                 k,
                 Action::Fail(std::io::ErrorKind::CrossesDevices),
             )
         })
-        .collect();
-    let share = faults::arm_unmount_at(&root, Op::Copy, 1);
-    let r = engine
-        .restore_model(bin, &snap, ModelRestoreDest::Original)
-        .await;
-    assert!(share.fired() > 0, "the share never dropped: {r:?}");
-    assert!(r.is_err(), "{r:?}");
-    drop(share);
-    drop(cross);
+        .collect()
+}
 
-    // No half-restored file: each is missing or whole, nothing temporary.
+/// No half-restored file in `Bin`: each is missing or whole, nothing
+/// temporary. Returns how many are there.
+fn assert_no_partial_restore(root: &Path) -> usize {
     let mut restored = 0;
     for e in fs::read_dir(root.join("Bin")).unwrap() {
         let e = e.unwrap();
         let name = e.file_name().to_string_lossy().into_owned();
         assert!(
-            parts.iter().any(|p| p.ends_with(&format!("/{name}"))),
+            RESTORE_PARTS
+                .iter()
+                .any(|p| p.ends_with(&format!("/{name}"))),
             "stray file {name}"
         );
         assert_eq!(
@@ -503,7 +648,27 @@ async fn share_drop_mid_restore_resumes() {
         );
         restored += 1;
     }
-    assert!(restored < parts.len());
+    restored
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_drop_mid_restore_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = RESTORE_PARTS;
+    let (engine, root, bin, snap) = restore_fixture(dir.path()).await;
+
+    // The share drops at the second copy.
+    let cross = restore_by_copy(&root);
+    let share = faults::arm_unmount_at(&root, Op::Copy, 1);
+    let r = engine
+        .restore_model(bin, &snap, ModelRestoreDest::Original)
+        .await;
+    assert!(share.fired() > 0, "the share never dropped: {r:?}");
+    assert!(r.is_err(), "{r:?}");
+    drop(share);
+    drop(cross);
+
+    assert!(assert_no_partial_restore(&root) < parts.len());
 
     // The share is back: a retry completes.
     engine
@@ -511,6 +676,67 @@ async fn share_drop_mid_restore_resumes() {
         .await
         .unwrap();
     for p in parts {
+        assert_eq!(fs::read_to_string(root.join(p)).unwrap(), p);
+    }
+}
+
+/// The share drops while the second file's bytes are being copied: its
+/// temporary file exists and holds part of the file. Nothing partial or
+/// temporary is left, and a retry completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn share_drop_mid_bytes_leaves_no_partial_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, root, bin, snap) = restore_fixture(dir.path()).await;
+    let cross = restore_by_copy(&root);
+    let half_written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // `to` is the restore's own temporary; the copy writes into a
+    // temporary of that, which already exists here.
+    let half = {
+        let half_written = half_written.clone();
+        faults::arm(
+            &root,
+            Op::Copy,
+            1,
+            Action::Before(Box::new(move |to| {
+                let prefix = format!(".{}.tmp-", to.file_name().unwrap().to_string_lossy());
+                for e in fs::read_dir(to.parent().unwrap()).unwrap() {
+                    let e = e.unwrap();
+                    if e.file_name().to_string_lossy().starts_with(&prefix) {
+                        fs::write(e.path(), "Bin/b.").unwrap();
+                        half_written.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            })),
+        )
+    };
+    let dropped = faults::arm(
+        &root,
+        Op::Copy,
+        1,
+        Action::Fail(std::io::ErrorKind::NotConnected),
+    );
+    let r = engine
+        .restore_model(bin, &snap, ModelRestoreDest::Original)
+        .await;
+    assert_eq!(dropped.fired(), 1, "{r:?}");
+    assert_eq!(
+        half_written.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no temporary file existed mid-copy"
+    );
+    assert!(r.is_err(), "{r:?}");
+    drop((half, dropped, cross));
+    assert_eq!(
+        assert_no_partial_restore(&root),
+        1,
+        "only a.stl was restored"
+    );
+
+    engine
+        .restore_model(bin, &snap, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    for p in RESTORE_PARTS {
         assert_eq!(fs::read_to_string(root.join(p)).unwrap(), p);
     }
 }
@@ -542,12 +768,10 @@ async fn stall_does_not_block_ui_queries() {
         assert!(!scan.is_finished(), "the scan never reached the stall");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let started = std::time::Instant::now();
     let hits = tokio::time::timeout(Duration::from_millis(500), engine.search("M", 50))
         .await
         .expect("search waited for the stalled share")
         .unwrap();
-    assert!(started.elapsed() < Duration::from_millis(500));
     assert!(!hits.is_empty());
     assert!(!scan.is_finished(), "the stall was over too soon to tell");
     scan.await.unwrap().unwrap();

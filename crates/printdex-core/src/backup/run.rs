@@ -380,6 +380,13 @@ impl Engine {
                 }
                 other => other?,
             };
+            if snap.errors > 0 {
+                tracing::warn!(
+                    errors = snap.errors,
+                    snapshot = %snap.id,
+                    "model backup left out files it could not read"
+                );
+            }
             thin(repo, &host, &tag);
             Ok(Some(snap))
         })

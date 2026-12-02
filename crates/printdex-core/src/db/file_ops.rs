@@ -174,9 +174,10 @@ impl Db {
 
     /// After a failed action: keeps only steps `seqs` of op `id` (the
     /// models that could not be put back and stayed at their new place)
-    /// and marks it done, so undo can put those back once their folder is
-    /// reachable again.
-    pub async fn keep_stuck_steps(&self, id: i64, seqs: &[usize]) -> Result<()> {
+    /// and sets its state: `Done`, so undo can put those back once their
+    /// folder is reachable again, or `Planned` while one of them is apart
+    /// from its sidecar, for `Engine::reconcile_ops` to settle first.
+    pub async fn keep_stuck_steps(&self, id: i64, seqs: &[usize], state: OpState) -> Result<()> {
         let mut tx = self.writer().begin().await?;
         let all: Vec<i64> = sqlx::query_scalar("SELECT seq FROM file_op_steps WHERE op_id = ?")
             .bind(id)
@@ -191,7 +192,7 @@ impl Db {
                 .await?;
         }
         sqlx::query("UPDATE file_ops SET state = ? WHERE id = ?")
-            .bind(OpState::Done.as_str())
+            .bind(state.as_str())
             .bind(id)
             .execute(&mut *tx)
             .await?;
