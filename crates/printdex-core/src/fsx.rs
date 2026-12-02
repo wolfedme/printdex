@@ -127,10 +127,16 @@ const RESTORED_INFIX: &str = ".restored-";
 /// [`sweep_temp_files`] removes.
 const TEMP_INFIX: &str = ".tmp-";
 
-/// Start of the name of the file a scan creates (and its temporary sibling,
-/// which starts the same way) to see whether a library can be written to.
-/// The watcher ignores these names.
+/// Start of the name of the file a scan creates to see whether a library
+/// can be written to. Its temporary sibling is `.` plus this plus
+/// `<pid>.tmp-<uuid>`, see [`is_temp_name`].
 pub const PROBE_PREFIX: &str = ".printdex-probe-";
+
+/// Whether `name` is the write probe a scan makes, or its temporary file.
+pub fn is_probe_name(name: &str) -> bool {
+    name.starts_with(PROBE_PREFIX)
+        || (is_temp_name(name) && name.get(1..).is_some_and(|n| n.starts_with(PROBE_PREFIX)))
+}
 
 /// Infix of the name a case-only rename parks the user's own entry under
 /// between its two steps. [`sweep_temp_files`] never matches it: a leftover
@@ -774,9 +780,10 @@ pub fn sweep_temp_files(dir: &Path, older_than: Duration) {
     }
 }
 
-/// `.<name>.tmp-<32 lowercase hex>` (non-empty name) or
+/// Whether `n` is a temporary file of [`durable_write`] and the like, whatever
+/// it was written for: `.<name>.tmp-<32 lowercase hex>` (non-empty name) or
 /// `.printdex-<16 lowercase hex>.tmp`.
-fn is_temp_name(n: &str) -> bool {
+pub fn is_temp_name(n: &str) -> bool {
     fn is_hex(s: &str, len: usize) -> bool {
         s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }

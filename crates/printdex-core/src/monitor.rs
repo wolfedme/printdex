@@ -275,9 +275,9 @@ fn relevant(root: &Path, path: &Path) -> Option<String> {
         parts.push(name);
     }
     if !cut
-        && parts
-            .last()
-            .is_some_and(|n| is_sidecar_name(n) || n.starts_with(crate::fsx::PROBE_PREFIX))
+        && parts.last().is_some_and(|n| {
+            is_sidecar_name(n) || crate::fsx::is_probe_name(n) || crate::fsx::is_temp_name(n)
+        })
     {
         return None;
     }
@@ -501,11 +501,21 @@ mod tests {
         assert_eq!(relevant(root, Path::new("/elsewhere/x")), None);
         assert_eq!(relevant(root, Path::new("/lib/a/.printdex.toml")), None);
         assert_eq!(relevant(root, Path::new("/lib/.b.stl.printdex.toml")), None);
-        // The write probe a full scan makes, and its temporary file.
-        assert_eq!(relevant(root, Path::new("/lib/.printdex-probe-42")), None);
+        // The write probe a full scan makes, and its temporary file, and
+        // the temporary file of a sidecar write: named the way fsx names them.
+        let probe = root.join(format!("{}42", crate::fsx::PROBE_PREFIX));
+        assert_eq!(relevant(root, &probe), None);
+        for target in [
+            probe,
+            root.join("a/.printdex.toml"),
+            root.join("a/.b.stl.printdex.toml"),
+        ] {
+            let tmp = crate::fsx::temp_path(&target).unwrap();
+            assert_eq!(relevant(root, &tmp), None, "{tmp:?}");
+        }
         assert_eq!(
-            relevant(root, Path::new("/lib/.printdex-probe-42.tmp-0123abcd")),
-            None
+            relevant(root, Path::new("/lib/.tmp-notatemp")).as_deref(),
+            Some(".tmp-notatemp")
         );
     }
 
