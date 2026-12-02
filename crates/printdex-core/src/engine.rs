@@ -66,6 +66,7 @@ pub struct Engine {
     /// Holds `locks/instance.lock` until `close` or the last clone drops, so only
     /// one Printdex runs on a data folder.
     pub(crate) instance: Arc<Mutex<Option<std::fs::File>>>,
+    data_on_share: bool,
 }
 
 /// Removes a library from the "scanning" set on every exit path. Holds the
@@ -155,6 +156,15 @@ fn lock(m: &Mutex<HashSet<LibraryId>>) -> std::sync::MutexGuard<'_, HashSet<Libr
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Knobs for [`Engine::open_with_options`]. The default is what production
+/// uses: everything detected.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenOptions {
+    /// Treat the data folder as this kind of storage instead of detecting
+    /// it (tests only).
+    pub force_data_kind: Option<LibraryKind>,
+}
+
 impl Engine {
     /// Opens the engine with its database at `data_dir/printdex.db` and its
     /// caches in `data_dir/cache`, creating folders and database if needed.
@@ -176,6 +186,17 @@ impl Engine {
         cache_dir: &Path,
         fs: Arc<dyn Fs>,
     ) -> Result<Engine> {
+        Engine::open_with_options(data_dir, cache_dir, fs, OpenOptions::default()).await
+    }
+
+    /// Like [`Engine::open_with_fs`], with `options` (tests force the
+    /// storage kind of the data folder).
+    pub async fn open_with_options(
+        data_dir: &Path,
+        cache_dir: &Path,
+        fs: Arc<dyn Fs>,
+        options: OpenOptions,
+    ) -> Result<Engine> {
         let db_path = data_dir.join(DB_FILE);
         std::fs::create_dir_all(data_dir).map_err(|source| {
             crate::db::classify_open_error(
@@ -190,8 +211,13 @@ impl Engine {
         let instance = instance_lock(data_dir, &db_path)?;
         crate::backup::restore::apply_staged(data_dir)?;
         sweep_data_dir(data_dir).await;
+        // A share has no shared memory for WAL: use the rollback journal.
+        let kind = options
+            .force_data_kind
+            .unwrap_or_else(|| crate::volume::kind_for(data_dir, &crate::volume::mounts()));
+        let data_on_share = kind == LibraryKind::Network;
         let opened = async {
-            let db = Db::open(&db_path).await?;
+            let db = Db::open_with(&db_path, crate::db::journal_mode_for(kind)).await?;
             let install = db.install_id().await?;
             Ok::<_, CoreError>((db, install))
         };
@@ -222,6 +248,7 @@ impl Engine {
             secrets: Arc::new(crate::backup::secrets::Store::default()),
             sync: Arc::new(crate::sync::run::SyncState::default()),
             instance: Arc::new(Mutex::new(Some(instance))),
+            data_on_share,
         };
         match engine.reconcile_ops().await {
             Ok(names) => *engine.recovered.lock().unwrap_or_else(|p| p.into_inner()) = names,
@@ -280,6 +307,12 @@ impl Engine {
         }
         tracing::warn!(path = %aside.display(), "set the damaged database aside");
         Ok(aside)
+    }
+
+    /// Whether the data folder is on a network share (it then uses the
+    /// slower rollback journal instead of WAL).
+    pub fn data_on_share(&self) -> bool {
+        self.data_on_share
     }
 
     /// This install's id (the host name of its backups).

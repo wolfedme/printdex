@@ -792,11 +792,21 @@ fn storage(app: &App, p: Palette) -> Element<'_, Message> {
             (!app.clearing_cache && app.cache_usage.is_some_and(|b| b > 0))
                 .then_some(Message::ClearCache),
         );
+    let on_share = app.engine.as_ref().is_some_and(|e| e.data_on_share());
+    let share_note: Element<'_, Message> = if on_share {
+        text(t("settings-data-on-share"))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_3)
+            .into()
+    } else {
+        column![].into()
+    };
     column![
         text(t("settings-storage"))
             .size(theme::SIZE_TITLE)
             .font(theme::FONT_BOLD)
             .color(p.n.ink),
+        share_note,
         setting(
             p,
             t("settings-cache-limit"),

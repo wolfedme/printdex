@@ -203,6 +203,7 @@ settings-reduce-motion = Reduce motion
 settings-reduce-motion-body = No lifting or scaling. Colour fades stay.
 settings-about = About
 settings-storage = Storage
+settings-data-on-share = Your Printdex data is on a network share. It works, but it is slower and only one computer should open it at a time.
 settings-apps = Apps
 settings-apps-body = Open models straight in your slicer. Pick an app per file type; Printdex hands it the files and nothing else.
 settings-apps-format = { $format } files

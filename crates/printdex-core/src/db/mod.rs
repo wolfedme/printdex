@@ -77,12 +77,27 @@ impl Db {
     /// the pools are closed again on failure, so their closing can't
     /// checkpoint either (only the last connection to close does).
     pub async fn open(path: &Path) -> Result<Db> {
-        let guard = if path.exists() {
+        Db::open_with(path, SqliteJournalMode::Wal).await
+    }
+
+    /// Like [`Db::open`], with the journal `mode` chosen by the caller (see
+    /// [`journal_mode_for`]). Switching a WAL database to another mode
+    /// needs every other connection closed, so the pre-check connection is
+    /// released first when `mode` isn't WAL (the pre-check has passed by
+    /// then, and the switch itself runs on the writer connection).
+    pub async fn open_with(path: &Path, mode: SqliteJournalMode) -> Result<Db> {
+        let mut guard = if path.exists() {
             Some(check_existing(path).await?)
         } else {
             None
         };
-        let opened = Db::open_pools(path).await;
+        if mode != SqliteJournalMode::Wal
+            && let Some(g) = guard.take()
+        {
+            use sqlx::Connection;
+            let _ = g.close().await;
+        }
+        let opened = Db::open_pools(path, mode).await;
         if let Some(guard) = guard {
             use sqlx::Connection;
             let _ = guard.close().await;
@@ -90,10 +105,10 @@ impl Db {
         opened
     }
 
-    async fn open_pools(path: &Path) -> Result<Db> {
+    async fn open_pools(path: &Path, mode: SqliteJournalMode) -> Result<Db> {
         let base = SqliteConnectOptions::from_str("sqlite://")?
             .filename(path)
-            .journal_mode(SqliteJournalMode::Wal)
+            .journal_mode(mode)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
@@ -153,6 +168,16 @@ impl Db {
     /// The reader pool, so searches never wait behind a scan's writes.
     pub(crate) fn reader(&self) -> &SqlitePool {
         &self.reader
+    }
+}
+
+/// The journal mode for a data folder on `kind` of storage. WAL needs
+/// shared memory that SMB and NFS don't provide, so a network share gets
+/// the rollback journal; everything else keeps WAL.
+pub fn journal_mode_for(kind: LibraryKind) -> SqliteJournalMode {
+    match kind {
+        LibraryKind::Network => SqliteJournalMode::Delete,
+        LibraryKind::Local | LibraryKind::Removable => SqliteJournalMode::Wal,
     }
 }
 
@@ -490,5 +515,23 @@ mod size_tests {
         assert_eq!(size_to_db(u64::MAX), i64::MAX);
         assert_eq!(size_to_db(7), 7);
         assert_eq!(index_to_db(3), 3);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_kind_uses_rollback_journal() {
+        assert_eq!(
+            journal_mode_for(LibraryKind::Network),
+            SqliteJournalMode::Delete
+        );
+        assert_eq!(journal_mode_for(LibraryKind::Local), SqliteJournalMode::Wal);
+        assert_eq!(
+            journal_mode_for(LibraryKind::Removable),
+            SqliteJournalMode::Wal
+        );
     }
 }
