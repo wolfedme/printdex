@@ -313,12 +313,71 @@ fn parse_model<R: Read + Seek>(
     Ok(file)
 }
 
+/// A component's transform, converted from its parent's units into the
+/// units of the model file it points at.
+fn component_transform(
+    files: &HashMap<String, ModelFile>,
+    parent_scale: f32,
+    c: &Component,
+    target: &str,
+) -> Mat {
+    let mut local = c.transform;
+    let child_scale = files.get(target).map_or(1.0, |f| f.scale);
+    if child_scale != 0.0 && parent_scale != child_scale {
+        for v in local.iter_mut().skip(9) {
+            *v *= parent_scale / child_scale;
+        }
+    }
+    local
+}
+
+/// Triangles and object instances one object expands to, both
+/// saturating. Components can reuse an object many times at every level,
+/// so a small file can describe more geometry than any memory holds; this
+/// counts it without building it. `memo` holds finished objects.
+fn expansion(
+    files: &HashMap<String, ModelFile>,
+    file: &str,
+    id: u32,
+    depth: u32,
+    memo: &mut HashMap<(String, u32), (u64, u64)>,
+) -> Result<(u64, u64)> {
+    if depth > MAX_DEPTH {
+        return Err(malformed("components nested too deep in 3MF"));
+    }
+    if let Some(&hit) = memo.get(&(file.to_owned(), id)) {
+        return Ok(hit);
+    }
+    let Some(model) = files.get(file) else {
+        return Err(malformed(format!("missing model file {file}")));
+    };
+    let Some(obj) = model.objects.get(&id) else {
+        return Err(malformed(format!("missing object {id} in 3MF")));
+    };
+    let total = match obj {
+        Object::Mesh { tris, .. } => (tris.len() as u64, 1),
+        Object::Components(comps) => {
+            let (mut tris, mut instances) = (0u64, 1u64);
+            for c in comps {
+                let target = c.path.as_deref().map_or(file.to_owned(), normalize);
+                let (t, i) = expansion(files, &target, c.id, depth + 1, memo)?;
+                tris = tris.saturating_add(t);
+                instances = instances.saturating_add(i);
+            }
+            (tris, instances)
+        }
+    };
+    memo.insert((file.to_owned(), id), total);
+    Ok(total)
+}
+
 fn flatten(
     files: &HashMap<String, ModelFile>,
     file: &str,
     id: u32,
     mat: &Mat,
     depth: u32,
+    limits: Limits,
     out: &mut Mesh,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
@@ -332,6 +391,10 @@ fn flatten(
     };
     match obj {
         Object::Mesh { verts, tris } => {
+            let total = (out.triangles() as u64).saturating_add(tris.len() as u64);
+            if total > limits.max_triangles {
+                return Err(MeshError::TooLarge { triangles: total });
+            }
             let s = model.scale;
             // Indices were checked when the object was read.
             let p = |i: u32| {
@@ -349,14 +412,16 @@ fn flatten(
             for c in comps {
                 let target = c.path.as_deref().map_or(file.to_owned(), normalize);
                 // A component's transform is in its parent's units.
-                let mut local = c.transform;
-                let child_scale = files.get(&target).map_or(1.0, |f| f.scale);
-                if child_scale != 0.0 && model.scale != child_scale {
-                    for v in &mut local[9..] {
-                        *v *= model.scale / child_scale;
-                    }
-                }
-                flatten(files, &target, c.id, &then(&local, mat), depth + 1, out)?;
+                let local = component_transform(files, model.scale, c, &target);
+                flatten(
+                    files,
+                    &target,
+                    c.id,
+                    &then(&local, mat),
+                    depth + 1,
+                    limits,
+                    out,
+                )?;
             }
         }
     }
@@ -406,13 +471,28 @@ fn read_from<R: Read + Seek>(mut zip: zip::ZipArchive<R>, limits: Limits) -> Res
         files.insert(name, file);
     }
 
-    let mut mesh = Mesh::default();
     let build = files
         .get(&root)
         .map(|f| f.build.clone())
         .unwrap_or_default();
+    // Count what the build expands to before building any of it.
+    let mut memo = HashMap::new();
+    let (mut total, mut instances) = (0u64, 0u64);
+    for (id, _) in &build {
+        let (t, i) = expansion(&files, &root, *id, 0, &mut memo)?;
+        total = total.saturating_add(t);
+        instances = instances.saturating_add(i);
+    }
+    if total > limits.max_triangles {
+        return Err(MeshError::TooLarge { triangles: total });
+    }
+    // Empty objects cost nothing to count but still take a walk each.
+    if instances > limits.max_triangles.max(1 << 20) {
+        return Err(malformed("too many component instances in 3MF"));
+    }
+    let mut mesh = Mesh::default();
     for (id, mat) in build {
-        flatten(&files, &root, id, &mat, 0, &mut mesh)?;
+        flatten(&files, &root, id, &mat, 0, limits, &mut mesh)?;
     }
     Ok(mesh)
 }
@@ -832,6 +912,29 @@ mod tests {
             read_from(simple(&model(&tetra(1), r#"<item objectid="1"/>"#)), limits),
             Err(MeshError::TooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn component_expansion_is_counted() {
+        // One triangle, then 16 levels that each use the level below 10
+        // times: 10^16 triangles from a few KB.
+        let mut res = String::from(
+            r#"<object id="1" type="model"><mesh><vertices>
+<vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/>
+</vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>"#,
+        );
+        for id in 2..=17 {
+            res.push_str(&format!(r#"<object id="{id}"><components>"#));
+            for _ in 0..10 {
+                res.push_str(&format!(r#"<component objectid="{}"/>"#, id - 1));
+            }
+            res.push_str("</components></object>");
+        }
+        let zip = simple(&model(&res, r#"<item objectid="17"/>"#));
+        let start = std::time::Instant::now();
+        let r = read_from(zip, Limits::default());
+        assert!(matches!(r, Err(MeshError::TooLarge { .. })), "{r:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

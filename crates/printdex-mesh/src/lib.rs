@@ -115,6 +115,10 @@ impl Mesh {
     }
 }
 
+/// Memory one loaded triangle costs, in bytes: 36 for its positions plus
+/// the parser's working copies.
+pub const BYTES_PER_TRIANGLE: u64 = 48;
+
 /// Safety limits for loading untrusted files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -129,6 +133,18 @@ impl Default for Limits {
         Limits {
             max_triangles: 50_000_000,
             max_entry_bytes: 2 << 30,
+        }
+    }
+}
+
+impl Limits {
+    /// Limits that keep a load within `budget_bytes` of memory (and never
+    /// above the defaults).
+    pub fn for_bytes(budget_bytes: u64) -> Limits {
+        let d = Limits::default();
+        Limits {
+            max_triangles: d.max_triangles.min(budget_bytes / BYTES_PER_TRIANGLE),
+            max_entry_bytes: d.max_entry_bytes.min(budget_bytes),
         }
     }
 }
@@ -206,6 +222,14 @@ mod tests {
             positions: vec![[f32::NAN; 3], [f32::INFINITY; 3]],
         };
         assert_eq!(none.bounds(), None);
+    }
+
+    #[test]
+    fn limits_for_bytes() {
+        let l = Limits::for_bytes(768 << 20);
+        assert_eq!(l.max_triangles, (768 << 20) / 48);
+        assert_eq!(l.max_entry_bytes, 768 << 20);
+        assert_eq!(Limits::for_bytes(u64::MAX), Limits::default());
     }
 
     #[test]

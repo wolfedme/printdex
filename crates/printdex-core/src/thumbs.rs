@@ -47,6 +47,8 @@ pub const THUMB_HEIGHT: u32 = 288;
 const CACHE_VERSION: &str = "v2";
 /// Mesh memory allowed in flight across all jobs, in MiB.
 pub const BUDGET_MIB: u32 = 768;
+/// Most triangles the 3D viewer loads, whatever the budget allows.
+pub const VIEWER_MAX_TRIANGLES: u64 = 20_000_000;
 /// Largest folder image decoded for a cover.
 const MAX_IMAGE_BYTES: u64 = 64 << 20;
 /// Default size limit of the thumbnail cache.
@@ -213,7 +215,12 @@ pub(crate) fn weight(format: PrintableFormat, size: u64) -> u32 {
         PrintableFormat::Obj => 1.0,
         PrintableFormat::ThreeMf => 6.0,
     };
-    let mib = (size as f64 * factor / f64::from(1u32 << 20))
+    mib(size as f64 * factor)
+}
+
+/// `bytes` in whole MiB, clamped to [1, BUDGET_MIB].
+fn mib(bytes: f64) -> u32 {
+    let mib = (bytes / f64::from(1u32 << 20))
         .ceil()
         .clamp(1.0, f64::from(BUDGET_MIB));
     #[expect(
@@ -223,6 +230,93 @@ pub(crate) fn weight(format: PrintableFormat, size: u64) -> u32 {
     )]
     let weight = mib as u32;
     weight
+}
+
+/// Memory weight of loading the file at `path`. For a 3MF this is the
+/// uncompressed size of its model parts, read from the zip's central
+/// directory (nothing is decompressed), since a small archive can hold
+/// huge XML; when that can't be read, [`weight`]'s estimate. Blocking.
+pub(crate) fn weight_of(format: PrintableFormat, path: &Path, size: u64) -> u32 {
+    if format == PrintableFormat::ThreeMf
+        && let Some(bytes) = threemf_model_bytes(path)
+    {
+        return mib(bytes as f64);
+    }
+    weight(format, size)
+}
+
+/// Sum of the uncompressed sizes of the `.model` entries of the 3MF at
+/// `path`, as the central directory states them.
+fn threemf_model_bytes(path: &Path) -> Option<u64> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    let models: Vec<usize> = (0..zip.len())
+        .filter(|&i| {
+            zip.name_for_index(i)
+                .and_then(Result::ok)
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".model"))
+        })
+        .collect();
+    let mut total = 0u64;
+    for i in models {
+        total = total.saturating_add(zip.by_index_raw(i).ok()?.size());
+    }
+    Some(total)
+}
+
+/// [`weight_of`] off the async threads.
+async fn weight_of_source(src: &PartSource) -> u32 {
+    let (format, path, size) = (src.format, src.path.clone(), src.size);
+    if format != PrintableFormat::ThreeMf {
+        return weight(format, size);
+    }
+    tokio::task::spawn_blocking(move || weight_of(format, &path, size))
+        .await
+        .unwrap_or_else(|_| weight(format, size))
+}
+
+/// Mesh limits for a load holding a permit of `permit_mib`, with at most
+/// `max_triangles` triangles.
+fn budget_limits(permit_mib: u32, max_triangles: u64) -> printdex_mesh::Limits {
+    let mut limits = printdex_mesh::Limits::for_bytes(u64::from(permit_mib) << 20);
+    limits.max_triangles = limits.max_triangles.min(max_triangles);
+    limits
+}
+
+/// Runs `job` on the CPU pool under the shared memory budget: first
+/// holding a permit of `weight` MiB with mesh limits that fit it; when the
+/// file turns out bigger than its weight suggested (component instances,
+/// compact OBJ), once more holding the whole budget. Either way the load
+/// stays within the budget.
+async fn budgeted<T, F>(
+    budget: &Semaphore,
+    weight: u32,
+    max_triangles: u64,
+    job: F,
+) -> Result<T, ThumbFailure>
+where
+    T: Send + 'static,
+    F: Fn(printdex_mesh::Limits) -> Result<T, ThumbFailure> + Send + Sync + 'static,
+{
+    let job = Arc::new(job);
+    let mut mib = weight.min(BUDGET_MIB);
+    loop {
+        let Ok(permit) = budget.acquire_many(mib).await else {
+            return Err(ThumbFailure::Unreadable);
+        };
+        let limits = budget_limits(mib, max_triangles);
+        let run = job.clone();
+        let result = run_cpu(move || crate::diagnostics::recovering(|| run(limits))).await;
+        drop(permit);
+        match result {
+            Err(ThumbFailure::TooLarge)
+                if mib < BUDGET_MIB && budget_limits(BUDGET_MIB, max_triangles) != limits =>
+            {
+                mib = BUDGET_MIB;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Handle to the thumbnail workers. Cheap to clone.
@@ -378,37 +472,18 @@ impl ThumbnailService {
                 return Err(ThumbFailure::Unreadable);
             }
         };
-        let Ok(_permit) = self
-            .inner
-            .budget
-            .acquire_many(weight(src.format, src.size))
-            .await
-        else {
-            return Err(ThumbFailure::Unreadable);
-        };
         let target = match detail {
             Detail::Preview => printdex_mesh::PREVIEW_TRIANGLES,
             Detail::Full => FULL_DETAIL_TRIANGLES,
         };
+        let weight = weight_of_source(&src).await;
         let (path, format, material) = (src.path.clone(), src.format, src.material);
-        run_cpu(move || {
-            crate::diagnostics::recovering(|| {
-                let mesh = load_mesh(&path, format)?;
-                let bounds = mesh.bounds().ok_or(ThumbFailure::Invalid)?;
-                let triangles = mesh.triangles();
-                let mesh = printdex_mesh::decimate(mesh, target);
-                let normals = (mesh.triangles() <= SMOOTH_PREVIEW_TRIANGLES)
-                    .then(|| printdex_mesh::corner_normals(&mesh));
-                Ok(Preview {
-                    normals,
-                    decimated: mesh.triangles() < triangles,
-                    mesh,
-                    dims: bounds.size(),
-                    triangles: triangles as u64,
-                    material,
-                })
-            })
-        })
+        budgeted(
+            &self.inner.budget,
+            weight,
+            VIEWER_MAX_TRIANGLES,
+            move |limits| build_preview(&path, format, material, target, limits),
+        )
         .await
     }
 
@@ -663,16 +738,42 @@ struct Rendered {
     triangles: u64,
 }
 
-fn load_mesh(path: &Path, format: PrintableFormat) -> Result<printdex_mesh::Mesh, ThumbFailure> {
+/// Loads the part at `path` for the viewer, decimated to `target`.
+fn build_preview(
+    path: &Path,
+    format: PrintableFormat,
+    material: printdex_render::Material,
+    target: usize,
+    limits: printdex_mesh::Limits,
+) -> Result<Preview, ThumbFailure> {
+    let mesh = load_mesh(path, format, limits)?;
+    let bounds = mesh.bounds().ok_or(ThumbFailure::Invalid)?;
+    let triangles = mesh.triangles();
+    let mesh = printdex_mesh::decimate(mesh, target);
+    let normals = (mesh.triangles() <= SMOOTH_PREVIEW_TRIANGLES)
+        .then(|| printdex_mesh::corner_normals(&mesh));
+    Ok(Preview {
+        normals,
+        decimated: mesh.triangles() < triangles,
+        mesh,
+        dims: bounds.size(),
+        triangles: triangles as u64,
+        material,
+    })
+}
+
+fn load_mesh(
+    path: &Path,
+    format: PrintableFormat,
+    limits: printdex_mesh::Limits,
+) -> Result<printdex_mesh::Mesh, ThumbFailure> {
     use printdex_mesh::MeshError;
     crate::fsx::faults::check(crate::fsx::faults::Op::Read, path)
         .map_err(|_| ThumbFailure::Unreadable)?;
-    printdex_mesh::load(path, mesh_format(format), printdex_mesh::Limits::default()).map_err(|e| {
-        match e {
-            MeshError::Io(_) => ThumbFailure::Unreadable,
-            MeshError::TooLarge { .. } => ThumbFailure::TooLarge,
-            MeshError::Malformed(_) => ThumbFailure::Invalid,
-        }
+    printdex_mesh::load(path, mesh_format(format), limits).map_err(|e| match e {
+        MeshError::Io(_) => ThumbFailure::Unreadable,
+        MeshError::TooLarge { .. } => ThumbFailure::TooLarge,
+        MeshError::Malformed(_) => ThumbFailure::Invalid,
     })
 }
 
@@ -695,8 +796,9 @@ fn render_part(
     format: PrintableFormat,
     material: printdex_render::Material,
     gpu: &Gpu,
+    limits: printdex_mesh::Limits,
 ) -> Result<Rendered, ThumbFailure> {
-    let mesh = load_mesh(path, format)?;
+    let mesh = load_mesh(path, format, limits)?;
     let Some(bounds) = mesh.bounds() else {
         return Err(ThumbFailure::Invalid);
     };
@@ -885,13 +987,11 @@ impl Inner {
         if let Some(hit) = self.cached(&key).await {
             return hit;
         }
-        let Ok(_permit) = self.budget.acquire_many(weight(src.format, src.size)).await else {
-            return Outcome::Failed(ThumbFailure::Unreadable);
-        };
+        let weight = weight_of_source(src).await;
         let (path, format, material, gpu) =
             (src.path.clone(), src.format, src.material, self.gpu.clone());
-        match run_cpu(move || {
-            crate::diagnostics::recovering(|| render_part(&path, format, material, &gpu))
+        match budgeted(&self.budget, weight, u64::MAX, move |limits| {
+            render_part(&path, format, material, &gpu, limits)
         })
         .await
         {
@@ -1023,6 +1123,108 @@ mod tests {
         assert_eq!(weight(PrintableFormat::Stl, 10), 1);
         assert_eq!(weight(PrintableFormat::Stl, 300 << 20), 450);
         assert_eq!(weight(PrintableFormat::ThreeMf, 1 << 30), BUDGET_MIB);
+    }
+
+    #[test]
+    fn threemf_weight_uses_uncompressed_size() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bomb.3mf");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        w.start_file("3D/3dmodel.model", opts).unwrap();
+        w.write_all(b"<model><!--").unwrap();
+        let zeros = vec![b'0'; 1 << 20];
+        for _ in 0..200 {
+            w.write_all(&zeros).unwrap();
+        }
+        w.write_all(b"--></model>").unwrap();
+        w.finish().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size < 1 << 20, "compressed to {size} bytes");
+        assert!(weight_of(PrintableFormat::ThreeMf, &path, size) >= 200);
+        // Unreadable archives fall back to six times the file size.
+        let junk = dir.path().join("junk.3mf");
+        std::fs::write(&junk, vec![7u8; 3 << 20]).unwrap();
+        assert_eq!(weight_of(PrintableFormat::ThreeMf, &junk, 3 << 20), 18);
+        assert_eq!(weight_of(PrintableFormat::Stl, &junk, 10), 1);
+    }
+
+    fn cube_stl(dir: &Path) -> PathBuf {
+        let mut m = printdex_mesh::Mesh::default();
+        for _ in 0..12 {
+            m.positions
+                .extend_from_slice(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0]]);
+        }
+        let mut bytes = vec![0u8; 80];
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+        for t in m.positions.chunks(3) {
+            bytes.extend_from_slice(&[0u8; 12]);
+            for p in t {
+                for v in p {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            bytes.extend_from_slice(&[0u8; 2]);
+        }
+        let path = dir.join("cube.stl");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn preview_refuses_over_viewer_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = cube_stl(dir.path());
+        let build = |cap| {
+            build_preview(
+                &path,
+                PrintableFormat::Stl,
+                printdex_render::Material::Unknown,
+                printdex_mesh::PREVIEW_TRIANGLES,
+                budget_limits(1, cap),
+            )
+        };
+        assert_eq!(build(11).unwrap_err(), ThumbFailure::TooLarge);
+        assert_eq!(build(VIEWER_MAX_TRIANGLES).unwrap().triangles, 12);
+        // The permit bounds it too: one MiB holds 21845 triangles.
+        assert_eq!(budget_limits(1, VIEWER_MAX_TRIANGLES).max_triangles, 21845);
+        assert_eq!(
+            budget_limits(BUDGET_MIB, VIEWER_MAX_TRIANGLES),
+            printdex_mesh::Limits::for_bytes(u64::from(BUDGET_MIB) << 20)
+        );
+    }
+
+    #[tokio::test]
+    async fn underweighted_load_retries_with_the_whole_budget() {
+        let budget = Semaphore::new(BUDGET_MIB as usize);
+        let full = budget_limits(BUDGET_MIB, u64::MAX).max_triangles;
+        // Needs more than one MiB holds: retried once with everything.
+        let need = |n: u64| {
+            move |l: printdex_mesh::Limits| {
+                if l.max_triangles >= n {
+                    Ok(l.max_triangles)
+                } else {
+                    Err(ThumbFailure::TooLarge)
+                }
+            }
+        };
+        assert_eq!(
+            budgeted(&budget, 1, u64::MAX, need(100_000)).await,
+            Ok(full)
+        );
+        // More than the whole budget holds stays too large.
+        assert_eq!(
+            budgeted(&budget, 1, u64::MAX, need(full + 1)).await,
+            Err(ThumbFailure::TooLarge)
+        );
+        // A cap the first permit already reaches is not retried.
+        assert_eq!(
+            budgeted(&budget, 1, 10, need(11)).await,
+            Err(ThumbFailure::TooLarge)
+        );
+        assert_eq!(budget.available_permits(), BUDGET_MIB as usize);
     }
 
     #[tokio::test]
