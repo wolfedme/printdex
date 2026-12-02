@@ -83,7 +83,7 @@ impl Fx {
     }
 }
 
-/// Every file (not folder) under `dir`, relative to it.
+/// Every file (not folder) under `dir`, relative to it, with `/` separators, sorted.
 fn files_under(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -94,7 +94,9 @@ fn files_under(dir: &Path) -> Vec<String> {
             if e.file_type().unwrap().is_dir() {
                 stack.push(p);
             } else {
-                out.push(p.strip_prefix(dir).unwrap().display().to_string());
+                // `/`-separated on every OS, so callers can compare names.
+                let rel = p.strip_prefix(dir).unwrap().to_string_lossy();
+                out.push(rel.replace('\\', "/"));
             }
         }
     }
