@@ -512,6 +512,29 @@ async fn hung_share_action_does_not_hold_the_gate() {
     assert!(a.join("Hook/hook.stl").exists());
 }
 
+/// The share drops again between settling's reachability probe and the
+/// settle itself: nothing can be seen, so nothing is decided. The split
+/// stays Planned (not Failed, which would forget it) and settles once the
+/// share is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn share_drop_after_the_probe_keeps_the_split() {
+    let f = MoveFx::new().await;
+    f.move_with_drop(3).await;
+    assert_eq!(last_op_state(&f).await, printdex_core::OpState::Planned);
+    // Read 0 is the probe; the share is gone from the next read on.
+    let share = faults::arm_unmount_at(&f.root, Op::Read, 1);
+    f.engine.reconcile_ops().await.unwrap();
+    assert!(share.fired() > 0, "the share never dropped");
+    assert_eq!(
+        last_op_state(&f).await,
+        printdex_core::OpState::Planned,
+        "settled against a share that was down"
+    );
+    drop(share);
+    f.engine.reconcile_ops().await.unwrap();
+    assert_eq!(f.assert_whole(&f.engine).await, 2);
+}
+
 /// A Planned split whose library was then removed doesn't make settling
 /// fail forever.
 #[tokio::test(flavor = "multi_thread")]

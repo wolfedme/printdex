@@ -15,6 +15,7 @@ pub use crate::db::file_ops::{How, OpKind, OpState, Step};
 use crate::engine::{Engine, ScanGuard};
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
+use crate::fs::Fs;
 use crate::fsx::{self, faults, faults::Op};
 use crate::grouping::ModelKind;
 use crate::ids::{LibraryId, ModelId};
@@ -366,7 +367,9 @@ impl Engine {
                 let to = join_rel(&roots[&s.to_lib], &s.to_rel);
                 match s.how {
                     How::Trash => {
-                        if !from.exists() && roots[&s.from_lib].exists() {
+                        if self.fs.metadata(&from).is_err()
+                            && self.fs.metadata(&roots[&s.from_lib]).is_ok()
+                        {
                             applied += 1;
                             finished.push(s.name.clone());
                             rescans
@@ -382,9 +385,9 @@ impl Engine {
                                 sidecar::path_for(&roots[&s.to_lib], &s.to_rel, s.kind),
                             )
                         });
-                        let how = s.how;
+                        let (how, fs) = (s.how, self.fs.clone());
                         let at_target = tokio::task::spawn_blocking(move || {
-                            settle_step(&from, &to, how, sides)
+                            settle_step(&*fs, &from, &to, how, sides)
                         })
                         .await
                         .unwrap_or(false);
@@ -402,6 +405,27 @@ impl Engine {
                             finished.push(s.new_name.clone());
                         }
                     }
+                }
+            }
+            if applied == 0 {
+                // Nothing seen at the target may just be a share that
+                // dropped after the probe: then nothing is decided, and
+                // the op stays Planned for a later call.
+                let mut offline = false;
+                for root in roots.values() {
+                    if crate::engine::folder_status(self.fs.clone(), root.clone()).await
+                        == crate::engine::LibraryStatus::Offline
+                    {
+                        offline = true;
+                        break;
+                    }
+                }
+                if offline {
+                    tracing::info!(
+                        op = op.id,
+                        "a library went offline while settling a file action; left for later"
+                    );
+                    continue;
                 }
             }
             let state = if applied > 0 {
@@ -1113,8 +1137,17 @@ fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> Result<(),
 /// target) is removed, but only when it is provably a copy of the other;
 /// the only complete copy is never removed. A single file's sidecar is
 /// settled the same way, keeping the one next to the model. Blocking.
-fn settle_step(from: &Path, to: &Path, how: How, sides: Option<(PathBuf, PathBuf)>) -> bool {
-    let at_target = match (from.exists(), to.exists()) {
+fn settle_step(
+    fs: &dyn Fs,
+    from: &Path,
+    to: &Path,
+    how: How,
+    sides: Option<(PathBuf, PathBuf)>,
+) -> bool {
+    // Through `fs`, so a share that drops while settling reads as gone
+    // (tests drop it with `faults`).
+    let exists = |p: &Path| fs.metadata(p).is_ok();
+    let at_target = match (exists(from), exists(to)) {
         (false, true) => true,
         (true, true) if how == How::Copy => drop_copy(from, to) == Some(false),
         _ => false,
@@ -1125,7 +1158,7 @@ fn settle_step(from: &Path, to: &Path, how: How, sides: Option<(PathBuf, PathBuf
         } else {
             (side_from, side_to)
         };
-        match (here.exists(), there.exists()) {
+        match (exists(&here), exists(&there)) {
             (true, true) => {
                 drop_copy(&here, &there);
             }
