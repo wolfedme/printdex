@@ -1,8 +1,8 @@
 //! SQLite store: one writer connection, a small pool of readers, WAL mode.
 
 pub(crate) mod backup;
-pub mod file_ops;
 pub(crate) mod filament;
+pub mod file_ops;
 mod files;
 mod libraries;
 mod missing;

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE meta SET value = ? WHERE key = 'next_spool_number' AND CAST(value AS INTEGER) <= ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b6896e7a4092ff13a99ddf3cbaedf3e66ca253dfc2f476e64cc2be54a7e46f7d"
+}

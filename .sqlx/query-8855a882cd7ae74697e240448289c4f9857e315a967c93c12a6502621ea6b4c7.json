@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id as \"id!: FilamentId\" FROM filaments WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: FilamentId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "filaments",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "8855a882cd7ae74697e240448289c4f9857e315a967c93c12a6502621ea6b4c7"
+}

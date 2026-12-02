@@ -104,9 +104,10 @@ impl EventRow {
             ("weigh_in", _) => EventKind::WeighIn {
                 remaining_g: u32_from(self.grams),
             },
-            ("used", Some(attempt)) => EventKind::Used {
+            // A print this install doesn't have (yet) still used it.
+            ("used", attempt) => EventKind::Used {
                 grams: u32_from(self.grams),
-                attempt,
+                attempt: attempt.unwrap_or(AttemptId(uuid::Uuid::nil())),
             },
             ("adjust", _) => EventKind::Adjust {
                 grams: i32::try_from(self.grams).unwrap_or(0),
@@ -129,7 +130,9 @@ impl EventRow {
 fn event_parts(kind: &EventKind) -> (i64, Option<AttemptId>) {
     match *kind {
         EventKind::WeighIn { remaining_g } => (i64::from(remaining_g), None),
-        EventKind::Used { grams, attempt } => (i64::from(grams), Some(attempt)),
+        EventKind::Used { grams, attempt } => {
+            (i64::from(grams), (!attempt.0.is_nil()).then_some(attempt))
+        }
         EventKind::Adjust { grams } => (i64::from(grams), None),
         EventKind::Dried => (0, None),
     }
@@ -172,10 +175,14 @@ async fn load_spool(conn: &mut SqliteConnection, id: SpoolId) -> Result<Spool> {
     )
     .fetch_optional(&mut *conn)
     .await?;
-    row.map(SpoolRow::into_spool).ok_or(CoreError::SpoolNotFound)
+    row.map(SpoolRow::into_spool)
+        .ok_or(CoreError::SpoolNotFound)
 }
 
-async fn load_events(conn: &mut SqliteConnection, spool: Option<SpoolId>) -> Result<Vec<SpoolEvent>> {
+async fn load_events(
+    conn: &mut SqliteConnection,
+    spool: Option<SpoolId>,
+) -> Result<Vec<SpoolEvent>> {
     let rows = sqlx::query_as!(
         EventRow,
         r#"SELECT id as "id!: SpoolEventId", spool_id as "spool_id: SpoolId", at, kind, grams,
@@ -284,7 +291,10 @@ pub(crate) async fn set_attempt_uses(
     uses: &[SpoolUse],
     now: i64,
 ) -> Result<()> {
-    let keep: Vec<SpoolEventId> = uses.iter().map(|u| use_event_id(attempt, u.spool)).collect();
+    let keep: Vec<SpoolEventId> = uses
+        .iter()
+        .map(|u| use_event_id(attempt, u.spool))
+        .collect();
     let existing = sqlx::query_scalar!(
         r#"SELECT id as "id!: SpoolEventId" FROM spool_events WHERE attempt_id = ?"#,
         attempt
@@ -567,4 +577,205 @@ async fn write_spool(conn: &mut SqliteConnection, s: &Spool, now: i64) -> Result
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// What sync applies to one drawer row.
+pub(crate) enum DrawerApply<'a> {
+    Filament(&'a Filament),
+    Spool(&'a Spool),
+    /// An event; its attempt is dropped when this install doesn't have it.
+    Event(&'a SpoolEvent),
+    DeleteFilament(FilamentId),
+    DeleteSpool(SpoolId),
+    DeleteEvent(SpoolEventId),
+}
+
+impl Db {
+    /// Every spool event (sync capture).
+    pub(crate) async fn drawer_events(&self) -> Result<Vec<SpoolEvent>> {
+        let mut conn = self.reader().acquire().await?;
+        load_events(&mut conn, None).await
+    }
+
+    /// Whether some print usage names a print this install doesn't have.
+    pub(crate) async fn has_unlinked_uses(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar!(
+            "SELECT 1 FROM spool_events WHERE kind = 'used' AND attempt_id IS NULL LIMIT 1"
+        )
+        .fetch_optional(self.reader())
+        .await?
+        .is_some())
+    }
+
+    /// Ids of drawer rows deleted on this install.
+    pub(crate) async fn drawer_tombstones(&self) -> Result<std::collections::HashSet<uuid::Uuid>> {
+        let ids = sqlx::query_scalar!(r#"SELECT id as "id!: uuid::Uuid" FROM drawer_tombstones"#)
+            .fetch_all(self.reader())
+            .await?;
+        Ok(ids.into_iter().collect())
+    }
+
+    /// Writes what sync merged, keeping row times. Rows whose parent this
+    /// install doesn't have are skipped (`false`). Spool numbers that clash
+    /// renumber the spool created later.
+    pub(crate) async fn apply_drawer(&self, what: DrawerApply<'_>) -> Result<bool> {
+        let mut tx = self.writer().begin().await?;
+        let done = match what {
+            DrawerApply::Filament(f) => {
+                let material = f.material.label().to_owned();
+                let color = f.color.map(format_color);
+                let diameter = f64::from(f.diameter_mm);
+                let net = i64::from(f.net_g);
+                let tare = f.tare_g.map(i64::from);
+                let rule_kind = f.rule.map(|r| r.kind());
+                let rule_value = f.rule.map(|r| i64::from(r.value()));
+                sqlx::query!(
+                    "INSERT INTO filaments (id, brand, name, material, color, diameter_mm, net_g,
+                       tare_g, notes, rule_kind, rule_value, archived, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(id) DO UPDATE SET brand = excluded.brand, name = excluded.name,
+                       material = excluded.material, color = excluded.color,
+                       diameter_mm = excluded.diameter_mm, net_g = excluded.net_g,
+                       tare_g = excluded.tare_g, notes = excluded.notes,
+                       rule_kind = excluded.rule_kind, rule_value = excluded.rule_value,
+                       archived = excluded.archived, updated_at = excluded.updated_at",
+                    f.id,
+                    f.brand,
+                    f.name,
+                    material,
+                    color,
+                    diameter,
+                    net,
+                    tare,
+                    f.notes,
+                    rule_kind,
+                    rule_value,
+                    f.archived,
+                    f.updated_at,
+                    f.updated_at
+                )
+                .execute(&mut *tx)
+                .await?;
+                true
+            }
+            DrawerApply::Spool(s) => {
+                let parent =
+                    sqlx::query_scalar!("SELECT 1 FROM filaments WHERE id = ?", s.filament)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if parent.is_none() {
+                    false
+                } else {
+                    let mut s = s.clone();
+                    let clash = sqlx::query!(
+                        r#"SELECT id as "id!: SpoolId", added_at FROM spools
+                           WHERE number = ? AND id != ?"#,
+                        s.number,
+                        s.id
+                    )
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(other) = clash {
+                        if (s.added_at, s.id) > (other.added_at, other.id) {
+                            s.number = next_number(&mut tx).await?;
+                        } else {
+                            let n = i64::from(next_number(&mut tx).await?);
+                            let now = now_ms();
+                            sqlx::query!(
+                                "UPDATE spools SET number = ?, updated_at = ? WHERE id = ?",
+                                n,
+                                now,
+                                other.id
+                            )
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    }
+                    let number = i64::from(s.number);
+                    sqlx::query!("UPDATE spools SET number = ? WHERE id = ?", number, s.id)
+                        .execute(&mut *tx)
+                        .await?;
+                    write_spool(&mut tx, &s, s.updated_at).await?;
+                    // Keep the counter past every number in use.
+                    let max = sqlx::query_scalar!(
+                        r#"SELECT coalesce(max(number), 0) as "m!: i64" FROM spools"#
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let next = (max + 1).to_string();
+                    sqlx::query!(
+                        "UPDATE meta SET value = ? WHERE key = 'next_spool_number' AND CAST(value AS INTEGER) <= ?",
+                        next,
+                        max
+                    )
+                    .execute(&mut *tx)
+                    .await?;
+                    true
+                }
+            }
+            DrawerApply::Event(e) => {
+                let parent = sqlx::query_scalar!("SELECT 1 FROM spools WHERE id = ?", e.spool)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if parent.is_none() {
+                    false
+                } else {
+                    let (grams, attempt) = event_parts(&e.kind);
+                    let attempt = match attempt {
+                        Some(a) => {
+                            sqlx::query_scalar!(
+                                r#"SELECT id as "id!: AttemptId" FROM attempts WHERE id = ?"#,
+                                a
+                            )
+                            .fetch_optional(&mut *tx)
+                            .await?
+                        }
+                        None => None,
+                    };
+                    let kind = e.kind.key();
+                    sqlx::query!(
+                        "INSERT INTO spool_events (id, spool_id, at, kind, grams, attempt_id, note,
+                           created_at, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(id) DO UPDATE SET spool_id = excluded.spool_id, at = excluded.at,
+                           kind = excluded.kind, grams = excluded.grams,
+                           attempt_id = excluded.attempt_id, note = excluded.note,
+                           updated_at = excluded.updated_at",
+                        e.id,
+                        e.spool,
+                        e.at,
+                        kind,
+                        grams,
+                        attempt,
+                        e.note,
+                        e.updated_at,
+                        e.updated_at
+                    )
+                    .execute(&mut *tx)
+                    .await?;
+                    true
+                }
+            }
+            DrawerApply::DeleteFilament(id) => {
+                sqlx::query!("DELETE FROM filaments WHERE id = ?", id)
+                    .execute(&mut *tx)
+                    .await?;
+                true
+            }
+            DrawerApply::DeleteSpool(id) => {
+                sqlx::query!("DELETE FROM spools WHERE id = ?", id)
+                    .execute(&mut *tx)
+                    .await?;
+                true
+            }
+            DrawerApply::DeleteEvent(id) => {
+                sqlx::query!("DELETE FROM spool_events WHERE id = ?", id)
+                    .execute(&mut *tx)
+                    .await?;
+                true
+            }
+        };
+        tx.commit().await?;
+        Ok(done)
+    }
 }

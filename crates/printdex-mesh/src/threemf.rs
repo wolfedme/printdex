@@ -533,7 +533,14 @@ fn slice_info_usage(xml: &[u8]) -> Vec<FilamentUse> {
                     Some((_, u)) => u.grams += grams,
                     None => {
                         if let Some(material) = material {
-                            out.push((id, FilamentUse { material, color, grams }));
+                            out.push((
+                                id,
+                                FilamentUse {
+                                    material,
+                                    color,
+                                    grams,
+                                },
+                            ));
                         }
                     }
                 }

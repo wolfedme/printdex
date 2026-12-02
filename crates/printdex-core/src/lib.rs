@@ -23,6 +23,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod filament;
+mod filament_api;
 pub mod file_ops;
 pub mod fingerprint;
 pub mod fs;
@@ -39,7 +40,6 @@ mod supervise;
 pub mod sync;
 pub mod thumbs;
 pub mod time;
-mod filament_api;
 mod user_data;
 pub mod volume;
 pub mod walk;
@@ -49,17 +49,17 @@ pub use db::{
     Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats, format_number, preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
-pub use filament_api::PrefillRow;
 pub use error::{BackupError, CoreError, Result, SyncError};
 pub use events::{EngineEvent, ScanPhase};
-pub use file_ops::{OpKind, OpState, OpSummary};
-pub use grouping::ModelKind;
 pub use filament::{
     EventKind, Filament, FilamentView, Spool, SpoolEvent, SpoolUse, SpoolView, StockRule,
 };
+pub use filament_api::PrefillRow;
+pub use file_ops::{OpKind, OpState, OpSummary};
+pub use grouping::ModelKind;
 pub use ids::{
-    AssetId, AttemptId, CollectionId, FilamentId, LibraryId, ModelId, PartId, PhotoId, SpoolEventId,
-    SpoolId, TagId,
+    AssetId, AttemptId, CollectionId, FilamentId, LibraryId, ModelId, PartId, PhotoId,
+    SpoolEventId, SpoolId, TagId,
 };
 pub use model_data::{
     Adhesion, Attempt, AttemptResult, CollectionInfo, LastPrint, Material, ModelData, NewAttempt,

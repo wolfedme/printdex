@@ -106,11 +106,26 @@ async fn delete_spool_with_usage_refused() {
     let (_d, e, m) = fx().await;
     let f = e.save_filament(&petg()).await.unwrap();
     let s = e.add_spools(f, 1).await.unwrap()[0].id;
-    e.log_attempt(m, &print(T0, vec![SpoolUse { spool: s, grams: 84 }]))
-        .await
-        .unwrap();
-    assert!(matches!(e.delete_spool(s).await, Err(CoreError::SpoolInUse)));
-    assert!(matches!(e.delete_filament(f).await, Err(CoreError::SpoolInUse)));
+    e.log_attempt(
+        m,
+        &print(
+            T0,
+            vec![SpoolUse {
+                spool: s,
+                grams: 84,
+            }],
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        e.delete_spool(s).await,
+        Err(CoreError::SpoolInUse)
+    ));
+    assert!(matches!(
+        e.delete_filament(f).await,
+        Err(CoreError::SpoolInUse)
+    ));
     e.set_used_up(s, true).await.unwrap();
     let v = view(&e).await;
     assert_eq!(v[0].total_g, 0);
@@ -130,7 +145,11 @@ async fn low_stock_count_respects_opt_in() {
     assert_eq!(e.low_stock_count().await.unwrap(), 1);
     f.rule = Some(StockRule::Spares(1));
     e.save_filament(&f).await.unwrap();
-    assert_eq!(e.low_stock_count().await.unwrap(), 1, "the only spool is opened");
+    assert_eq!(
+        e.low_stock_count().await.unwrap(),
+        1,
+        "the only spool is opened"
+    );
     e.add_spools(id, 1).await.unwrap();
     assert_eq!(e.low_stock_count().await.unwrap(), 0);
 }
@@ -140,12 +159,27 @@ async fn log_attempt_with_spool_reduces_remaining() {
     let (_d, e, m) = fx().await;
     let f = e.save_filament(&petg()).await.unwrap();
     let s = e.add_spools(f, 1).await.unwrap()[0].id;
-    e.log_attempt(m, &print(T0, vec![SpoolUse { spool: s, grams: 84 }]))
-        .await
-        .unwrap();
+    e.log_attempt(
+        m,
+        &print(
+            T0,
+            vec![SpoolUse {
+                spool: s,
+                grams: 84,
+            }],
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(left(&e, s).await, 916);
     let a = &e.model_data(m).await.unwrap().unwrap().attempts[0];
-    assert_eq!(a.spools, vec![SpoolUse { spool: s, grams: 84 }]);
+    assert_eq!(
+        a.spools,
+        vec![SpoolUse {
+            spool: s,
+            grams: 84
+        }]
+    );
 }
 
 #[tokio::test]
@@ -155,9 +189,18 @@ async fn late_logged_print_before_weigh_in_no_change() {
     let s = e.add_spools(f, 1).await.unwrap()[0].id;
     e.weigh_in(s, 640, T0 + DAY).await.unwrap();
     // Printed yesterday, logged after this morning's weigh-in.
-    e.log_attempt(m, &print(T0, vec![SpoolUse { spool: s, grams: 200 }]))
-        .await
-        .unwrap();
+    e.log_attempt(
+        m,
+        &print(
+            T0,
+            vec![SpoolUse {
+                spool: s,
+                grams: 200,
+            }],
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(left(&e, s).await, 640);
 }
 
@@ -171,9 +214,18 @@ async fn edit_printed_at_across_weigh_in_moves_usage() {
     let f = e.save_filament(&petg()).await.unwrap();
     let s = e.add_spools(f, 1).await.unwrap()[0].id;
     e.weigh_in(s, 640, T0 + DAY).await.unwrap();
-    e.log_attempt(m, &print(T0, vec![SpoolUse { spool: s, grams: 200 }]))
-        .await
-        .unwrap();
+    e.log_attempt(
+        m,
+        &print(
+            T0,
+            vec![SpoolUse {
+                spool: s,
+                grams: 200,
+            }],
+        ),
+    )
+    .await
+    .unwrap();
     let mut a = only_attempt(&e, m).await;
     a.printed_at = T0 + 2 * DAY;
     e.update_attempt(&a).await.unwrap();
@@ -186,15 +238,36 @@ async fn edit_grams_updates_event() {
     let f = e.save_filament(&petg()).await.unwrap();
     let sp = e.add_spools(f, 2).await.unwrap();
     let (s1, s2) = (sp[0].id, sp[1].id);
-    e.log_attempt(m, &print(T0, vec![SpoolUse { spool: s1, grams: 100 }]))
-        .await
-        .unwrap();
+    e.log_attempt(
+        m,
+        &print(
+            T0,
+            vec![SpoolUse {
+                spool: s1,
+                grams: 100,
+            }],
+        ),
+    )
+    .await
+    .unwrap();
     let mut a = only_attempt(&e, m).await;
-    a.spools = vec![SpoolUse { spool: s1, grams: 60 }, SpoolUse { spool: s2, grams: 30 }];
+    a.spools = vec![
+        SpoolUse {
+            spool: s1,
+            grams: 60,
+        },
+        SpoolUse {
+            spool: s2,
+            grams: 30,
+        },
+    ];
     e.update_attempt(&a).await.unwrap();
     assert_eq!(left(&e, s1).await, 940);
     assert_eq!(left(&e, s2).await, 970);
-    a.spools = vec![SpoolUse { spool: s2, grams: 30 }];
+    a.spools = vec![SpoolUse {
+        spool: s2,
+        grams: 30,
+    }];
     e.update_attempt(&a).await.unwrap();
     assert_eq!(left(&e, s1).await, 1000);
     assert_eq!(e.spool_history(s1).await.unwrap().len(), 0);
@@ -205,9 +278,18 @@ async fn delete_attempt_restores_grams() {
     let (_d, e, m) = fx().await;
     let f = e.save_filament(&petg()).await.unwrap();
     let s = e.add_spools(f, 1).await.unwrap()[0].id;
-    e.log_attempt(m, &print(T0, vec![SpoolUse { spool: s, grams: 84 }]))
-        .await
-        .unwrap();
+    e.log_attempt(
+        m,
+        &print(
+            T0,
+            vec![SpoolUse {
+                spool: s,
+                grams: 84,
+            }],
+        ),
+    )
+    .await
+    .unwrap();
     let a = only_attempt(&e, m).await;
     e.delete_attempt(a.id).await.unwrap();
     assert_eq!(left(&e, s).await, 1000);
@@ -218,10 +300,24 @@ async fn delete_attempt_restores_grams() {
 async fn unknown_spool_refused() {
     let (_d, e, m) = fx().await;
     let r = e
-        .log_attempt(m, &print(T0, vec![SpoolUse { spool: SpoolId::new(), grams: 5 }]))
+        .log_attempt(
+            m,
+            &print(
+                T0,
+                vec![SpoolUse {
+                    spool: SpoolId::new(),
+                    grams: 5,
+                }],
+            ),
+        )
         .await;
     assert!(matches!(r, Err(CoreError::SpoolNotFound)));
-    assert!(e.model_data(m).await.unwrap().map_or(true, |d| d.attempts.is_empty()));
+    assert!(
+        e.model_data(m)
+            .await
+            .unwrap()
+            .map_or(true, |d| d.attempts.is_empty())
+    );
 }
 
 #[tokio::test]
@@ -276,5 +372,10 @@ async fn prefill_matches_colour() {
     assert_eq!(rows[0].material, Some(Material::Petg));
     assert_eq!(rows[1].spool, None, "no white PLA in the drawer");
     // Only the printed parts count.
-    assert!(e.usage_prefill(m, &["other.stl".into()]).await.unwrap().is_empty());
+    assert!(
+        e.usage_prefill(m, &["other.stl".into()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

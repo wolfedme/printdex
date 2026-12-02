@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT settings, required, notes, parts, from_attempt as \"from_attempt: AttemptId\",\n                  updated_at FROM recipes WHERE model_id = ?",
+  "query": "SELECT settings, required, notes, parts, from_attempt as \"from_attempt: AttemptId\",\n                  filament_id as \"filament_id: FilamentId\", updated_at\n           FROM recipes WHERE model_id = ?",
   "describe": {
     "columns": [
       {
@@ -59,8 +59,19 @@
         }
       },
       {
-        "name": "updated_at",
+        "name": "filament_id: FilamentId",
         "ordinal": 5,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "filament_id"
+          }
+        }
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 6,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -79,8 +90,9 @@
       false,
       false,
       true,
+      true,
       false
     ]
   },
-  "hash": "bd785b1501afde91bd94da5b1862bfa94a0d26c1b3809513f3432204c545ea88"
+  "hash": "acf480565bfdb552c0321835e8da66539cd5c4f7f5456e39b5ad1e8024ef6c91"
 }

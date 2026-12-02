@@ -51,9 +51,22 @@ enum Command {
     },
     /// Print row counts.
     Stats,
+    /// Spools in the filament drawer and grams left.
+    #[command(subcommand)]
+    Filament(FilamentCommand),
     /// Synthetic libraries and benchmarks.
     #[command(subcommand)]
     Bench(BenchCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum FilamentCommand {
+    /// List spools on hand: number, material, filament, grams left.
+    List {
+        /// Only filaments their stock rule says to reorder.
+        #[arg(long)]
+        low: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -164,6 +177,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("parts: {}", s.parts);
             println!("assets: {}", s.assets);
             println!("missing_models: {}", s.missing_models);
+        }
+        Command::Filament(FilamentCommand::List { low }) => {
+            for f in engine.filaments().await? {
+                if low && !f.low {
+                    continue;
+                }
+                for s in f.on_hand() {
+                    println!(
+                        "#{:<4} {:<5} {:<40} {:>6} g{}",
+                        s.spool.number,
+                        f.filament.material.label(),
+                        f.filament.display_name(),
+                        s.remaining_g,
+                        if f.low { "  reorder" } else { "" }
+                    );
+                }
+            }
         }
         Command::Bench(_) => unreachable!("handled above"),
     }

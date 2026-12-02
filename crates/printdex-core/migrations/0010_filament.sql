@@ -59,3 +59,25 @@ INSERT INTO meta (key, value) VALUES ('next_spool_number', '1');
 
 -- A recipe may name the filament it is printed with.
 ALTER TABLE recipes ADD COLUMN filament_id BLOB REFERENCES filaments(id) ON DELETE SET NULL;
+
+-- Drawer rows deleted on this install, so sync publishes the deletion
+-- (and never mistakes a row it hasn't applied yet for a deleted one).
+CREATE TABLE drawer_tombstones (id BLOB PRIMARY KEY, at INTEGER NOT NULL);
+CREATE TRIGGER filaments_ad AFTER DELETE ON filaments BEGIN
+  INSERT OR REPLACE INTO drawer_tombstones (id, at) VALUES (old.id, CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+CREATE TRIGGER spools_ad AFTER DELETE ON spools BEGIN
+  INSERT OR REPLACE INTO drawer_tombstones (id, at) VALUES (old.id, CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+CREATE TRIGGER spool_events_ad AFTER DELETE ON spool_events BEGIN
+  INSERT OR REPLACE INTO drawer_tombstones (id, at) VALUES (old.id, CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+CREATE TRIGGER filaments_ai AFTER INSERT ON filaments BEGIN
+  DELETE FROM drawer_tombstones WHERE id = new.id;
+END;
+CREATE TRIGGER spools_ai AFTER INSERT ON spools BEGIN
+  DELETE FROM drawer_tombstones WHERE id = new.id;
+END;
+CREATE TRIGGER spool_events_ai AFTER INSERT ON spool_events BEGIN
+  DELETE FROM drawer_tombstones WHERE id = new.id;
+END;

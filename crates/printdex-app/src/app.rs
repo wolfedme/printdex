@@ -1526,6 +1526,7 @@ impl App {
                 let ticket = self.search.refresh();
                 Task::batch([self.load_lists(), self.run_search(ticket)])
             }
+            EngineEvent::FilamentChanged => Task::none(),
             EngineEvent::SidecarForeign { library } => {
                 let name = self
                     .library(library)

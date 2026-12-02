@@ -539,6 +539,7 @@ impl LogForm {
             duration_min: self.duration_min()?,
             notes: self.notes_text(),
             parts: Vec::new(),
+            spools: Vec::new(),
         })
     }
 

@@ -166,11 +166,18 @@ pub fn format_spool_number(n: u32) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
     /// Weighed: this many grams of filament were left.
-    WeighIn { remaining_g: u32 },
+    WeighIn {
+        remaining_g: u32,
+    },
     /// A logged print used this much.
-    Used { grams: u32, attempt: AttemptId },
+    Used {
+        grams: u32,
+        attempt: AttemptId,
+    },
     /// Used without a print (positive) or given back (negative).
-    Adjust { grams: i32 },
+    Adjust {
+        grams: i32,
+    },
     Dried,
 }
 
@@ -256,7 +263,9 @@ pub fn is_low(rule: Option<StockRule>, spools: &[(Spool, u32)]) -> bool {
     let on_hand = spools.iter().filter(|(s, _)| s.used_up_at.is_none());
     match rule {
         None => false,
-        Some(StockRule::Grams(n)) => on_hand.map(|(_, g)| u64::from(*g)).sum::<u64>() < u64::from(n),
+        Some(StockRule::Grams(n)) => {
+            on_hand.map(|(_, g)| u64::from(*g)).sum::<u64>() < u64::from(n)
+        }
         Some(StockRule::Spares(n)) => {
             let spares = on_hand.filter(|(s, _)| !s.opened).count();
             u32::try_from(spares).unwrap_or(u32::MAX) < n
@@ -290,8 +299,10 @@ pub fn color_distance(a: [u8; 3], b: [u8; 3]) -> f32 {
     let d = |i: usize| f32::from(a[i]) - f32::from(b[i]);
     // Weighted for how the eye sees it ("redmean" approximation).
     let r = (f32::from(a[0]) + f32::from(b[0])) / 2.0;
-    ((2.0 + r / 256.0) * d(0).powi(2) + 4.0 * d(1).powi(2) + (2.0 + (255.0 - r) / 256.0) * d(2).powi(2))
-        .sqrt()
+    ((2.0 + r / 256.0) * d(0).powi(2)
+        + 4.0 * d(1).powi(2)
+        + (2.0 + (255.0 - r) / 256.0) * d(2).powi(2))
+    .sqrt()
         / 3.0
 }
 
@@ -357,7 +368,13 @@ mod tests {
     }
 
     fn used(at: i64, grams: u32) -> SpoolEvent {
-        ev(at, EventKind::Used { grams, attempt: AttemptId::new() })
+        ev(
+            at,
+            EventKind::Used {
+                grams,
+                attempt: AttemptId::new(),
+            },
+        )
     }
 
     fn weigh(at: i64, g: u32) -> SpoolEvent {
@@ -388,7 +405,11 @@ mod tests {
 
     #[test]
     fn remaining_subtracts_uses() {
-        let e = [used(1, 120), used(2, 80), ev(3, EventKind::Adjust { grams: 50 })];
+        let e = [
+            used(1, 120),
+            used(2, 80),
+            ev(3, EventKind::Adjust { grams: 50 }),
+        ];
         assert_eq!(remaining(1000, &e), 750);
         let back = [used(1, 120), ev(3, EventKind::Adjust { grams: -20 })];
         assert_eq!(remaining(1000, &back), 900);
@@ -451,7 +472,10 @@ mod tests {
         let a = AttemptId(uuid::Uuid::from_u128(7));
         let s = SpoolId(uuid::Uuid::from_u128(9));
         assert_eq!(use_event_id(a, s), use_event_id(a, s));
-        assert_ne!(use_event_id(a, s), use_event_id(a, SpoolId(uuid::Uuid::from_u128(10))));
+        assert_ne!(
+            use_event_id(a, s),
+            use_event_id(a, SpoolId(uuid::Uuid::from_u128(10)))
+        );
     }
 
     #[test]

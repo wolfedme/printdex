@@ -423,7 +423,10 @@ pub async fn import(
     }
     if let Some(r) = &file.recipe {
         let existing = db.model_data(id).await?.and_then(|d| d.recipe);
-        if existing.as_ref().is_none_or(|e| r.updated_at > e.updated_at) {
+        if existing
+            .as_ref()
+            .is_none_or(|e| r.updated_at > e.updated_at)
+        {
             let recipe = Recipe {
                 settings: r.settings.clone(),
                 required: r.required.clone(),

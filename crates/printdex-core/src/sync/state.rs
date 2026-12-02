@@ -7,8 +7,12 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::log::{AttemptField, CollectionField, Hlc, Key, ModelField, RecipeField, Stamp};
+use super::log::{
+    AttemptField, CollectionField, FilamentField, Hlc, Key, ModelField, RecipeField,
+    SpoolEventField, SpoolField, Stamp,
+};
 use crate::db::FieldRow;
+use crate::filament::{EventKind, FilamentView, SpoolEvent, format_color};
 use crate::ids::{CollectionId, PhotoId};
 use crate::model_data::{ModelData, name_key};
 
@@ -121,6 +125,11 @@ pub fn model_state(
                 json!(r.from_attempt.map(|a| a.0)),
                 rat,
             );
+            put(
+                recipe(RecipeField::Filament),
+                json!(r.filament.map(|f| f.0)),
+                rat,
+            );
         }
     }
     for a in &data.attempts {
@@ -185,6 +194,93 @@ pub fn collection_state(local: &[(Uuid, String)], now: i64) -> ModelState {
     s
 }
 
+/// The whole filament drawer as sync keys.
+pub fn drawer_state(drawer: &[FilamentView], events: &[SpoolEvent]) -> ModelState {
+    let mut s = ModelState::new();
+    for fv in drawer {
+        let f = &fv.filament;
+        let at = f.updated_at.max(0);
+        let mut put = |field, value: Value| {
+            s.insert(
+                Key::Filament { id: f.id.0, field },
+                Current {
+                    value,
+                    changed_at: at,
+                },
+            );
+        };
+        put(FilamentField::Deleted, json!(false));
+        put(FilamentField::Brand, json!(f.brand));
+        put(FilamentField::Name, json!(f.name));
+        put(FilamentField::Material, json!(f.material.label()));
+        put(FilamentField::Color, json!(f.color.map(format_color)));
+        put(FilamentField::DiameterMm, json!(f.diameter_mm));
+        put(FilamentField::NetG, json!(f.net_g));
+        put(FilamentField::TareG, json!(f.tare_g));
+        put(FilamentField::Notes, json!(f.notes));
+        put(
+            FilamentField::Rule,
+            f.rule.map_or(
+                Value::Null,
+                |r| json!({"kind": r.kind(), "value": r.value()}),
+            ),
+        );
+        put(FilamentField::Archived, json!(f.archived));
+        for sv in &fv.spools {
+            let sp = &sv.spool;
+            let at = sp.updated_at.max(0);
+            let mut put = |field, value: Value| {
+                s.insert(
+                    Key::Spool { id: sp.id.0, field },
+                    Current {
+                        value,
+                        changed_at: at,
+                    },
+                );
+            };
+            put(SpoolField::Deleted, json!(false));
+            put(SpoolField::Filament, json!(sp.filament.0));
+            put(SpoolField::Number, json!(sp.number));
+            put(SpoolField::NetG, json!(sp.net_g));
+            put(SpoolField::TareG, json!(sp.tare_g));
+            put(SpoolField::Location, json!(sp.location));
+            put(SpoolField::AddedAt, json!(sp.added_at));
+            put(SpoolField::Opened, json!(sp.opened));
+            put(SpoolField::LastDried, json!(sp.last_dried));
+            put(SpoolField::UsedUpAt, json!(sp.used_up_at));
+        }
+    }
+    for e in events {
+        let at = e.updated_at.max(0);
+        let (grams, attempt) = match e.kind {
+            EventKind::WeighIn { remaining_g } => (i64::from(remaining_g), None),
+            EventKind::Used { grams, attempt } => (i64::from(grams), Some(attempt.0)),
+            EventKind::Adjust { grams } => (i64::from(grams), None),
+            EventKind::Dried => (0, None),
+        };
+        let mut put = |field, value: Value| {
+            s.insert(
+                Key::SpoolEvent { id: e.id.0, field },
+                Current {
+                    value,
+                    changed_at: at,
+                },
+            );
+        };
+        put(SpoolEventField::Deleted, json!(false));
+        put(SpoolEventField::Spool, json!(e.spool.0));
+        put(SpoolEventField::At, json!(e.at));
+        put(SpoolEventField::Kind, json!(e.kind.key()));
+        put(SpoolEventField::Grams, json!(grams));
+        // A print this install doesn't have: leave the field to whoever does.
+        if attempt.is_none_or(|a| !a.is_nil()) {
+            put(SpoolEventField::Attempt, json!(attempt));
+        }
+        put(SpoolEventField::Note, json!(e.note));
+    }
+    s
+}
+
 /// A change found by [`diff`], not stamped yet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
@@ -234,6 +330,18 @@ pub fn diff(published: &[FieldRow], current: &ModelState) -> Vec<Change> {
             }
             | Key::Collection {
                 field: CollectionField::Deleted,
+                ..
+            }
+            | Key::Filament {
+                field: FilamentField::Deleted,
+                ..
+            }
+            | Key::Spool {
+                field: SpoolField::Deleted,
+                ..
+            }
+            | Key::SpoolEvent {
+                field: SpoolEventField::Deleted,
                 ..
             } => (row.value != json!(true)).then_some(json!(true)),
             _ => None,

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO recipes (model_id, material, settings, required, notes, parts, from_attempt, filament_id, created_at, updated_at)\n         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)\n         ON CONFLICT (model_id) DO UPDATE SET material = ?2, settings = ?3, required = ?4, notes = ?5,\n           parts = ?6, from_attempt = ?7, filament_id = ?8, updated_at = ?9",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "04b0e4e2810a5ffbeeee61eba5e6648db856ac0dddf70fb9648e03bb64ce4fc7"
+}

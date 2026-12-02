@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO spools (id, filament_id, number, net_g, tare_g, location, added_at, opened,\n           last_dried, used_up_at, created_at, updated_at)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n         ON CONFLICT(id) DO UPDATE SET filament_id = excluded.filament_id, net_g = excluded.net_g,\n           tare_g = excluded.tare_g, location = excluded.location, opened = excluded.opened,\n           last_dried = excluded.last_dried, used_up_at = excluded.used_up_at,\n           updated_at = excluded.updated_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 12
+    },
+    "nullable": []
+  },
+  "hash": "ff9473a72d929bbd1a1e0c95f20a482e0bc059da979d230b758fd34a773d3b59"
+}

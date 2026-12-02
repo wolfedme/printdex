@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT 1 FROM spool_events e JOIN spools s ON s.id = e.spool_id\n             WHERE s.filament_id = ? AND e.kind = 'used' LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "1",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f0c0a4e09dbdf8bec6454f4b592526e7ad782a4687048a14262a24d5bd3031b7"
+}

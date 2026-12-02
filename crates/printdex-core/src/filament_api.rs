@@ -88,7 +88,14 @@ fn pick_spool(
     candidates
         .iter()
         .any(|(_, s)| s.spool.opened)
-        .then(|| best(candidates.into_iter().filter(|(_, s)| s.spool.opened).collect()))
+        .then(|| {
+            best(
+                candidates
+                    .into_iter()
+                    .filter(|(_, s)| s.spool.opened)
+                    .collect(),
+            )
+        })
         .flatten()
 }
 
@@ -158,8 +165,15 @@ impl Engine {
     }
 
     /// Filament used without a logged print (positive) or given back.
-    pub async fn adjust_spool(&self, spool: SpoolId, grams: i32, note: &str, at: i64) -> Result<()> {
-        self.event(spool, at, EventKind::Adjust { grams }, note).await
+    pub async fn adjust_spool(
+        &self,
+        spool: SpoolId,
+        grams: i32,
+        note: &str,
+        at: i64,
+    ) -> Result<()> {
+        self.event(spool, at, EventKind::Adjust { grams }, note)
+            .await
     }
 
     /// The spool was dried at `at`.

@@ -6,9 +6,9 @@ use std::path::Path;
 use sqlx::SqliteConnection;
 
 use crate::db::Db;
+use crate::db::filament::set_attempt_uses;
 use crate::db::organize::{ensure_model, refresh_fts};
 use crate::error::{CoreError, Result};
-use crate::db::filament::set_attempt_uses;
 use crate::filament::SpoolUse;
 use crate::ids::{AttemptId, FilamentId, ModelId, PhotoId, SpoolId};
 use crate::model_data::{
@@ -432,12 +432,14 @@ async fn write_recipe(conn: &mut SqliteConnection, id: ModelId, r: &Recipe, at: 
     let parts = json(&r.parts);
     // A filament this install doesn't have (yet) is left out.
     let filament = match r.filament {
-        Some(f) => sqlx::query_scalar!(
-            r#"SELECT id as "id!: FilamentId" FROM filaments WHERE id = ?"#,
-            f
-        )
-        .fetch_optional(&mut *conn)
-        .await?,
+        Some(f) => {
+            sqlx::query_scalar!(
+                r#"SELECT id as "id!: FilamentId" FROM filaments WHERE id = ?"#,
+                f
+            )
+            .fetch_optional(&mut *conn)
+            .await?
+        }
         None => None,
     };
     sqlx::query!(

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO filaments (id, brand, name, material, color, diameter_mm, net_g, tare_g,\n               notes, rule_kind, rule_value, archived, created_at, updated_at)\n             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n             ON CONFLICT(id) DO UPDATE SET brand = excluded.brand, name = excluded.name,\n               material = excluded.material, color = excluded.color,\n               diameter_mm = excluded.diameter_mm, net_g = excluded.net_g,\n               tare_g = excluded.tare_g, notes = excluded.notes, rule_kind = excluded.rule_kind,\n               rule_value = excluded.rule_value, archived = excluded.archived,\n               updated_at = excluded.updated_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 14
+    },
+    "nullable": []
+  },
+  "hash": "d9b46edea49203d80b65aa8b64c7142c2310165d2ec1a59c38de3feca3a07b46"
+}

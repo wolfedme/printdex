@@ -499,6 +499,43 @@ impl Engine {
         for ch in state::diff(&published, &current) {
             out.push(None, &ch, hlc, now);
         }
+        // The filament drawer: install-wide, in every space.
+        let drawer = self.db.drawer().await?;
+        let events = self.db.drawer_events().await?;
+        let tombs = self.db.drawer_tombstones().await?;
+        let drawer_published: Vec<FieldRow> = self
+            .db
+            .space_fields(space)
+            .await?
+            .into_iter()
+            .filter(|r| match Key::parse(&r.key) {
+                // A row only counts as deleted here when this install deleted
+                // it, never because it hasn't been applied yet.
+                Some(
+                    Key::Filament { id, .. } | Key::Spool { id, .. } | Key::SpoolEvent { id, .. },
+                ) => tombs.contains(&id),
+                _ => false,
+            })
+            .collect();
+        let drawer_now = state::drawer_state(&drawer, &events);
+        let drawer_rows: Vec<FieldRow> = self
+            .db
+            .space_fields(space)
+            .await?
+            .into_iter()
+            .filter(|r| Key::parse(&r.key).is_some_and(|k| k.is_drawer()))
+            .collect();
+        for ch in state::diff(&drawer_rows, &drawer_now)
+            .into_iter()
+            .filter(|c| drawer_now.contains_key(&c.key))
+            .chain(
+                state::diff(&drawer_published, &state::ModelState::new())
+                    .into_iter()
+                    .filter(|c| !drawer_now.contains_key(&c.key)),
+            )
+        {
+            out.push(None, &ch, hlc, now);
+        }
         let local_coll_sids: HashSet<Uuid> = coll_ids.values().copied().collect();
 
         for &id in dirty {
@@ -825,6 +862,7 @@ impl Engine {
                         touched.identities.insert((*lib, sid.unwrap_or_default()));
                     }
                     (Key::Collection { .. }, _) => touched.collections = true,
+                    (k, _) if k.is_drawer() => touched.drawer = true,
                     (_, Some((lib, _))) => {
                         touched.models.insert((lib, sid.unwrap_or_default()));
                     }
@@ -853,6 +891,10 @@ impl Engine {
             .collect();
         if touched.collections {
             self.apply_collections(space).await?;
+        }
+        // Before models, so recipes can link the filaments.
+        if touched.drawer {
+            self.apply_drawer(space).await?;
         }
         // Matching: new identities, plus parked ones when asked (first
         // sync, a link, a scan).
@@ -897,6 +939,7 @@ impl Engine {
                 .await?;
         }
         let mut lists = touched.collections;
+        let mut models_changed = false;
         for (lib_sync, sid) in touched.models {
             if !links.contains_key(&lib_sync) {
                 continue;
@@ -907,6 +950,7 @@ impl Engine {
             match self.rebuild(open, lib_sync, sid, model).await {
                 Ok(r) => {
                     if r.changed {
+                        models_changed = true;
                         self.sidecars.queue(model);
                         let _ = self.events.send(EngineEvent::ModelDataChanged(model));
                     }
@@ -914,6 +958,10 @@ impl Engine {
                 }
                 Err(e) => tracing::warn!(model = %model, error = %e, "could not apply synced data"),
             }
+        }
+        // Prints that arrived with this batch: link their spool usage.
+        if models_changed && self.db.has_unlinked_uses().await? {
+            self.apply_drawer(space).await?;
         }
         if lists {
             let _ = self.events.send(EngineEvent::OrganizeChanged);
@@ -1030,6 +1078,223 @@ impl Engine {
         }
         self.db.delete_fields(space, &old_keys).await?;
         self.db.put_fields(space, &out).await?;
+        Ok(())
+    }
+
+    /// Brings the local drawer in line with the merged rows of `space`.
+    async fn apply_drawer(&self, space: i64) -> Result<()> {
+        use super::log::{FilamentField as Ff, SpoolEventField as Ef, SpoolField as Sf};
+        use crate::db::filament::DrawerApply;
+        use crate::filament::{EventKind, Filament, Spool, SpoolEvent, StockRule, parse_color};
+        use crate::ids::{FilamentId, SpoolEventId, SpoolId};
+        use crate::model_data::Material;
+
+        type Fields<F> = BTreeMap<Uuid, (BTreeMap<F, Value>, i64)>;
+        let mut fil: Fields<Ff> = BTreeMap::new();
+        let mut spo: Fields<Sf> = BTreeMap::new();
+        let mut eve: Fields<Ef> = BTreeMap::new();
+        for r in self.db.space_fields(space).await? {
+            let at = r.stamp.wall_ms;
+            let slot = match Key::parse(&r.key) {
+                Some(Key::Filament { id, field }) => {
+                    let e = fil.entry(id).or_default();
+                    e.0.insert(field, r.value);
+                    &mut e.1
+                }
+                Some(Key::Spool { id, field }) => {
+                    let e = spo.entry(id).or_default();
+                    e.0.insert(field, r.value);
+                    &mut e.1
+                }
+                Some(Key::SpoolEvent { id, field }) => {
+                    let e = eve.entry(id).or_default();
+                    e.0.insert(field, r.value);
+                    &mut e.1
+                }
+                _ => continue,
+            };
+            *slot = (*slot).max(at);
+        }
+        let u32v = |v: Option<&Value>| {
+            v.and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+        };
+        let strv = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_owned();
+        let uuidv = |v: Option<&Value>| {
+            v.and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+        };
+        fn deleted<F: Ord>(m: &BTreeMap<F, Value>, k: F) -> bool {
+            m.get(&k) == Some(&json!(true))
+        }
+        let mut changed = false;
+        // Deletions first, children before parents.
+        for (id, (m, _)) in &eve {
+            if deleted(m, Ef::Deleted) {
+                changed |= self
+                    .db
+                    .apply_drawer(DrawerApply::DeleteEvent(SpoolEventId(*id)))
+                    .await?;
+            }
+        }
+        for (id, (m, _)) in &spo {
+            if deleted(m, Sf::Deleted) {
+                changed |= self
+                    .db
+                    .apply_drawer(DrawerApply::DeleteSpool(SpoolId(*id)))
+                    .await?;
+            }
+        }
+        for (id, (m, _)) in &fil {
+            if deleted(m, Ff::Deleted) {
+                changed |= self
+                    .db
+                    .apply_drawer(DrawerApply::DeleteFilament(FilamentId(*id)))
+                    .await?;
+            }
+        }
+        // Then what exists, parents before children, where it differs.
+        let local = self.db.drawer().await?;
+        for (id, (m, at)) in &fil {
+            if deleted(m, Ff::Deleted) {
+                continue;
+            }
+            let Some(material) = m
+                .get(&Ff::Material)
+                .and_then(Value::as_str)
+                .and_then(Material::parse)
+            else {
+                continue;
+            };
+            let rule = m.get(&Ff::Rule).and_then(|v| {
+                StockRule::from_parts(v.get("kind")?.as_str(), v.get("value")?.as_i64())
+            });
+            #[expect(clippy::cast_possible_truncation, reason = "diameters are a few mm")]
+            let diameter = m
+                .get(&Ff::DiameterMm)
+                .and_then(Value::as_f64)
+                .map_or(crate::filament::DEFAULT_DIAMETER_MM, |d| d as f32);
+            let f = Filament {
+                id: FilamentId(*id),
+                brand: strv(m.get(&Ff::Brand)),
+                name: strv(m.get(&Ff::Name)),
+                material,
+                color: m
+                    .get(&Ff::Color)
+                    .and_then(Value::as_str)
+                    .and_then(parse_color),
+                diameter_mm: diameter,
+                net_g: u32v(m.get(&Ff::NetG)).unwrap_or(crate::filament::DEFAULT_NET_G),
+                tare_g: u32v(m.get(&Ff::TareG)),
+                notes: strv(m.get(&Ff::Notes)),
+                rule,
+                archived: m.get(&Ff::Archived) == Some(&json!(true)),
+                updated_at: *at,
+            };
+            let same = local
+                .iter()
+                .find(|l| l.filament.id == f.id)
+                .is_some_and(|l| {
+                    Filament {
+                        updated_at: f.updated_at,
+                        ..l.filament.clone()
+                    } == f
+                });
+            if !same {
+                changed |= self.db.apply_drawer(DrawerApply::Filament(&f)).await?;
+            }
+        }
+        let local_spools: HashMap<SpoolId, Spool> = local
+            .iter()
+            .flat_map(|f| f.spools.iter().map(|s| (s.spool.id, s.spool.clone())))
+            .collect();
+        for (id, (m, at)) in &spo {
+            if deleted(m, Sf::Deleted) {
+                continue;
+            }
+            let (Some(filament), Some(number), Some(net)) = (
+                uuidv(m.get(&Sf::Filament)),
+                u32v(m.get(&Sf::Number)),
+                u32v(m.get(&Sf::NetG)),
+            ) else {
+                continue;
+            };
+            let s = Spool {
+                id: SpoolId(*id),
+                filament: FilamentId(filament),
+                number,
+                net_g: net,
+                tare_g: u32v(m.get(&Sf::TareG)),
+                location: strv(m.get(&Sf::Location)),
+                added_at: m.get(&Sf::AddedAt).and_then(Value::as_i64).unwrap_or(0),
+                opened: m.get(&Sf::Opened) == Some(&json!(true)),
+                last_dried: m.get(&Sf::LastDried).and_then(Value::as_i64),
+                used_up_at: m.get(&Sf::UsedUpAt).and_then(Value::as_i64),
+                updated_at: *at,
+            };
+            let same = local_spools.get(&s.id).is_some_and(|l| {
+                Spool {
+                    updated_at: s.updated_at,
+                    ..l.clone()
+                } == s
+            });
+            if !same {
+                changed |= self.db.apply_drawer(DrawerApply::Spool(&s)).await?;
+            }
+        }
+        let local_events: HashMap<SpoolEventId, SpoolEvent> = self
+            .db
+            .drawer_events()
+            .await?
+            .into_iter()
+            .map(|e| (e.id, e))
+            .collect();
+        for (id, (m, at)) in &eve {
+            if deleted(m, Ef::Deleted) {
+                continue;
+            }
+            let (Some(spool), Some(when), Some(kind)) = (
+                uuidv(m.get(&Ef::Spool)),
+                m.get(&Ef::At).and_then(Value::as_i64),
+                m.get(&Ef::Kind).and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let grams = m.get(&Ef::Grams).and_then(Value::as_i64).unwrap_or(0);
+            let g32 = u32::try_from(grams.max(0)).unwrap_or(0);
+            let kind = match kind {
+                "weigh_in" => EventKind::WeighIn { remaining_g: g32 },
+                "used" => EventKind::Used {
+                    grams: g32,
+                    attempt: AttemptId(uuidv(m.get(&Ef::Attempt)).unwrap_or_else(Uuid::nil)),
+                },
+                "adjust" => EventKind::Adjust {
+                    grams: i32::try_from(grams).unwrap_or(0),
+                },
+                "dried" => EventKind::Dried,
+                _ => continue,
+            };
+            let e = SpoolEvent {
+                id: SpoolEventId(*id),
+                spool: SpoolId(spool),
+                at: when,
+                kind,
+                note: strv(m.get(&Ef::Note)),
+                updated_at: *at,
+            };
+            let same = local_events.get(&e.id).is_some_and(|l| {
+                SpoolEvent {
+                    updated_at: e.updated_at,
+                    ..l.clone()
+                } == e
+            });
+            if !same {
+                changed |= self.db.apply_drawer(DrawerApply::Event(&e)).await?;
+            }
+        }
+        if changed {
+            let _ = self.events.send(EngineEvent::FilamentChanged);
+        }
         Ok(())
     }
 
@@ -1457,6 +1722,7 @@ struct Touched {
     models: BTreeSet<(Uuid, Uuid)>,
     identities: BTreeSet<(Uuid, Uuid)>,
     collections: bool,
+    drawer: bool,
     losers: Vec<Loser>,
 }
 
@@ -1600,6 +1866,12 @@ impl Wanted {
                                 .and_then(|s| Uuid::parse_str(s).ok())
                                 .map(AttemptId);
                         }
+                        RecipeField::Filament => {
+                            recipe.filament = v
+                                .as_str()
+                                .and_then(|s| Uuid::parse_str(s).ok())
+                                .map(crate::ids::FilamentId);
+                        }
                     }
                 }
                 Key::Attempt { attempt, field, .. } => {
@@ -1641,7 +1913,11 @@ impl Wanted {
                         .photos
                         .insert(photo, p);
                 }
-                Key::Identity { .. } | Key::Collection { .. } => {}
+                Key::Identity { .. }
+                | Key::Collection { .. }
+                | Key::Filament { .. }
+                | Key::Spool { .. }
+                | Key::SpoolEvent { .. } => {}
             }
         }
         w.recipe = match recipe_deleted {
