@@ -449,6 +449,62 @@ async fn hung_share_does_not_block_other_actions() {
     assert!(f.place("m1").is_none(), "settled against a hung share");
 }
 
+/// A file action on a share that hangs gives up after the reachability
+/// timeout, and while it waits it holds nothing another library's action
+/// needs: a rename there completes at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn hung_share_action_does_not_hold_the_gate() {
+    use printdex_core::engine::STATUS_TIMEOUT;
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    touch(&a, "Hook/hook.stl");
+    touch(&a, "Bin/bin.stl");
+    touch(&b, "Wall/wall.stl");
+    touch(&b, "Shelf/shelf.stl");
+    let engine = Engine::open(&dir.path().join("data")).await.unwrap();
+    for root in [&a, &b] {
+        let lib = engine.add_library(root, None).await.unwrap();
+        engine
+            .rescan(lib.id, CancellationToken::new())
+            .await
+            .unwrap();
+    }
+    let hook = find(&engine, "Hook").await;
+    let wall = find(&engine, "Wall").await;
+    let a = dunce::canonicalize(&a).unwrap();
+
+    // Every read under library a hangs well past the timeout.
+    let hang = STATUS_TIMEOUT + Duration::from_secs(3);
+    let stalls: Vec<_> = (0..4)
+        .map(|k| faults::arm(&a, Op::Read, k, Action::Stall(hang)))
+        .collect();
+    let started = std::time::Instant::now();
+    let stuck = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.rename_model(hook, "Big hook").await }
+    });
+    while stalls[0].fired() == 0 {
+        assert!(!stuck.is_finished(), "the action never reached the share");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.rename_model(wall, "Wall art"),
+    )
+    .await
+    .expect("the rename in library b waited for library a's hung share")
+    .unwrap();
+    assert!(b.join("Wall art/wall.stl").exists());
+    let r = stuck.await.unwrap();
+    let took = started.elapsed();
+    assert!(matches!(r, Err(CoreError::LibraryOffline(_))), "{r:?}");
+    assert!(
+        took < STATUS_TIMEOUT + Duration::from_secs(1),
+        "the action waited {took:?} for the hung share"
+    );
+    assert!(a.join("Hook/hook.stl").exists());
+}
+
 /// A Planned split whose library was then removed doesn't make settling
 /// fail forever.
 #[tokio::test(flavor = "multi_thread")]

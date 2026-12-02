@@ -464,7 +464,7 @@ impl Engine {
 
     #[expect(
         clippy::indexing_slicing,
-        reason = "roots holds an entry for every library named by the steps, since Engine::roots builds it from those same steps; step indexes come from enumerating steps or work (built from steps), and libs is non-empty because steps is"
+        reason = "roots holds an entry for every library named by the steps, since Engine::roots builds it from those same steps; step indexes come from enumerating steps or work (built from steps), libs is non-empty because steps is, and online holds an entry for every library in libs"
     )]
     async fn execute_steps(
         &self,
@@ -482,6 +482,24 @@ impl Engine {
         for lib in &libs {
             if self.db.library(*lib).await?.read_only {
                 return Err(CoreError::LibraryReadOnly(*lib));
+            }
+        }
+        // Each root is probed with the reachability timeout before the
+        // sidecar gate is taken: a hung share counts as offline, and the
+        // gate (which every file action and sidecar write needs) is never
+        // held while waiting on it. The synchronous checks below then only
+        // touch roots that were just seen answering.
+        let mut online = HashMap::new();
+        for lib in &libs {
+            let status = crate::engine::folder_status(self.fs.clone(), roots[lib].clone()).await;
+            online.insert(*lib, status != crate::engine::LibraryStatus::Offline);
+        }
+        for s in &steps {
+            if !online[&s.from_lib] {
+                return Err(CoreError::LibraryOffline(roots[&s.from_lib].clone()));
+            }
+            if s.how != How::Trash && !online[&s.to_lib] {
+                return Err(CoreError::TargetOffline);
             }
         }
         let mut guards: Vec<ScanGuard<'_>> = Vec::new();
