@@ -246,3 +246,67 @@ async fn passphrase_change_keeps_snapshots() {
     assert!(!cfg.targets[0].encrypted);
     assert!(Repo::open(&folder, &TargetSecrets::default(), &RepoOptions::default()).is_ok());
 }
+
+/// A credential store that is there but refuses everything (locked,
+/// no service running).
+#[derive(Debug)]
+struct BrokenKeyring;
+
+impl SecretBackend for BrokenKeyring {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        Err("the keyring is locked".into())
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("the keyring is locked".into())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Err("the keyring is locked".into())
+    }
+}
+
+/// The app tells the user (`backup-not-remembered`, shown when
+/// `set_target_secrets` returns false: "Printdex will ask for it after a
+/// restart") that the passphrase lasts until Printdex closes.
+#[tokio::test]
+async fn keyring_unavailable_keeps_passphrase_for_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(&tmp.path().join("data"), Some(Arc::new(BrokenKeyring))).await;
+    let target = Target::Folder {
+        path: tmp.path().join("backups"),
+    };
+    let saved = e
+        .configure_backup(BackupConfig {
+            targets: vec![TargetConfig {
+                id: 0,
+                target,
+                encrypted: true,
+            }],
+            ..BackupConfig::default()
+        })
+        .await
+        .unwrap();
+    let t = &saved.targets[0];
+    let remembered = e.set_target_secrets(
+        t.id,
+        &TargetSecrets {
+            secret: None,
+            passphrase: PASSPHRASE.into(),
+        },
+        true,
+    );
+    assert!(!remembered, "the status says: only until Printdex closes");
+    assert!(e.target_secrets_known(t), "but this session has it");
+    let runs = e
+        .backup_now(printdex_core::backup::BackupScope::Data)
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    // A new session does not.
+    drop(e);
+    let e = engine(
+        &tmp.path().join("data"),
+        Some(Arc::new(BrokenKeyring) as Arc<dyn SecretBackend>),
+    )
+    .await;
+    assert!(!e.target_secrets_known(&e.backup_config().await.unwrap().targets[0]));
+}

@@ -140,6 +140,14 @@ pub fn toast_text(op: &OpSummary) -> String {
     }
 }
 
+/// What trashing says when the system has no trash for the library.
+pub fn no_trash_text(library: &str) -> String {
+    t_args(
+        "files-error-no-trash",
+        &[("library", Arg::str(library.to_owned()))],
+    )
+}
+
 /// A file action error for a dialog, or `None` for one the app shows as a
 /// general error.
 pub fn error_text(e: &CoreError) -> String {
@@ -415,7 +423,16 @@ impl App {
             }
             Fx::Done(Err(e)) => {
                 self.files.busy = false;
-                let text = error_text(&e);
+                let mut text = error_text(&e);
+                if matches!(e.as_ref(), CoreError::TrashUnavailable)
+                    && let Some(Dialog::Trash { ids, .. }) = &self.files.dialog
+                    && let Some(lib) = ids
+                        .iter()
+                        .find_map(|id| self.lib_of(*id))
+                        .and_then(|l| self.library(l))
+                {
+                    text = no_trash_text(&lib.display_name);
+                }
                 match &mut self.files.dialog {
                     Some(
                         Dialog::Rename { error, .. }
@@ -619,6 +636,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_trash_names_the_library() {
+        assert_eq!(
+            no_trash_text("Prints"),
+            "This system has no trash for Prints. Nothing was deleted."
+        );
+    }
 
     #[test]
     fn links_across_drives_have_their_own_text() {

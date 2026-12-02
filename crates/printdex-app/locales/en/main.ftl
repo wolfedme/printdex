@@ -491,6 +491,7 @@ files-error-offline = The destination folder can't be reached right now.
 files-error-source-offline = The model's library can't be reached right now.
 files-error-busy = The library is being scanned. Try again in a moment.
 files-error-trash = The system trash can't be used for this folder.
+files-error-no-trash = This system has no trash for { $library }. Nothing was deleted.
 files-error-undo = There is nothing to undo.
 files-error-gone = The model's files are no longer where Printdex saw them.
 files-error-read-only = This library is read-only, so its files can't be changed from Printdex.

@@ -813,6 +813,10 @@ fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
     if fsx::is_storage_full(&e) {
         return CoreError::DiskFull(path.parent().unwrap_or(path).to_path_buf());
     }
+    // Only a refused trash step says the system has no trash.
+    if s.how == How::Trash && e.kind() == io::ErrorKind::Unsupported {
+        return CoreError::TrashUnavailable;
+    }
     match e.kind() {
         io::ErrorKind::AlreadyExists => CoreError::NameTaken(path.file_name().map_or_else(
             || base(&s.to_rel).to_owned(),
@@ -820,6 +824,24 @@ fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
         )),
         _ if fsx::is_links_error(&e) => CoreError::HasLinks(path.to_path_buf()),
         _ => io_err(path, e),
+    }
+}
+
+/// The I/O error for a failed trash call. A system that has no trash (or
+/// whose trash can't be reached) is `Unsupported`, which [`step_error`]
+/// turns into [`CoreError::TrashUnavailable`]; a refused permission or a
+/// vanished file keeps its own kind.
+fn trash_error(e: trash::Error) -> io::Error {
+    let denied = std::error::Error::source(&e)
+        .and_then(|s| s.downcast_ref::<io::Error>())
+        .is_some_and(|s| s.kind() == io::ErrorKind::PermissionDenied);
+    match e {
+        trash::Error::CouldNotAccess { .. } => io::Error::new(io::ErrorKind::NotFound, e),
+        _ if denied => io::Error::new(io::ErrorKind::PermissionDenied, e),
+        trash::Error::TargetedRoot
+        | trash::Error::CanonicalizePath { .. }
+        | trash::Error::ConvertOsString { .. } => io::Error::other(e.to_string()),
+        e => io::Error::new(io::ErrorKind::Unsupported, e),
     }
 }
 
@@ -859,8 +881,7 @@ fn do_step(
         }
         if !real.is_empty() {
             // Safe because the trash keeps them and the step is journaled (undo restores them).
-            trash::delete_all(&real)
-                .map_err(|e| (from.clone(), io::Error::other(e.to_string())))?;
+            trash::delete_all(&real).map_err(|e| (from.clone(), trash_error(e)))?;
         }
         return Ok(How::Trash);
     }
