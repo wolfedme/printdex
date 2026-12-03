@@ -68,6 +68,113 @@ impl Fixture {
     }
 }
 
+/// The monitor's debug lines from every test in this process, with when
+/// each was written. Tests pick their own by library id.
+static MONITOR_LOG: std::sync::Mutex<Vec<(Instant, String)>> = std::sync::Mutex::new(Vec::new());
+
+struct LogWriter;
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let line = String::from_utf8_lossy(buf).trim_end().to_owned();
+        MONITOR_LOG
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((Instant::now(), line));
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What a monitor test saw, for its failure messages: the library's scan
+/// events and the monitor's debug lines about it (watcher events with their
+/// kinds, lost events and how the chain counted them, each rescan's paths),
+/// in ms since the trace started. On a CI runner nobody can watch, the
+/// message says what happened.
+struct Trace {
+    t0: Instant,
+    lib: String,
+    events: Arc<std::sync::Mutex<Vec<(Instant, String)>>>,
+}
+
+impl Trace {
+    fn start(f: &Fixture) -> Trace {
+        // A second test finds the subscriber installed; that is fine.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("printdex_core::monitor=debug")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(|| LogWriter)
+            .try_init();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut rx = f.engine.subscribe();
+        let (id, seen) = (f.lib.id, events.clone());
+        tokio::spawn(async move {
+            loop {
+                let line = match rx.recv().await {
+                    Ok(EngineEvent::ScanStarted { library }) if library == id => {
+                        "ScanStarted".to_owned()
+                    }
+                    Ok(EngineEvent::ScanFinished { library, summary }) if library == id => {
+                        format!(
+                            "ScanFinished partial={} files_seen={} fingerprinted={} added={} missing={} {}ms",
+                            summary.partial,
+                            summary.files_seen,
+                            summary.fingerprinted,
+                            summary.models_added,
+                            summary.models_missing,
+                            summary.duration_ms
+                        )
+                    }
+                    Ok(EngineEvent::ScanFailed { library, error }) if library == id => {
+                        format!("ScanFailed {error}")
+                    }
+                    Ok(e @ (EngineEvent::LibraryOnline(_) | EngineEvent::LibraryOffline(_))) => {
+                        format!("{e:?}")
+                    }
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(n)) => format!("(lagged {n})"),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                seen.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((Instant::now(), line));
+            }
+        });
+        Trace {
+            t0: Instant::now(),
+            lib: f.lib.id.to_string(),
+            events,
+        }
+    }
+
+    /// Everything seen so far, in order.
+    fn report(&self) -> String {
+        let mut lines: Vec<(Instant, String)> = self
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        lines.extend(
+            MONITOR_LOG
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|(_, l)| l.contains(&self.lib))
+                .map(|(t, l)| (*t, format!("  log: {l}"))),
+        );
+        lines.sort_by_key(|(t, _)| *t);
+        let mut out = String::from("\ntrace (ms since start):\n");
+        for (t, l) in lines {
+            let ms = t.saturating_duration_since(self.t0).as_millis();
+            out.push_str(&format!("{ms:>6} {l}\n"));
+        }
+        out
+    }
+}
+
 /// The next event `pick` accepts, or `None` after `within`.
 pub(crate) async fn next<T>(
     rx: &mut broadcast::Receiver<EngineEvent>,
@@ -398,6 +505,7 @@ fn watch_limit_preflight_picks_timer_mode() {
 #[tokio::test(flavor = "multi_thread")]
 async fn overflow_during_a_scan_causes_one_follow_up_not_a_chain() {
     let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    let trace = Trace::start(&f);
     let mut rx = f.engine.subscribe();
     // Every scan's walk overflows the watcher's queue (reported once the
     // debounce is over, while the catch-up runs). One follow-up rescans for
@@ -417,23 +525,24 @@ async fn overflow_during_a_scan_causes_one_follow_up_not_a_chain() {
     )
     .await
     {
-        assert!(!s.partial);
+        assert!(!s.partial, "{}", trace.report());
         full += 1;
     }
-    assert_eq!(full, 2, "the catch-up and one follow-up");
+    assert_eq!(full, 2, "the catch-up and one follow-up{}", trace.report());
     // Real changes are still seen at once.
     touch(&f.root, "Hook/hook-v2.stl");
     let summary = next(&mut rx, Duration::from_secs(10), finished)
         .await
-        .expect("a rescan for the change");
-    assert!(summary.partial);
+        .unwrap_or_else(|| panic!("a rescan for the change{}", trace.report()));
+    assert!(summary.partial, "{}", trace.report());
     // That path rescan overflowed too: it continues the streak instead of
     // starting a new follow-up full rescan.
     assert!(
         next(&mut rx, Duration::from_millis(2000), finished)
             .await
             .is_none(),
-        "no follow-up after a path rescan's overflow"
+        "no follow-up after a path rescan's overflow{}",
+        trace.report()
     );
     monitor.stop().await;
 }
@@ -497,17 +606,19 @@ async fn genuine_overflow_after_a_chain_rescans_at_once() {
     monitor.stop().await;
 }
 
-/// The next finished scan within 10 s: whether it was partial.
-async fn next_partial(rx: &mut broadcast::Receiver<EngineEvent>) -> bool {
+/// The next finished scan within 10 s: whether it was partial (with what
+/// `trace` saw when there is none).
+async fn next_partial_in(rx: &mut broadcast::Receiver<EngineEvent>, trace: &Trace) -> bool {
     next(rx, Duration::from_secs(10), finished)
         .await
-        .expect("a scan")
+        .unwrap_or_else(|| panic!("a scan{}", trace.report()))
         .partial
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn edits_whose_overflows_land_in_path_rescans_get_a_full_rescan() {
     let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    let trace = Trace::start(&f);
     let mut rx = f.engine.subscribe();
     // Every walk overflows (a long copy into the library: its overflows land
     // inside the path rescans and count as the scans' own). Postponed
@@ -517,29 +628,49 @@ async fn edits_whose_overflows_land_in_path_rescans_get_a_full_rescan() {
         minute: Duration::from_millis(100),
         ..fast()
     });
-    assert!(!next_partial(&mut rx).await, "catch-up");
+    let r = || trace.report();
+    assert!(!next_partial_in(&mut rx, &trace).await, "catch-up{}", r());
     assert!(
-        !next_partial(&mut rx).await,
-        "follow-up; the next one waits"
+        !next_partial_in(&mut rx, &trace).await,
+        "follow-up; the next one waits{}",
+        r()
     );
     touch(&f.root, "Copy1/a.stl");
-    assert!(next_partial(&mut rx).await, "the copied path");
-    assert!(!next_partial(&mut rx).await, "the postponed full rescan");
+    assert!(
+        next_partial_in(&mut rx, &trace).await,
+        "the copied path{}",
+        r()
+    );
+    assert!(
+        !next_partial_in(&mut rx, &trace).await,
+        "the postponed full rescan{}",
+        r()
+    );
     // The streak is past its follow-ups, but the copy goes on: its
     // overflows still end in a full rescan.
     touch(&f.root, "Copy2/a.stl");
-    assert!(next_partial(&mut rx).await, "the copied path");
+    assert!(
+        next_partial_in(&mut rx, &trace).await,
+        "the copied path{}",
+        r()
+    );
     let t = Instant::now();
     let s = next(&mut rx, Duration::from_secs(5), finished)
         .await
-        .expect("a full rescan for edits whose events were lost");
-    assert!(!s.partial);
-    assert!(t.elapsed() >= Duration::from_millis(1000), "postponed");
+        .unwrap_or_else(|| panic!("a full rescan for edits whose events were lost{}", r()));
+    assert!(!s.partial, "{}", r());
+    assert!(
+        t.elapsed() >= Duration::from_millis(1000),
+        "postponed{}",
+        r()
+    );
     // Without edits, the library's own overflows stop rescanning it.
     assert!(
         next(&mut rx, Duration::from_secs(4), finished)
             .await
-            .is_none()
+            .is_none(),
+        "no rescan once the edits stop{}",
+        r()
     );
     monitor.stop().await;
 }

@@ -61,6 +61,8 @@ test-support = []
 # Itself, with fault injection on, for tests/it.
 printdex-core = { path = ".", features = ["fault-injection", "test-support"] }
 tempfile.workspace = true
+# Captures the monitor's debug lines for failure messages (tests/it/monitor.rs).
+tracing-subscriber.workspace = true
 # Writes sliced 3MF fixtures for the filament prefill tests.
 zip.workspace = true
 # Paused time for the supervision tests.
