@@ -65,7 +65,18 @@ impl Fx {
         self.engine.thumbnails().request_visible([target]);
         let wait = async {
             loop {
-                match self.events.recv().await.unwrap() {
+                let event = match self.events.recv().await {
+                    Ok(event) => event,
+                    // Events were dropped while the channel was full, maybe
+                    // this one: ask again (a finished thumbnail is a cache
+                    // hit) and keep waiting.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        self.engine.thumbnails().request_visible([target]);
+                        continue;
+                    }
+                    Err(e) => panic!("event channel: {e}"),
+                };
+                match event {
                     EngineEvent::ThumbnailReady {
                         target: t, source, ..
                     } if t == target => {
