@@ -26,7 +26,12 @@ fn org(o: Org) -> Message {
 }
 
 /// Tags, collections and source: the "Organize" pane of the side column.
-pub fn side<'a>(org_state: &'a OrgState, p: Palette, id: ModelId) -> Element<'a, Message> {
+pub fn side<'a>(
+    org_state: &'a OrgState,
+    motion: &crate::motion::Motion,
+    p: Palette,
+    id: ModelId,
+) -> Element<'a, Message> {
     static EMPTY: std::sync::LazyLock<ModelData> = std::sync::LazyLock::new(ModelData::default);
     let data = org_state.data_for(id).unwrap_or(&EMPTY);
     // Nothing to show and nothing being edited: one row of add buttons
@@ -54,7 +59,7 @@ pub fn side<'a>(org_state: &'a OrgState, p: Palette, id: ModelId) -> Element<'a,
         .into();
     }
     column![
-        tags(org_state, p, data),
+        tags(org_state, p, data, motion),
         collections(org_state, p, id, data),
         source(org_state, p, data),
     ]
@@ -70,21 +75,38 @@ fn chip<'a>(
     remove: Message,
     remove_label: String,
 ) -> Element<'a, Message> {
-    let mut r = row![].spacing(theme::S2).align_y(Alignment::Center);
+    popping_chip(p, icon, name, remove, remove_label, 1.0)
+}
+
+/// [`chip`] at `scale` of its size: a tag just added pops in from 0.92
+/// (DESIGN.md "Motion", 180ms, no overshoot).
+fn popping_chip<'a>(
+    p: Palette,
+    icon: Option<Icon>,
+    name: String,
+    remove: Message,
+    remove_label: String,
+    scale: f32,
+) -> Element<'a, Message> {
+    let mut r = row![].spacing(theme::S2 * scale).align_y(Alignment::Center);
     if let Some(i) = icon {
-        r = r.push(icons::icon(i, theme::ICON_CHIP, p.n.ink_3));
+        r = r.push(icons::icon(i, theme::ICON_CHIP * scale, p.n.ink_3));
     }
     r = r.push(
         text(name)
-            .size(theme::SIZE_CAPTION)
+            .size(theme::SIZE_CAPTION * scale)
             .font(theme::FONT_MEDIUM)
             .color(p.n.ink),
     );
     r = r.push(iced::widget::tooltip(
-        button(icons::icon(Icon::Close, theme::ICON_CHIP, p.n.ink_3))
-            .padding(2)
-            .style(move |_, status| p.button_ghost(status))
-            .on_press(remove),
+        button(icons::icon(
+            Icon::Close,
+            theme::ICON_CHIP * scale,
+            p.n.ink_3,
+        ))
+        .padding(2.0 * scale)
+        .style(move |_, status| p.button_ghost(status))
+        .on_press(remove),
         container(text(remove_label).size(theme::SIZE_CAPTION))
             .padding([3.0, theme::S3])
             .style(move |_| p.tooltip()),
@@ -92,10 +114,10 @@ fn chip<'a>(
     ));
     container(r)
         .padding(Padding {
-            top: 2.0,
-            bottom: 2.0,
-            left: theme::S4,
-            right: theme::S1,
+            top: 2.0 * scale,
+            bottom: 2.0 * scale,
+            left: theme::S4 * scale,
+            right: theme::S1 * scale,
         })
         .style(move |_| p.chip())
         .into()
@@ -134,15 +156,22 @@ fn field<'a>(
         .style(move |_, status| p.search_field(status))
 }
 
-fn tags<'a>(o: &'a OrgState, p: Palette, data: &'a ModelData) -> Element<'a, Message> {
+fn tags<'a>(
+    o: &'a OrgState,
+    p: Palette,
+    data: &'a ModelData,
+    motion: &crate::motion::Motion,
+) -> Element<'a, Message> {
     let mut chips = row![].spacing(theme::S3).align_y(Alignment::Center);
     for tag in &data.tags {
-        chips = chips.push(chip(
-            p,
+        let (scale, alpha) = motion.tag_pop(tag);
+        chips = chips.push(popping_chip(
+            p.faded(alpha),
             None,
             tag.clone(),
             org(Org::RemoveTag(tag.clone())),
             t("tag-remove"),
+            scale,
         ));
     }
     let mut col = column![widgets::section(p, t("model-tags"), None)].spacing(theme::S4);

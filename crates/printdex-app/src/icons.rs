@@ -81,7 +81,12 @@ pub fn icon<'a>(icon: Icon, size: f32, color: Color) -> Svg<'a> {
     Svg::new(svg::Handle::from_memory(icon.bytes()))
         .width(size)
         .height(size)
-        .style(move |_theme, _status| svg::Style { color: Some(color) })
+        // The tint is drawn opaque and the colour's alpha becomes the
+        // icon's opacity, so icons fade with what they sit in.
+        .opacity(color.a)
+        .style(move |_theme, _status| svg::Style {
+            color: Some(Color { a: 1.0, ..color }),
+        })
 }
 
 /// The neutral-ramp placeholder model shown until previews exist (milestone 2).

@@ -9,6 +9,7 @@ use super::widgets::icon_button;
 use crate::app::{App, Message};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::{Cue, RISE};
 use crate::theme::{self, Palette};
 use crate::whats_new::{Release, Version, Wx};
 
@@ -85,6 +86,10 @@ pub fn dialog(app: &App, p: Palette) -> Option<Element<'_, Message>> {
         mouse_area(
             container(opaque(card))
                 .center(Length::Fill)
+                .padding(iced::Padding {
+                    top: 2.0 * app.motion.travel(Cue::Dialog, RISE),
+                    ..iced::Padding::ZERO
+                })
                 .style(move |_| p.scrim()),
         )
         .on_press(Message::WhatsNew(Wx::Close)),

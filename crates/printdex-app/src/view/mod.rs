@@ -1,5 +1,6 @@
 //! Views: turn [`App`] state into widgets. No logic beyond layout.
 
+mod anim;
 mod backup;
 mod dropdown;
 mod empty;
@@ -23,6 +24,7 @@ mod viewer;
 mod whats_new;
 mod widgets;
 
+pub use anim::Indicator;
 pub use organize::notes_editor_id;
 
 use focus::button;
@@ -35,12 +37,14 @@ use crate::app::{
 };
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::{Cue, RISE};
 use crate::settings::ViewMode;
 use crate::theme::{self, Palette};
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let p = app.palette();
     focus::set_accent(p.t.accent);
+    anim::set_reduce(app.motion.reduce);
     let body = match &app.boot {
         Boot::Opening => centered(
             p,
@@ -68,6 +72,8 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         Screen::Filament => filament::view(app, p),
         Screen::Library => library(app, p),
     };
+    // Screens cross-fade: the new one comes up out of the ground.
+    let main = anim::veil(main, p.t.ground, 1.0 - app.motion.appear(Cue::Screen));
     let mut r = row![
         sidebar::view(app, p),
         container(Space::new().width(1).height(Length::Fill)).style(move |_| p.hairline()),
@@ -80,16 +86,17 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         )));
     }
     let mut layers = stack![r];
-    if let Some(toast) = files::toast(app, p) {
+    if let Some(toast) = files::toast(app, p.faded(app.motion.appear(Cue::Toast))) {
         layers = layers.push(toast);
     }
-    if let Some(toasts) = task_stopped(app, p) {
+    if let Some(toasts) = task_stopped(app, p.faded(app.motion.appear(Cue::Note))) {
         layers = layers.push(toasts);
     }
-    if let Some(dialog) = files::dialog(app, p) {
+    let dialog_p = p.faded(app.motion.appear(Cue::Dialog));
+    if let Some(dialog) = files::dialog(app, dialog_p) {
         layers = layers.push(dialog);
     }
-    if let Some(dialog) = whats_new::dialog(app, p) {
+    if let Some(dialog) = whats_new::dialog(app, dialog_p) {
         layers = layers.push(dialog);
     }
     layers.into()
@@ -98,7 +105,11 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
 fn library(app: &App, p: Palette) -> Element<'_, Message> {
     let mut content = column![].height(Length::Fill);
     if let Some(error) = &app.error {
-        content = content.push(container(error_line(p, error)).padding([theme::S5, theme::S7]));
+        content = content.push(anim::veil(
+            container(error_line(p, error)).padding([theme::S5, theme::S7]),
+            p.t.ground,
+            1.0 - app.motion.appear(Cue::Banner),
+        ));
     }
     let no_library = app.libraries.is_empty() && app.search.loaded;
     if !no_library {
@@ -129,7 +140,13 @@ fn library(app: &App, p: Palette) -> Element<'_, Message> {
     }
     let mut top = top.push(toolbar::view(app, p)).push(hairline(p));
     if app.filter_menu {
-        top = top.push(toolbar::filter_bar(app, p)).push(hairline(p));
+        top = top
+            .push(anim::veil(
+                toolbar::filter_bar(app, p),
+                p.t.ground,
+                1.0 - app.motion.appear(Cue::FilterBar),
+            ))
+            .push(hairline(p));
     }
     let mut col = column![
         top,
@@ -139,7 +156,13 @@ fn library(app: &App, p: Palette) -> Element<'_, Message> {
         hairline(p),
     ];
     if let Some(bar) = files::selection_bar(app, p) {
-        col = col.push(bar).push(hairline(p));
+        col = col
+            .push(anim::veil(
+                bar,
+                p.t.ground,
+                1.0 - app.motion.appear(Cue::SelectionBar),
+            ))
+            .push(hairline(p));
     }
     col.push(statusbar::view(app, p)).into()
 }
@@ -350,7 +373,10 @@ pub fn task_stopped(app: &App, p: Palette) -> Option<Element<'_, Message>> {
             .height(Length::Fill)
             .align_x(Alignment::End)
             .align_y(Alignment::End)
-            .padding(theme::S8)
+            .padding(iced::Padding {
+                bottom: theme::S8 - app.motion.travel(Cue::Note, RISE),
+                ..iced::Padding::new(theme::S8)
+            })
             .into(),
     )
 }

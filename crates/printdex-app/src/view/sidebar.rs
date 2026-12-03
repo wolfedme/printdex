@@ -17,7 +17,11 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     // The scope is highlighted only while the library is on screen.
     let on_library = !matches!(app.screen, Screen::Settings | Screen::Filament);
     let scope = &app.search.query.scope;
-    let active = |s: &Scope| on_library && scope == s;
+    let active = |s: &Scope| {
+        let on = on_library && scope == s;
+        // The wash cross-fades from the old row to the new one.
+        (on, app.motion.nav(s, on))
+    };
 
     let mut libraries = column![
         group_label(p, t("sidebar-libraries"), None),
@@ -355,7 +359,7 @@ fn item<'a>(
     label: String,
     detail: Option<String>,
     count: Option<u64>,
-    active: bool,
+    (active, wash): (bool, f32),
     scope: Scope,
 ) -> Element<'a, Message> {
     let name = text(label)
@@ -404,7 +408,7 @@ fn item<'a>(
     button(r)
         .width(Length::Fill)
         .padding([5, 8])
-        .style(move |_, status| p.rail_item(active, status))
+        .style(move |_, status| p.rail_item_wash(wash, status))
         .on_press(Message::SelectScope(scope))
         .into()
 }

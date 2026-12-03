@@ -19,6 +19,7 @@ use crate::files::Fx;
 use crate::format::{file_name, group, parent_path, size};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::{Cue, DROP, RISE};
 use crate::org::Org;
 use crate::theme::{self, Palette};
 use crate::viewer::Load;
@@ -454,7 +455,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     } else {
         parent_path(&d.rel_path).to_owned()
     };
-    let organize = container(organize::side(&app.org, p, d.id))
+    let organize = container(organize::side(&app.org, &app.motion, p, d.id))
         .padding(theme::S6)
         .width(SIDE_WIDTH)
         .style(move |_| p.pane(false, false));
@@ -493,6 +494,9 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             .push(details),
         (None, None) => side.push(organize).push(details),
     };
+    // As the log form leaves, the column it covered fades back (170ms,
+    // faster than the form came in).
+    let side = super::anim::veil(side, p.t.ground, 1.0 - app.motion.appear(Cue::PanelOut));
 
     let body = scrollable(
         row![main.width(Length::Fill), side]
@@ -551,11 +555,22 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             },
             // "Attempt 4 saved" floats over the bottom of the side column.
             match app.prints.toast.as_deref() {
-                Some(m) => container(container(prints::toast(p, m)).width(SIDE_WIDTH))
-                    .padding([GROUP_GAP, GUTTER])
-                    .align_bottom(Length::Fill)
-                    .align_right(Length::Fill)
-                    .into(),
+                Some(m) => container(
+                    container(prints::toast(
+                        p.faded(app.motion.appear(Cue::SavedToast)),
+                        m,
+                    ))
+                    .width(SIDE_WIDTH),
+                )
+                .padding(Padding {
+                    top: GROUP_GAP,
+                    bottom: GROUP_GAP - app.motion.travel(Cue::SavedToast, RISE),
+                    left: GUTTER,
+                    right: GUTTER,
+                })
+                .align_bottom(Length::Fill)
+                .align_right(Length::Fill)
+                .into(),
                 None => Element::from(Space::new()),
             },
         ]
@@ -742,6 +757,7 @@ fn open_button<'a>(app: &'a App, p: Palette, open: Option<Message>) -> Element<'
     .on_press_maybe(enabled.then_some(Message::Files(Fx::ToggleOpenMenu)));
     let r = row![main, chevron].spacing(1);
     let menu = app.files.open_menu.then(|| {
+        let p = p.faded(app.motion.appear(Cue::Menu));
         let format = app.current_part().map(|pt| pt.format);
         let mut menu = column![].spacing(theme::S1);
         if app.open_with().is_some() {
@@ -770,6 +786,7 @@ fn open_button<'a>(app: &'a App, p: Palette, open: Option<Message>) -> Element<'
             .into()
     });
     super::dropdown::dropdown(r, menu, OPEN_MENU_WIDTH)
+        .drop(app.motion.travel(Cue::Menu, DROP))
         .on_dismiss(Message::Files(Fx::CloseOpenMenu))
         .into()
 }

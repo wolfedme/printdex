@@ -326,6 +326,9 @@ pub struct Palette {
     pub t: ThemeTokens,
     pub n: Neutral,
     pub status: Status,
+    /// How opaque content built with this palette is: below 1 while a
+    /// toast, dialog or menu fades in ([`Palette::faded`]).
+    pub fade: f32,
 }
 
 impl Palette {
@@ -347,6 +350,7 @@ impl Palette {
             t: theme.tokens(mode, surface),
             n,
             status,
+            fade: 1.0,
         }
     }
 
@@ -390,7 +394,47 @@ impl Palette {
                 partial_soft: c(a.status.partial_soft, b.status.partial_soft),
                 offline: c(a.status.offline, b.status.offline),
             },
+            fade: a.fade + (b.fade - a.fade) * amount,
         }
+    }
+
+    /// Every colour at `alpha` of its opacity: content built with this
+    /// palette fades in as a whole (toasts, dialogs and menus arriving).
+    pub fn faded(&self, alpha: f32) -> Palette {
+        if alpha >= 1.0 {
+            return *self;
+        }
+        let mut clear = *self;
+        let gone = |c: Color| Color { a: 0.0, ..c };
+        clear.t.ground = gone(clear.t.ground);
+        clear.t.surface = gone(clear.t.surface);
+        clear.t.tray = gone(clear.t.tray);
+        clear.t.rail = gone(clear.t.rail);
+        clear.t.rail_hi = gone(clear.t.rail_hi);
+        clear.t.accent = gone(clear.t.accent);
+        clear.t.accent_soft = gone(clear.t.accent_soft);
+        clear.t.accent_ink = gone(clear.t.accent_ink);
+        clear.t.primary = gone(clear.t.primary);
+        clear.t.primary_hi = gone(clear.t.primary_hi);
+        clear.t.on_primary = gone(clear.t.on_primary);
+        clear.n.edge = gone(clear.n.edge);
+        clear.n.rail_rule = gone(clear.n.rail_rule);
+        clear.n.ink = gone(clear.n.ink);
+        clear.n.ink_2 = gone(clear.n.ink_2);
+        clear.n.ink_3 = gone(clear.n.ink_3);
+        clear.n.rule = gone(clear.n.rule);
+        clear.n.rule_soft = gone(clear.n.rule_soft);
+        clear.n.on_rail = gone(clear.n.on_rail);
+        clear.n.on_rail_2 = gone(clear.n.on_rail_2);
+        clear.status.ok = gone(clear.status.ok);
+        clear.status.ok_soft = gone(clear.status.ok_soft);
+        clear.status.fail = gone(clear.status.fail);
+        clear.status.fail_soft = gone(clear.status.fail_soft);
+        clear.status.partial = gone(clear.status.partial);
+        clear.status.partial_soft = gone(clear.status.partial_soft);
+        clear.status.offline = gone(clear.status.offline);
+        clear.fade = 0.0;
+        Palette::blend(&clear, self, alpha.max(0.0))
     }
 
     pub fn iced_theme(&self) -> iced::Theme {
@@ -584,7 +628,7 @@ impl Palette {
         container::Style {
             background: Some(
                 Color {
-                    a: 1.0,
+                    a: self.fade,
                     ..self.t.surface
                 }
                 .into(),
@@ -602,7 +646,7 @@ impl Palette {
     /// The dimmed layer behind a dialog.
     pub fn scrim(&self) -> container::Style {
         container::Style {
-            background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.32).into()),
+            background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.32 * self.fade).into()),
             ..container::Style::default()
         }
     }
@@ -612,7 +656,7 @@ impl Palette {
         container::Style {
             background: Some(
                 Color {
-                    a: 1.0,
+                    a: self.fade,
                     ..self.t.surface
                 }
                 .into(),
@@ -624,7 +668,7 @@ impl Palette {
                 radius: RADIUS_PANE.into(),
             },
             shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.24),
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.24 * self.fade),
                 offset: iced::Vector::new(0.0, 8.0),
                 blur_radius: 28.0,
             },
@@ -816,6 +860,26 @@ impl Palette {
         }
     }
 
+    /// A segment drawn over a sliding indicator (`view::anim::Slide`):
+    /// the active one takes Signal Ink but no fill of its own.
+    pub fn segment_over_indicator(&self, active: bool, status: button::Status) -> button::Style {
+        let mut s = self.segment(active, status);
+        if active {
+            s.background = None;
+        }
+        s
+    }
+
+    /// The sliding wash under the active segment.
+    pub fn segment_indicator(&self) -> crate::view::Indicator {
+        crate::view::Indicator {
+            fill: self.t.accent_soft,
+            edge: Color::TRANSPARENT,
+            edge_width: 0.0,
+            radius: RADIUS_CONTROL - 3.0,
+        }
+    }
+
     /// A material quick filter: a round pill with a hairline; on, it
     /// takes the pressed look of a segment (Signal Wash, Signal Ink).
     pub fn quick_filter(&self, active: bool, status: button::Status) -> button::Style {
@@ -990,6 +1054,23 @@ impl Palette {
     }
 
     /// Sidebar row; `active` is the current scope.
+    /// A sidebar row whose highlight is `amount` of the way in (the
+    /// active wash cross-fades between rows).
+    pub fn rail_item_wash(&self, amount: f32, status: button::Status) -> button::Style {
+        let mut s = self.rail_item(false, status);
+        if amount > 0.0 {
+            let under = match s.background {
+                Some(Background::Color(c)) => c,
+                _ => Color {
+                    a: 0.0,
+                    ..self.t.accent_soft
+                },
+            };
+            s.background = Some(lerp(under, self.t.accent_soft, amount).into());
+        }
+        s
+    }
+
     pub fn rail_item(&self, active: bool, status: button::Status) -> button::Style {
         let bg = if active {
             Some(self.t.accent_soft.into())

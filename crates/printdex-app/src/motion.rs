@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
 
-use printdex_core::{ModelId, ThumbTarget};
+use printdex_core::{ModelId, Scope, ThumbTarget};
 
 use crate::filters::Chip;
 use crate::theme::Palette;
@@ -133,10 +133,73 @@ pub struct Motion {
     last_print_in: Option<Instant>,
     /// The side-column panel (log form) opened.
     panel: Option<Instant>,
+    /// Things that just appeared, and when they started to.
+    cues: HashMap<Cue, Instant>,
+    /// Sidebar highlight change: previous scope, new scope, start.
+    nav: Option<(Option<Scope>, Option<Scope>, Instant)>,
+    /// A tag just added to the open model.
+    tag: Option<(String, Instant)>,
 }
 
 /// How far the log form slides in from, in px.
 pub const PANEL_SLIDE: f32 = 24.0;
+
+/// Screens and settings sections cross-fade.
+pub const SCREEN: Duration = Duration::from_millis(200);
+/// The log form leaves faster than it came.
+pub const PANEL_OUT: Duration = Duration::from_millis(170);
+/// A new print-log entry's slot opens.
+pub const SLOT: Duration = Duration::from_millis(280);
+/// Toasts and dialogs arrive.
+pub const ARRIVE: Duration = Duration::from_millis(200);
+/// "Attempt 4 saved" waits for the entry to land first.
+pub const TOAST_DELAY: Duration = Duration::from_millis(200);
+/// How far toasts and dialogs rise as they arrive, and menus drop, in px.
+pub const RISE: f32 = 8.0;
+pub const DROP: f32 = 4.0;
+
+/// Something that just appeared and fades (and, without Reduce motion,
+/// moves) into place. Started in `update()` when the app state shows it
+/// for the first time (`App::update` compares before and after).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cue {
+    /// A different screen in the main area.
+    Screen,
+    /// A different settings section.
+    Section,
+    /// A dialog over the window.
+    Dialog,
+    /// A menu or popover dropped from its button.
+    Menu,
+    /// The undo toast or a short note at the bottom.
+    Toast,
+    /// "Attempt 4 saved".
+    SavedToast,
+    /// A note that stays until dismissed (stopped task, full disk).
+    Note,
+    /// The print log comes back as the log form leaves.
+    PanelOut,
+    /// The newest print-log entry slots in.
+    Entry,
+    /// The filter bar under the toolbar.
+    FilterBar,
+    /// "3 selected" with its actions.
+    SelectionBar,
+    /// A one-line banner over the library (update, crash, relink, error).
+    Banner,
+}
+
+impl Cue {
+    pub fn duration(self) -> Duration {
+        match self {
+            Cue::Screen | Cue::Section => SCREEN,
+            Cue::Dialog | Cue::Toast | Cue::SavedToast | Cue::Note | Cue::SelectionBar => ARRIVE,
+            Cue::Menu | Cue::FilterBar | Cue::Banner => QUICK,
+            Cue::PanelOut => PANEL_OUT,
+            Cue::Entry => SLOT,
+        }
+    }
+}
 
 impl Motion {
     pub fn new(now: Instant) -> Motion {
@@ -153,7 +216,87 @@ impl Motion {
             print_ins: HashMap::new(),
             last_print_in: None,
             panel: None,
+            cues: HashMap::new(),
+            nav: None,
+            tag: None,
         }
+    }
+
+    pub fn tag_added(&mut self, tag: String, now: Instant) {
+        self.now = now;
+        self.tag = Some((tag, now));
+    }
+
+    /// Scale and opacity of tag chip `tag`: a new one pops in from
+    /// [`CHIP_FROM`] (only the fade under Reduce motion).
+    pub fn tag_pop(&self, tag: &str) -> (f32, f32) {
+        match &self.tag {
+            Some((t, start)) if t == tag && running(*start, CHIP, self.now) => {
+                let p = progress(*start, CHIP, self.now);
+                let scale = if self.reduce {
+                    1.0
+                } else {
+                    CHIP_FROM + (1.0 - CHIP_FROM) * p
+                };
+                (scale, p)
+            }
+            _ => (1.0, 1.0),
+        }
+    }
+
+    /// `cue` appears now.
+    pub fn cue(&mut self, cue: Cue, now: Instant) {
+        self.cue_after(cue, now, Duration::ZERO);
+    }
+
+    /// `cue` appears `delay` from now (hidden until then).
+    pub fn cue_after(&mut self, cue: Cue, now: Instant, delay: Duration) {
+        self.now = now;
+        self.cues.retain(|c, s| now < *s + c.duration());
+        self.cues.insert(cue, now + delay);
+    }
+
+    /// How far `cue` has arrived, eased, `0..=1` (1 when it isn't moving).
+    pub fn appear(&self, cue: Cue) -> f32 {
+        match self.cues.get(&cue) {
+            Some(&start) if self.now < start => 0.0,
+            Some(&start) => progress(start, cue.duration(), self.now),
+            None => 1.0,
+        }
+    }
+
+    /// How far `cue` still has to travel, in px (`distance` at the start,
+    /// 0 once there, always 0 under Reduce motion).
+    pub fn travel(&self, cue: Cue, distance: f32) -> f32 {
+        if self.reduce {
+            0.0
+        } else {
+            distance * (1.0 - self.appear(cue))
+        }
+    }
+
+    /// The sidebar highlight moved from `old` to `new`.
+    pub fn nav_changed(&mut self, old: Option<Scope>, new: Option<Scope>, now: Instant) {
+        self.now = now;
+        if old != new {
+            self.nav = Some((old, new, now));
+        }
+    }
+
+    /// How highlighted the sidebar row for `scope` is, `0..=1`.
+    pub fn nav(&self, scope: &Scope, active: bool) -> f32 {
+        if let Some((old, new, start)) = &self.nav
+            && running(*start, QUICK, self.now)
+        {
+            let p = progress(*start, QUICK, self.now);
+            if new.as_ref() == Some(scope) {
+                return p;
+            }
+            if old.as_ref() == Some(scope) {
+                return 1.0 - p;
+            }
+        }
+        if active { 1.0 } else { 0.0 }
     }
 
     /// A thumbnail was just rendered: it prints in once, starting
@@ -384,6 +527,18 @@ impl Motion {
             || self.press.is_some_and(|(_, s)| running(s, INSTANT, now))
             || self.chip.is_some_and(|(_, s)| running(s, CHIP, now))
             || self.panel.is_some_and(|s| running(s, MOVE, now))
+            || self
+                .cues
+                .iter()
+                .any(|(c, s)| now < *s || running(*s, c.duration(), now))
+            || self
+                .nav
+                .as_ref()
+                .is_some_and(|(_, _, s)| running(*s, QUICK, now))
+            || self
+                .tag
+                .as_ref()
+                .is_some_and(|(_, s)| running(*s, CHIP, now))
             || self.palette.is_some_and(|(_, s)| running(s, THEME, now))
             || self
                 .last_print_in
@@ -546,6 +701,42 @@ mod tests {
         assert!(matches!(m.reveal(part(1)), Reveal::Fade(a) if a > 0.0 && a < 1.0));
         m.now = t0 + PRINT_FADE;
         assert_eq!(m.reveal(part(1)), Reveal::Shown);
+    }
+
+    #[test]
+    fn cues_arrive_and_wait_their_turn() {
+        let t0 = Instant::now();
+        let mut m = Motion::new(t0);
+        assert_eq!(m.appear(Cue::Toast), 1.0, "nothing cued shows as is");
+        m.cue(Cue::Toast, t0);
+        m.cue_after(Cue::SavedToast, t0, TOAST_DELAY);
+        m.now = t0 + ms(100);
+        let a = m.appear(Cue::Toast);
+        assert!(a > 0.0 && a < 1.0, "{a}");
+        assert!(m.travel(Cue::Toast, RISE) > 0.0);
+        assert_eq!(m.appear(Cue::SavedToast), 0.0, "still waiting");
+        assert!(m.animating(m.now));
+        m.now = t0 + TOAST_DELAY + ARRIVE;
+        assert_eq!(m.appear(Cue::SavedToast), 1.0);
+        assert!(!m.animating(m.now));
+        // Reduce motion keeps the fade, drops the rise.
+        m.reduce = true;
+        m.cue(Cue::Dialog, m.now);
+        m.now += ms(50);
+        assert!(m.appear(Cue::Dialog) < 1.0);
+        assert_eq!(m.travel(Cue::Dialog, RISE), 0.0);
+    }
+
+    #[test]
+    fn sidebar_highlight_cross_fades() {
+        let t0 = Instant::now();
+        let mut m = Motion::new(t0);
+        m.nav_changed(Some(Scope::All), None, t0);
+        m.now = t0 + ms(40);
+        let all = m.nav(&Scope::All, false);
+        assert!(all > 0.0 && all < 1.0, "{all}");
+        m.now = t0 + QUICK;
+        assert_eq!(m.nav(&Scope::All, false), 0.0);
     }
 
     #[test]

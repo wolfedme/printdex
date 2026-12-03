@@ -491,16 +491,19 @@ Quick, physical and quiet: things respond the instant you touch them, and the on
 - **Hover.** The model lifts 4px off the bed and its contact shadow shrinks (a scale on the ellipse, not a shadow animation). The card itself stays still.
 - **Press.** 1px sink and 0.985 scale, 90ms.
 - **Selection.** The accent ring (a border colour, not a shadow) cross-fades in 160ms.
-- **Toggles.** The knob springs across with a slight overshoot (`ease-pop`, 220ms). This is the only overshoot.
-- **Outcome segment.** One indicator slides between Success, Partial and Failed (260ms) and takes the outcome colour.
+- **Toggles.** The knob springs across with a slight overshoot (`ease-pop`, 220ms) while the track cross-fades (160ms). This is the only overshoot.
+- **Segmented controls.** One indicator slides to the picked segment (260ms). In the outcome picker it slides between Success, Partial and Failed and takes the outcome colour on the way; a first pick grows out of nothing in place.
+- **Sidebar.** The active row's Signal Wash cross-fades from the old row to the new one (160ms). A settings section's row and page fade in together (200ms).
 - **Log a print.** The model view stays painted; only the side column changes. The form slides in from the right (260ms) and leaves faster (170ms) on Cancel or Save. On Save, the new entry's slot opens at the top (280ms), the entry fades in and its status icon draws itself, then a toast confirms ("Attempt 4 saved", 200ms later; leaves in 120ms). An accent ring marks the new entry and fades out after 1.4s. A row pushed out of view fades rather than cuts.
 - **Filter and tag chips** scale in from 0.92 when added (180ms, no overshoot).
-- **Screens** cross-fade (200ms). **Colour theme and light/dark** changes cross-fade colours (240ms).
+- **Screens** cross-fade (200ms): the new screen comes up out of the ground colour. **Colour theme and light/dark** changes cross-fade colours (240ms).
+- **Dialogs** fade in and rise 8px (200ms) over a scrim that fades with them. **Menus and popovers** fade in and drop 4px from their button (160ms). **Toasts** fade in and rise 8px (200ms). Exits are instant: what leaves never holds the eye.
+- **Bars and banners** that push the layout (filter bar, selection bar, error line) fade up out of the ground (160 to 200ms); the layout itself moves at once.
 - **Loops** only for real progress: the scan bar and render spinners.
 
-**Reduced motion.** When the OS asks for reduced motion: print-in becomes a 150ms fade, hover lift, press scale, overshoot, slides and chip pop are off, colour changes stay (short fades), and spinners become a static progress mark.
+**Reduced motion.** When the OS asks for reduced motion: print-in becomes a 150ms fade, hover lift, press scale, overshoot, slides, rises, drops and chip pop are off, colour changes and fades stay (short fades; the segment indicator cross-fades in place), and spinners become a static progress mark.
 
-**In iced.** Values are driven by iced's `Animation` (colours, alpha, sizes, offsets), started in `update()` on events such as `PreviewReady(id)`, never from `view()`. The toggle knob moves by offset, not by layout. Print-in is a canvas clip that grows in steps. Slides and lifts are translate offsets. There are no shared-element transitions; screen changes are cross-fades.
+**In iced.** App-level moments live in `motion.rs` and start in `update()`, never from `view()`: `App::update` compares what is on screen before and after each message (`Seen`) and cues whatever just appeared (screen, dialog, menu, toast, bar), so every way of opening something gets the same entrance. Views read eased progress back (`Motion::appear`, `Motion::travel`). iced has no group opacity, so arriving overlays are built with `Palette::faded(alpha)` (every colour, the scrim and shadows scale together; icons take the alpha as opacity), and in-place content fades under a ground-coloured veil (`view::anim::veil`, always present so widget state survives). Switches and segmented controls (`view::anim::Switch`, `Slide`) keep their animation in iced's widget tree, keyed by call site, and ask for redraws only while they move. The toggle knob moves by offset, not by layout. Print-in is a canvas clip that grows in steps. There are no shared-element transitions; screen changes are cross-fades.
 
 ### Named Rules
 **The One Show Rule.** Only print-in is meant to be watched. Everything else finishes before you notice it.

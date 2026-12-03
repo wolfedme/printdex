@@ -17,6 +17,7 @@ pub struct Dropdown<'a, Message, Theme, Renderer> {
     menu: Option<Element<'a, Message, Theme, Renderer>>,
     width: f32,
     on_dismiss: Option<Message>,
+    drop: f32,
 }
 
 /// `anchor` with `menu` below it while `menu` is `Some`; the menu is laid
@@ -31,6 +32,7 @@ pub fn dropdown<'a, Message, Theme, Renderer>(
         menu,
         width,
         on_dismiss: None,
+        drop: 0.0,
     }
 }
 
@@ -38,6 +40,13 @@ impl<Message, Theme, Renderer> Dropdown<'_, Message, Theme, Renderer> {
     /// Sent on a click outside the menu and the anchor.
     pub fn on_dismiss(mut self, msg: Message) -> Self {
         self.on_dismiss = Some(msg);
+        self
+    }
+
+    /// How far the menu still has to drop into place, in px (it arrives
+    /// from its button: DESIGN.md "Motion").
+    pub fn drop(mut self, px: f32) -> Self {
+        self.drop = px;
         self
     }
 }
@@ -193,6 +202,7 @@ where
             button: b + translation,
             width: self.width,
             on_dismiss: self.on_dismiss.clone(),
+            drop: self.drop,
         })))
     }
 }
@@ -206,6 +216,7 @@ struct Menu<'a, 'b, Message, Theme, Renderer> {
     button: Rectangle,
     width: f32,
     on_dismiss: Option<Message>,
+    drop: f32,
 }
 
 impl<Message, Theme, Renderer> overlay::Overlay<Message, Theme, Renderer>
@@ -228,9 +239,9 @@ where
         // No room below (a button near the bottom of the window): open
         // upwards instead.
         let y = if self.anchor.y + h > bounds.height && self.button.y - GAP - h >= 0.0 {
-            self.button.y - GAP - h
+            self.button.y - GAP - h + self.drop
         } else {
-            self.anchor.y
+            self.anchor.y - self.drop
         };
         node.move_to(Point::new(x, y))
     }

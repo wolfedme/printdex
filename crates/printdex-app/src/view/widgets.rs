@@ -1,5 +1,6 @@
 //! Small pieces shared by several views.
 
+use super::anim::Slide;
 use super::focus::button;
 use iced::widget::{Space, container, row, text};
 use iced::{Alignment, Element, Length};
@@ -106,6 +107,8 @@ pub fn hairline<'a>(p: Palette) -> Element<'a, Message> {
 }
 
 /// A segmented control: one button per option, the active one washed.
+/// The wash is one indicator that slides to the picked segment.
+#[track_caller]
 pub fn segmented<'a, T: Copy + PartialEq + 'a>(
     p: Palette,
     options: &[(T, Option<Icon>, Option<String>)],
@@ -113,6 +116,7 @@ pub fn segmented<'a, T: Copy + PartialEq + 'a>(
     on_pick: impl Fn(T) -> Message + 'a,
 ) -> Element<'a, Message> {
     let mut r = row![].spacing(theme::S1);
+    let index = options.iter().position(|(v, _, _)| *v == active);
     for (value, icon, label) in options.iter().cloned() {
         let is_active = value == active;
         let color = if is_active { p.t.accent_ink } else { p.n.ink_2 };
@@ -127,12 +131,12 @@ pub fn segmented<'a, T: Copy + PartialEq + 'a>(
             button(content)
                 .height(theme::CONTROL_HEIGHT - 6.0)
                 .padding([4.0, theme::S4])
-                .style(move |_, status| p.segment(is_active, status))
+                .style(move |_, status| p.segment_over_indicator(is_active, status))
                 .radius(theme::RADIUS_CONTROL - 3.0)
                 .on_press(on_pick(value)),
         );
     }
-    container(r)
+    container(Slide::new(r, index, p.segment_indicator()))
         .padding(2)
         .height(theme::CONTROL_HEIGHT)
         .style(move |_| p.segmented())

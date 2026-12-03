@@ -12,6 +12,7 @@ use crate::app::{App, Message};
 use crate::files::{Dialog, Fx, name_list, rename_field_id, toast_text};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::{Cue, DROP, RISE};
 use crate::theme::{self, Palette};
 
 const DIALOG_WIDTH: f32 = 440.0;
@@ -145,6 +146,10 @@ pub fn dialog(app: &App, p: Palette) -> Option<Element<'_, Message>> {
         mouse_area(
             container(opaque(card))
                 .center(Length::Fill)
+                .padding(iced::Padding {
+                    top: 2.0 * app.motion.travel(Cue::Dialog, RISE),
+                    ..iced::Padding::ZERO
+                })
                 .style(move |_| p.scrim()),
         )
         .on_press(Message::Files(Fx::Cancel)),
@@ -217,7 +222,7 @@ pub fn toast(app: &App, p: Palette) -> Option<Element<'_, Message>> {
                     theme::S8 + SELECTION_BAR_HEIGHT
                 } else {
                     theme::S8
-                },
+                } - app.motion.travel(Cue::Toast, RISE),
                 ..iced::Padding::new(theme::S8)
             })
             .into(),
@@ -296,6 +301,7 @@ fn material_menu(app: &App, p: Palette) -> Element<'_, Message> {
         Some(Message::Files(Fx::ToggleMaterialMenu)),
     );
     let menu = app.files.material_menu.then(|| {
+        let p = p.faded(app.motion.appear(Cue::Menu));
         let item = |label: String, msg: Fx| {
             button(text(label).size(theme::SIZE_BODY).width(Length::Fill))
                 .width(Length::Fill)
@@ -317,6 +323,7 @@ fn material_menu(app: &App, p: Palette) -> Element<'_, Message> {
             .into()
     });
     super::dropdown::dropdown(anchor, menu, MATERIAL_MENU_WIDTH)
+        .drop(app.motion.travel(Cue::Menu, DROP))
         .on_dismiss(Message::Files(Fx::ToggleMaterialMenu))
         .into()
 }
