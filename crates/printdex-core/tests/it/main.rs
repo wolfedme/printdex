@@ -18,6 +18,7 @@ mod monitor;
 mod open;
 mod photos_bounds;
 mod prints;
+mod sidecar_values;
 mod sidecars;
 mod supervise;
 mod sync;

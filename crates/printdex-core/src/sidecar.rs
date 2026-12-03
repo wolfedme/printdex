@@ -31,10 +31,11 @@ use crate::events::EngineEvent;
 use crate::grouping::ModelKind;
 use crate::ids::{AttemptId, ModelId, Uuid};
 use crate::model_data::{
-    Attempt, AttemptResult, ModelData, PartOverride, PrintSettings, Recipe, RecipeNote,
+    Attempt, AttemptResult, BED_TEMP, DURATION_MIN, INFILL_PCT, LAYER_MM, ModelData, NOZZLE_MM,
+    NOZZLE_TEMP, PartOverride, PrintSettings, Range, Recipe, RecipeNote, TEXT_MAX_BYTES, WALLS,
 };
 use crate::supervise::{RESTART_BACKOFF, TaskName, spawn_supervised};
-use crate::time::system_time_to_ns;
+use crate::time::{now_ms, system_time_to_ns};
 
 /// File name of a folder model's sidecar; single-file models use
 /// `.<file name>` + this.
@@ -43,6 +44,19 @@ pub const FOLDER_SIDECAR: &str = ".printdex.toml";
 pub const SCHEMA: u32 = 1;
 /// Largest sidecar Printdex reads or writes.
 pub const MAX_BYTES: u64 = 1024 * 1024;
+/// Most tags (and most collections) one model keeps from a sidecar.
+pub const MAX_TAGS: usize = 200;
+/// Longest tag or collection name kept.
+pub const MAX_TAG_CHARS: usize = 100;
+/// Longest notes text kept (model notes, recipe notes, attempt notes).
+pub const MAX_TEXT_CHARS: usize = 100_000;
+/// Most attempts kept from one sidecar.
+pub const MAX_ATTEMPTS: usize = 2_000;
+/// Longest print duration kept (thirty days).
+pub const MAX_DURATION_MIN: u32 = 60 * 24 * 30;
+/// How far past "now" a timestamp may be.
+const FUTURE_SLACK_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// Wait after the last change to a model before its sidecar is written.
 pub const DEBOUNCE: Duration = Duration::from_secs(1);
 
@@ -188,6 +202,139 @@ impl SidecarFile {
         };
         strip(self) == strip(other)
     }
+}
+
+fn clean_names(names: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for n in names {
+        let n: String = n.trim().chars().take(MAX_TAG_CHARS).collect();
+        let n = n.trim_end().to_string();
+        if n.is_empty() || !seen.insert(n.clone()) {
+            continue;
+        }
+        out.push(n);
+        if out.len() == MAX_TAGS {
+            break;
+        }
+    }
+    out
+}
+
+/// Cuts `text` to `chars` characters and `bytes` bytes, at a character
+/// boundary.
+fn clip_to(text: &mut String, chars: usize, bytes: usize) {
+    let end = text
+        .char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(i, _)| i)
+        .min(bytes);
+    let mut end = end;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
+/// Free text: the sidecar limit, and the database's byte limit, so one long
+/// note can't fail the whole import.
+fn clip(text: &mut String) {
+    clip_to(text, MAX_TEXT_CHARS, TEXT_MAX_BYTES);
+}
+
+fn in_range(range: Range, v: f64) -> bool {
+    range.check(v).is_ok()
+}
+
+/// Drops values the database would refuse (non-finite, zero, negative or
+/// out of range numbers), so the rest of the record still imports.
+fn clean_settings(s: &mut PrintSettings) {
+    s.nozzle_mm = s.nozzle_mm.filter(|v| in_range(NOZZLE_MM, f64::from(*v)));
+    s.layer_mm = s.layer_mm.filter(|v| in_range(LAYER_MM, f64::from(*v)));
+    s.infill_pct = s.infill_pct.filter(|v| in_range(INFILL_PCT, f64::from(*v)));
+    s.walls = s.walls.filter(|v| in_range(WALLS, f64::from(*v)));
+    s.nozzle_temp = s
+        .nozzle_temp
+        .filter(|v| in_range(NOZZLE_TEMP, f64::from(*v)));
+    s.bed_temp = s.bed_temp.filter(|v| in_range(BED_TEMP, f64::from(*v)));
+    for t in [
+        &mut s.filament,
+        &mut s.supports_where,
+        &mut s.orientation,
+        &mut s.printer,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        clip_to(t, usize::MAX, 1024);
+    }
+}
+
+/// Bounds the values of a parsed sidecar so a hand-edited or damaged file
+/// can't import absurd data. Idempotent: a sanitized file is unchanged by
+/// sanitizing again. `now` is unix ms.
+pub(crate) fn sanitize_at(mut file: SidecarFile, now: i64) -> SidecarFile {
+    let stamp = |t: i64| {
+        if (0..=now.saturating_add(FUTURE_SLACK_MS)).contains(&t) {
+            t
+        } else {
+            0
+        }
+    };
+    file.updated_at = stamp(file.updated_at);
+    clip(&mut file.notes);
+    file.tags = clean_names(std::mem::take(&mut file.tags));
+    file.collections = clean_names(std::mem::take(&mut file.collections));
+    let mut attempts = Vec::new();
+    for mut a in std::mem::take(&mut file.attempts) {
+        let ok = (0..=now.saturating_add(FUTURE_SLACK_MS)).contains(&a.printed_at);
+        if !ok {
+            continue;
+        }
+        if Uuid::parse_str(&a.id).is_err() {
+            a.id = AttemptId::new().to_string();
+        }
+        a.updated_at = stamp(a.updated_at);
+        a.duration_min = a
+            .duration_min
+            .map(|d| d.min(MAX_DURATION_MIN))
+            // Longer than the database allows: dropped, the rest kept.
+            .filter(|d| in_range(DURATION_MIN, f64::from(*d)));
+        clip(&mut a.notes);
+        clean_settings(&mut a.settings);
+        attempts.push(a);
+        if attempts.len() == MAX_ATTEMPTS {
+            break;
+        }
+    }
+    if let Some(r) = &mut file.recipe {
+        r.updated_at = stamp(r.updated_at);
+        clean_settings(&mut r.settings);
+        for p in &mut r.parts {
+            clean_settings(&mut p.settings);
+        }
+        for n in &mut r.notes {
+            clip(&mut n.text);
+        }
+        let known = r
+            .from_attempt
+            .as_deref()
+            .and_then(|f| Uuid::parse_str(f).ok());
+        if !known.is_some_and(|k| {
+            attempts
+                .iter()
+                .any(|a| Uuid::parse_str(&a.id).is_ok_and(|u| u == k))
+        }) {
+            r.from_attempt = None;
+        }
+    }
+    file.attempts = attempts;
+    file
+}
+
+/// [`sanitize_at`] at the current time.
+pub(crate) fn sanitize(file: SidecarFile) -> SidecarFile {
+    sanitize_at(file, now_ms())
 }
 
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
@@ -538,13 +685,16 @@ pub async fn import_library(
                 continue;
             }
         };
-        let file = match SidecarFile::parse(&text) {
+        let parsed = match SidecarFile::parse(&text) {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "cannot parse sidecar, skipping");
                 continue;
             }
         };
+        let file = sanitize(parsed.clone());
+        // A repaired file is written back, so fresh ids stay stable.
+        let repaired = file != parsed;
         let own = file.writer.is_empty()
             || file.writer == install.hyphenated().to_string()
             || predecessors.contains(&file.writer);
@@ -558,7 +708,7 @@ pub async fn import_library(
         db.set_sidecar_mtime(state.id, Some(real_mtime)).await?;
         summary.imported += 1;
         summary.foreign |= imported.foreign;
-        if imported.needs_write {
+        if imported.needs_write || repaired {
             summary.rewrite.push(state.id);
         }
     }
@@ -766,6 +916,52 @@ impl Writer {
 mod tests {
     use super::*;
     use crate::model_data::{Material, Supports};
+
+    fn att(id: &str, printed_at: i64) -> SidecarAttempt {
+        SidecarAttempt {
+            id: id.into(),
+            updated_at: printed_at,
+            printed_at,
+            result: AttemptResult::Success,
+            duration_min: None,
+            notes: String::new(),
+            parts: vec![],
+            settings: PrintSettings::default(),
+        }
+    }
+
+    #[test]
+    fn sanitize_bounds_and_is_idempotent() {
+        let now = 1_000_000_000_000;
+        let day = 24 * 60 * 60 * 1000;
+        let good = AttemptId::new().to_string();
+        let mut f = SidecarFile {
+            schema: 1,
+            updated_at: now + day + 1,
+            tags: vec![" a ".into(), "a".into(), "".into()],
+            attempts: (0..MAX_ATTEMPTS as i64 + 5)
+                .map(|i| att(&good, 1000 + i))
+                .collect(),
+            ..SidecarFile::default()
+        };
+        f.recipe = Some(SidecarRecipe {
+            from_attempt: Some(good.clone()),
+            ..SidecarRecipe::default()
+        });
+        let once = sanitize_at(f.clone(), now);
+        assert_eq!(once.updated_at, 0);
+        assert_eq!(once.tags, ["a"]);
+        assert_eq!(once.attempts.len(), MAX_ATTEMPTS);
+        assert_eq!(once.recipe.as_ref().unwrap().from_attempt, Some(good));
+        assert_eq!(sanitize_at(once.clone(), now), once);
+        // The boundary timestamp stays; its non-UUID id is replaced.
+        f.attempts = vec![att("junk", now + day), att("late", now + day + 1)];
+        let once = sanitize_at(f, now);
+        assert_eq!(once.attempts.len(), 1);
+        assert!(Uuid::parse_str(&once.attempts[0].id).is_ok());
+        assert_eq!(once.recipe.as_ref().unwrap().from_attempt, None);
+        assert_eq!(sanitize_at(once.clone(), now), once);
+    }
 
     #[test]
     fn folder_and_file_model_paths() {
