@@ -53,8 +53,6 @@ pub const MAX_TAG_CHARS: usize = 100;
 pub const MAX_TEXT_CHARS: usize = 100_000;
 /// Most attempts kept from one sidecar.
 pub const MAX_ATTEMPTS: usize = 2_000;
-/// Longest print duration kept (thirty days).
-pub const MAX_DURATION_MIN: u32 = 60 * 24 * 30;
 /// How far past "now" a timestamp may be.
 const FUTURE_SLACK_MS: i64 = 24 * 60 * 60 * 1000;
 /// How far past "now" an attempt's print time may be before the attempt
@@ -336,10 +334,10 @@ pub(crate) fn sanitize_at(mut file: SidecarFile, now: i64) -> SidecarFile {
             derived.insert(a.id.clone());
         }
         a.updated_at = stamp(a.updated_at);
+        // The database's range (DURATION_MIN) governs: a duration outside
+        // it is dropped and the rest of the attempt kept.
         a.duration_min = a
             .duration_min
-            .map(|d| d.min(MAX_DURATION_MIN))
-            // Longer than the database allows: dropped, the rest kept.
             .filter(|d| in_range(DURATION_MIN, f64::from(*d)));
         clip(&mut a.notes);
         clean_settings(&mut a.settings);
