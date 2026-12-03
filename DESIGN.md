@@ -269,11 +269,11 @@ Screens recorded: library grid, list view, no results, model, log a print, setti
 - One accent per colour theme, for selection, focus, the main action, pressed segments and the active sidebar item.
 - Figtree for the interface, JetBrains Mono only for measured and numbered data.
 - 14px panes, 10px controls, full-round recipe chips; solid 1px borders only.
-- Colour theme is a user setting with seven presets; light, dark and system theme are a separate setting.
+- Colour theme is a user setting with five generated presets; light, dark and system theme are a separate setting.
 
 ## Colors
 
-Near-neutral graphite glass, one signal-yellow accent, four fixed material colours and four fixed status colours. Base keys in the frontmatter are light with blur; `-solid` is the no-blur fallback, `-dark` the dark theme, `-dark-solid` both. Tokens not listed with a `-solid` twin are the same with or without blur.
+Near-neutral graphite glass, one signal-yellow accent, four fixed material colours and four fixed status colours.  Where a hex and its OKLCH note disagree for a theme token, the hex is current: theme tokens come from `crates/printdex-app/tools/gen_presets.py` (see Colour themes). Base keys in the frontmatter are light with blur; `-solid` is the no-blur fallback, `-dark` the dark theme, `-dark-solid` both. Tokens not listed with a `-solid` twin are the same with or without blur.
 
 ### Primary
 - **Signal Yellow** (`accent`, `primary`): selection rings, the focus ring, the main action button ("Log a print", "Save attempt"), switches when on. In light, the accent (rings, text) is deep mustard so it holds on pale glass, while `primary` (filled buttons, switches) is a brighter yellow with dark ink so the main action still reads as signal rather than olive; in dark both are bright yellow.
@@ -283,17 +283,17 @@ Near-neutral graphite glass, one signal-yellow accent, four fixed material colou
 
 | Token | Light, blur | Light, solid | Dark, blur | Dark, solid |
 |---|---|---|---|---|
-| `accent` | oklch(0.62 0.17 100) · `#9f8600†` | same | oklch(0.9 0.18 100) · `#fadf27` | same |
-| `accent-soft` | oklch(0.960 0.056 98 / 0.80) · `#fcf3c8cc` | oklch(0.960 0.056 98) · `#fcf3c8` | oklch(0.337 0.054 101 / 0.62) · `#3d38149e` | oklch(0.286 0.040 102) · `#2e2b12` |
-| `accent-ink` | oklch(0.48 0.17 100) · `#755c00†` | same | oklch(0.9 0.14 100) · `#f4e06a` | same |
-| `primary` | oklch(0.84 0.17 95) · `#edc812` | same | oklch(0.9 0.18 100) · `#fadf27` | same |
-| `primary-hi` | oklch(0.80 0.17 95) · `#e0bb00` | same | oklch(0.95 0.18 100) · `#fff043†` | same |
-| `on-primary` | oklch(0.18 0.068 100) · `#191100†` | same | oklch(0.18 0.068 100) · `#191100†` | same |
+| `accent` | oklch(0.62 0.17 100) · `#a47807†` | same | oklch(0.9 0.18 100) · `#f9db38` | same |
+| `accent-soft` | oklch(0.960 0.056 98 / 0.80) · `#fcf3c8cc` | oklch(0.960 0.056 98) · `#fdf1c3` | oklch(0.337 0.054 101 / 0.62) · `#3d38149e` | oklch(0.286 0.040 102) · `#36301f` |
+| `accent-ink` | oklch(0.48 0.17 100) · `#7b5100†` | same | oklch(0.9 0.14 100) · `#f6da6f` | same |
+| `primary` | oklch(0.84 0.17 95) · `#f4ce23` | same | oklch(0.9 0.18 100) · `#f9db38` | same |
+| `primary-hi` | oklch(0.80 0.17 95) · `#ebbf0d` | same | oklch(0.95 0.18 100) · `#ffed86†` | same |
+| `on-primary` | oklch(0.18 0.068 100) · `#241901†` | same | oklch(0.18 0.068 100) · `#241901†` | same |
 
 ### Secondary (material colours)
 Fixed in every colour theme; they drive the preview tint on model panes, list thumbnails, parts tiles and the 3D viewer. Previews are opaque. ABS shares the ASA neutral ramp; a model with no known material (or one without a ramp, such as PA or a wood fill) is drawn in undyed Natural, so "unknown" never reads as grey ASA. The swatch token (`mat-*`) is the side-face colour.
 
-**Material trays** (Max chose direction B, 2026-11-24): the well behind a preview takes a muted wash of the same material, so the grid reads by material at a glance. Light: 38% of the top tone onto `surface`. Dark: the side tone 22% into `tray`. Glass keeps the `tray` alpha. Applies to model panes, list thumbnails, the model view's preview and its part tiles (`Palette::tray_color`). Material chips carry a 7px swatch dot, and the library heading has material quick filters (PETG, PLA, TPU, ASA) that toggle the same filter chips as the Filter menu.
+**Material trays** (Max chose direction B, 2026-11-24): the well behind a preview takes a muted wash of the same material, so the grid reads by material at a glance. Light: 30% of the top tone into the theme's `tray`. Dark: the side tone 15% into `tray` (softened 2026-12-02 so trays sit inside the colour theme instead of reading as pastel cards). Glass keeps the `tray` alpha. Applies to model panes, list thumbnails, the model view's preview and its part tiles (`Palette::tray_color`). Material chips carry a 7px swatch dot, and the library heading has material quick filters (PETG, PLA, TPU, ASA) that toggle the same filter chips as the Filter menu.
 
 | Material | Top face (clay-1) | Side (clay-2, swatch) | Shade (clay-3) | Edge |
 |---|---|---|---|---|
@@ -317,46 +317,48 @@ Fixed in every colour theme. Red marks failure only (a failed print, an invalid 
 | `offline` | oklch(0.52 0.03 250) · `#5c6b7a` | same | oklch(0.68 0.03 250) · `#8b9aab` | same |
 
 ### Neutral
-Graphite glass. In the blur set, the window is transparent and panes stack translucent fills: sidebar `rail` at 0.82 alpha, content `ground` at 0.86 (0.84 dark), panes `surface` at 0.72 (0.62 dark), preview wells `tray` at 0.70 (0.60 dark). The solid set replaces each with an opaque tint of the same hue.
+Graphite glass (the values below are the Graphite preset; other presets derive theirs with the same ladder, see Colour themes). In the blur set, the window is transparent and panes stack translucent fills: sidebar `rail` at 0.82 alpha, content `ground` at 0.86 (0.84 dark), panes `surface` at 0.72 (0.62 dark), preview wells `tray` at 0.70 (0.60 dark). The solid set replaces each with an opaque tint of the same hue.
 
 | Token | Light, blur | Light, solid | Dark, blur | Dark, solid |
 |---|---|---|---|---|
 | `ground` | oklch(0.967 0.003 265 / 0.86) · `#f3f4f6db` | oklch(0.967 0.003 265) · `#f3f4f6` | oklch(0.196 0.006 271 / 0.84) · `#141518d6` | oklch(0.196 0.006 271) · `#141518` |
 | `surface` | oklch(1.000 0.000 0 / 0.75) · `#ffffffbf` | oklch(1.000 0.000 0) · `#ffffff` | oklch(0.293 0.010 268 / 0.62) · `#2a2c319e` | oklch(0.239 0.008 264) · `#1d1f23` |
 | `tray` | oklch(0.948 0.005 258 / 0.70) · `#eceef1b2` | oklch(0.948 0.005 258) · `#eceef1` | oklch(0.332 0.011 264 / 0.60) · `#33363c99` | oklch(0.273 0.010 268) · `#25272c` |
-| `edge` | oklch(1 0 0 / 0.9) · `#ffffffe6` | oklch(0.9 0.01 250) · `#d9dfe5` | oklch(1 0 0 / 0.1) · `#ffffff1a` | oklch(0.31 0.015 265) · `#2d3038` |
+| `edge` | oklch(1 0 0 / 0.9) · `#ffffffe6` | oklch(0.9 0.01 250) · `#dadce1` | oklch(1 0 0 / 0.1) · `#ffffff1a` | oklch(0.31 0.015 265) · `#2e3035` |
 | `rail` | oklch(0.937 0.006 265 / 0.82) · `#e8eaeed1` | oklch(0.937 0.006 265) · `#e8eaee` | oklch(0.173 0.006 271 / 0.82) · `#0f1013d1` | oklch(0.173 0.006 271) · `#0f1013` |
 | `rail-hi` | oklch(0.988 0.002 0 / 0.65) · `#fafbfca6` | oklch(0.982 0.002 0) · `#f8f9fa` | oklch(1.000 0.000 0 / 0.09) · `#ffffff17` | oklch(0.239 0.010 268) · `#1d1f24` |
 | `rail-rule` | oklch(1 0 0 / 0.5) · `#ffffff80` | same | oklch(1 0 0 / 0.08) · `#ffffff14` | same |
-| `ink` | oklch(0.23 0.02 265) · `#181d27` | same | oklch(0.95 0.008 265) · `#eceef4` | same |
-| `ink-2` | oklch(0.43 0.02 265) · `#4a505b` | same | oklch(0.8 0.012 265) · `#babec6` | same |
-| `ink-3` | oklch(0.52 0.02 265) · `#636975` | same | oklch(0.7 0.012 265) · `#9b9ea6` | same |
+| `ink` | oklch(0.23 0.02 265) · `#1a1d23` | same | oklch(0.95 0.008 265) · `#eceef3` | same |
+| `ink-2` | oklch(0.43 0.02 265) · `#4c5057` | same | oklch(0.8 0.012 265) · `#babec5` | same |
+| `ink-3` | oklch(0.52 0.02 265) · `#656971` | same | oklch(0.7 0.012 265) · `#9b9ea5` | same |
 | `rule` | oklch(0.25 0.03 265 / 0.12) · `#1b21301f` | same | oklch(1 0 0 / 0.1) · `#ffffff1a` | same |
 | `rule-soft` | oklch(0.25 0.03 265 / 0.06) · `#1b21300f` | same | oklch(1 0 0 / 0.06) · `#ffffff0f` | same |
-| `on-rail` | oklch(0.2 0.02 265) · `#12161f` | same | oklch(0.95 0.008 265) · `#eceef4` | same |
-| `on-rail-2` | oklch(0.38 0.02 265) · `#3d424d` | same | oklch(0.78 0.012 265) · `#b4b7bf` | same |
+| `on-rail` | oklch(0.2 0.02 265) · `#13161c` | same | oklch(0.95 0.008 265) · `#eceef3` | same |
+| `on-rail-2` | oklch(0.38 0.02 265) · `#3f424a` | same | oklch(0.78 0.012 265) · `#b4b7be` | same |
 
 ### Colour themes
-A user setting under Settings > Appearance > "Colour theme", default Graphite signal. A theme changes only the glass tint (`ground`, `surface`, `tray`, `rail`, `rail-hi`) and the accent set (`accent`, `accent-soft`, `accent-ink`, `primary`, `primary-hi`, `on-primary`). Material and status colours never change. In every preset `primary` equals `accent` except Violet frost, whose main action is a deeper violet (`oklch(0.52 0.2 295)`, dark `oklch(0.72 0.15 298)`), and Graphite signal light, whose main action is a brighter yellow (`oklch(0.84 0.17 95)`) than its mustard accent. Full sets, including each solid fallback, are in `.impeccable/design.json` under `extensions.colorThemes`.
+A user setting under Settings > Appearance > "Colour theme", default Graphite. Rebuilt 2026-12-02 (Max: the earlier seven presets "all look a little cheap and off"): the old presets tinted the glass with candy pastels (mint, pink, cyan, peach) that fought the material colours, paired them with stock complementary accents, and left the inks a cool blue-grey on warm glass.
 
-| Colour theme | Theme | Sidebar glass (`rail`) | Content glass (`ground`) | Accent (`accent`) | Accent text (`accent-ink`) | On accent |
-|---|---|---|---|---|---|---|
-| Graphite signal (default) | light | oklch(0.937 0.006 265 / 0.82) · `#e8eaeed1` | oklch(0.967 0.003 265 / 0.86) · `#f3f4f6db` | oklch(0.62 0.17 100) · `#9f8600†` | oklch(0.48 0.17 100) · `#755c00†` | oklch(0.18 0.068 100) · `#191100†` |
-| Graphite signal (default) | dark | oklch(0.173 0.006 271 / 0.82) · `#0f1013d1` | oklch(0.196 0.006 271 / 0.84) · `#141518d6` | oklch(0.9 0.18 100) · `#fadf27` | oklch(0.9 0.14 100) · `#f4e06a` | oklch(0.18 0.068 100) · `#191100†` |
-| Violet frost | light | oklch(0.96 0.01 250 / 0.82) · `#edf2f8d1` | oklch(0.975 0.006 250 / 0.86) · `#f4f7fbdb` | oklch(0.6 0.2 300) · `#955be3` | oklch(0.47 0.18 300) · `#6d37ae` | oklch(0.99 0 0) · `#fcfcfc` |
-| Violet frost | dark | oklch(0.18 0.015 265 / 0.82) · `#0e1218d1` | oklch(0.21 0.015 265 / 0.84) · `#15181fd6` | oklch(0.74 0.15 300) · `#ba93fb` | oklch(0.84 0.1 300) · `#d4bcff†` | oklch(0.18 0.03 298) · `#130f1d` |
-| Smoked quartz | light | oklch(0.93 0.043 50 / 0.82) · `#ffe0cfd1†` | oklch(0.965 0.020 60 / 0.86) · `#fef1e6db` | oklch(0.52 0.16 278) · `#575ac2` | oklch(0.48 0.16 278) · `#4c4db5` | oklch(0.99 0 0) · `#fcfcfc` |
-| Smoked quartz | dark | oklch(0.17 0.034 50 / 0.82) · `#1b0a03d1` | oklch(0.2 0.019 60 / 0.84) · `#1d140dd6` | oklch(0.74 0.13 278) · `#98a2fc` | oklch(0.84 0.10 278) · `#bbc5ff†` | oklch(0.18 0.068 278) · `#0c0b2e` |
-| Sea glass | light | oklch(0.93 0.085 175 / 0.82) · `#aafbe5d1` | oklch(0.965 0.037 170 / 0.86) · `#dcfcf0db` | oklch(0.42 0.13 258) · `#174a92` | oklch(0.42 0.13 258) · `#174a92` | oklch(0.99 0 0) · `#fcfcfc` |
-| Sea glass | dark | oklch(0.17 0.068 175 / 0.82) · `#00180ed1†` | oklch(0.2 0.034 170 / 0.84) · `#041b14d6` | oklch(0.74 0.12 255) · `#75aef5` | oklch(0.84 0.10 255) · `#9eceff†` | oklch(0.18 0.068 255) · `#00102e†` |
-| Amber resin | light | oklch(0.93 0.090 75 / 0.82) · `#ffe0a4d1†` | oklch(0.965 0.051 85 / 0.86) · `#fff2cddb†` | oklch(0.45 0.2 280) · `#4838bf` | oklch(0.45 0.2 280) · `#4838bf` | oklch(0.99 0 0) · `#fcfcfc` |
-| Amber resin | dark | oklch(0.17 0.082 75 / 0.82) · `#220500d1†` | oklch(0.2 0.046 85 / 0.84) · `#1f1400d6†` | oklch(0.72 0.16 285) · `#9c93ff†` | oklch(0.84 0.13 285) · `#c2beff†` | oklch(0.18 0.068 285) · `#100a2e` |
-| Rose PETG | light | oklch(0.93 0.076 10 / 0.82) · `#ffd4dcd1†` | oklch(0.965 0.034 15 / 0.86) · `#ffebecdb†` | oklch(0.42 0.12 250) · `#004f8b†` | oklch(0.42 0.12 250) · `#004f8b†` | oklch(0.99 0 0) · `#fcfcfc` |
-| Rose PETG | dark | oklch(0.17 0.061 10 / 0.82) · `#230209d1` | oklch(0.2 0.031 15 / 0.84) · `#221011d6` | oklch(0.76 0.1 245) · `#79b8ed` | oklch(0.84 0.08 245) · `#9fd1fc` | oklch(0.18 0.068 245) · `#00122d†` |
-| Glacier | light | oklch(0.93 0.085 240 / 0.82) · `#b4f0ffd1†` | oklch(0.965 0.037 235 / 0.86) · `#ddf8ffdb†` | oklch(0.62 0.2 128) · `#629a00†` | oklch(0.48 0.2 128) · `#3b6f00†` | oklch(0.18 0.068 128) · `#081600†` |
-| Glacier | dark | oklch(0.17 0.068 240 / 0.82) · `#001129d1†` | oklch(0.2 0.034 235 / 0.84) · `#051823d6` | oklch(0.86 0.19 126) · `#b2e648` | oklch(0.86 0.15 126) · `#b9e270` | oklch(0.18 0.068 126) · `#0a1600†` |
+**One generator, three numbers.** Every preset is produced by `crates/printdex-app/tools/gen_presets.py` from a glass hue, a glass chroma and an accent. The same lightness ladder makes `ground`, `surface`, `tray`, `rail`, `rail-hi`, the solid `edge`, and the inks and rules (`ink`, `ink-2`, `ink-3`, `rule`, `rule-soft`, `on-rail`, `on-rail-2`) for every preset, so every theme keeps the same contrast and depth and only its temperature and accent change. Inks lean the same way as the glass. Never edit `presets.rs` or the `colorThemes` block of `design.json` by hand; change the script and rerun it.
 
-Accent clashes to check per preset: Graphite's yellow accent used to sit near the old partial amber, which is why partial is now orange (hue ~60); Glacier's chartreuse (hue 128) sits near the printed green (hue 150). Any new preset's accent must be checked against every status and material hue.
+**A tint is a temperature, not a colour.** Glass chroma stays at or under 0.014, so no preset competes with the material trays (The Material Owns the Hue Rule).
+
+**Accents avoid every material and status hue** (PETG 200, PLA 55, TPU 345, ok 150, fail 25, partial 60): yellow, blue, violet, indigo, or no hue at all. Light accents sit near L 0.53 with white ink; dark accents near L 0.76 with dark ink. Graphite's yellow has hand-set steps: a brass ring and text in light (hue 75–82, so it never turns olive) and a low-chroma gold wash in dark.
+
+| Colour theme | Mode | `rail` | `ground` | `surface` | `accent` | `accent-soft` | `primary` | `ink` |
+|---|---|---|---|---|---|---|---|---|
+| Graphite (default) | light | `#e7e9ee` | `#f2f4f6` | `#fdfdfe` | `#a47807` | `#fdf1c3` | `#f4ce23` | `#1a1d23` |
+| Graphite (default) | dark | `#0f1013` | `#141518` | `#1e1f22` | `#f9db38` | `#36301f` | `#f9db38` | `#eceef3` |
+| Cobalt | light | `#e3eaf3` | `#f0f4f9` | `#fdfdfe` | `#096acb` | `#e2eefe` | `#096acb` | `#141e28` |
+| Cobalt | dark | `#0b1116` | `#10161b` | `#1a2026` | `#7cb4fc` | `#1d3656` | `#7cb4fc` | `#e6f0fa` |
+| Iris | light | `#e9e8f1` | `#f3f3f8` | `#fdfdfe` | `#7d4dbe` | `#efe9fe` | `#7d4dbe` | `#1d1b28` |
+| Iris | dark | `#100f15` | `#15141a` | `#1f1e25` | `#bd9ff2` | `#3b2d52` | `#bd9ff2` | `#eeedf8` |
+| Warm stone | light | `#eee8e2` | `#f6f3ef` | `#fffdfc` | `#595bcb` | `#e8ecfe` | `#595bcb` | `#241b12` |
+| Warm stone | dark | `#130f0b` | `#181410` | `#231e1a` | `#9fa9fc` | `#2e3156` | `#9fa9fc` | `#f4ede6` |
+| Carbon | light | `#e9e9e9` | `#f4f4f4` | `#fdfdfd` | `#242424` | `#dfdfdf` | `#242424` | `#1d1d1d` |
+| Carbon | dark | `#101010` | `#151515` | `#1f1f1f` | `#e8e8e8` | `#3d3d3d` | `#e8e8e8` | `#eeeeee` |
+
+Glass sets keep the alphas in Neutral above. Retired keys in old settings files map to the closest preset: frost and rose to Iris, quartz and resin to Stone, seaglass and glacier to Cobalt. Tests check, for every preset and mode: body ink, `ink-2` and `ink-3` at 4.5:1 on their fills, accent text on its wash at 4.5:1, the label on the main action at 4.5:1, and the accent ring at 3:1 on panes.
 
 ### Named Rules
 **The Material Owns the Hue Rule.** Teal, orange, magenta, the ASA neutral and Natural belong to materials. They tint previews, the trays behind previews, and the swatch dots of material chips and material quick filters, and nothing else: never chrome, tags or collections; collections use the neutral layers icon.

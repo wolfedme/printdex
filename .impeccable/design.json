@@ -1199,1101 +1199,767 @@
     },
     "colorThemes": {
       "graphite": {
-        "displayName": "Graphite signal",
+        "displayName": "Graphite",
         "default": true,
         "description": "Neutral smoked glass, signal-yellow accent.",
+        "generator": {
+          "glassHue": 265,
+          "glassChroma": 0.006,
+          "accentOklch": {
+            "light": {
+              "accent": [
+                0.6,
+                0.13,
+                82
+              ],
+              "ink": [
+                0.47,
+                0.105,
+                75
+              ],
+              "soft": [
+                0.955,
+                0.06,
+                95
+              ],
+              "primary": [
+                0.86,
+                0.17,
+                95
+              ],
+              "primary_hi": [
+                0.82,
+                0.17,
+                92
+              ],
+              "on": [
+                0.22,
+                0.05,
+                85
+              ]
+            },
+            "dark": {
+              "accent": [
+                0.89,
+                0.17,
+                98
+              ],
+              "ink": [
+                0.89,
+                0.13,
+                95
+              ],
+              "soft": [
+                0.31,
+                0.03,
+                92
+              ],
+              "primary": [
+                0.89,
+                0.17,
+                98
+              ],
+              "primary_hi": [
+                0.94,
+                0.16,
+                100
+              ],
+              "on": [
+                0.22,
+                0.05,
+                85
+              ]
+            }
+          }
+        },
         "light": {
           "glass": {
-            "ground": {
-              "oklch": "oklch(0.967 0.003 265 / 0.86)",
-              "srgb": "#f3f4f6db"
-            },
-            "surface": {
-              "oklch": "oklch(1.000 0.000 90 / 0.75)",
-              "srgb": "#ffffffbf"
-            },
-            "tray": {
-              "oklch": "oklch(0.948 0.005 258 / 0.70)",
-              "srgb": "#eceef1b2"
-            },
-            "rail": {
-              "oklch": "oklch(0.937 0.006 265 / 0.82)",
-              "srgb": "#e8eaeed1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.988 0.002 248 / 0.65)",
-              "srgb": "#fafbfca6"
-            }
+            "ground": "#f2f4f6db",
+            "surface": "#fdfdfebf",
+            "tray": "#ecedf1b2",
+            "rail": "#e7e9eed1",
+            "rail_hi": "#f9fafba6",
+            "accent": "#a47807",
+            "accent_soft": "#fdf1c3cc",
+            "accent_ink": "#7b5100",
+            "primary": "#f4ce23",
+            "primary_hi": "#ebbf0d",
+            "on_primary": "#241901"
           },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.62 0.17 100)",
-              "srgb": "#9f8600"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.960 0.056 98 / 0.80)",
-              "srgb": "#fcf3c8cc"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.48 0.17 100)",
-              "srgb": "#755c00"
-            },
-            "primary": {
-              "oklch": "oklch(0.84 0.17 95)",
-              "srgb": "#edc812"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.80 0.17 95)",
-              "srgb": "#e0bb00"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.18 0.068 100)",
-              "srgb": "#191100"
-            }
+          "solid": {
+            "ground": "#f2f4f6",
+            "surface": "#fdfdfe",
+            "tray": "#ecedf1",
+            "rail": "#e7e9ee",
+            "rail_hi": "#f9fafb",
+            "accent": "#a47807",
+            "accent_soft": "#fdf1c3",
+            "accent_ink": "#7b5100",
+            "primary": "#f4ce23",
+            "primary_hi": "#ebbf0d",
+            "on_primary": "#241901"
           },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.967 0.003 265)",
-              "srgb": "#f3f4f6"
-            },
-            "surface": {
-              "oklch": "oklch(1.000 0.000 90)",
-              "srgb": "#ffffff"
-            },
-            "tray": {
-              "oklch": "oklch(0.948 0.005 258)",
-              "srgb": "#eceef1"
-            },
-            "rail": {
-              "oklch": "oklch(0.937 0.006 265)",
-              "srgb": "#e8eaee"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.982 0.002 248)",
-              "srgb": "#f8f9fa"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.960 0.056 98)",
-              "srgb": "#fcf3c8"
-            }
+          "neutral": {
+            "edge": "#dadce1",
+            "rail_rule": "#ffffff80",
+            "ink": "#1a1d23",
+            "ink_2": "#4c5057",
+            "ink_3": "#656971",
+            "rule": "#1e222a1f",
+            "rule_soft": "#1e222a0f",
+            "on_rail": "#13161c",
+            "on_rail_2": "#3f424a"
           }
         },
         "dark": {
           "glass": {
-            "ground": {
-              "oklch": "oklch(0.196 0.006 271 / 0.84)",
-              "srgb": "#141518d6"
-            },
-            "surface": {
-              "oklch": "oklch(0.293 0.010 268 / 0.62)",
-              "srgb": "#2a2c319e"
-            },
-            "tray": {
-              "oklch": "oklch(0.332 0.011 264 / 0.60)",
-              "srgb": "#33363c99"
-            },
-            "rail": {
-              "oklch": "oklch(0.173 0.006 271 / 0.82)",
-              "srgb": "#0f1013d1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(1 0 0 / 0.09)",
-              "srgb": "#ffffff17"
-            }
+            "ground": "#141518d6",
+            "surface": "#2a2c309e",
+            "tray": "#34363a99",
+            "rail": "#0f1013d1",
+            "rail_hi": "#ffffff17",
+            "accent": "#f9db38",
+            "accent_soft": "#443d269e",
+            "accent_ink": "#f6da6f",
+            "primary": "#f9db38",
+            "primary_hi": "#ffed86",
+            "on_primary": "#241901"
           },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.9 0.18 100)",
-              "srgb": "#fadf27"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.337 0.054 101 / 0.62)",
-              "srgb": "#3d38149e"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.9 0.14 100)",
-              "srgb": "#f4e06a"
-            },
-            "primary": {
-              "oklch": "oklch(0.9 0.18 100)",
-              "srgb": "#fadf27"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.95 0.18 100)",
-              "srgb": "#fff043"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.18 0.068 100)",
-              "srgb": "#191100"
-            }
+          "solid": {
+            "ground": "#141518",
+            "surface": "#1e1f22",
+            "tray": "#25272a",
+            "rail": "#0f1013",
+            "rail_hi": "#1e1f23",
+            "accent": "#f9db38",
+            "accent_soft": "#36301f",
+            "accent_ink": "#f6da6f",
+            "primary": "#f9db38",
+            "primary_hi": "#ffed86",
+            "on_primary": "#241901"
           },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.196 0.006 271)",
-              "srgb": "#141518"
-            },
-            "surface": {
-              "oklch": "oklch(0.239 0.008 264)",
-              "srgb": "#1d1f23"
-            },
-            "tray": {
-              "oklch": "oklch(0.273 0.010 268)",
-              "srgb": "#25272c"
-            },
-            "rail": {
-              "oklch": "oklch(0.173 0.006 271)",
-              "srgb": "#0f1013"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.239 0.010 268)",
-              "srgb": "#1d1f24"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.286 0.040 102)",
-              "srgb": "#2e2b12"
-            }
+          "neutral": {
+            "edge": "#2e3035",
+            "rail_rule": "#ffffff14",
+            "ink": "#eceef3",
+            "ink_2": "#babec5",
+            "ink_3": "#9b9ea5",
+            "rule": "#eceef31a",
+            "rule_soft": "#eceef30f",
+            "on_rail": "#eceef3",
+            "on_rail_2": "#b4b7be"
           }
         }
       },
-      "frost": {
-        "displayName": "Violet frost",
+      "cobalt": {
+        "displayName": "Cobalt",
         "default": false,
-        "description": "Milky glass, violet accent.",
+        "description": "Cool blue-grey glass, cobalt accent.",
+        "generator": {
+          "glassHue": 250,
+          "glassChroma": 0.014,
+          "accentOklch": {
+            "light": {
+              "accent": [
+                0.53,
+                0.17,
+                255.0
+              ],
+              "ink": [
+                0.47,
+                0.16,
+                255.0
+              ],
+              "soft": [
+                0.945,
+                0.035,
+                255.0
+              ],
+              "primary": [
+                0.53,
+                0.17,
+                255.0
+              ],
+              "primary_hi": [
+                0.48,
+                0.17,
+                255.0
+              ],
+              "on": [
+                0.99,
+                0.0,
+                255.0
+              ]
+            },
+            "dark": {
+              "accent": [
+                0.76,
+                0.12,
+                255.0
+              ],
+              "ink": [
+                0.85,
+                0.08,
+                255.0
+              ],
+              "soft": [
+                0.33,
+                0.065,
+                255.0
+              ],
+              "primary": [
+                0.76,
+                0.12,
+                255.0
+              ],
+              "primary_hi": [
+                0.82,
+                0.11,
+                255.0
+              ],
+              "on": [
+                0.19,
+                0.05,
+                255.0
+              ]
+            }
+          }
+        },
         "light": {
           "glass": {
-            "ground": {
-              "oklch": "oklch(0.975 0.006 250 / 0.86)",
-              "srgb": "#f4f7fbdb"
-            },
-            "surface": {
-              "oklch": "oklch(1 0 0 / 0.72)",
-              "srgb": "#ffffffb8"
-            },
-            "tray": {
-              "oklch": "oklch(0.95 0.008 250 / 0.7)",
-              "srgb": "#ebeff4b2"
-            },
-            "rail": {
-              "oklch": "oklch(0.96 0.01 250 / 0.82)",
-              "srgb": "#edf2f8d1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(1 0 0 / 0.6)",
-              "srgb": "#ffffff99"
-            }
+            "ground": "#f0f4f9db",
+            "surface": "#fdfdfebf",
+            "tray": "#e8eef5b2",
+            "rail": "#e3eaf3d1",
+            "rail_hi": "#f8fafda6",
+            "accent": "#096acb",
+            "accent_soft": "#e2eefecc",
+            "accent_ink": "#0159ae",
+            "primary": "#096acb",
+            "primary_hi": "#005bb3",
+            "on_primary": "#fcfcfc"
           },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.6 0.2 300)",
-              "srgb": "#955be3"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.93 0.04 300 / 0.8)",
-              "srgb": "#ece2ffcc"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.47 0.18 300)",
-              "srgb": "#6d37ae"
-            },
-            "primary": {
-              "oklch": "oklch(0.52 0.2 295)",
-              "srgb": "#7544cd"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.47 0.2 295)",
-              "srgb": "#6833bc"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.99 0 0)",
-              "srgb": "#fcfcfc"
-            }
+          "solid": {
+            "ground": "#f0f4f9",
+            "surface": "#fdfdfe",
+            "tray": "#e8eef5",
+            "rail": "#e3eaf3",
+            "rail_hi": "#f8fafd",
+            "accent": "#096acb",
+            "accent_soft": "#e2eefe",
+            "accent_ink": "#0159ae",
+            "primary": "#096acb",
+            "primary_hi": "#005bb3",
+            "on_primary": "#fcfcfc"
           },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.965 0.008 250)",
-              "srgb": "#f0f4f9"
-            },
-            "surface": {
-              "oklch": "oklch(0.995 0.003 250)",
-              "srgb": "#fcfeff"
-            },
-            "tray": {
-              "oklch": "oklch(0.945 0.01 250)",
-              "srgb": "#e8edf3"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.014 250)",
-              "srgb": "#e1e9f1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.98 0.006 250)",
-              "srgb": "#f5f9fc"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.035 300)",
-              "srgb": "#eee6ff"
-            }
+          "neutral": {
+            "edge": "#d4dde7",
+            "rail_rule": "#ffffff80",
+            "ink": "#141e28",
+            "ink_2": "#46515d",
+            "ink_3": "#5f6a77",
+            "rule": "#1623301f",
+            "rule_soft": "#1623300f",
+            "on_rail": "#0e1721",
+            "on_rail_2": "#39444f"
           }
         },
         "dark": {
           "glass": {
-            "ground": {
-              "oklch": "oklch(0.21 0.015 265 / 0.84)",
-              "srgb": "#15181fd6"
-            },
-            "surface": {
-              "oklch": "oklch(0.3 0.015 265 / 0.62)",
-              "srgb": "#2a2e369e"
-            },
-            "tray": {
-              "oklch": "oklch(0.26 0.015 265 / 0.6)",
-              "srgb": "#20242b99"
-            },
-            "rail": {
-              "oklch": "oklch(0.18 0.015 265 / 0.82)",
-              "srgb": "#0e1218d1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(1 0 0 / 0.09)",
-              "srgb": "#ffffff17"
-            }
+            "ground": "#10161bd6",
+            "surface": "#252d369e",
+            "tray": "#2e374099",
+            "rail": "#0b1116d1",
+            "rail_hi": "#ffffff17",
+            "accent": "#7cb4fc",
+            "accent_soft": "#22436d9e",
+            "accent_ink": "#aed1fe",
+            "primary": "#7cb4fc",
+            "primary_hi": "#9dc7fe",
+            "on_primary": "#041429"
           },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.74 0.15 300)",
-              "srgb": "#ba93fb"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.4 0.08 300 / 0.6)",
-              "srgb": "#4e3d6c99"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.84 0.1 300)",
-              "srgb": "#d4bcff"
-            },
-            "primary": {
-              "oklch": "oklch(0.72 0.15 298)",
-              "srgb": "#b18ef6"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.78 0.13 298)",
-              "srgb": "#c2a5ff"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.18 0.03 298)",
-              "srgb": "#130f1d"
-            }
+          "solid": {
+            "ground": "#10161b",
+            "surface": "#1a2026",
+            "tray": "#21282e",
+            "rail": "#0b1116",
+            "rail_hi": "#192027",
+            "accent": "#7cb4fc",
+            "accent_soft": "#1d3656",
+            "accent_ink": "#aed1fe",
+            "primary": "#7cb4fc",
+            "primary_hi": "#9dc7fe",
+            "on_primary": "#041429"
           },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.2 0.014 265)",
-              "srgb": "#13161d"
-            },
-            "surface": {
-              "oklch": "oklch(0.26 0.015 265)",
-              "srgb": "#20242b"
-            },
-            "tray": {
-              "oklch": "oklch(0.235 0.015 265)",
-              "srgb": "#1b1e25"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.014 265)",
-              "srgb": "#0c0f16"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.26 0.016 265)",
-              "srgb": "#20242c"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.34 0.07 300)",
-              "srgb": "#3e2f57"
-            }
+          "neutral": {
+            "edge": "#28313b",
+            "rail_rule": "#ffffff14",
+            "ink": "#e6f0fa",
+            "ink_2": "#b2bfce",
+            "ink_3": "#93a0ae",
+            "rule": "#e8eff81a",
+            "rule_soft": "#e8eff80f",
+            "on_rail": "#e6f0fa",
+            "on_rail_2": "#acb9c7"
           }
         }
       },
-      "quartz": {
-        "displayName": "Smoked quartz",
+      "iris": {
+        "displayName": "Iris",
         "default": false,
-        "description": "Warm smoky glass, periwinkle accent.",
+        "description": "Cool lilac-grey glass, violet accent.",
+        "generator": {
+          "glassHue": 290,
+          "glassChroma": 0.012,
+          "accentOklch": {
+            "light": {
+              "accent": [
+                0.53,
+                0.17,
+                300.0
+              ],
+              "ink": [
+                0.47,
+                0.16,
+                300.0
+              ],
+              "soft": [
+                0.945,
+                0.035,
+                300.0
+              ],
+              "primary": [
+                0.53,
+                0.17,
+                300.0
+              ],
+              "primary_hi": [
+                0.48,
+                0.17,
+                300.0
+              ],
+              "on": [
+                0.99,
+                0.0,
+                300.0
+              ]
+            },
+            "dark": {
+              "accent": [
+                0.76,
+                0.12,
+                300.0
+              ],
+              "ink": [
+                0.85,
+                0.08,
+                300.0
+              ],
+              "soft": [
+                0.33,
+                0.065,
+                300.0
+              ],
+              "primary": [
+                0.76,
+                0.12,
+                300.0
+              ],
+              "primary_hi": [
+                0.82,
+                0.11,
+                300.0
+              ],
+              "on": [
+                0.19,
+                0.05,
+                300.0
+              ]
+            }
+          }
+        },
         "light": {
           "glass": {
-            "ground": {
-              "oklch": "oklch(0.965 0.020 60 / 0.86)",
-              "srgb": "#fef1e6db"
-            },
-            "surface": {
-              "oklch": "oklch(0.99 0.010 60 / 0.72)",
-              "srgb": "#fffaf5b8"
-            },
-            "tray": {
-              "oklch": "oklch(0.94 0.024 60 / 0.7)",
-              "srgb": "#f8e8dcb2"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.043 50 / 0.82)",
-              "srgb": "#ffe0cfd1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.99 0.022 50 / 0.65)",
-              "srgb": "#fff8efa6"
-            }
+            "ground": "#f3f3f8db",
+            "surface": "#fdfdfebf",
+            "tray": "#edecf4b2",
+            "rail": "#e9e8f1d1",
+            "rail_hi": "#fafafda6",
+            "accent": "#7d4dbe",
+            "accent_soft": "#efe9fecc",
+            "accent_ink": "#6a3ea5",
+            "primary": "#7d4dbe",
+            "primary_hi": "#6e3ead",
+            "on_primary": "#fcfcfc"
           },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.52 0.16 278)",
-              "srgb": "#575ac2"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.076 278 / 0.8)",
-              "srgb": "#dfe7ffcc"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.48 0.16 278)",
-              "srgb": "#4c4db5"
-            },
-            "primary": {
-              "oklch": "oklch(0.52 0.16 278)",
-              "srgb": "#575ac2"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.47 0.16 278)",
-              "srgb": "#4a4ab2"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.99 0 0)",
-              "srgb": "#fcfcfc"
-            }
+          "solid": {
+            "ground": "#f3f3f8",
+            "surface": "#fdfdfe",
+            "tray": "#edecf4",
+            "rail": "#e9e8f1",
+            "rail_hi": "#fafafd",
+            "accent": "#7d4dbe",
+            "accent_soft": "#efe9fe",
+            "accent_ink": "#6a3ea5",
+            "primary": "#7d4dbe",
+            "primary_hi": "#6e3ead",
+            "on_primary": "#fcfcfc"
           },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.965 0.020 60)",
-              "srgb": "#fef1e6"
-            },
-            "surface": {
-              "oklch": "oklch(0.995 0.010 60)",
-              "srgb": "#fffcf7"
-            },
-            "tray": {
-              "oklch": "oklch(0.945 0.024 60)",
-              "srgb": "#faeadd"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.043 50)",
-              "srgb": "#ffe0cf"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.98 0.022 50)",
-              "srgb": "#fff5ec"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.076 278)",
-              "srgb": "#dfe7ff"
-            }
+          "neutral": {
+            "edge": "#dcdbe6",
+            "rail_rule": "#ffffff80",
+            "ink": "#1d1b28",
+            "ink_2": "#4f4e5c",
+            "ink_3": "#686776",
+            "rule": "#211f301f",
+            "rule_soft": "#211f300f",
+            "on_rail": "#161420",
+            "on_rail_2": "#42404f"
           }
         },
         "dark": {
           "glass": {
-            "ground": {
-              "oklch": "oklch(0.2 0.019 60 / 0.84)",
-              "srgb": "#1d140dd6"
-            },
-            "surface": {
-              "oklch": "oklch(0.29 0.020 60 / 0.62)",
-              "srgb": "#3329219e"
-            },
-            "tray": {
-              "oklch": "oklch(0.25 0.020 60 / 0.6)",
-              "srgb": "#291f1899"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.034 50 / 0.82)",
-              "srgb": "#1b0a03d1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(1 0 0 / 0.09)",
-              "srgb": "#ffffff17"
-            }
+            "ground": "#15141ad6",
+            "surface": "#2c2b349e",
+            "tray": "#36353e99",
+            "rail": "#100f15d1",
+            "rail_hi": "#ffffff17",
+            "accent": "#bd9ff2",
+            "accent_soft": "#4937679e",
+            "accent_ink": "#d5c2fb",
+            "primary": "#bd9ff2",
+            "primary_hi": "#ceb5ff",
+            "on_primary": "#170e27"
           },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.74 0.13 278)",
-              "srgb": "#98a2fc"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.38 0.07 278 / 0.6)",
-              "srgb": "#3a3e6799"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.84 0.10 278)",
-              "srgb": "#bbc5ff"
-            },
-            "primary": {
-              "oklch": "oklch(0.74 0.13 278)",
-              "srgb": "#98a2fc"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.79 0.13 278)",
-              "srgb": "#a7b2ff"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.18 0.068 278)",
-              "srgb": "#0c0b2e"
-            }
+          "solid": {
+            "ground": "#15141a",
+            "surface": "#1f1e25",
+            "tray": "#27262d",
+            "rail": "#100f15",
+            "rail_hi": "#1f1e26",
+            "accent": "#bd9ff2",
+            "accent_soft": "#3b2d52",
+            "accent_ink": "#d5c2fb",
+            "primary": "#bd9ff2",
+            "primary_hi": "#ceb5ff",
+            "on_primary": "#170e27"
           },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.2 0.019 60)",
-              "srgb": "#1d140d"
-            },
-            "surface": {
-              "oklch": "oklch(0.26 0.020 60)",
-              "srgb": "#2b221a"
-            },
-            "tray": {
-              "oklch": "oklch(0.235 0.020 60)",
-              "srgb": "#251c15"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.034 50)",
-              "srgb": "#1b0a03"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.26 0.043 50)",
-              "srgb": "#351d10"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.34 0.07 278)",
-              "srgb": "#30335c"
-            }
+          "neutral": {
+            "edge": "#302f3a",
+            "rail_rule": "#ffffff14",
+            "ink": "#eeedf8",
+            "ink_2": "#bdbccb",
+            "ink_3": "#9e9cab",
+            "rule": "#eeedf61a",
+            "rule_soft": "#eeedf60f",
+            "on_rail": "#eeedf8",
+            "on_rail_2": "#b7b5c5"
           }
         }
       },
-      "seaglass": {
-        "displayName": "Sea glass",
+      "stone": {
+        "displayName": "Warm stone",
         "default": false,
-        "description": "Pale green glass, deep navy accent.",
+        "description": "Warm stone-grey glass, indigo accent.",
+        "generator": {
+          "glassHue": 70,
+          "glassChroma": 0.01,
+          "accentOklch": {
+            "light": {
+              "accent": [
+                0.53,
+                0.17,
+                278.0
+              ],
+              "ink": [
+                0.47,
+                0.16,
+                278.0
+              ],
+              "soft": [
+                0.945,
+                0.035,
+                278.0
+              ],
+              "primary": [
+                0.53,
+                0.17,
+                278.0
+              ],
+              "primary_hi": [
+                0.48,
+                0.17,
+                278.0
+              ],
+              "on": [
+                0.99,
+                0.0,
+                278.0
+              ]
+            },
+            "dark": {
+              "accent": [
+                0.76,
+                0.12,
+                278.0
+              ],
+              "ink": [
+                0.85,
+                0.08,
+                278.0
+              ],
+              "soft": [
+                0.33,
+                0.065,
+                278.0
+              ],
+              "primary": [
+                0.76,
+                0.12,
+                278.0
+              ],
+              "primary_hi": [
+                0.82,
+                0.11,
+                278.0
+              ],
+              "on": [
+                0.19,
+                0.05,
+                278.0
+              ]
+            }
+          }
+        },
         "light": {
           "glass": {
-            "ground": {
-              "oklch": "oklch(0.965 0.037 170 / 0.86)",
-              "srgb": "#dcfcf0db"
-            },
-            "surface": {
-              "oklch": "oklch(0.99 0.019 170 / 0.72)",
-              "srgb": "#f0fffab8"
-            },
-            "tray": {
-              "oklch": "oklch(0.94 0.044 170 / 0.7)",
-              "srgb": "#cff5e7b2"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.085 175 / 0.82)",
-              "srgb": "#aafbe5d1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.99 0.043 175 / 0.65)",
-              "srgb": "#dffffaa6"
-            }
+            "ground": "#f6f3efdb",
+            "surface": "#fffdfcbf",
+            "tray": "#f1ede8b2",
+            "rail": "#eee8e2d1",
+            "rail_hi": "#fcfaf8a6",
+            "accent": "#595bcb",
+            "accent_soft": "#e8ecfecc",
+            "accent_ink": "#4a4ab2",
+            "primary": "#595bcb",
+            "primary_hi": "#4c4bba",
+            "on_primary": "#fcfcfc"
           },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.42 0.13 258)",
-              "srgb": "#174a92"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.076 258 / 0.8)",
-              "srgb": "#ccedffcc"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.42 0.13 258)",
-              "srgb": "#174a92"
-            },
-            "primary": {
-              "oklch": "oklch(0.42 0.13 258)",
-              "srgb": "#174a92"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.37 0.13 258)",
-              "srgb": "#063c82"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.99 0 0)",
-              "srgb": "#fcfcfc"
-            }
+          "solid": {
+            "ground": "#f6f3ef",
+            "surface": "#fffdfc",
+            "tray": "#f1ede8",
+            "rail": "#eee8e2",
+            "rail_hi": "#fcfaf8",
+            "accent": "#595bcb",
+            "accent_soft": "#e8ecfe",
+            "accent_ink": "#4a4ab2",
+            "primary": "#595bcb",
+            "primary_hi": "#4c4bba",
+            "on_primary": "#fcfcfc"
           },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.965 0.037 170)",
-              "srgb": "#dcfcf0"
-            },
-            "surface": {
-              "oklch": "oklch(0.995 0.019 170)",
-              "srgb": "#f2fffb"
-            },
-            "tray": {
-              "oklch": "oklch(0.945 0.044 170)",
-              "srgb": "#d1f7e8"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.085 175)",
-              "srgb": "#aafbe5"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.98 0.043 175)",
-              "srgb": "#dcfff7"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.076 258)",
-              "srgb": "#ccedff"
-            }
+          "neutral": {
+            "edge": "#e2dbd4",
+            "rail_rule": "#ffffff80",
+            "ink": "#241b12",
+            "ink_2": "#584e43",
+            "ink_3": "#71675c",
+            "rule": "#2b1f121f",
+            "rule_soft": "#2b1f120f",
+            "on_rail": "#1d140b",
+            "on_rail_2": "#4a4136"
           }
         },
         "dark": {
           "glass": {
-            "ground": {
-              "oklch": "oklch(0.2 0.034 170 / 0.84)",
-              "srgb": "#041b14d6"
-            },
-            "surface": {
-              "oklch": "oklch(0.29 0.037 170 / 0.62)",
-              "srgb": "#1731289e"
-            },
-            "tray": {
-              "oklch": "oklch(0.25 0.037 170 / 0.6)",
-              "srgb": "#0c271f99"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.068 175 / 0.82)",
-              "srgb": "#00180ed1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(1 0 0 / 0.09)",
-              "srgb": "#ffffff17"
-            }
+            "ground": "#181410d6",
+            "surface": "#312b249e",
+            "tray": "#3b352e99",
+            "rail": "#130f0bd1",
+            "rail_hi": "#ffffff17",
+            "accent": "#9fa9fc",
+            "accent_soft": "#393d6d9e",
+            "accent_ink": "#c2cafe",
+            "primary": "#9fa9fc",
+            "primary_hi": "#b6bffe",
+            "on_primary": "#0f102a"
           },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.74 0.12 255)",
-              "srgb": "#75aef5"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.38 0.07 255 / 0.6)",
-              "srgb": "#27436799"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.84 0.10 255)",
-              "srgb": "#9eceff"
-            },
-            "primary": {
-              "oklch": "oklch(0.74 0.12 255)",
-              "srgb": "#75aef5"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.79 0.12 255)",
-              "srgb": "#85beff"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.18 0.068 255)",
-              "srgb": "#00102e"
-            }
+          "solid": {
+            "ground": "#181410",
+            "surface": "#231e1a",
+            "tray": "#2a2621",
+            "rail": "#130f0b",
+            "rail_hi": "#231e19",
+            "accent": "#9fa9fc",
+            "accent_soft": "#2e3156",
+            "accent_ink": "#c2cafe",
+            "primary": "#9fa9fc",
+            "primary_hi": "#b6bffe",
+            "on_primary": "#0f102a"
           },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.2 0.034 170)",
-              "srgb": "#041b14"
-            },
-            "surface": {
-              "oklch": "oklch(0.26 0.037 170)",
-              "srgb": "#0f2a21"
-            },
-            "tray": {
-              "oklch": "oklch(0.235 0.037 170)",
-              "srgb": "#08241b"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.068 175)",
-              "srgb": "#00180e"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.26 0.085 175)",
-              "srgb": "#003022"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.34 0.07 255)",
-              "srgb": "#1d395b"
-            }
+          "neutral": {
+            "edge": "#362f28",
+            "rail_rule": "#ffffff14",
+            "ink": "#f4ede6",
+            "ink_2": "#c5bcb2",
+            "ink_3": "#a69d93",
+            "rule": "#f3ede71a",
+            "rule_soft": "#f3ede70f",
+            "on_rail": "#f4ede6",
+            "on_rail_2": "#bfb6ab"
           }
         }
       },
-      "resin": {
-        "displayName": "Amber resin",
+      "carbon": {
+        "displayName": "Carbon",
         "default": false,
-        "description": "Honey-tinted glass, deep indigo accent.",
+        "description": "Pure grey glass, the accent is the ink itself.",
+        "generator": {
+          "glassHue": 0,
+          "glassChroma": 0.0,
+          "accentOklch": {
+            "light": {
+              "accent": [
+                0.26,
+                0.0,
+                0
+              ],
+              "ink": [
+                0.2,
+                0.0,
+                0
+              ],
+              "soft": [
+                0.905,
+                0.0,
+                0
+              ],
+              "primary": [
+                0.26,
+                0.0,
+                0
+              ],
+              "primary_hi": [
+                0.34,
+                0.0,
+                0
+              ],
+              "on": [
+                0.99,
+                0.0,
+                0
+              ]
+            },
+            "dark": {
+              "accent": [
+                0.93,
+                0.0,
+                0
+              ],
+              "ink": [
+                0.97,
+                0.0,
+                0
+              ],
+              "soft": [
+                0.36,
+                0.0,
+                0
+              ],
+              "primary": [
+                0.93,
+                0.0,
+                0
+              ],
+              "primary_hi": [
+                0.99,
+                0.0,
+                0
+              ],
+              "on": [
+                0.18,
+                0.0,
+                0
+              ]
+            }
+          }
+        },
         "light": {
           "glass": {
-            "ground": {
-              "oklch": "oklch(0.965 0.051 85 / 0.86)",
-              "srgb": "#fff2cddb"
-            },
-            "surface": {
-              "oklch": "oklch(0.99 0.025 85 / 0.72)",
-              "srgb": "#fffbe9b8"
-            },
-            "tray": {
-              "oklch": "oklch(0.94 0.061 85 / 0.7)",
-              "srgb": "#fee9bdb2"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.090 75 / 0.82)",
-              "srgb": "#ffe0a4d1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.99 0.051 75 / 0.65)",
-              "srgb": "#fff8d6a6"
-            }
+            "ground": "#f4f4f4db",
+            "surface": "#fdfdfdbf",
+            "tray": "#edededb2",
+            "rail": "#e9e9e9d1",
+            "rail_hi": "#fafafaa6",
+            "accent": "#242424",
+            "accent_soft": "#dfdfdfcc",
+            "accent_ink": "#161616",
+            "primary": "#242424",
+            "primary_hi": "#383838",
+            "on_primary": "#fcfcfc"
           },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.45 0.2 280)",
-              "srgb": "#4838bf"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.076 280 / 0.8)",
-              "srgb": "#e0e6ffcc"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.45 0.2 280)",
-              "srgb": "#4838bf"
-            },
-            "primary": {
-              "oklch": "oklch(0.45 0.2 280)",
-              "srgb": "#4838bf"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.40 0.2 280)",
-              "srgb": "#3d26ae"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.99 0 0)",
-              "srgb": "#fcfcfc"
-            }
+          "solid": {
+            "ground": "#f4f4f4",
+            "surface": "#fdfdfd",
+            "tray": "#ededed",
+            "rail": "#e9e9e9",
+            "rail_hi": "#fafafa",
+            "accent": "#242424",
+            "accent_soft": "#dfdfdf",
+            "accent_ink": "#161616",
+            "primary": "#242424",
+            "primary_hi": "#383838",
+            "on_primary": "#fcfcfc"
           },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.965 0.051 85)",
-              "srgb": "#fff2cd"
-            },
-            "surface": {
-              "oklch": "oklch(0.995 0.025 85)",
-              "srgb": "#fffdeb"
-            },
-            "tray": {
-              "oklch": "oklch(0.945 0.061 85)",
-              "srgb": "#ffebbf"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.090 75)",
-              "srgb": "#ffe0a4"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.98 0.051 75)",
-              "srgb": "#fff4d3"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.076 280)",
-              "srgb": "#e0e6ff"
-            }
+          "neutral": {
+            "edge": "#dcdcdc",
+            "rail_rule": "#ffffff80",
+            "ink": "#1d1d1d",
+            "ink_2": "#505050",
+            "ink_3": "#696969",
+            "rule": "#2222221f",
+            "rule_soft": "#2222220f",
+            "on_rail": "#161616",
+            "on_rail_2": "#424242"
           }
         },
         "dark": {
           "glass": {
-            "ground": {
-              "oklch": "oklch(0.2 0.046 85 / 0.84)",
-              "srgb": "#1f1400d6"
-            },
-            "surface": {
-              "oklch": "oklch(0.29 0.051 85 / 0.62)",
-              "srgb": "#3729089e"
-            },
-            "tray": {
-              "oklch": "oklch(0.25 0.051 85 / 0.6)",
-              "srgb": "#2d1f0099"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.082 75 / 0.82)",
-              "srgb": "#220500d1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(1 0 0 / 0.09)",
-              "srgb": "#ffffff17"
-            }
+            "ground": "#151515d6",
+            "surface": "#2c2c2c9e",
+            "tray": "#36363699",
+            "rail": "#101010d1",
+            "rail_hi": "#ffffff17",
+            "accent": "#e8e8e8",
+            "accent_soft": "#4a4a4a9e",
+            "accent_ink": "#f5f5f5",
+            "primary": "#e8e8e8",
+            "primary_hi": "#fcfcfc",
+            "on_primary": "#121212"
           },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.72 0.16 285)",
-              "srgb": "#9c93ff"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.38 0.07 285 / 0.6)",
-              "srgb": "#3f3c6699"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.84 0.13 285)",
-              "srgb": "#c2beff"
-            },
-            "primary": {
-              "oklch": "oklch(0.72 0.16 285)",
-              "srgb": "#9c93ff"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.77 0.16 285)",
-              "srgb": "#aba3ff"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.18 0.068 285)",
-              "srgb": "#100a2e"
-            }
+          "solid": {
+            "ground": "#151515",
+            "surface": "#1f1f1f",
+            "tray": "#272727",
+            "rail": "#101010",
+            "rail_hi": "#1f1f1f",
+            "accent": "#e8e8e8",
+            "accent_soft": "#3d3d3d",
+            "accent_ink": "#f5f5f5",
+            "primary": "#e8e8e8",
+            "primary_hi": "#fcfcfc",
+            "on_primary": "#121212"
           },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.2 0.046 85)",
-              "srgb": "#1f1400"
-            },
-            "surface": {
-              "oklch": "oklch(0.26 0.051 85)",
-              "srgb": "#2f2202"
-            },
-            "tray": {
-              "oklch": "oklch(0.235 0.051 85)",
-              "srgb": "#291c00"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.082 75)",
-              "srgb": "#220500"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.26 0.090 75)",
-              "srgb": "#3c1a00"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.34 0.07 285)",
-              "srgb": "#35325a"
-            }
-          }
-        }
-      },
-      "rose": {
-        "displayName": "Rose PETG",
-        "default": false,
-        "description": "Blush-tinted glass, midnight-blue accent.",
-        "light": {
-          "glass": {
-            "ground": {
-              "oklch": "oklch(0.965 0.034 15 / 0.86)",
-              "srgb": "#ffebecdb"
-            },
-            "surface": {
-              "oklch": "oklch(0.99 0.017 15 / 0.72)",
-              "srgb": "#fff7f8b8"
-            },
-            "tray": {
-              "oklch": "oklch(0.94 0.041 15 / 0.7)",
-              "srgb": "#ffe1e2b2"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.076 10 / 0.82)",
-              "srgb": "#ffd4dcd1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.99 0.037 10 / 0.65)",
-              "srgb": "#fff2f6a6"
-            }
-          },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.42 0.12 250)",
-              "srgb": "#004f8b"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.076 250 / 0.8)",
-              "srgb": "#c5f0ffcc"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.42 0.12 250)",
-              "srgb": "#004f8b"
-            },
-            "primary": {
-              "oklch": "oklch(0.42 0.12 250)",
-              "srgb": "#004f8b"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.37 0.12 250)",
-              "srgb": "#00407c"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.99 0 0)",
-              "srgb": "#fcfcfc"
-            }
-          },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.965 0.034 15)",
-              "srgb": "#ffebec"
-            },
-            "surface": {
-              "oklch": "oklch(0.995 0.017 15)",
-              "srgb": "#fff9fa"
-            },
-            "tray": {
-              "oklch": "oklch(0.945 0.041 15)",
-              "srgb": "#ffe2e4"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.076 10)",
-              "srgb": "#ffd4dc"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.98 0.037 10)",
-              "srgb": "#ffeff3"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.076 250)",
-              "srgb": "#c5f0ff"
-            }
-          }
-        },
-        "dark": {
-          "glass": {
-            "ground": {
-              "oklch": "oklch(0.2 0.031 15 / 0.84)",
-              "srgb": "#221011d6"
-            },
-            "surface": {
-              "oklch": "oklch(0.29 0.034 15 / 0.62)",
-              "srgb": "#3b24269e"
-            },
-            "tray": {
-              "oklch": "oklch(0.25 0.034 15 / 0.6)",
-              "srgb": "#301b1c99"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.061 10 / 0.82)",
-              "srgb": "#230209d1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(1 0 0 / 0.09)",
-              "srgb": "#ffffff17"
-            }
-          },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.76 0.1 245)",
-              "srgb": "#79b8ed"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.38 0.07 245 / 0.6)",
-              "srgb": "#1e466599"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.84 0.08 245)",
-              "srgb": "#9fd1fc"
-            },
-            "primary": {
-              "oklch": "oklch(0.76 0.1 245)",
-              "srgb": "#79b8ed"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.81 0.1 245)",
-              "srgb": "#89c8fe"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.18 0.068 245)",
-              "srgb": "#00122d"
-            }
-          },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.2 0.031 15)",
-              "srgb": "#221011"
-            },
-            "surface": {
-              "oklch": "oklch(0.26 0.034 15)",
-              "srgb": "#331d1f"
-            },
-            "tray": {
-              "oklch": "oklch(0.235 0.034 15)",
-              "srgb": "#2c1719"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.061 10)",
-              "srgb": "#230209"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.26 0.076 10)",
-              "srgb": "#41101b"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.34 0.07 245)",
-              "srgb": "#123b5a"
-            }
-          }
-        }
-      },
-      "glacier": {
-        "displayName": "Glacier",
-        "default": false,
-        "description": "Icy blue glass, chartreuse accent.",
-        "light": {
-          "glass": {
-            "ground": {
-              "oklch": "oklch(0.965 0.037 235 / 0.86)",
-              "srgb": "#ddf8ffdb"
-            },
-            "surface": {
-              "oklch": "oklch(0.99 0.019 235 / 0.72)",
-              "srgb": "#f0feffb8"
-            },
-            "tray": {
-              "oklch": "oklch(0.94 0.044 235 / 0.7)",
-              "srgb": "#d0f1ffb2"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.085 240 / 0.82)",
-              "srgb": "#b4f0ffd1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.99 0.043 240 / 0.65)",
-              "srgb": "#e3ffffa6"
-            }
-          },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.62 0.2 128)",
-              "srgb": "#629a00"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.076 128 / 0.8)",
-              "srgb": "#dcf6bfcc"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.48 0.2 128)",
-              "srgb": "#3b6f00"
-            },
-            "primary": {
-              "oklch": "oklch(0.62 0.2 128)",
-              "srgb": "#629a00"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.57 0.2 128)",
-              "srgb": "#548a00"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.18 0.068 128)",
-              "srgb": "#081600"
-            }
-          },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.965 0.037 235)",
-              "srgb": "#ddf8ff"
-            },
-            "surface": {
-              "oklch": "oklch(0.995 0.019 235)",
-              "srgb": "#f2ffff"
-            },
-            "tray": {
-              "oklch": "oklch(0.945 0.044 235)",
-              "srgb": "#d1f2ff"
-            },
-            "rail": {
-              "oklch": "oklch(0.93 0.085 240)",
-              "srgb": "#b4f0ff"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.98 0.043 240)",
-              "srgb": "#dffdff"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.94 0.076 128)",
-              "srgb": "#dcf6bf"
-            }
-          }
-        },
-        "dark": {
-          "glass": {
-            "ground": {
-              "oklch": "oklch(0.2 0.034 235 / 0.84)",
-              "srgb": "#051823d6"
-            },
-            "surface": {
-              "oklch": "oklch(0.29 0.037 235 / 0.62)",
-              "srgb": "#182e3b9e"
-            },
-            "tray": {
-              "oklch": "oklch(0.25 0.037 235 / 0.6)",
-              "srgb": "#0e243199"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.068 240 / 0.82)",
-              "srgb": "#001129d1"
-            },
-            "rail-hi": {
-              "oklch": "oklch(1 0 0 / 0.09)",
-              "srgb": "#ffffff17"
-            }
-          },
-          "accent": {
-            "accent": {
-              "oklch": "oklch(0.86 0.19 126)",
-              "srgb": "#b2e648"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.38 0.07 126 / 0.6)",
-              "srgb": "#39491d99"
-            },
-            "accent-ink": {
-              "oklch": "oklch(0.86 0.15 126)",
-              "srgb": "#b9e270"
-            },
-            "primary": {
-              "oklch": "oklch(0.86 0.19 126)",
-              "srgb": "#b2e648"
-            },
-            "primary-hi": {
-              "oklch": "oklch(0.91 0.19 126)",
-              "srgb": "#c2f75b"
-            },
-            "on-primary": {
-              "oklch": "oklch(0.18 0.068 126)",
-              "srgb": "#0a1600"
-            }
-          },
-          "solidFallback": {
-            "ground": {
-              "oklch": "oklch(0.2 0.034 235)",
-              "srgb": "#051823"
-            },
-            "surface": {
-              "oklch": "oklch(0.26 0.037 235)",
-              "srgb": "#102733"
-            },
-            "tray": {
-              "oklch": "oklch(0.235 0.037 235)",
-              "srgb": "#0a212d"
-            },
-            "rail": {
-              "oklch": "oklch(0.17 0.068 240)",
-              "srgb": "#001129"
-            },
-            "rail-hi": {
-              "oklch": "oklch(0.26 0.085 240)",
-              "srgb": "#002748"
-            },
-            "accent-soft": {
-              "oklch": "oklch(0.34 0.07 126)",
-              "srgb": "#2f3e12"
-            }
+          "neutral": {
+            "edge": "#303030",
+            "rail_rule": "#ffffff14",
+            "ink": "#eeeeee",
+            "ink_2": "#bebebe",
+            "ink_3": "#9e9e9e",
+            "rule": "#eeeeee1a",
+            "rule_soft": "#eeeeee0f",
+            "on_rail": "#eeeeee",
+            "on_rail_2": "#b7b7b7"
           }
         }
       }
@@ -2424,7 +2090,15 @@
     "openItems": [
       "Offline-library screen not mocked yet.",
       "Catalogue number № 0412 (per library, never reused) awaits Max's confirmation."
-    ]
+    ],
+    "colorThemesLegacyKeys": {
+      "frost": "iris",
+      "quartz": "stone",
+      "seaglass": "cobalt",
+      "resin": "stone",
+      "rose": "iris",
+      "glacier": "cobalt"
+    }
   },
   "components": [
     {

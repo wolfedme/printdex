@@ -326,7 +326,7 @@ mod tests {
 
     fn changed() -> Settings {
         Settings {
-            color_theme: ColorTheme::SeaGlass,
+            color_theme: ColorTheme::Stone,
             mode: ThemeMode::Dark,
             view: ViewMode::List,
             sort: SortOrder::RecentlyAdded,
@@ -343,7 +343,7 @@ mod tests {
     fn defaults_when_missing() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Settings::load(dir.path()), Settings::default());
-        assert_eq!(Settings::default().color_theme, ColorTheme::GraphiteSignal);
+        assert_eq!(Settings::default().color_theme, ColorTheme::Graphite);
         assert_eq!(Settings::default().mode, ThemeMode::System);
     }
 
@@ -446,7 +446,7 @@ mod tests {
             cache-limit-mb = 777
         "#;
         let s = Settings::parse(text);
-        assert_eq!(s.color_theme, ColorTheme::GraphiteSignal);
+        assert_eq!(s.color_theme, ColorTheme::Graphite);
         assert_eq!(s.mode, ThemeMode::System);
         assert_eq!(s.view, ViewMode::List);
         assert!(!s.reduce_motion);
