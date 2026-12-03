@@ -845,10 +845,12 @@ mod tests {
     fn a_new_log_with_input_stays_as_a_draft() {
         use crate::log_form::LogForm;
         let id = ModelId::new();
-        let mut ui = PrintsUi::default();
         // Nothing typed: closing loses nothing, so no draft.
-        ui.form = Some(LogForm::log(None, None));
-        ui.form_for = Some(id);
+        let mut ui = PrintsUi {
+            form: Some(LogForm::log(None, None)),
+            form_for: Some(id),
+            ..PrintsUi::default()
+        };
         assert!(!ui.close_form());
         assert!(ui.draft.is_none());
         // An outcome picked: kept for that model.
