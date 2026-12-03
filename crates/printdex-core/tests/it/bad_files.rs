@@ -143,3 +143,20 @@ async fn file_growing_during_render_is_not_remembered() {
     f.scan().await;
     assert!(f.thumb(id).await.is_ok());
 }
+
+#[tokio::test]
+async fn threemf_changing_before_extraction_is_not_remembered() {
+    let mut f = Fx::new().await;
+    // A 3MF still being copied: not yet a zip when scanned.
+    f.write("Copy/c.3mf", b"PK\x03\x04 partial");
+    f.scan().await;
+    let id = f.model("Copy").await;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(f.root().join("Copy/c.3mf"))
+        .unwrap();
+    file.write_all(b" more bytes arrived").unwrap();
+    drop(file);
+    assert_eq!(f.thumb(id).await, Err(ThumbFailure::Unreadable));
+    assert_eq!(fail_markers(f.engine.thumbnails().cache_dir()), 0);
+}

@@ -1067,13 +1067,22 @@ impl Inner {
             None => {}
         }
         let path = src.path.clone();
+        let (size, mtime_ns) = (src.size, src.mtime_ns);
         let bytes = run_cpu(move || {
             crate::diagnostics::recovering(|| {
                 crate::fsx::faults::check(crate::fsx::faults::Op::Read, &path)
                     .map_err(|_| ThumbFailure::Unreadable)?;
-                printdex_mesh::threemf_thumbnail(&path, printdex_mesh::Limits::default())
-                    .map_err(|_| ThumbFailure::Invalid)?
-                    .ok_or(ThumbFailure::NoSource)
+                if !matches_scan(&path, size, mtime_ns) {
+                    return Err(ThumbFailure::Unreadable);
+                }
+                let found =
+                    printdex_mesh::threemf_thumbnail(&path, printdex_mesh::Limits::default())
+                        .map_err(|_| ThumbFailure::Invalid)
+                        .and_then(|t| t.ok_or(ThumbFailure::NoSource));
+                if !matches_scan(&path, size, mtime_ns) {
+                    return Err(ThumbFailure::Unreadable);
+                }
+                found
             })
         })
         .await;
