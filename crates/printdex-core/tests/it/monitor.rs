@@ -427,5 +427,72 @@ async fn overflow_during_a_scan_causes_one_follow_up_not_a_chain() {
         .await
         .expect("a rescan for the change");
     assert!(summary.partial);
+    // That path rescan overflowed too: it continues the streak instead of
+    // starting a new follow-up full rescan.
+    assert!(
+        next(&mut rx, Duration::from_millis(2000), finished)
+            .await
+            .is_none(),
+        "no follow-up after a path rescan's overflow"
+    );
+    monitor.stop().await;
+}
+
+/// Full rescans finished within `within`, with when each finished.
+async fn full_scans(rx: &mut broadcast::Receiver<EngineEvent>, within: Duration) -> Vec<Duration> {
+    let t = Instant::now();
+    let deadline = t + within;
+    let mut out = Vec::new();
+    while let Some(s) = next(
+        rx,
+        deadline.saturating_duration_since(Instant::now()),
+        finished,
+    )
+    .await
+    {
+        assert!(!s.partial);
+        out.push(t.elapsed());
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postponed_rescan_fires_then_the_streak_stops() {
+    let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    let mut rx = f.engine.subscribe();
+    // Every walk overflows; the postponed rescan waits 15 "minutes" (1.5 s).
+    let monitor = f.engine.start_monitor_with(MonitorConfig {
+        fake_overflow_on_scan: true,
+        minute: Duration::from_millis(100),
+        ..fast()
+    });
+    let at = full_scans(&mut rx, Duration::from_secs(6)).await;
+    assert_eq!(at.len(), 3, "catch-up, follow-up, postponed: {at:?}");
+    assert!(
+        at[2] - at[1] >= Duration::from_millis(1500),
+        "the third waited: {at:?}"
+    );
+    monitor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn genuine_overflow_after_a_chain_rescans_at_once() {
+    let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    let mut rx = f.engine.subscribe();
+    // Catch-up and follow-up overflow (the next full rescan is postponed
+    // by 15 s); then events are lost while no scan runs.
+    let monitor = f.engine.start_monitor_with(MonitorConfig {
+        fake_overflow_on_scan: true,
+        fake_lost_after: Some(Duration::from_millis(2500)),
+        minute: Duration::from_secs(1),
+        ..fast()
+    });
+    let at = full_scans(&mut rx, Duration::from_secs(4)).await;
+    assert!(at.len() >= 3, "{at:?}");
+    assert!(at[1] < Duration::from_millis(2500), "{at:?}");
+    assert!(
+        at[2] >= Duration::from_millis(2500) && at[2] < Duration::from_secs(4),
+        "rescanned right after the genuine loss: {at:?}"
+    );
     monitor.stop().await;
 }

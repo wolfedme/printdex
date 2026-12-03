@@ -16,9 +16,10 @@
 //!   up are covered by it, events lost later rescan the whole library.
 //!   notify's inotify watches also report opens, so a scan's own walk can
 //!   overflow the kernel queue: events lost during a scan cause one
-//!   follow-up rescan, and if that one loses events too the next full
-//!   rescan waits [`ChangeMode::SHARE_MINUTES`] minutes, so scans never
-//!   chain (see [`Chain`]).
+//!   follow-up rescan, a second such loss postpones the next full rescan
+//!   by [`ChangeMode::SHARE_MINUTES`] minutes, and after that the
+//!   library's own overflows stop rescanning it, so scans never chain
+//!   (see [`Chain`]).
 //! - **Every N minutes**: a full (incremental) rescan on a timer, and one
 //!   catch-up rescan right after start.
 //! - **Manual**: only the online checks.
@@ -430,68 +431,125 @@ fn relevant(root: &Path, path: &Path) -> Option<String> {
 ///
 /// notify's inotify watches report opens, and a scan opens every folder it
 /// walks, so a scan can overflow the kernel queue; the overflow cannot be
-/// told apart from one caused by real changes. Events lost during a scan
-/// (or within `grace` after it) rescan the whole library once; lost again
-/// during that follow-up, the next full rescan waits `backoff`. Nothing is
-/// dropped, only postponed; reported paths are still rescanned at once.
+/// told apart from one caused by real changes. Events lost outside any
+/// scan rescan the whole library at once and start afresh. Events lost
+/// during one of the monitor's scans (or within `grace` after it) form a
+/// streak, counted once per scan, full or path rescan alike:
+///
+/// 1. one follow-up full rescan;
+/// 2. the next full rescan waits `backoff` (retried if it fails);
+/// 3. then the streak stops: lost events from the library's own scans no
+///    longer rescan it, until events are lost outside a scan or a streak
+///    overflow comes over `2 × backoff` after the previous one. Reported
+///    paths, timers, Refresh and the online check work as always.
 struct Chain {
-    /// The last rescan: when it started and ended, and its chain length.
-    last: Option<(Instant, Instant, u32)>,
+    /// The last scan the monitor ran.
+    last: Option<Window>,
+    /// Scans in the current streak that lost events.
+    level: u32,
+    /// When the streak last counted an overflow.
+    streak_at: Option<Instant>,
     grace: Duration,
     backoff: Duration,
-    /// A postponed full rescan and the chain length it carries.
-    retry: Option<(Instant, u32)>,
+    /// A postponed full rescan.
+    retry: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    start: Instant,
+    end: Instant,
+    /// Lost events in it were counted already.
+    counted: bool,
 }
 
 impl Chain {
     fn new(grace: Duration, backoff: Duration) -> Chain {
         Chain {
             last: None,
+            level: 0,
+            streak_at: None,
             grace,
             backoff,
             retry: None,
         }
     }
 
+    /// A scan ran from `start` to now.
+    fn scanned(&mut self, start: Instant) {
+        self.last = Some(Window {
+            start,
+            end: Instant::now(),
+            counted: false,
+        });
+    }
+
     /// Events reported lost at `at`: queue the full rescan they need.
     fn lost(&mut self, at: Instant, pending: &mut Pending, config: &MonitorConfig) {
+        let grace = self.grace;
         let during = self
             .last
-            .filter(|&(start, end, _)| at >= start && at <= end + self.grace);
-        match during {
-            Some((_, _, chain)) if chain >= 1 => {
-                // The follow-up lost events too: its own walk is the likely
-                // cause. Check again later instead of now.
-                if self.retry.is_none() {
-                    tracing::info!(
-                        minutes = self.backoff.as_secs() / 60,
-                        "events lost again during a follow-up rescan; rescanning later"
-                    );
-                    self.retry = Some((Instant::now() + self.backoff, chain + 1));
-                }
-            }
-            Some((_, _, chain)) => {
+            .as_mut()
+            .filter(|w| at >= w.start && at <= w.end + grace);
+        let Some(window) = during else {
+            // Not caused by a scan of ours: real changes were lost.
+            self.level = 0;
+            self.streak_at = None;
+            pending.full = true;
+            pending.debounce(config);
+            return;
+        };
+        if window.counted {
+            return;
+        }
+        window.counted = true;
+        if self
+            .streak_at
+            .is_some_and(|t| at.saturating_duration_since(t) > self.backoff * 2)
+        {
+            self.level = 0;
+        }
+        self.level += 1;
+        self.streak_at = Some(at);
+        match self.level {
+            1 => {
                 pending.full = true;
-                pending.chain = pending.chain.max(chain + 1);
                 pending.debounce(config);
             }
-            None => {
-                pending.full = true;
-                pending.debounce(config);
+            2 => {
+                tracing::info!(
+                    minutes = self.backoff.as_secs() / 60,
+                    "events lost again during a rescan; rescanning later"
+                );
+                self.retry.get_or_insert(Instant::now() + self.backoff);
             }
+            _ => tracing::warn!(
+                "this library's own scans overflow the watcher; \
+                 not rescanning it for that again"
+            ),
         }
     }
 
-    /// The postponed rescan is due.
+    /// The postponed rescan is due: it becomes the pending one.
     fn retry_now(&mut self, pending: &mut Pending) {
-        if let Some((_, chain)) = self.retry.take() {
-            pending.chain = pending.chain.max(chain);
+        if self.retry.take().is_some() {
+            pending.retry = true;
             pending.now_full();
         }
     }
 
+    /// A full rescan finished: `ok`, or it failed and a postponed rescan
+    /// it stood for is put back.
+    fn full_done(&mut self, ok: bool, pending: &Pending) {
+        if ok {
+            self.retry = None;
+        } else if pending.retry {
+            self.retry.get_or_insert(Instant::now() + self.backoff);
+        }
+    }
+
     fn retry_due(&self) -> Option<Instant> {
-        self.retry.map(|(t, _)| t)
+        self.retry
     }
 }
 
@@ -518,8 +576,8 @@ struct Pending {
     full: bool,
     first: Option<Instant>,
     due: Option<Instant>,
-    /// Follow-ups this rescan is in a chain of (see [`Chain`]).
-    chain: u32,
+    /// It stands for a postponed rescan (see [`Chain`]).
+    retry: bool,
 }
 
 impl Pending {
@@ -705,10 +763,10 @@ async fn run_library(
                         .await
                 };
                 if !matches!(result, Err(CoreError::AlreadyScanning(_))) {
-                    chain.last = Some((started, Instant::now(), pending.chain));
+                    chain.scanned(started);
                     if pending.full {
-                        // This full rescan covers a postponed one.
-                        chain.retry = None;
+                        // A successful full rescan covers a postponed one.
+                        chain.full_done(result.is_ok(), &pending);
                     }
                 }
                 match result {
