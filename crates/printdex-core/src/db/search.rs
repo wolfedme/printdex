@@ -1057,6 +1057,75 @@ mod tests {
         assert_eq!(f.db.count_models(&Scope::All, "", &multi).await.unwrap(), 1);
     }
 
+    /// The triggers keeping `models.part_count` and `models.formats` cost
+    /// O(1) per changed part: a 20k-part model going missing and coming
+    /// back (one statement each, as a scan writes them) stays fast, and
+    /// the columns stay right part by part.
+    #[tokio::test]
+    async fn part_columns_follow_a_big_model_in_constant_time() {
+        let f = fx().await;
+        let m = f.model("M", "M", false).await;
+        let db = f.db.writer();
+        let cols = || async move {
+            sqlx::query_as::<_, (i64, i64)>("SELECT part_count, formats FROM models WHERE id = ?")
+                .bind(m)
+                .fetch_one(db)
+                .await
+                .unwrap()
+        };
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+             INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns, created_at, updated_at)
+             SELECT randomblob(16), ?1, ?2, 'M/p' || i, CASE WHEN i % 1000 = 0 THEN 'obj' ELSE 'stl' END,
+                    1, 1, 1, 1 FROM n",
+        )
+        .bind(m)
+        .bind(f.lib)
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+        assert_eq!(cols().await, (20_000, 1 | 4));
+
+        let started = std::time::Instant::now();
+        let set = |sql: &'static str| async move {
+            sqlx::query(sql).bind(m).execute(db).await.unwrap();
+        };
+        set("UPDATE parts SET missing_since = 9 WHERE model_id = ?").await;
+        assert_eq!(cols().await, (0, 0));
+        set("UPDATE parts SET missing_since = NULL WHERE model_id = ?").await;
+        assert_eq!(cols().await, (20_000, 1 | 4));
+        let took = started.elapsed();
+        // Recounting the model per row took ~50 s here; O(1) is well
+        // under a second even unoptimised.
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+
+        // Part by part: the last obj leaving clears its bit, a format
+        // change moves a part between bits, a delete counts down.
+        set("UPDATE parts SET missing_since = 9 WHERE model_id = ? AND format = 'obj' AND rel_path <> 'M/p1000'").await;
+        assert_eq!(cols().await, (19_981, 1 | 4));
+        set("UPDATE parts SET missing_since = 9 WHERE model_id = ? AND rel_path = 'M/p1000'").await;
+        assert_eq!(cols().await, (19_980, 1));
+        set("UPDATE parts SET format = '3mf' WHERE model_id = ? AND rel_path = 'M/p1'").await;
+        assert_eq!(cols().await, (19_980, 1 | 2));
+        set("DELETE FROM parts WHERE model_id = ? AND rel_path = 'M/p1'").await;
+        assert_eq!(cols().await, (19_979, 1));
+        set("DELETE FROM parts WHERE model_id = ? AND missing_since IS NOT NULL").await;
+        assert_eq!(cols().await, (19_979, 1));
+        let other = f.model("N", "N", false).await;
+        sqlx::query("UPDATE parts SET model_id = ?1 WHERE rel_path = 'M/p2'")
+            .bind(other)
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        assert_eq!(cols().await, (19_978, 1));
+        let n: (i64, i64) = sqlx::query_as("SELECT part_count, formats FROM models WHERE id = ?")
+            .bind(other)
+            .fetch_one(f.db.writer())
+            .await
+            .unwrap();
+        assert_eq!(n, (1, 1));
+    }
+
     /// The format and multi-part chips read `models.formats` and
     /// `models.part_count`: no subquery on `parts` per model.
     #[test]

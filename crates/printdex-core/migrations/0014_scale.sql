@@ -51,27 +51,36 @@ UPDATE models SET
   formats = (SELECT coalesce(max(p.format = 'stl'), 0) | coalesce(max(p.format = '3mf'), 0) * 2
                   | coalesce(max(p.format = 'obj'), 0) * 4
              FROM parts p WHERE p.model_id = models.id AND p.missing_since IS NULL);
--- A present part added: count it (one row lookup; a first scan adds them
--- by the hundred thousand).
+-- Each costs O(1) per part, so marking a 20k-part model missing stays one
+-- pass: a part arriving counts up; one leaving (deleted, missing, moved to
+-- another model or changed format) counts down and keeps its format's bit
+-- only while another present part of that format is left, which the
+-- partial index below finds in one lookup. A rescan rewriting unchanged
+-- rows fires none of them.
+CREATE INDEX parts_present_format ON parts(model_id, format) WHERE missing_since IS NULL;
 CREATE TRIGGER parts_counts_ai AFTER INSERT ON parts WHEN new.missing_since IS NULL BEGIN
-  UPDATE models SET part_count = part_count + 1,
-    formats = formats | CASE new.format WHEN 'stl' THEN 1 WHEN '3mf' THEN 2 WHEN 'obj' THEN 4 ELSE 0 END
+  UPDATE models SET part_count = part_count + 1, formats = formats | CASE new.format WHEN 'stl' THEN 1 WHEN '3mf' THEN 2 WHEN 'obj' THEN 4 ELSE 0 END
   WHERE id = new.model_id; END;
--- Removed, or changed in a way that counts: recount the model(s) from
--- their parts. A rescan rewrites unchanged rows without firing this.
 CREATE TRIGGER parts_counts_ad AFTER DELETE ON parts WHEN old.missing_since IS NULL BEGIN
-  UPDATE models SET
-    part_count = (SELECT count(*) FROM parts p WHERE p.model_id = models.id AND p.missing_since IS NULL),
-    formats = (SELECT coalesce(max(p.format = 'stl'), 0) | coalesce(max(p.format = '3mf'), 0) * 2
-                    | coalesce(max(p.format = 'obj'), 0) * 4
-               FROM parts p WHERE p.model_id = models.id AND p.missing_since IS NULL)
+  UPDATE models SET part_count = part_count - 1,
+    formats = formats & ~(CASE old.format WHEN 'stl' THEN 1 WHEN '3mf' THEN 2 WHEN 'obj' THEN 4 ELSE 0 END)
+      | CASE WHEN EXISTS (SELECT 1 FROM parts p WHERE p.model_id = old.model_id
+                            AND p.format = old.format AND p.missing_since IS NULL)
+        THEN CASE old.format WHEN 'stl' THEN 1 WHEN '3mf' THEN 2 WHEN 'obj' THEN 4 ELSE 0 END ELSE 0 END
   WHERE id = old.model_id; END;
-CREATE TRIGGER parts_counts_au AFTER UPDATE OF model_id, format, missing_since ON parts
-  WHEN old.model_id IS NOT new.model_id OR old.format IS NOT new.format
-    OR (old.missing_since IS NULL) <> (new.missing_since IS NULL) BEGIN
-  UPDATE models SET
-    part_count = (SELECT count(*) FROM parts p WHERE p.model_id = models.id AND p.missing_since IS NULL),
-    formats = (SELECT coalesce(max(p.format = 'stl'), 0) | coalesce(max(p.format = '3mf'), 0) * 2
-                    | coalesce(max(p.format = 'obj'), 0) * 4
-               FROM parts p WHERE p.model_id = models.id AND p.missing_since IS NULL)
-  WHERE id IN (old.model_id, new.model_id); END;
+CREATE TRIGGER parts_counts_leave AFTER UPDATE OF model_id, format, missing_since ON parts
+  WHEN old.missing_since IS NULL
+    AND (new.missing_since IS NOT NULL OR old.model_id IS NOT new.model_id
+         OR old.format IS NOT new.format) BEGIN
+  UPDATE models SET part_count = part_count - 1,
+    formats = formats & ~(CASE old.format WHEN 'stl' THEN 1 WHEN '3mf' THEN 2 WHEN 'obj' THEN 4 ELSE 0 END)
+      | CASE WHEN EXISTS (SELECT 1 FROM parts p WHERE p.model_id = old.model_id
+                            AND p.format = old.format AND p.missing_since IS NULL)
+        THEN CASE old.format WHEN 'stl' THEN 1 WHEN '3mf' THEN 2 WHEN 'obj' THEN 4 ELSE 0 END ELSE 0 END
+  WHERE id = old.model_id; END;
+CREATE TRIGGER parts_counts_arrive AFTER UPDATE OF model_id, format, missing_since ON parts
+  WHEN new.missing_since IS NULL
+    AND (old.missing_since IS NOT NULL OR old.model_id IS NOT new.model_id
+         OR old.format IS NOT new.format) BEGIN
+  UPDATE models SET part_count = part_count + 1, formats = formats | CASE new.format WHEN 'stl' THEN 1 WHEN '3mf' THEN 2 WHEN 'obj' THEN 4 ELSE 0 END
+  WHERE id = new.model_id; END;

@@ -225,8 +225,11 @@ pub fn walk_from(
 /// round trip, so many in flight hide the latency (SMB and NFS servers
 /// answer them in parallel).
 pub const NETWORK_WALK_THREADS: usize = 16;
-/// Threads for a walk of a local or removable disk.
-pub const LOCAL_WALK_THREADS: usize = 4;
+/// Threads for a walk of a local or removable disk: one per core, and at
+/// least 4 (a USB disk or a slow laptop drive still overlaps its calls).
+pub fn local_walk_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().max(4))
+}
 
 /// The pool a walk of a library of `kind` runs on, built on first use and
 /// kept. `None` when its threads could not be started: the walk then runs
@@ -236,7 +239,7 @@ fn walk_pool(kind: LibraryKind) -> Option<&'static rayon::ThreadPool> {
     static LOCAL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let (cell, threads, name) = match kind {
         LibraryKind::Network => (&NETWORK, NETWORK_WALK_THREADS, "walk-net"),
-        LibraryKind::Local | LibraryKind::Removable => (&LOCAL, LOCAL_WALK_THREADS, "walk"),
+        LibraryKind::Local | LibraryKind::Removable => (&LOCAL, local_walk_threads(), "walk"),
     };
     cell.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
