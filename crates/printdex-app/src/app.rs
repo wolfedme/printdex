@@ -565,6 +565,8 @@ pub enum Message {
     /// [`crate::search::SEARCH_DEBOUNCE`] passed after the keystroke that
     /// started this query run.
     SearchSettled(u64),
+    /// Escape or "Clear search": clears the text and searches at once.
+    ClearSearch,
     Results(Ticket, Result<(Vec<ModelHit>, u64), Arc<CoreError>>),
     SelectScope(Scope),
     /// A sort picked inside a collection (not saved).
@@ -1074,6 +1076,11 @@ impl App {
                 Some(ticket) => self.debounce_search(ticket),
                 None => Task::none(),
             },
+            // A deliberate clear: no typing to wait out.
+            Message::ClearSearch => match self.search.update(|q| q.text.clear()) {
+                Some(ticket) => self.run_search(ticket),
+                None => Task::none(),
+            },
             Message::SearchSettled(generation) => match self.search.settle(generation) {
                 Some(ticket) => self.run_search(ticket),
                 None => Task::none(),
@@ -1267,7 +1274,7 @@ impl App {
                     self.set_selected(None);
                     Task::none()
                 } else {
-                    self.update(Message::SearchChanged(String::new()))
+                    self.update(Message::ClearSearch)
                 }
             }
             Message::SystemMode(mode) => {
@@ -3059,6 +3066,26 @@ mod tests {
         // ... so the keystroke's timer has nothing left to run.
         let _ = a.update(Message::SearchSettled(typed));
         assert_eq!(a.search_runs, ["orc"]);
+    }
+
+    #[test]
+    fn clearing_search_runs_at_once() {
+        let mut a = app();
+        let _ = a.update(Message::SearchChanged("orc".into()));
+        let _ = a.update(Message::SearchSettled(a.search.generation()));
+        deliver(&mut a, vec![]);
+        let typed = a.search.generation();
+        // Escape (and the empty state's "Clear search") don't wait.
+        let _ = a.update(Message::Escape);
+        assert_eq!(a.search.query.text, "");
+        assert_eq!(a.search_runs, ["orc", ""]);
+        let _ = a.update(Message::SearchChanged("x".into()));
+        let _ = a.update(Message::ClearSearch);
+        assert_eq!(a.search_runs, ["orc", "", ""]);
+        // Typing's timers find nothing left to run.
+        let _ = a.update(Message::SearchSettled(typed + 1));
+        let _ = a.update(Message::SearchSettled(a.search.generation()));
+        assert_eq!(a.search_runs, ["orc", "", ""]);
     }
 
     #[test]

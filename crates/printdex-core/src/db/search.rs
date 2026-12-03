@@ -165,15 +165,18 @@ fn folder_counts(rows: Vec<(LibraryId, String)>) -> Vec<FolderCount> {
 /// token becomes a quoted prefix term, so FTS5 syntax is searched literally.
 /// `None` when nothing searchable is left.
 pub fn to_fts_query(input: &str) -> Option<String> {
-    let terms: Vec<String> = input
+    let terms: Vec<String> = search_tokens(input).map(|t| format!("\"{t}\"*")).collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+/// The searchable tokens of `input`, without quotes.
+fn search_tokens(input: &str) -> impl Iterator<Item = String> {
+    input
         .split_whitespace()
         .map(|t| t.replace('"', ""))
         // Tokens without a letter or digit ("*", "-", ".") match nothing
         // useful and confuse FTS5; drop them.
         .filter(|t| t.chars().any(char::is_alphanumeric))
-        .map(|t| format!("\"{t}\"*"))
-        .collect();
-    (!terms.is_empty()).then(|| terms.join(" "))
 }
 
 /// Above this many text matches a search is listed by name instead of
@@ -186,6 +189,15 @@ pub(crate) const BROAD_MATCHES: usize = 20_000;
 /// outside tests.
 pub(crate) fn rank_by_bm25(match_estimate: usize, broad: usize) -> bool {
     match_estimate <= broad
+}
+
+/// Whether `input` is listed by name without counting its matches: every
+/// token is a single character, a prefix of a large share of any library
+/// and one relevance says little about. A longer token in the query (as
+/// in "dragon s") may narrow it to a few models, so that is counted.
+pub(crate) fn broad_without_count(input: &str) -> bool {
+    let mut tokens = search_tokens(input).peekable();
+    tokens.peek().is_some() && tokens.all(|t| t.chars().count() == 1)
 }
 
 /// What a search matches on.
@@ -496,8 +508,17 @@ impl Db {
         let mut text = text_query(input);
         if let Text::Fts(fts) = &text
             && ranks(sort, scope)
+            && broad_without_count(input)
         {
-            // Stops counting just past the threshold, so it stays cheap.
+            text = Text::Broad(fts.clone());
+        }
+        if let Text::Fts(fts) = &text
+            && ranks(sort, scope)
+        {
+            // Counts at most `broad + 1` rows. FTS5 still merges every
+            // matching term's doclist first; the table's `prefix='1 2 3'`
+            // index keeps that to one doclist for prefixes up to three
+            // characters (a few ms at 333k), longer prefixes match few terms.
             let n: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM (SELECT 1 FROM models_fts WHERE models_fts MATCH ? LIMIT ?)",
             )
@@ -1362,7 +1383,7 @@ mod tests {
     async fn broad_names(f: &Fx, broad: usize) -> Vec<String> {
         f.db.search_models_with(
             &Scope::All,
-            "s",
+            "st",
             &SearchFilter::default(),
             SortOrder::Name,
             50,
@@ -1375,19 +1396,59 @@ mod tests {
         .collect()
     }
 
+    #[test]
+    fn single_letter_queries_are_broad_without_counting() {
+        assert!(broad_without_count("s"));
+        assert!(broad_without_count(" s  t "));
+        assert!(broad_without_count("Ü"));
+        // A longer token narrows enough to be worth counting.
+        assert!(!broad_without_count("st"));
+        assert!(!broad_without_count("dragon s"));
+        assert!(!broad_without_count("s dragon"));
+        // Nothing searchable: not a text search at all.
+        assert!(!broad_without_count(""));
+        assert!(!broad_without_count("* -"));
+    }
+
+    #[tokio::test]
+    async fn fts_table_indexes_short_prefixes() {
+        let f = fx().await;
+        let sql: String =
+            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'models_fts'")
+                .fetch_one(f.db.reader())
+                .await
+                .unwrap();
+        assert!(sql.contains("prefix = '1 2 3'"), "{sql}");
+        assert!(
+            sql.contains("tokenize = \"unicode61 remove_diacritics 2\""),
+            "{sql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_letter_search_lists_by_name() {
+        let f = fx().await;
+        f.model("Stuff/Alpha", "Alpha", false).await;
+        f.model("Misc/Stand", "Stand", false).await;
+        // Under the threshold, yet one letter is listed by name ...
+        assert_eq!(f.names("s", 50).await, ["Alpha", "Stand"]);
+        // ... while two are ranked (the name match first).
+        assert_eq!(f.names("st", 50).await, ["Stand", "Alpha"]);
+    }
+
     #[tokio::test]
     async fn broad_prefix_orders_by_name() {
         let f = fx().await;
         // Matched by path only, but first by name.
         f.model("Stuff/Alpha", "Alpha", false).await;
-        f.model("Misc/Sword", "Sword", false).await;
+        f.model("Misc/Stand", "Stand", false).await;
         f.model("Misc/Other", "Other", false).await;
         // Few matches: relevance (the name match first).
-        assert_eq!(broad_names(&f, BROAD_MATCHES).await, ["Sword", "Alpha"]);
+        assert_eq!(broad_names(&f, BROAD_MATCHES).await, ["Stand", "Alpha"]);
         // More than the threshold: name order, no bm25.
-        assert_eq!(broad_names(&f, 1).await, ["Alpha", "Sword"]);
+        assert_eq!(broad_names(&f, 1).await, ["Alpha", "Stand"]);
         // The broad form walks the name index rather than sorting.
-        let plan = plan(&f, &Text::Broad(to_fts_query("s").unwrap())).await;
+        let plan = plan(&f, &Text::Broad(to_fts_query("st").unwrap())).await;
         assert!(
             plan.iter().any(|d| d.contains("models_name_nocase")),
             "{plan:?}"

@@ -139,7 +139,7 @@ fn recovery<'a>(p: Palette, query: bool, chips: bool) -> Element<'a, Message> {
             .height(theme::CONTROL_HEIGHT)
             .padding([7.0, theme::S5])
             .style(move |_, status| p.button_secondary(status))
-            .on_press(Message::SearchChanged(String::new())),
+            .on_press(Message::ClearSearch),
         );
     }
     if chips {
