@@ -70,6 +70,9 @@ pub struct Db {
     photo_dir: PathBuf,
     /// The database file, which a full-disk error names.
     path: PathBuf,
+    /// Write transactions begun so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    write_txs: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Db {
@@ -151,6 +154,8 @@ impl Db {
             reader,
             photo_dir,
             path: path.to_path_buf(),
+            #[cfg(any(test, feature = "test-support"))]
+            write_txs: std::sync::Arc::default(),
         };
         let ready = async {
             // Parts from before path materials were stored (migration 0009).
@@ -170,6 +175,23 @@ impl Db {
     /// The single writer pool. Every write goes through it.
     pub(crate) fn writer(&self) -> &SqlitePool {
         &self.writer
+    }
+
+    /// Begins a transaction on the writer. Every write transaction starts
+    /// here.
+    pub(crate) async fn begin_write(
+        &self,
+    ) -> std::result::Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.write_txs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.writer.begin().await
+    }
+
+    /// Write transactions begun on this database so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_transactions(&self) -> u64 {
+        self.write_txs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The folder attempt photos are stored in.

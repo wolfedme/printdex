@@ -53,10 +53,13 @@ rustix = { version = "1", features = ["fs", "process"] }
 # Turns on fsx::faults::arm so integration tests can fail or interfere with
 # the n-th file operation under a folder. Never enabled in release builds.
 fault-injection = []
+# Counters integration tests read (write transactions). Never enabled in
+# release builds.
+test-support = []
 
 [dev-dependencies]
 # Itself, with fault injection on, for tests/it.
-printdex-core = { path = ".", features = ["fault-injection"] }
+printdex-core = { path = ".", features = ["fault-injection", "test-support"] }
 tempfile.workspace = true
 # Writes sliced 3MF fixtures for the filament prefill tests.
 zip.workspace = true

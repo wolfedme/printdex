@@ -3,17 +3,19 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use sqlx::SqliteConnection;
+use sqlx::{QueryBuilder, Row, SqliteConnection};
 
 use crate::db::Db;
 use crate::db::filament::set_attempt_uses;
-use crate::db::organize::{ensure_model, refresh_fts};
+use crate::db::organize::{bulk_changed, ensure_model, existing_models, push_ids, refresh_fts};
 use crate::error::{CoreError, Result};
 use crate::filament::SpoolUse;
+use std::collections::HashMap;
+
 use crate::ids::{AttemptId, FilamentId, ModelId, PhotoId, SpoolId};
 use crate::model_data::{
-    Attempt, AttemptResult, DURATION_MIN, NewAttempt, PartOverride, PhotoRef, PrintSettings,
-    Recipe, RecipeNote, TEXT_MAX_BYTES,
+    Attempt, AttemptResult, DURATION_MIN, Material, NewAttempt, PartOverride, PhotoRef,
+    PrintSettings, Recipe, RecipeNote, TEXT_MAX_BYTES,
 };
 use crate::time::now_ms;
 
@@ -148,7 +150,7 @@ impl Db {
         if let Some(r) = recipe {
             r.validate()?;
         }
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         ensure_model(&mut tx, id).await?;
         match recipe {
             Some(r) => write_recipe(&mut tx, id, r, now_ms()).await?,
@@ -164,11 +166,112 @@ impl Db {
         Ok(())
     }
 
+    /// Sets (or clears) the recipe material of every model in `ids`, keeping
+    /// the rest of each recipe, in one transaction; a recipe left empty is
+    /// removed and ids of models that don't exist are skipped. Returns the
+    /// models whose recipe changed, each once.
+    pub(crate) async fn set_material_many(
+        &self,
+        ids: &[ModelId],
+        material: Option<&Material>,
+    ) -> Result<Vec<ModelId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_ms();
+        let mut tx = self.begin_write().await?;
+        let present = existing_models(&mut tx, ids).await?;
+        if present.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut q = QueryBuilder::new(
+            "SELECT model_id, settings, required, notes, parts, from_attempt, filament_id, updated_at
+             FROM recipes WHERE model_id IN (",
+        );
+        push_ids(&mut q, &present);
+        q.push(")");
+        let mut old: HashMap<ModelId, Recipe> = HashMap::new();
+        for row in q.build().fetch_all(&mut *tx).await? {
+            let settings: String = row.try_get("settings")?;
+            let required: String = row.try_get("required")?;
+            let notes: String = row.try_get("notes")?;
+            let parts: String = row.try_get("parts")?;
+            old.insert(
+                row.try_get("model_id")?,
+                Recipe {
+                    settings: parse(&settings),
+                    required: parse::<BTreeSet<String>>(&required),
+                    notes: parse::<Vec<RecipeNote>>(&notes),
+                    parts: parse::<Vec<PartOverride>>(&parts),
+                    from_attempt: row.try_get("from_attempt")?,
+                    filament: row.try_get("filament_id")?,
+                    updated_at: row.try_get("updated_at")?,
+                },
+            );
+        }
+        let mut upserts = Vec::new();
+        let mut deletes = Vec::new();
+        for id in present {
+            let before = old.remove(&id);
+            let mut recipe = before.clone().unwrap_or_default();
+            recipe.settings.material = material.cloned();
+            let after = (!recipe.is_empty()).then_some(recipe);
+            match after {
+                _ if after == before => {}
+                Some(r) => {
+                    r.validate()?;
+                    upserts.push((id, r));
+                }
+                None => deletes.push(id),
+            }
+        }
+        if !upserts.is_empty() {
+            let mut q = QueryBuilder::new(
+                "INSERT INTO recipes (model_id, material, settings, required, notes, parts,
+                   from_attempt, filament_id, created_at, updated_at) ",
+            );
+            q.push_values(&upserts, |mut row, (id, r)| {
+                row.push_bind(*id)
+                    .push_bind(material_key(&r.settings))
+                    .push_bind(json(&r.settings))
+                    .push_bind(json(&r.required))
+                    .push_bind(json(&r.notes))
+                    .push_bind(json(&r.parts))
+                    .push_bind(r.from_attempt)
+                    // Read from this table, so the filament exists.
+                    .push_bind(r.filament)
+                    .push_bind(now)
+                    .push_bind(now);
+            });
+            q.push(
+                " ON CONFLICT (model_id) DO UPDATE SET material = excluded.material,
+                   settings = excluded.settings, required = excluded.required,
+                   notes = excluded.notes, parts = excluded.parts,
+                   from_attempt = excluded.from_attempt, filament_id = excluded.filament_id,
+                   updated_at = excluded.updated_at",
+            );
+            q.build().execute(&mut *tx).await?;
+        }
+        if !deletes.is_empty() {
+            // Safe because the user cleared the material and nothing else was
+            // in these recipes.
+            let mut q = QueryBuilder::new("DELETE FROM recipes WHERE model_id IN (");
+            push_ids(&mut q, &deletes);
+            q.push(")");
+            q.build().execute(&mut *tx).await?;
+        }
+        let mut changed: Vec<ModelId> = upserts.into_iter().map(|(id, _)| id).collect();
+        changed.extend(deletes);
+        bulk_changed(&mut tx, &changed).await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+
     /// Replaces the recipe of model `id` with an imported one, keeping its
     /// `updated_at`. Invalid recipes are refused.
     pub async fn import_recipe(&self, id: ModelId, recipe: &Recipe) -> Result<()> {
         recipe.validate()?;
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         ensure_model(&mut tx, id).await?;
         write_recipe(&mut tx, id, recipe, recipe.updated_at).await?;
         refresh_fts(&mut tx, id).await?;
@@ -179,7 +282,7 @@ impl Db {
     /// Records a print of model `id`.
     pub async fn log_attempt(&self, id: ModelId, a: &NewAttempt) -> Result<AttemptId> {
         check_attempt(&a.settings, a.duration_min, &a.notes)?;
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         ensure_model(&mut tx, id).await?;
         let attempt = AttemptId::new();
         let now = now_ms();
@@ -206,7 +309,7 @@ impl Db {
     /// Saves changes to an existing attempt. Returns its model.
     pub async fn update_attempt(&self, a: &Attempt) -> Result<ModelId> {
         check_attempt(&a.settings, a.duration_min, &a.notes)?;
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let model = attempt_model(&mut tx, a.id).await?;
         let now = now_ms();
         write_attempt(
@@ -235,7 +338,7 @@ impl Db {
         if check_attempt(&a.settings, a.duration_min, &a.notes).is_err() {
             return Ok(false);
         }
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         ensure_model(&mut tx, model).await?;
         let existing = sqlx::query!(
             r#"SELECT model_id as "model_id!: ModelId", updated_at FROM attempts WHERE id = ?"#,
@@ -273,7 +376,7 @@ impl Db {
         if check_attempt(&a.settings, a.duration_min, &a.notes).is_err() {
             return Ok(false);
         }
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         ensure_model(&mut tx, model).await?;
         let owner = sqlx::query_scalar!(
             r#"SELECT model_id as "m!: ModelId" FROM attempts WHERE id = ?"#,
@@ -305,7 +408,7 @@ impl Db {
 
     /// Deletes an attempt. Returns its model and the photo files to remove.
     pub async fn delete_attempt(&self, id: AttemptId) -> Result<(ModelId, Vec<PhotoRef>)> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let model = attempt_model(&mut tx, id).await?;
         let photos = sqlx::query!(
             r#"SELECT id as "id!: PhotoId", file_name FROM attempt_photos WHERE attempt_id = ?"#,
@@ -346,7 +449,7 @@ impl Db {
         photo: PhotoId,
         file_name: &str,
     ) -> Result<ModelId> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let model = attempt_model(&mut tx, id).await?;
         let n: i64 = sqlx::query_scalar!(
             r#"SELECT count(*) as "n!: i64" FROM attempt_photos WHERE attempt_id = ?"#,
@@ -373,7 +476,7 @@ impl Db {
 
     /// Forgets photo `id`. Returns its model and file.
     pub async fn remove_photo_row(&self, id: PhotoId) -> Result<(ModelId, PhotoRef)> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let row = sqlx::query!(
             r#"SELECT p.attempt_id as "attempt!: AttemptId", p.file_name, a.model_id as "model!: ModelId"
                FROM attempt_photos p JOIN attempts a ON a.id = p.attempt_id WHERE p.id = ?"#,

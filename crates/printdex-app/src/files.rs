@@ -539,9 +539,7 @@ impl App {
                 };
                 Task::perform(
                     async move {
-                        for id in &ids {
-                            engine.add_tag(*id, &tag).await?;
-                        }
+                        engine.add_tag_many(&ids, &tag).await?;
                         Ok(t_args(
                             "files-tagged",
                             &[

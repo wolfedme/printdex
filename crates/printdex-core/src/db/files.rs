@@ -506,7 +506,7 @@ impl Db {
 
         let now = now_ms();
         for batch in ops.chunks(BATCH_ROWS) {
-            let mut tx = self.writer().begin().await?;
+            let mut tx = self.begin_write().await?;
             for op in batch {
                 match *op {
                     Op::InsertModel {
@@ -668,7 +668,7 @@ impl Db {
             if rows.is_empty() {
                 return Ok(());
             }
-            let mut tx = self.writer().begin().await?;
+            let mut tx = self.begin_write().await?;
             for r in rows {
                 let key = Material::infer_from_path(&r.rel_path)
                     .map(|m| m.key())

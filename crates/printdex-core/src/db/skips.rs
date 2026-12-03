@@ -23,7 +23,7 @@ impl Db {
         subtrees: Option<&[String]>,
         skips: &[SkippedFile],
     ) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         for s in subtrees.unwrap_or(&[String::new()]) {
             if s.is_empty() {
                 sqlx::query!("DELETE FROM scan_skips WHERE library_id = ?", lib)

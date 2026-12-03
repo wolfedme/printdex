@@ -120,7 +120,7 @@ pub struct OpRow {
 impl Db {
     /// Writes a planned file action with its steps; returns its id.
     pub async fn insert_op(&self, kind: OpKind, steps: &[Step]) -> Result<i64> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO file_ops (kind, state, at) VALUES (?, 'planned', ?) RETURNING id",
         )
@@ -178,7 +178,7 @@ impl Db {
     /// folder is reachable again, or `Planned` while one of them is apart
     /// from its sidecar, for `Engine::reconcile_ops` to settle first.
     pub async fn keep_stuck_steps(&self, id: i64, seqs: &[usize], state: OpState) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let all: Vec<i64> = sqlx::query_scalar("SELECT seq FROM file_op_steps WHERE op_id = ?")
             .bind(id)
             .fetch_all(&mut *tx)
@@ -287,7 +287,7 @@ impl Db {
         name: &str,
     ) -> Result<()> {
         let now = now_ms();
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "UPDATE models SET
                number = CASE WHEN library_id = ?1 THEN number ELSE NULL END,

@@ -46,7 +46,7 @@ impl Db {
     /// change can't reuse one (test `catalogue_numbers_are_never_reused` in
     /// tests/it/sidecars.rs).
     pub async fn assign_numbers(&self, lib: LibraryId) -> Result<u64> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let ids = sqlx::query_scalar!(
             r#"SELECT id as "id!: ModelId" FROM models
                WHERE library_id = ? AND number IS NULL
@@ -100,7 +100,7 @@ impl Db {
     /// whether it was taken.
     pub async fn claim_number(&self, id: ModelId, n: u32) -> Result<bool> {
         let n = i64::from(n);
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let done = sqlx::query!(
             "UPDATE models SET number = ?1 WHERE id = ?2 AND number IS NULL
                AND NOT EXISTS (SELECT 1 FROM models o
