@@ -210,6 +210,8 @@ impl Db {
     }
 
     /// Statements the scan's write path ran on this database so far (tests).
+    /// Counted: `apply_scan`'s row writes, `fill_path_materials` and
+    /// `assign_numbers`; nothing else (not sidecar imports or skips).
     #[cfg(any(test, feature = "test-support"))]
     pub fn write_statements(&self) -> u64 {
         self.write_stmts.load(std::sync::atomic::Ordering::Relaxed)

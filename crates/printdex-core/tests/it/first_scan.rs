@@ -4,8 +4,11 @@
 use std::fs;
 use std::path::Path;
 
+use printdex_core::fs::RealFs;
+use printdex_core::grouping::group_models;
 use printdex_core::sidecar::{SCHEMA, SidecarFile};
-use printdex_core::{Engine, Library};
+use printdex_core::walk::{FileKind, walk_library};
+use printdex_core::{Engine, Library, Material};
 use sqlx::{Connection, SqliteConnection};
 use tokio_util::sync::CancellationToken;
 
@@ -118,19 +121,122 @@ async fn dump(c: &mut SqliteConnection) -> Vec<String> {
     out
 }
 
-/// FNV-1a over the lines.
-fn digest(lines: &[String]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in lines.iter().flat_map(|l| l.bytes().chain(*b"\n")) {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
+/// Checks the rows of a first scan against the engine's own walk and
+/// grouping of `root`, so a change to grouping needs no new expectations.
+async fn check_rows(c: &mut SqliteConnection, root: &Path) {
+    let walked = walk_library(&RealFs, root, &CancellationToken::new()).unwrap();
+    let groups = group_models(&walked.files);
 
-/// The rows the per-row write path (before hardening pass 5) produced for
-/// [`generate`]'s library: `digest(dump)` and the line count.
-const SNAPSHOT: (u64, usize) = (10_168_402_712_483_173_892, 9_361);
+    // Models: one per group, same name and kind.
+    let models: Vec<(String, String, String, i64)> =
+        sqlx::query_as("SELECT rel_path, name, kind, number FROM models ORDER BY rel_path")
+            .fetch_all(&mut *c)
+            .await
+            .unwrap();
+    let mut want: Vec<(String, String, String)> = groups
+        .iter()
+        .map(|g| {
+            (
+                g.rel_path.clone(),
+                g.name.clone(),
+                g.kind.as_str().to_owned(),
+            )
+        })
+        .collect();
+    want.sort();
+    let got: Vec<(String, String, String)> = models
+        .iter()
+        .map(|(p, n, k, _)| (p.clone(), n.clone(), k.clone()))
+        .collect();
+    assert_eq!(got.len(), groups.len(), "one model per group");
+    assert_eq!(got, want);
+
+    // Numbers: 1..=N in today's order (created_at, then rel_path; one
+    // scan gives every row the same created_at), and the counter after them.
+    let numbers: Vec<i64> = models.iter().map(|m| m.3).collect();
+    let n = i64::try_from(models.len()).unwrap();
+    assert_eq!(numbers, (1..=n).collect::<Vec<_>>());
+    let next: i64 = sqlx::query_scalar("SELECT next_number FROM libraries")
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+    assert_eq!(next, n + 1);
+
+    // One FTS row per model, with its name and path.
+    let fts_mismatch: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM models m LEFT JOIN models_fts f ON f.rowid = m.rowid
+         WHERE f.rowid IS NULL OR f.name IS NOT m.name OR f.rel_path IS NOT m.rel_path",
+    )
+    .fetch_one(&mut *c)
+    .await
+    .unwrap();
+    let fts_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM models_fts")
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
+    assert_eq!((fts_mismatch, fts_rows), (0, n));
+
+    // Parts: every walked printable once, with its size, mtime, format,
+    // model and path material.
+    let mut want_parts = Vec::new();
+    let mut want_assets = Vec::new();
+    for g in &groups {
+        for &i in &g.parts {
+            let f = &walked.files[i];
+            let FileKind::Printable(format) = f.kind else {
+                continue;
+            };
+            let material = Material::infer_from_path(&f.rel_path)
+                .map(|m| m.key())
+                .unwrap_or_default();
+            want_parts.push((
+                f.rel_path.clone(),
+                g.rel_path.clone(),
+                format.as_str().to_owned(),
+                i64::try_from(f.size).unwrap(),
+                f.mtime_ns,
+                Some(material),
+            ));
+        }
+        for &i in &g.assets {
+            let f = &walked.files[i];
+            want_assets.push((
+                f.rel_path.clone(),
+                g.rel_path.clone(),
+                i64::try_from(f.size).unwrap(),
+                f.mtime_ns,
+            ));
+        }
+    }
+    want_parts.sort();
+    want_assets.sort();
+    let printables = walked
+        .files
+        .iter()
+        .filter(|f| matches!(f.kind, FileKind::Printable(_)))
+        .count();
+    assert_eq!(
+        want_parts.len(),
+        printables,
+        "every printable is in a group"
+    );
+    let parts: Vec<(String, String, String, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT p.rel_path, m.rel_path, p.format, p.size, p.mtime_ns, p.path_material
+         FROM parts p JOIN models m ON m.id = p.model_id ORDER BY p.rel_path",
+    )
+    .fetch_all(&mut *c)
+    .await
+    .unwrap();
+    assert_eq!(parts, want_parts);
+    let assets: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT a.rel_path, m.rel_path, a.size, a.mtime_ns
+         FROM assets a JOIN models m ON m.id = a.model_id ORDER BY a.rel_path",
+    )
+    .fetch_all(&mut *c)
+    .await
+    .unwrap();
+    assert_eq!(assets, want_assets);
+}
 
 #[tokio::test]
 async fn first_scan_statement_count_is_bounded() {
@@ -157,12 +263,8 @@ async fn first_scan_statement_count_is_bounded() {
         "{statements} statements for {parts} parts and {models} models (bound {bound})"
     );
 
+    check_rows(&mut c, &f.dir.path().join("lib")).await;
     let rows = dump(&mut c).await;
-    assert_eq!(
-        (digest(&rows), rows.len()),
-        SNAPSHOT,
-        "rows differ from the per-row write path's"
-    );
 
     // Unchanged: a second scan writes no rows.
     let before = f.engine.write_statements();
@@ -272,4 +374,31 @@ async fn numbers_assigned_in_bulk_skip_sidecar_claims() {
         .await
         .unwrap();
     assert_eq!(next, 23);
+}
+
+/// Every part's id, path and path material.
+async fn part_rows(c: &mut SqliteConnection) -> Vec<(Vec<u8>, String, Option<String>)> {
+    sqlx::query_as("SELECT id, rel_path, path_material FROM parts")
+        .fetch_all(c)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn moved_part_gets_the_material_of_its_new_path() {
+    let f = Fx::new(|root| write(root, "PLA Box/box.stl", b"box")).await;
+    f.scan().await;
+    let mut c = f.sql().await;
+    let before = part_rows(&mut c).await;
+    assert_eq!(before[0].2.as_deref(), Some("pla"));
+
+    // Moved outside Printdex: the scan keeps the part's row and moves it.
+    let root = f.dir.path().join("lib");
+    fs::rename(root.join("PLA Box"), root.join("PETG Box")).unwrap();
+    f.scan().await;
+    let after = part_rows(&mut c).await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].0, before[0].0, "same part row");
+    assert_eq!(after[0].1, "PETG Box/box.stl");
+    assert_eq!(after[0].2.as_deref(), Some("petg"));
 }

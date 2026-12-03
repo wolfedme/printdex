@@ -80,6 +80,8 @@ impl Db {
                 next += 1;
             }
             // The next run of free numbers goes to the oldest models left.
+            // Each run ranks every model still unnumbered; there is one run
+            // unless the counter fell behind claimed numbers (a restore).
             let run = taken.peek().map_or(left, |t| (t - next).min(left));
             sqlx::query!(
                 "UPDATE models SET number = ?1 + ranked.rn - 1

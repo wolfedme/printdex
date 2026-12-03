@@ -158,7 +158,8 @@ impl Engine {
         self.db.write_transactions()
     }
 
-    /// Statements the scan's write path ran so far (tests).
+    /// Statements the scan's write path ran so far (tests); see
+    /// [`crate::db::Db::write_statements`] for what is counted.
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-support"))]
     pub fn write_statements(&self) -> u64 {

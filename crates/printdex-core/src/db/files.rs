@@ -1,6 +1,6 @@
 //! Part and asset rows, and applying a scan's results.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
@@ -653,6 +653,10 @@ impl Db {
         mark_missing(&mut w, "parts", &missing_parts, now).await?;
         mark_missing(&mut w, "assets", &missing_assets, now).await?;
         w.finish().await?;
+        // Parts a file operation left unfilled (it failed or the app
+        // stopped before its own fill): one indexed lookup when there are
+        // none.
+        self.fill_path_materials().await?;
         Ok(stats)
     }
 
@@ -673,7 +677,7 @@ impl Db {
             if rows.is_empty() {
                 return Ok(());
             }
-            let mut by_material: HashMap<String, Vec<PartId>> = HashMap::new();
+            let mut by_material: BTreeMap<String, Vec<PartId>> = BTreeMap::new();
             for r in rows {
                 by_material
                     .entry(path_material(&r.rel_path))
@@ -734,7 +738,9 @@ where
 }
 
 /// Runs a scan's writes in transactions of about [`BATCH_ROWS`] rows, so
-/// other writers get a turn between them.
+/// other writers get a turn between them. A scan that fails partway leaves
+/// the transactions committed so far (new rows first, then updates, then
+/// missing marks); the next scan reconciles them.
 struct Writer<'d> {
     db: &'d Db,
     tx: Option<sqlx::Transaction<'static, Sqlite>>,
