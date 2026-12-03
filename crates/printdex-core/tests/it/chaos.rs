@@ -940,15 +940,18 @@ async fn stall_does_not_block_ui_queries() {
 }
 
 /// A share answers each call slowly but takes many at once: a Network
-/// library's walk keeps at least 12 calls in flight, and lists exactly
-/// what a local walk lists.
+/// library's walk keeps its pool's threads waiting on calls together, and
+/// lists exactly what a local walk lists.
 #[test]
 fn network_walk_runs_many_calls_in_flight() {
     use printdex_core::db::LibraryKind;
-    use printdex_core::walk::walk_from;
+    use printdex_core::walk::{NETWORK_WALK_THREADS, walk_from};
     let dir = tempfile::tempdir().unwrap();
-    for i in 0..400 {
-        touch(dir.path(), &format!("M{}/p{i}.stl", i % 8));
+    // Many folders, not only many files: Windows lists each file's size
+    // and mtime with its name, so a walk there stats nothing and its only
+    // calls are listings, one per folder. 64 folders keep every thread busy.
+    for i in 0..256 {
+        touch(dir.path(), &format!("M{}/p{i}.stl", i % 64));
     }
     let cancel = CancellationToken::new();
     let all = [String::new()];
@@ -960,22 +963,18 @@ fn network_walk_runs_many_calls_in_flight() {
         &cancel,
     )
     .unwrap();
-    let latency = Duration::from_millis(20);
-    let fs = ChaosFs::new().with_latency(latency);
-    let started = std::time::Instant::now();
+    let fs = ChaosFs::new().with_latency(Duration::from_millis(50));
     let net = walk_from(&fs, dir.path(), &all, LibraryKind::Network, &cancel).unwrap();
-    let took = started.elapsed();
-    // 411 calls (400 stats, 9 listings, the root check) take ~590 ms at
-    // 16 in flight; the in-flight count is the exact measure, the clock a
-    // loose one that sleep overshoot on a busy runner cannot trip.
+    // The in-flight count is the measure, not the clock (sleeps overshoot
+    // on a busy runner). The pool caps it; at least three quarters of the
+    // pool waiting at once shows the calls overlap. A thread spends
+    // microseconds between 50 ms calls, so a runner with few cores still
+    // gets there; a walk that ran calls one at a time, or on the local
+    // pool of a small machine, does not.
+    let peak = usize::try_from(fs.peak_in_flight()).unwrap();
     assert!(
-        fs.peak_in_flight() >= 12,
-        "{} in flight",
-        fs.peak_in_flight()
-    );
-    assert!(
-        took < latency * u32::try_from(fs.calls()).unwrap() / 8,
-        "{took:?} for {} calls",
+        (NETWORK_WALK_THREADS * 3 / 4..=NETWORK_WALK_THREADS).contains(&peak),
+        "{peak} in flight on a pool of {NETWORK_WALK_THREADS} ({} calls)",
         fs.calls()
     );
     assert_eq!(net.files, local.files);

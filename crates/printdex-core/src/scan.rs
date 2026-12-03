@@ -18,6 +18,7 @@ use crate::fingerprint::{Fingerprint, fingerprint_with};
 use crate::fs::Fs;
 use crate::grouping::{ModelGroup, Opaque, group_models_with, grouping_root, is_part_folder, stem};
 use crate::model_data::Material;
+use crate::paths::fold_key;
 use crate::time::now_ms;
 use crate::walk::PrintableFormat;
 use crate::walk::{FileEntry, FileKind, SkipReason, WalkOutput, root_readable, walk_from};
@@ -864,11 +865,16 @@ async fn scoped_walk(
     cancel: &CancellationToken,
 ) -> Result<(Vec<String>, WalkOutput, Vec<KnownFile>)> {
     let (stat_fs, root, changed) = (fs.clone(), lib.path.clone(), paths.to_vec());
-    let (starts, tops) = tokio::task::spawn_blocking(move || {
+    let (starts, tops, paths) = tokio::task::spawn_blocking(move || {
         let mut starts = Vec::new();
         let mut tops = Vec::new();
         let mut root_list = None;
-        for p in changed {
+        let mut listings = HashMap::new();
+        let changed: Vec<String> = changed
+            .into_iter()
+            .map(|p| on_disk_spelling(&*stat_fs, &root, p, &mut listings))
+            .collect();
+        for p in changed.iter().cloned() {
             let is_dir = stat_fs.metadata(&root.join(&p)).is_ok_and(|m| m.is_dir);
             let dir = if is_dir { p.as_str() } else { parent_dir(&p) };
             if dir.is_empty() {
@@ -888,7 +894,7 @@ async fn scoped_walk(
                 starts.push(grouping_root(dir).to_owned());
             }
         }
-        (starts, tops)
+        (starts, tops, changed)
     })
     .await
     .map_err(|e| CoreError::Io {
@@ -900,7 +906,7 @@ async fn scoped_walk(
     for mut dir in outermost(starts) {
         while dir.contains('/') {
             let (parent, name) = dir.rsplit_once('/').unwrap_or_default();
-            if stays_container(db, lib.id, parent, name, paths).await? {
+            if stays_container(db, lib.id, parent, name, &paths).await? {
                 break;
             }
             dir.truncate(parent.len());
@@ -921,6 +927,57 @@ async fn scoped_walk(
     }
     let known = db.known_files(lib.id, Some(&scope)).await?;
     Ok((scope, walked, known))
+}
+
+/// `rel` spelled the way the folders on disk spell it.
+///
+/// A case-insensitive file system (APFS, NTFS; APFS also ignores
+/// normalization) opens `parts/q.obj` when the folder is `Parts`, but a
+/// walk from `parts` would name everything under it `parts/...`: rows
+/// stored as `Parts/...` would be left as they are and the same files
+/// added again under the other spelling. Each component the folder lists
+/// exactly is kept; one it does not list but that opens anyway takes the
+/// listed name with the same [`fold_key`]. Past a component that does not
+/// open (a deleted path) the rest stays as given. On a case-sensitive file
+/// system a name that is not listed does not open, so nothing changes.
+fn on_disk_spelling(
+    fs: &dyn Fs,
+    root: &Path,
+    rel: String,
+    listings: &mut HashMap<String, Vec<String>>,
+) -> String {
+    let mut spelled = String::with_capacity(rel.len());
+    let mut parts = rel.split('/').filter(|c| !c.is_empty()).peekable();
+    while let Some(name) = parts.next() {
+        let listing = listings.entry(spelled.clone()).or_insert_with(|| {
+            fs.read_dir(&root.join(&spelled))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|e| e.name.into_string().ok())
+                .collect()
+        });
+        let found = if listing.iter().any(|n| n == name) {
+            None
+        } else if fs.metadata(&root.join(&spelled).join(name)).is_ok() {
+            let key = fold_key(name);
+            listing.iter().find(|n| fold_key(n) == key).cloned()
+        } else {
+            // Gone (or never there): keep what was asked for.
+            let mut out = spelled;
+            for rest in std::iter::once(name).chain(parts) {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(rest);
+            }
+            return out;
+        };
+        if !spelled.is_empty() {
+            spelled.push('/');
+        }
+        spelled.push_str(found.as_deref().unwrap_or(name));
+    }
+    spelled
 }
 
 /// `/`-joined relative path for display; a name that is not UTF-8 shows
@@ -950,6 +1007,61 @@ mod tests {
     use crate::db::LibraryKind;
     use crate::ids::LibraryId;
     use std::fs;
+
+    /// The real file system opened the way APFS and NTFS open it: a name
+    /// matches whatever spelling of it the folder holds.
+    #[derive(Debug)]
+    struct FoldingFs;
+
+    impl FoldingFs {
+        fn resolve(path: &Path) -> PathBuf {
+            let mut out = PathBuf::new();
+            for c in path.components() {
+                let name = c.as_os_str().to_string_lossy();
+                let listed = fs::read_dir(&out).ok().and_then(|it| {
+                    it.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                        .find(|n| fold_key(n) == fold_key(&name))
+                });
+                out.push(listed.unwrap_or_else(|| name.into_owned()));
+            }
+            out
+        }
+    }
+
+    impl Fs for FoldingFs {
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<crate::fs::DirEntry>> {
+            crate::fs::RealFs.read_dir(&Self::resolve(path))
+        }
+        fn metadata(&self, path: &Path) -> std::io::Result<crate::fs::Meta> {
+            crate::fs::RealFs.metadata(&Self::resolve(path))
+        }
+        fn open(&self, path: &Path) -> std::io::Result<Box<dyn crate::fs::ReadSeek>> {
+            crate::fs::RealFs.open(&Self::resolve(path))
+        }
+    }
+
+    #[test]
+    fn changed_paths_take_the_spelling_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("Parts/box b")).unwrap();
+        fs::write(root.join("Parts/q.obj"), b"q").unwrap();
+        fs::create_dir_all(root.join("B\u{fc}cher")).unwrap();
+        let spell = |fs: &dyn Fs, rel: &str| {
+            on_disk_spelling(fs, root, rel.to_owned(), &mut HashMap::new())
+        };
+        // Case- and normalization-insensitive: the listed names win.
+        assert_eq!(spell(&FoldingFs, "parts/Q.OBJ"), "Parts/q.obj");
+        assert_eq!(spell(&FoldingFs, "PARTS/BOX B"), "Parts/box b");
+        assert_eq!(spell(&FoldingFs, "bu\u{308}cher"), "B\u{fc}cher");
+        // A deleted path keeps the spelling it was given past what opens.
+        assert_eq!(spell(&FoldingFs, "parts/gone/x.stl"), "Parts/gone/x.stl");
+        // Case-sensitive: `parts` is another (missing) folder; untouched.
+        assert_eq!(spell(&crate::fs::RealFs, "Parts/q.obj"), "Parts/q.obj");
+        if !root.join("parts").exists() {
+            assert_eq!(spell(&crate::fs::RealFs, "parts/q.obj"), "parts/q.obj");
+        }
+    }
 
     struct Fixture {
         _dirs: tempfile::TempDir,

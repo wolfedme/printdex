@@ -26,6 +26,13 @@ pub fn path_key(rel: &str) -> Cow<'_, str> {
     }
 }
 
+/// A key under which two spellings of one name compare equal on a file
+/// system that ignores case and normalization (APFS, NTFS): [`path_key`],
+/// lowercased.
+pub fn fold_key(name: &str) -> String {
+    path_key(name).to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,5 +44,6 @@ mod tests {
         assert_eq!(path_key(nfd), nfc);
         assert!(matches!(path_key(nfc), Cow::Borrowed(_)));
         assert!(matches!(path_key("plain/ascii"), Cow::Borrowed(_)));
+        assert_eq!(fold_key("Bu\u{0308}CHER"), fold_key("b\u{fc}cher"));
     }
 }

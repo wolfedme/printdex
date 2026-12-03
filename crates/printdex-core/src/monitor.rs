@@ -330,7 +330,10 @@ pub fn library_watch_mode(lib: &Library) -> WatchMode {
 
 /// What the watcher thread tells the library worker.
 enum WatchMsg {
-    Paths(Vec<PathBuf>),
+    /// Paths that changed; `modified` when the event only says their
+    /// contents changed (not created, removed, renamed or given other
+    /// permissions; Windows says only "modified").
+    Paths { paths: Vec<PathBuf>, modified: bool },
     /// Events were lost or the watcher failed: rescan everything. With
     /// when the watcher reported it.
     Lost(String, Instant),
@@ -347,6 +350,7 @@ fn start_watcher(
     config: &MonitorConfig,
     fake_scans: Option<(LibraryId, broadcast::Receiver<EngineEvent>)>,
 ) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::event::ModifyKind;
     use notify::{EventKind, RecursiveMode, Watcher};
     let armed = Arc::new(AtomicBool::new(false));
     let handle = {
@@ -358,7 +362,13 @@ fn start_watcher(
                 }
                 // Reading files (our own scans, a slicer) changes nothing.
                 Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => return,
-                Ok(ev) => WatchMsg::Paths(ev.paths),
+                Ok(ev) => WatchMsg::Paths {
+                    modified: matches!(
+                        ev.kind,
+                        EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_))
+                    ),
+                    paths: ev.paths,
+                },
                 Err(e) => WatchMsg::Lost(e.to_string(), Instant::now()),
             };
             if matches!(msg, WatchMsg::Lost(..)) && !armed.load(Ordering::Acquire) {
@@ -564,6 +574,44 @@ impl Chain {
     }
 }
 
+/// The size and mtime of each changed file a rescan was about to read,
+/// taken just before it started.
+///
+/// Windows reports a write's size and last-write changes only once the
+/// cache is flushed to disk, which can be a second or more after the
+/// write (the lazy writer), so one write often brings a second
+/// "modified" event after the debounce, while or after its rescan runs.
+/// A file that reads the same as just before the rescan holds nothing
+/// that rescan did not see (the scan's own test for a changed file), so
+/// that event is dropped instead of rescanning again and counting as an
+/// edit.
+#[derive(Default)]
+struct Settled(HashMap<String, (u64, i64)>);
+
+impl Settled {
+    /// Snapshots the files among `paths` (folders and missing paths are
+    /// left out), replacing the last snapshot.
+    fn take(fs: &dyn crate::fs::Fs, root: &Path, paths: &BTreeSet<String>) -> Settled {
+        Settled(
+            paths
+                .iter()
+                .filter_map(|rel| {
+                    let m = fs.metadata(&root.join(rel)).ok()?;
+                    (!m.is_dir).then(|| (rel.clone(), (m.len, m.mtime_ns)))
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether `rel` is a file that reads as it did before the last rescan.
+    fn unchanged(&self, fs: &dyn crate::fs::Fs, root: &Path, rel: &str) -> bool {
+        self.0.get(rel).is_some_and(|&(len, mtime)| {
+            fs.metadata(&root.join(rel))
+                .is_ok_and(|m| !m.is_dir && m.len == len && m.mtime_ns == mtime)
+        })
+    }
+}
+
 /// Drops paths inside another pending path (`a/b` when `a` is pending).
 fn outermost(paths: &BTreeSet<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -706,6 +754,7 @@ async fn run_library(
     let mut probe = tokio::time::interval(config.probe_every);
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut online: Option<bool> = None;
+    let mut settled = Arc::new(Settled::default());
 
     loop {
         crate::fsx::faults::checkpoint_at(TaskName::Monitor, "library");
@@ -746,9 +795,18 @@ async fn run_library(
                 }
             }
             msg = rx.recv(), if _watcher.is_some() => match msg {
-                Some(WatchMsg::Paths(paths)) => {
-                    let rels: Vec<String> =
+                Some(WatchMsg::Paths { paths, modified }) => {
+                    let mut rels: Vec<String> =
                         paths.iter().filter_map(|p| relevant(&lib.path, p)).collect();
+                    if modified && rels.iter().any(|r| settled.0.contains_key(r)) {
+                        let (fs, root, seen) = (engine.fs.clone(), lib.path.clone(), settled.clone());
+                        rels = tokio::task::spawn_blocking(move || {
+                            rels.retain(|r| !seen.unchanged(&*fs, &root, r));
+                            rels
+                        })
+                        .await
+                        .unwrap_or_default();
+                    }
                     if !rels.is_empty() {
                         chain.edited = true;
                         pending.add(rels, &config);
@@ -765,6 +823,17 @@ async fn run_library(
                     // The online check rescans when it comes back.
                     pending.clear();
                     continue;
+                }
+                if pending.paths.len() <= config.max_paths {
+                    let (fs, root, paths) =
+                        (engine.fs.clone(), lib.path.clone(), pending.paths.clone());
+                    settled = Arc::new(
+                        tokio::task::spawn_blocking(move || Settled::take(&*fs, &root, &paths))
+                            .await
+                            .unwrap_or_default(),
+                    );
+                } else {
+                    settled = Arc::default();
                 }
                 let started = Instant::now();
                 let result = if pending.full {
@@ -859,6 +928,32 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(outermost(&set), ["a", "a b", "ab", "c/d"]);
+    }
+
+    #[test]
+    fn a_file_unchanged_since_its_rescan_is_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("a")).unwrap();
+        std::fs::write(root.join("a/x.stl"), b"one").unwrap();
+        std::fs::write(root.join("a/y.stl"), b"one").unwrap();
+        let fs = crate::fs::RealFs;
+        let paths: BTreeSet<String> = ["a", "a/x.stl", "a/y.stl", "a/gone.stl"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let settled = Settled::take(&fs, root, &paths);
+        assert!(settled.unchanged(&fs, root, "a/x.stl"), "the late event");
+        assert!(
+            !settled.unchanged(&fs, root, "a"),
+            "folders are not settled"
+        );
+        assert!(!settled.unchanged(&fs, root, "a/gone.stl"));
+        assert!(!settled.unchanged(&fs, root, "b.stl"), "not in that rescan");
+        std::fs::write(root.join("a/y.stl"), b"longer").unwrap();
+        assert!(!settled.unchanged(&fs, root, "a/y.stl"), "written again");
+        std::fs::remove_file(root.join("a/x.stl")).unwrap();
+        assert!(!settled.unchanged(&fs, root, "a/x.stl"), "removed since");
     }
 
     #[test]
