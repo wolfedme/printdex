@@ -71,6 +71,9 @@ icon_files! {
     UsedUp => "circle-slash.svg",
     OnHand => "archive-restore.svg",
     Adjust => "diff.svg",
+    Minimize => "minus.svg",
+    Maximize => "square.svg",
+    Restore => "copy.svg",
 }
 
 /// `icon` at `size` px, tinted `color`.

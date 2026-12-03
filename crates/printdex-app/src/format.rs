@@ -80,6 +80,21 @@ pub fn file_name(rel: &str) -> &str {
     rel.rsplit_once('/').map_or(rel, |(_, name)| name)
 }
 
+/// `s` cut to at most `max` characters with `…` in the middle, keeping more
+/// of the end (for paths, the folder name is what tells them apart).
+pub fn elide_middle(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max || max < 3 {
+        return s.to_owned();
+    }
+    let keep = max - 1;
+    let head = keep / 3;
+    let tail = keep - head;
+    let start: String = s.chars().take(head).collect();
+    let end: String = s.chars().skip(n - tail).collect();
+    format!("{start}…{end}")
+}
+
 /// Now, unix milliseconds.
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -91,6 +106,17 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elide_middle_keeps_the_end() {
+        assert_eq!(elide_middle("/srv/pd", 10), "/srv/pd");
+        let long = "/home/max/Documents/3D Printing/Library";
+        let short = elide_middle(long, 20);
+        assert_eq!(short.chars().count(), 20);
+        assert_eq!(short, "/home/…nting/Library");
+        assert!(short.ends_with("Library"));
+        assert_eq!(elide_middle("äöüäöüäöü", 5), "ä…äöü");
+    }
 
     #[test]
     fn groups_thousands() {

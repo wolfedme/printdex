@@ -7,9 +7,9 @@
 //! finish) and wakes the workers. Workers check the cache first, then parse
 //! and render on the rayon pool, write the PNG atomically, and announce it.
 //!
-//! Sources, in order (v1 design §7): a 3MF part's embedded thumbnail, then
-//! (for a model's cover) an image in the model folder, then a render of the
-//! part. Cache files are named after the source's identity (part
+//! Sources, in order: (for a model's cover) an image in the model folder,
+//! then a render of the part. Pictures embedded in 3MF files are not used:
+//! they are slicer plate shots that don't match the rest of the shelf. Cache files are named after the source's identity (part
 //! fingerprint, or image path, size and mtime), so a moved file reuses its
 //! thumbnail and a changed file gets a new one. The cache folder is safe to
 //! delete.
@@ -108,23 +108,21 @@ pub enum ThumbTarget {
 
 /// Where a thumbnail came from. Renders have a transparent background and
 /// stand on the bed line (the app draws a contact shadow under them);
-/// embedded 3MF pictures and folder images are opaque pictures.
+/// folder images are opaque pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThumbKind {
     Render,
-    Embedded,
     Image,
 }
 
 impl ThumbKind {
-    /// From a cache file name: keys start with `p`, `e` or `i`.
+    /// From a cache file name: keys start with `p` or `i`.
     fn of(path: &Path) -> ThumbKind {
         match path
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(|n| n.chars().next())
         {
-            Some('e') => ThumbKind::Embedded,
             Some('i') => ThumbKind::Image,
             _ => ThumbKind::Render,
         }
@@ -826,6 +824,7 @@ async fn budgeted_image_file(
 }
 
 /// The thumbnail PNG of an image already in memory.
+#[cfg(test)]
 async fn budgeted_image_bytes(
     budget: &Arc<Semaphore>,
     bytes: Vec<u8>,
@@ -1085,55 +1084,9 @@ impl Inner {
         }
     }
 
-    /// A part's thumbnail: its embedded one for 3MF, else a render.
+    /// A part's thumbnail: always our own render.
     async fn part_from(&self, src: &PartSource) -> Outcome {
-        if src.format == PrintableFormat::ThreeMf
-            && let Some(source) = self.embedded(src).await
-        {
-            return Outcome::Ready(source, ThumbKind::Embedded);
-        }
         self.rendered(src).await
-    }
-
-    /// The embedded 3MF thumbnail of `src`, extracting it on first use.
-    async fn embedded(&self, src: &PartSource) -> Option<ThumbSource> {
-        let key = format!("e{}", &part_key(src)[1..]);
-        match self.cached(&key).await {
-            Some(Outcome::Ready(p, _)) => return Some(p),
-            Some(_) => return None,
-            None => {}
-        }
-        let path = src.path.clone();
-        let (size, mtime_ns) = (src.size, src.mtime_ns);
-        let bytes = run_cpu(move || {
-            crate::diagnostics::recovering(|| {
-                crate::fsx::faults::check(crate::fsx::faults::Op::Read, &path)
-                    .map_err(|_| ThumbFailure::Unreadable)?;
-                if !matches_scan(&path, size, mtime_ns) {
-                    return Err(ThumbFailure::Unreadable);
-                }
-                let found =
-                    printdex_mesh::threemf_thumbnail(&path, printdex_mesh::Limits::default())
-                        .map_err(|_| ThumbFailure::Invalid)
-                        .and_then(|t| t.ok_or(ThumbFailure::NoSource));
-                if !matches_scan(&path, size, mtime_ns) {
-                    return Err(ThumbFailure::Unreadable);
-                }
-                found
-            })
-        })
-        .await;
-        let png = match bytes {
-            Ok(bytes) => budgeted_image_bytes(&self.budget, bytes).await,
-            Err(e) => Err(e),
-        };
-        match png {
-            Ok(png) => self.keep(&key, png).await,
-            Err(reason) => {
-                self.remember(&key, &reason).await;
-                None
-            }
-        }
     }
 
     async fn rendered(&self, src: &PartSource) -> Outcome {
@@ -1212,17 +1165,8 @@ impl Inner {
         self.cover(&sources).await
     }
 
-    /// A model's cover: embedded 3MF thumbnail, folder image, render.
+    /// A model's cover: folder image, else a render.
     async fn cover(&self, s: &ModelSources) -> Outcome {
-        for p in s
-            .parts
-            .iter()
-            .filter(|p| p.format == PrintableFormat::ThreeMf)
-        {
-            if let Some(source) = self.embedded(p).await {
-                return Outcome::Ready(source, ThumbKind::Embedded);
-            }
-        }
         if let Some(img) = best_image(&s.images)
             && let Outcome::Ready(source, kind) = self.image(img).await
         {
@@ -1596,35 +1540,6 @@ mod tests {
         };
         let out = stays_pending_until_released(&svc, svc.inner.image(&src)).await;
         assert!(matches!(out, Outcome::Ready(..)));
-    }
-
-    #[tokio::test]
-    async fn embedded_thumbnail_waits_for_the_budget() {
-        use std::io::Write as _;
-        let dir = tempfile::tempdir().unwrap();
-        let svc = service(dir.path()).await;
-        let png = std::fs::read(png_file(dir.path(), "p.png")).unwrap();
-        let path = dir.path().join("m.3mf");
-        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-        zip.start_file(
-            "Metadata/thumbnail.png",
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        zip.write_all(&png).unwrap();
-        zip.finish().unwrap();
-        let meta = std::fs::metadata(&path).unwrap();
-        let src = PartSource {
-            id: PartId::new(),
-            path,
-            format: PrintableFormat::ThreeMf,
-            size: meta.len(),
-            mtime_ns: crate::time::system_time_to_ns(meta.modified().unwrap()),
-            fp_hash: Some(7),
-            material: printdex_render::Material::Unknown,
-        };
-        let out = stays_pending_until_released(&svc, svc.inner.embedded(&src)).await;
-        assert!(out.is_some());
     }
 
     #[test]

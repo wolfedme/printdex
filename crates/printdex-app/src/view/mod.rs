@@ -17,8 +17,10 @@ pub mod settings;
 mod sidebar;
 mod statusbar;
 mod sync;
+mod titlebar;
 mod toolbar;
 mod viewer;
+mod whats_new;
 mod widgets;
 
 pub use organize::notes_editor_id;
@@ -39,7 +41,7 @@ use crate::theme::{self, Palette};
 pub fn view(app: &App) -> Element<'_, Message> {
     let p = app.palette();
     focus::set_accent(p.t.accent);
-    match &app.boot {
+    let body = match &app.boot {
         Boot::Opening => centered(
             p,
             text(t("app-opening"))
@@ -48,6 +50,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ),
         Boot::Failed { dir, reason } => centered(p, boot_failed(p, dir, *reason)),
         Boot::Ready => shell(app, p),
+    };
+    if !app.settings.own_title_bar {
+        return body;
+    }
+    let framed = column![titlebar::view(app, p), body];
+    match titlebar::resize_edges(app) {
+        Some(edges) => stack![framed, edges].into(),
+        None => framed.into(),
     }
 }
 
@@ -77,6 +87,9 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         layers = layers.push(toasts);
     }
     if let Some(dialog) = files::dialog(app, p) {
+        layers = layers.push(dialog);
+    }
+    if let Some(dialog) = whats_new::dialog(app, p) {
         layers = layers.push(dialog);
     }
     layers.into()

@@ -110,7 +110,7 @@ All entities have a stable UUID (v7) so future sync and import can merge records
 
 **Change detection**: `notify` file watching on local disks; network shares get a periodic incremental rescan (interval configurable) plus a manual Refresh. Removable/network libraries that are offline show as "offline" with data intact.
 
-**Thumbnails**: priority queue fed by what's on screen; order of preference: 3MF embedded thumbnail → image in the model folder (for model cover) → headless wgpu render. Rendered once per fingerprint, cached locally.
+**Thumbnails**: priority queue fed by what's on screen; order of preference: image in the model folder (for model cover) → headless wgpu render (3MF embedded pictures are not used, Max 2026-12-02). Rendered once per fingerprint, cached locally.
 
 **3D preview**: streaming parse on a worker, decimate above a triangle threshold for interaction, orbit/pan/zoom, show dimensions. Full-resolution optional.
 
@@ -142,7 +142,7 @@ Keyboard-first: global search shortcut, arrow-key grid navigation, quick tag ent
   - License: **GPL-3.0** (set by Max in the repo). Dependencies must be GPL-3.0-compatible (MIT/Apache-2.0/BSD/Zlib/MPL-2.0/LGPL/GPL ok), enforced with `cargo-deny` in CI. *(Claude's note)* Since closed-source later isn't ruled out, Max should stay able to relicense: either keep copyright of outside contributions covered (e.g. a CLA/DCO-with-relicense clause) or accept that relicensing needs every contributor's consent; prefer permissive dependencies where a choice exists.
   - *(Claude's call)* Milestones, each shippable to Max for daily use:
     1. Libraries, scanner, fingerprinting, SQLite + FTS search, plain virtualized grid, model view with file list.
-    2. Thumbnails (embedded → folder image → wgpu render) and 3D preview.
+    2. Thumbnails (folder image → wgpu render) and 3D preview.
     3. Tags, collections, notes, source, recipe, print log, sidecars.
     4. NAS hardening (offline libraries, periodic rescan, move detection), file actions with trash + undo, performance pass against §7 targets.
     5. Backup & restore (added 2026-11-16; see the backup design). MVP ships after milestone 5.

@@ -4840,6 +4840,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unic-langid",
+ "ureq",
  "url",
  "velopack",
 ]

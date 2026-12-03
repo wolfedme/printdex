@@ -25,6 +25,8 @@ iced.workspace = true
 minisign-verify.workspace = true
 serde_json.workspace = true
 velopack.workspace = true
+# Only to read velopack's HTTP status errors; same version velopack uses.
+ureq = { version = "3", default-features = false }
 # Codecs for thumbnails (PNG) through iced's image widget.
 image.workspace = true
 jiff.workspace = true

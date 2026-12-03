@@ -951,6 +951,24 @@ impl Palette {
         }
     }
 
+    /// Minimise/maximise/close on the own title bar: flush squares; close
+    /// turns red on hover, as on every desktop.
+    pub fn window_control(&self, close: bool, status: button::Status) -> button::Style {
+        let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (bg, fg) = match (close, hot) {
+            (true, true) => (Some(self.status.fail.into()), Color::WHITE),
+            (false, true) => (Some(self.n.rule_soft.into()), self.n.ink),
+            _ => (None, self.n.ink_2),
+        };
+        button::Style {
+            background: bg,
+            text_color: fg,
+            border: Border::default(),
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+
     /// Ghost button: text only until hovered.
     pub fn button_ghost(&self, status: button::Status) -> button::Style {
         let (bg, fg) = match status {

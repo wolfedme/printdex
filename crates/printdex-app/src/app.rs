@@ -276,6 +276,8 @@ pub struct App {
     /// Multi-select, file action dialogs, undo toast, Open with.
     pub files: crate::files::FilesUi,
     pub updates: crate::updates::Updates,
+    /// Release notes shown over the app ("What's new").
+    pub whats_new: Option<Vec<crate::whats_new::Release>>,
     /// Settings › Backup and the sidebar status line.
     pub backup: crate::backup_ui::BackupUi,
     /// Settings › Sync, the sidebar sync line and the model view's
@@ -339,6 +341,10 @@ pub struct App {
     /// The OS's light/dark preference, used when the mode is System.
     pub system_mode: Mode,
     pub window: Size,
+    /// Whether the window is maximised (own title bar only).
+    pub maximized: bool,
+    /// The mouse went down on the own title bar and hasn't moved yet.
+    pub bar_pressed: bool,
     pub viewport: Option<GridViewport>,
     pub thumbs: Thumbs,
     /// The model view's 3D preview.
@@ -395,6 +401,7 @@ pub enum Message {
     DismissDiskFull,
     Report(ReportUx),
     Updates(crate::updates::Ux),
+    WhatsNew(crate::whats_new::Wx),
     Backup(crate::backup_ui::Bx),
     Sync(crate::sync_ui::Sx),
     Filament(crate::filament_ui::Fx),
@@ -418,6 +425,7 @@ pub enum Message {
     Rescan,
     Scrolled(GridViewport),
     WindowResized(Size),
+    Window(crate::chrome::Wx),
     Select(ModelId),
     Hover(Option<ModelId>),
     Nav(Move),
@@ -505,6 +513,7 @@ impl App {
             engine: None,
             monitor: None,
             updates: crate::updates::Updates::default(),
+            whats_new: None,
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
             filament: crate::filament_ui::FilamentUi::default(),
@@ -547,6 +556,8 @@ impl App {
             settings,
             system_mode: Mode::default(),
             window: INITIAL_WINDOW,
+            maximized: false,
+            bar_pressed: false,
             viewport: None,
             thumbs: Thumbs::default(),
             viewer: Viewer::default(),
@@ -569,11 +580,19 @@ impl App {
         let mut app = App::new(options);
         app.updates = crate::updates::Updates::start();
         let check = Task::done(Message::Updates(crate::updates::Ux::Tick));
+        // A settings file from an earlier run means this isn't a fresh
+        // install.
+        let existing_install = app
+            .options
+            .config_dir
+            .as_ref()
+            .is_some_and(|d| d.join(crate::settings::FILE_NAME).exists());
+        let whats_new = app.start_whats_new(existing_install);
         let notice = match app.config_notice.take() {
             Some(text) => app.show_info(text),
             None => Task::none(),
         };
-        (app, Task::batch([open, mode, check, notice]))
+        (app, Task::batch([open, mode, check, whats_new, notice]))
     }
 
     /// Light or dark right now: the `--mode` override, else the setting,
@@ -782,6 +801,7 @@ impl App {
             }
             Message::Files(f) => self.on_files(f),
             Message::Updates(u) => self.on_updates(u),
+            Message::WhatsNew(w) => self.on_whats_new(w),
             Message::Backup(b) => self.on_backup(b),
             Message::Sync(m) => self.on_sync(m),
             Message::Filament(m) => self.on_filament(m),
@@ -965,8 +985,9 @@ impl App {
             }
             Message::WindowResized(size) => {
                 self.window = size;
-                Task::none()
+                self.query_maximized()
             }
+            Message::Window(wx) => self.on_window(wx),
             Message::Select(id) => {
                 self.motion.pressed(id, std::time::Instant::now());
                 self.click_select(id);
@@ -998,6 +1019,9 @@ impl App {
                 operation::focus(search_id()),
                 operation::select_all(search_id()),
             ]),
+            Message::Escape if self.whats_new.is_some() => {
+                self.update(Message::WhatsNew(crate::whats_new::Wx::Close))
+            }
             Message::Escape
                 if self.files.dialog.is_some()
                     || self.files.open_menu
@@ -1355,12 +1379,17 @@ impl App {
                         None => Task::none(),
                     }
                 };
+                let title_bar = if old.own_title_bar == settings.own_title_bar {
+                    Task::none()
+                } else {
+                    self.switch_title_bar()
+                };
                 let cache = if old.cache_mb == settings.cache_mb {
                     Task::none()
                 } else {
                     self.apply_cache_limit()
                 };
-                Task::batch([search, cache, self.save_settings()])
+                Task::batch([search, cache, title_bar, self.save_settings()])
             }
             Message::Viewer(msg) => self
                 .viewer

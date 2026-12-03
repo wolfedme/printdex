@@ -188,7 +188,7 @@ async fn measurements_stored() {
 }
 
 #[tokio::test]
-async fn cover_prefers_embedded_then_image_then_render() {
+async fn cover_prefers_image_then_render_and_skips_3mf_pictures() {
     let mut f = Fx::new().await;
     f.write("A/a.stl", &cuboid_stl(1.0, 1.0, 1.0));
     f.write("A/b.3mf", &threemf_with_thumbnail());
@@ -198,14 +198,15 @@ async fn cover_prefers_embedded_then_image_then_render() {
     f.write("C/c.stl", &cuboid_stl(1.0, 1.0, 1.0));
     f.scan().await;
 
+    f.write("D/d.3mf", &threemf_with_thumbnail());
+    f.scan().await;
+
+    // The 3MF's own picture is never used: the folder image wins.
     let a = f
         .thumb(ThumbTarget::Model(f.model("A").await))
         .await
         .unwrap();
-    assert!(file_name(&a).starts_with('e'), "{a:?}");
-    let px = *decode(&a).get_pixel(10, 10);
-    assert_eq!([px[0], px[1], px[2]], [10, 200, 30]);
-    assert!(decode(&a).width() <= 384 && decode(&a).height() <= 288);
+    assert!(file_name(&a).starts_with('i'), "{a:?}");
 
     let b = f
         .thumb(ThumbTarget::Model(f.model("B").await))
@@ -219,6 +220,11 @@ async fn cover_prefers_embedded_then_image_then_render() {
         .await
         .unwrap();
     assert!(file_name(&c).starts_with('p'), "{c:?}");
+
+    // A 3MF holding only a picture gets no thumbnail: its picture is not
+    // used, and there is no mesh to render.
+    let d = f.thumb(ThumbTarget::Model(f.model("D").await)).await;
+    assert!(d.is_err(), "{d:?}");
 }
 
 #[tokio::test]
