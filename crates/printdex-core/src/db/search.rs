@@ -39,6 +39,19 @@ pub enum Scope {
     /// Models with this tag (matched ignoring case).
     Tag(String),
     Smart(Smart),
+    /// Models inside folder `path` of a library, at any depth. `path` is
+    /// relative to the library root, without leading or trailing `/`.
+    Folder(LibraryId, String),
+}
+
+/// A folder holding models, for the sidebar's folder tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderCount {
+    pub library_id: LibraryId,
+    /// Relative to the library root, without leading or trailing `/`.
+    pub path: String,
+    /// Present models inside it, at any depth.
+    pub count: u64,
 }
 
 /// The recipe facts cards show.
@@ -124,6 +137,28 @@ pub enum SortOrder {
     RecentlyAdded,
     /// Order of adding, inside a collection; name elsewhere.
     Collection,
+}
+
+/// Counts models per ancestor folder of each `rel_path`.
+fn folder_counts(rows: Vec<(LibraryId, String)>) -> Vec<FolderCount> {
+    let mut counts: std::collections::BTreeMap<(LibraryId, String), u64> =
+        std::collections::BTreeMap::new();
+    for (lib, rel) in rows {
+        let mut end = 0;
+        while let Some(i) = rel[end..].find('/') {
+            end += i;
+            *counts.entry((lib, rel[..end].to_owned())).or_default() += 1;
+            end += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .map(|((library_id, path), count)| FolderCount {
+            library_id,
+            path,
+            count,
+        })
+        .collect()
 }
 
 /// Turns what the user typed into a safe FTS5 query: every whitespace-separated
@@ -234,6 +269,16 @@ fn push_from_where(
                 .push_bind(now_ms() - WEEK_MS);
         }
         Scope::Smart(Smart::Missing) => {}
+        Scope::Folder(id, path) => {
+            // '0' sorts right after '/', so the range is everything under
+            // `path/` and uses the (library_id, rel_path) index.
+            q.push(" AND m.library_id = ")
+                .push_bind(*id)
+                .push(" AND m.rel_path >= ")
+                .push_bind(format!("{path}/"))
+                .push(" AND m.rel_path < ")
+                .push_bind(format!("{path}0"));
+        }
     }
     if !filter.formats.is_empty() {
         q.push(" AND EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL AND p.format IN (");
@@ -425,6 +470,17 @@ impl Db {
                 .await?;
         }
         Ok(out)
+    }
+
+    /// Every folder that holds present models, with how many it holds at
+    /// any depth, sorted by library and path.
+    pub async fn model_folders(&self) -> Result<Vec<FolderCount>> {
+        let rows = sqlx::query_as::<_, (LibraryId, String)>(
+            "SELECT library_id, rel_path FROM models WHERE missing_since IS NULL",
+        )
+        .fetch_all(self.reader())
+        .await?;
+        Ok(folder_counts(rows))
     }
 
     /// Present-model counts per library. Libraries without models are absent.
@@ -973,6 +1029,53 @@ mod tests {
             "count matches search for {scope:?}"
         );
         names
+    }
+
+    #[tokio::test]
+    async fn scope_folder_keeps_models_below_it() {
+        let f = fx().await;
+        f.model("Minis/Knight", "Knight", false).await;
+        f.model("Minis/Dragons/Red", "Red", false).await;
+        f.model("Minis-old/Goblin", "Goblin", false).await;
+        f.model("Minis/Gone", "Gone", true).await;
+        f.model("Vase", "Vase", false).await;
+        assert_eq!(
+            scoped(&f, Scope::Folder(f.lib, "Minis".into()), SortOrder::Name).await,
+            ["Knight", "Red"]
+        );
+        assert_eq!(
+            scoped(
+                &f,
+                Scope::Folder(f.lib, "Minis/Dragons".into()),
+                SortOrder::Name
+            )
+            .await,
+            ["Red"]
+        );
+        assert!(
+            scoped(
+                &f,
+                Scope::Folder(LibraryId::new(), "Minis".into()),
+                SortOrder::Name
+            )
+            .await
+            .is_empty()
+        );
+        let folders: Vec<(String, u64)> =
+            f.db.model_folders()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|c| (c.path, c.count))
+                .collect();
+        assert_eq!(
+            folders,
+            [
+                ("Minis".to_owned(), 2),
+                ("Minis-old".to_owned(), 1),
+                ("Minis/Dragons".to_owned(), 1),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -653,6 +653,11 @@ impl Engine {
         self.db.smart_counts().await
     }
 
+    /// Folders holding present models, for the sidebar's folder tree.
+    pub async fn model_folders(&self) -> Result<Vec<crate::db::FolderCount>> {
+        self.db.model_folders().await
+    }
+
     /// Row counts.
     pub async fn stats(&self) -> Result<Stats> {
         self.db.stats().await

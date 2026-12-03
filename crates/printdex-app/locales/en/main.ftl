@@ -147,7 +147,7 @@ empty-missing-body = Every model is where Printdex last saw it.
 empty-added-week-title = Nothing new this week
 empty-added-week-body = Models first found in the last seven days show up here.
 empty-collection-title = This collection is empty
-empty-collection-body = Open a model and choose Add to collection to put it here.
+empty-collection-body = Select models in the library and choose Add to collection, or add one from its page.
 empty-tag-title = No models have this tag
 empty-tag-body = Open a model and press T to tag it.
 empty-folder-title = No models in this folder yet
@@ -191,7 +191,7 @@ sidebar-filament-low = { $n ->
 
 settings-title = Settings
 settings-libraries = Libraries
-settings-libraries-body = Folders Printdex catalogues. Model files are only read, never changed.
+settings-libraries-body = Folders Printdex catalogues. Model files change only when you rename, move or trash them, and those can be undone.
 settings-col-library = Library
 settings-col-status = Status
 settings-col-models = Models
@@ -400,7 +400,7 @@ form-outcome = Outcome
 form-outcome-keys = S, P or F
 form-settings-folded = Same settings as the recipe
 form-settings-change = Change
-form-duration-hint = 2h 15m
+form-duration-hint = e.g. 2h 15m
 form-prefilled = Filled in from the recipe. Change what you did differently.
 form-printer = Printer
 form-date = Date
@@ -866,7 +866,7 @@ task-sync = Sync
 filament-title = Filament
 filament-search = Search name, #12 or place
 filament-all = All
-filament-new = Filament
+filament-new = Add filament
 filament-new-title = New filament
 filament-edit-title = Edit filament
 filament-add = Add filament
@@ -983,3 +983,16 @@ form-recipe-filament-none = No filament picked
 filament-empty-q = empty?
 filament-weigh-sum-scale = { $g } g on scale − { $tare } g spool = { $left } g left
 filament-weigh-sum-left = { $was } g → { $left } g
+
+## Usability fixes (2026-12)
+model-back-tip = Back (Esc)
+log-draft-kept = Draft kept. Press L to finish it.
+files-add-tag = Add tag
+files-tagged = { $count ->
+    [one] Tagged 1 model “{ $tag }”
+   *[other] Tagged { $count } models “{ $tag }”
+}
+files-collected = { $count ->
+    [one] Added 1 model to { $collection }
+   *[other] Added { $count } models to { $collection }
+}

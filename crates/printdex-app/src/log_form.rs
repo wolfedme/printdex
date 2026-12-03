@@ -363,6 +363,16 @@ impl LogForm {
         f
     }
 
+    /// Whether the user put something into a new log that closing would
+    /// lose: an outcome, a time, notes, photos or spools.
+    pub fn has_input(&self) -> bool {
+        self.outcome.is_some()
+            || !self.duration.trim().is_empty()
+            || !self.notes.text().trim().is_empty()
+            || !self.photos.is_empty()
+            || self.spools_touched
+    }
+
     /// Editing an attempt.
     pub fn edit(a: &Attempt) -> LogForm {
         let mut f = LogForm::blank(FormMode::Edit(a.id));

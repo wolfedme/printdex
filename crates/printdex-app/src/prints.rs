@@ -88,6 +88,11 @@ pub enum Input {
 #[derive(Debug, Default)]
 pub struct PrintsUi {
     pub form: Option<LogForm>,
+    /// The model the open form is for.
+    form_for: Option<ModelId>,
+    /// A new log closed with something in it, per model: Log a print on
+    /// that model picks it up again.
+    pub draft: Option<(ModelId, LogForm)>,
     /// The form is saving.
     pub saving: bool,
     /// Every attempt is shown, not just the latest ones.
@@ -158,11 +163,24 @@ impl PrintsUi {
 impl PrintsUi {
     /// Closes the form and inline prompts.
     pub fn reset(&mut self) {
-        self.form = None;
-        self.saving = false;
+        self.close_form();
         self.confirm_delete = None;
         self.note_for = None;
         self.show_all = false;
+    }
+
+    /// Closes the form. A new log with something in it stays as the
+    /// draft of its model; returns whether it did.
+    pub fn close_form(&mut self) -> bool {
+        self.saving = false;
+        let form = self.form.take();
+        match (form, self.form_for.take()) {
+            (Some(f), Some(id)) if f.mode == FormMode::Log && f.has_input() => {
+                self.draft = Some((id, f));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Whether Esc has something to close.
@@ -334,6 +352,20 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Closes the form (Esc or ×); a new log with something in it is kept
+    /// as a draft, and a toast says so.
+    pub fn close_log_form(&mut self) -> Task<Message> {
+        if !self.prints.close_form() {
+            return Task::none();
+        }
+        self.prints.toast_seq += 1;
+        let seq = self.prints.toast_seq;
+        self.prints.toast = Some(t("log-draft-kept"));
+        Task::perform(tokio::time::sleep(TOAST), move |()| {
+            Message::Prints(Pr::HideToast(seq))
+        })
+    }
+
     /// Loads printer names for suggestions.
     pub fn load_printers(&self) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
@@ -356,6 +388,12 @@ impl App {
                 let recipe = data.and_then(|d| d.recipe.as_ref());
                 let msg_is_log = matches!(msg, Pr::OpenLog);
                 let form = match msg {
+                    Pr::OpenLog if self.prints.draft.as_ref().is_some_and(|(m, _)| *m == id) => {
+                        let Some((_, draft)) = self.prints.draft.take() else {
+                            return Task::none();
+                        };
+                        draft
+                    }
                     Pr::OpenLog => {
                         let last = data
                             .and_then(|d| d.attempts.first())
@@ -380,7 +418,15 @@ impl App {
                 self.org.cancel_edits();
                 self.prints.confirm_delete = None;
                 self.prints.note_for = None;
+                // Edits and the recipe start in their first field; a new log
+                // starts with nothing focused, so S, P and F pick the outcome.
+                let focus = if form.mode == FormMode::Log {
+                    Task::none()
+                } else {
+                    operation::focus(printer_input_id())
+                };
                 self.prints.form = Some(form);
+                self.prints.form_for = Some(id);
                 self.motion.panel_opened(std::time::Instant::now());
                 let prefill = match (msg_is_log, self.engine.clone()) {
                     (true, Some(engine)) => Task::perform(
@@ -389,17 +435,9 @@ impl App {
                     ),
                     _ => Task::none(),
                 };
-                Task::batch([
-                    self.load_printers(),
-                    operation::focus(printer_input_id()),
-                    prefill,
-                ])
+                Task::batch([self.load_printers(), focus, prefill])
             }
-            Pr::Close => {
-                self.prints.form = None;
-                self.prints.saving = false;
-                Task::none()
-            }
+            Pr::Close => self.close_log_form(),
             Pr::Scope(scope) => {
                 if let Some(f) = &mut self.prints.form
                     && let Err(e) = f.select_scope(scope)
@@ -595,6 +633,7 @@ impl App {
             Pr::Saved(Ok(saved)) => {
                 self.prints.saving = false;
                 self.prints.form = None;
+                self.prints.form_for = None;
                 let Some((attempt, toast)) = saved else {
                     return Task::none();
                 };
@@ -801,6 +840,28 @@ pub fn has_error(form: &LogForm, field: Field) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_log_with_input_stays_as_a_draft() {
+        use crate::log_form::LogForm;
+        let id = ModelId::new();
+        // Nothing typed: closing loses nothing, so no draft.
+        let mut ui = PrintsUi {
+            form: Some(LogForm::log(None, None)),
+            form_for: Some(id),
+            ..PrintsUi::default()
+        };
+        assert!(!ui.close_form());
+        assert!(ui.draft.is_none());
+        // An outcome picked: kept for that model.
+        let mut f = LogForm::log(None, None);
+        f.outcome = Some(AttemptResult::Failed);
+        ui.form = Some(f);
+        ui.form_for = Some(id);
+        assert!(ui.close_form());
+        assert_eq!(ui.draft.as_ref().map(|(m, _)| *m), Some(id));
+        assert!(ui.form.is_none());
+    }
 
     #[test]
     fn failed_photo_is_asked_again_when_the_view_changes() {

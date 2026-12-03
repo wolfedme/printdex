@@ -241,21 +241,19 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         .map(|l| l.display_name.clone())
         .unwrap_or_default();
 
-    // Header: breadcrumb, name, actions.
-    let mut crumbs = row![
-        icons::icon(Icon::Folder, theme::ICON_DENSE, p.n.ink_3),
-        text(lib_name.clone()).size(theme::SIZE_CAPTION),
+    // Header: back, breadcrumb, name, actions. Every crumb opens that
+    // folder in the library.
+    let back = super::toolbar::scope_title(app).0;
+    let crumbs = row![
+        widgets::back_button(p, back),
+        container(Space::new().width(1).height(14)).style(move |_| container::Style {
+            background: Some(p.n.rule.into()),
+            ..container::Style::default()
+        }),
+        widgets::crumbs(p, d.library_id, lib_name.clone(), parent_path(&d.rel_path)),
     ]
-    .spacing(theme::S3)
+    .spacing(theme::S4)
     .align_y(Alignment::Center);
-    for seg in parent_path(&d.rel_path)
-        .split('/')
-        .filter(|s| !s.is_empty())
-    {
-        crumbs = crumbs
-            .push(icons::icon(Icon::Chevron, theme::ICON_CHIP, p.n.ink_3))
-            .push(text(seg.to_owned()).size(theme::SIZE_CAPTION));
-    }
     let current = d.parts.get(part);
     let gone = d.missing_since.is_some();
     let compact = app.compact();

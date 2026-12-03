@@ -69,6 +69,16 @@ pub struct FilesUi {
     pub info: Option<String>,
     /// The selection bar's "Set material" menu.
     pub material_menu: bool,
+    /// The selection bar's "Add tag" menu, with the tag being typed.
+    pub tag_menu: bool,
+    pub tag_input: String,
+    /// The selection bar's "Add to collection" menu.
+    pub collection_menu: bool,
+}
+
+/// Id of the selection bar's tag field.
+pub fn bulk_tag_id() -> Id {
+    Id::new("bulk-tag")
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +110,15 @@ pub enum Fx {
     /// Set (or with `None` clear) the recipe material of the selection.
     SetMaterial(Option<Material>),
     MaterialSet(Option<Material>, Result<usize, Arc<CoreError>>),
+    ToggleTagMenu,
+    TagInput(String),
+    /// Tag every selected model.
+    AddTag(String),
+    ToggleCollectionMenu,
+    /// Put every selected model in a collection (its id and name).
+    AddToCollection(printdex_core::CollectionId, String),
+    /// A bulk tag or collection change finished: the note to show.
+    Organized(Result<String, Arc<CoreError>>),
 }
 
 impl From<Fx> for Message {
@@ -384,6 +403,8 @@ impl App {
                 self.files.dialog = None;
                 self.files.open_menu = false;
                 self.files.material_menu = false;
+                self.files.tag_menu = false;
+                self.files.collection_menu = false;
                 Task::none()
             }
             Fx::Confirm => {
@@ -486,7 +507,104 @@ impl App {
             }
             Fx::ToggleMaterialMenu => {
                 self.files.material_menu = !self.files.material_menu;
+                self.files.tag_menu = false;
+                self.files.collection_menu = false;
                 Task::none()
+            }
+            Fx::ToggleTagMenu => {
+                self.files.tag_menu = !self.files.tag_menu;
+                self.files.material_menu = false;
+                self.files.collection_menu = false;
+                self.files.tag_input.clear();
+                if self.files.tag_menu {
+                    operation::focus(bulk_tag_id())
+                } else {
+                    Task::none()
+                }
+            }
+            Fx::TagInput(s) => {
+                self.files.tag_input = s;
+                Task::none()
+            }
+            Fx::AddTag(tag) => {
+                let tag = tag.trim().to_owned();
+                if tag.is_empty() {
+                    return Task::none();
+                }
+                self.files.tag_menu = false;
+                self.files.tag_input.clear();
+                let ids = self.action_targets();
+                let Some(engine) = engine.filter(|_| !ids.is_empty()) else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        for id in &ids {
+                            engine.add_tag(*id, &tag).await?;
+                        }
+                        Ok(t_args(
+                            "files-tagged",
+                            &[
+                                ("count", Arg::count(ids.len() as u64)),
+                                ("tag", Arg::str(tag)),
+                            ],
+                        ))
+                    },
+                    |r: Result<String, CoreError>| {
+                        Message::Files(Fx::Organized(r.map_err(Arc::new)))
+                    },
+                )
+            }
+            Fx::ToggleCollectionMenu => {
+                self.files.collection_menu = !self.files.collection_menu;
+                self.files.material_menu = false;
+                self.files.tag_menu = false;
+                Task::none()
+            }
+            Fx::AddToCollection(collection, name) => {
+                self.files.collection_menu = false;
+                let ids = self.action_targets();
+                let Some(engine) = engine.filter(|_| !ids.is_empty()) else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        for id in &ids {
+                            engine.add_to_collection(collection, *id).await?;
+                        }
+                        Ok(t_args(
+                            "files-collected",
+                            &[
+                                ("count", Arg::count(ids.len() as u64)),
+                                ("collection", Arg::str(name)),
+                            ],
+                        ))
+                    },
+                    |r: Result<String, CoreError>| {
+                        Message::Files(Fx::Organized(r.map_err(Arc::new)))
+                    },
+                )
+            }
+            Fx::Organized(result) => {
+                self.files.toast = None;
+                match result {
+                    Ok(text) => {
+                        self.files.note = None;
+                        self.files.info = Some(text);
+                    }
+                    Err(e) => {
+                        self.files.info = None;
+                        self.files.note = Some(error_text(&e));
+                    }
+                }
+                self.files.toast_seq += 1;
+                let seq = self.files.toast_seq;
+                Task::batch([
+                    self.load_lists(),
+                    Task::perform(tokio::time::sleep(TOAST), move |()| {
+                        Message::Files(Fx::HideToast(seq))
+                    }),
+                ])
             }
             Fx::SetMaterial(material) => {
                 self.files.material_menu = false;

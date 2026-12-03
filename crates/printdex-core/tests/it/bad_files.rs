@@ -131,7 +131,8 @@ async fn wrong_extension_is_invalid() {
     png.extend([0u8; 64]);
     f.write("Image/i.stl", &png);
     f.scan().await;
-    for name in ["Text", "Image"] {
+    // A 3MF is a model of its own, named after the file.
+    for name in ["t", "Image"] {
         let id = f.model(name).await;
         assert_eq!(f.thumb(id).await, Err(ThumbFailure::Invalid), "{name}");
     }

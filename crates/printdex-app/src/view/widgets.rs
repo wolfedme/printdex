@@ -157,3 +157,56 @@ pub fn ghost_icon<'a>(p: Palette, icon: Icon, label: String, msg: Message) -> El
     )
     .into()
 }
+
+/// "Library › Folder › Folder" with every segment a link to that scope.
+/// `path` is a folder relative to the library root ("" for the root).
+pub fn crumbs<'a>(
+    p: Palette,
+    library: printdex_core::LibraryId,
+    library_name: String,
+    path: &str,
+) -> Element<'a, Message> {
+    use printdex_core::Scope;
+    let link = move |label: String, scope: Scope| {
+        button(text(label).size(theme::SIZE_CAPTION))
+            .padding([1.0, theme::S2])
+            .style(move |_, status| p.button_ghost(status))
+            .on_press(Message::SelectScope(scope))
+    };
+    let mut r = row![
+        icons::icon(Icon::Folder, theme::ICON_DENSE, p.n.ink_3),
+        link(library_name, Scope::Library(library)),
+    ]
+    .spacing(theme::S1)
+    .align_y(Alignment::Center);
+    let mut end = 0;
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        end = path[end..].find(seg).map_or(end, |i| end + i) + seg.len();
+        r = r
+            .push(icons::icon(Icon::Chevron, theme::ICON_CHIP, p.n.ink_3))
+            .push(link(
+                seg.to_owned(),
+                Scope::Folder(library, path[..end].to_owned()),
+            ));
+    }
+    r.into()
+}
+
+/// The way back from a screen above the library: "‹ All models".
+pub fn back_button<'a>(p: Palette, label: String) -> Element<'a, Message> {
+    with_tip(
+        p,
+        button(
+            row![
+                icons::icon(Icon::ChevronLeft, theme::ICON_DENSE, p.n.ink_2),
+                text(label).size(theme::SIZE_CAPTION),
+            ]
+            .spacing(theme::S2)
+            .align_y(Alignment::Center),
+        )
+        .padding([3.0, theme::S3])
+        .style(move |_, status| p.button_ghost(status))
+        .on_press(Message::Back),
+        t("model-back-tip"),
+    )
+}
