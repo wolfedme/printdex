@@ -359,6 +359,9 @@ fn start_watcher(
                 }
                 // Reading files (our own scans, a slicer) changes nothing.
                 Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => return,
+                // Windows reports a folder as modified when an entry in it
+                // changes; that entry's own event already says what changed.
+                Ok(ev) if is_folder_touch(&ev) => return,
                 Ok(ev) => WatchMsg::Paths(ev.paths, ev.kind),
                 Err(e) => WatchMsg::Lost(e.to_string(), Instant::now()),
             };
@@ -400,6 +403,19 @@ fn start_watcher(
         });
     }
     Ok(watcher)
+}
+
+/// Whether `ev` only says that existing folders' contents were modified,
+/// which never needs a rescan of its own: creates, removes and renames
+/// inside them arrive as events of their own. Metadata changes still count
+/// (a folder that becomes readable must be rescanned).
+fn is_folder_touch(ev: &notify::Event) -> bool {
+    use notify::event::{EventKind, ModifyKind};
+    matches!(
+        ev.kind,
+        EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_))
+    ) && !ev.paths.is_empty()
+        && ev.paths.iter().all(|p| p.is_dir())
 }
 
 /// `path` relative to `root`, `/`-joined: `Some("")` for the root itself,
