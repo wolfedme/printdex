@@ -218,4 +218,45 @@ mod tests {
             "prusa-slicer"
         );
     }
+
+    #[test]
+    fn apps_parse_never_panics() {
+        let mut rng = fastrand::Rng::with_seed(31);
+        let mut a = Apps::default();
+        a.set(PrintableFormat::Stl, Some(PathBuf::from("/usr/bin/slicer")));
+        a.set(PrintableFormat::Obj, Some(PathBuf::from("/opt/x y/orca")));
+        let good = a.to_toml().into_bytes();
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..2000 {
+            let mut b = good.clone();
+            if i % 2 == 0 {
+                b.truncate(rng.usize(..=b.len()));
+            } else {
+                for _ in 0..6 {
+                    let k = rng.usize(..b.len());
+                    b[k] = rng.u8(..);
+                }
+            }
+            std::fs::write(dir.path().join(FILE_NAME), &b).unwrap();
+            let (apps, status) = Apps::load_with_status_using(dir.path(), |_| None);
+            assert!(matches!(
+                status,
+                crate::settings::ConfigStatus::Ok | crate::settings::ConfigStatus::BrokenKept
+            ));
+            assert_eq!(Apps::parse(&apps.to_toml()), apps);
+        }
+    }
+
+    #[test]
+    fn apps_deep_nesting_does_not_overflow() {
+        let n = 10_000;
+        let text = format!("a = {}{}\n", "[".repeat(n), "]".repeat(n));
+        let apps = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || Apps::parse(&text))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(apps, Apps::default());
+    }
 }

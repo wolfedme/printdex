@@ -1063,4 +1063,60 @@ mod tests {
         assert!(SidecarFile::parse("tags = []").is_err());
         assert!(SidecarFile::parse("schema = 1").unwrap().is_empty());
     }
+
+    /// Runs `f` on a thread with a small stack, so a parser that recurses
+    /// without bound aborts the test instead of passing by luck.
+    fn on_small_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn sidecar_parse_and_sanitize_never_panic() {
+        let mut rng = fastrand::Rng::with_seed(23);
+        let id = AttemptId::new().to_string();
+        let mut f = SidecarFile {
+            schema: 1,
+            notes: "n".into(),
+            tags: vec!["a".into(), "b".into()],
+            attempts: vec![att(&id, 1000)],
+            ..SidecarFile::default()
+        };
+        f.recipe = Some(SidecarRecipe {
+            from_attempt: Some(id),
+            ..SidecarRecipe::default()
+        });
+        let good = f.to_toml().unwrap().into_bytes();
+        let now = 1_000_000_000_000;
+        for i in 0..2000 {
+            let mut b = good.clone();
+            if i % 2 == 0 {
+                b.truncate(rng.usize(..=b.len()));
+            } else {
+                for _ in 0..6 {
+                    let k = rng.usize(..b.len());
+                    b[k] = rng.u8(..);
+                }
+            }
+            let Ok(text) = String::from_utf8(b) else {
+                continue;
+            };
+            if let Ok(file) = SidecarFile::parse(&text) {
+                let once = sanitize_at(file, now);
+                assert_eq!(sanitize_at(once.clone(), now), once);
+            }
+        }
+    }
+
+    #[test]
+    fn sidecar_deep_nesting_does_not_overflow() {
+        let n = 10_000;
+        let text = format!("schema = 1\ntags = {}{}\n", "[".repeat(n), "]".repeat(n));
+        let r = on_small_stack(move || SidecarFile::parse(&text).is_err());
+        assert!(r);
+    }
 }

@@ -447,4 +447,50 @@ mod tests {
         assert_eq!(names, vec![FILE_NAME.to_owned()]);
         assert_eq!(Settings::load(dir.path()), changed());
     }
+
+    #[test]
+    fn settings_parse_never_panics() {
+        let mut rng = fastrand::Rng::with_seed(29);
+        let good = changed().to_toml().into_bytes();
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..2000 {
+            let mut b = good.clone();
+            if i % 2 == 0 {
+                b.truncate(rng.usize(..=b.len()));
+            } else {
+                for _ in 0..6 {
+                    let k = rng.usize(..b.len());
+                    b[k] = rng.u8(..);
+                }
+            }
+            std::fs::write(dir.path().join(FILE_NAME), &b).unwrap();
+            let (s, status) = Settings::load_with_status_using(dir.path(), |_| None);
+            assert!(matches!(
+                status,
+                ConfigStatus::Ok | ConfigStatus::BrokenKept
+            ));
+            // A valid Settings: it survives a write and read.
+            assert_eq!(Settings::parse(&s.to_toml()), s);
+        }
+    }
+
+    #[test]
+    fn settings_deep_nesting_does_not_overflow() {
+        let n = 10_000;
+        let text = format!("a = {}{}\n", "[".repeat(n), "]".repeat(n));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE_NAME), &text).unwrap();
+        let p = dir.path().to_path_buf();
+        let (s, status) = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || Settings::load_with_status_using(&p, |_| None))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(s, Settings::default());
+        assert!(matches!(
+            status,
+            ConfigStatus::Ok | ConfigStatus::BrokenKept
+        ));
+    }
 }
