@@ -1457,12 +1457,13 @@ mod tests {
         .unwrap();
         zip.write_all(&png).unwrap();
         zip.finish().unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
         let src = PartSource {
             id: PartId::new(),
             path,
             format: PrintableFormat::ThreeMf,
-            size: 10,
-            mtime_ns: 5,
+            size: meta.len(),
+            mtime_ns: crate::time::system_time_to_ns(meta.modified().unwrap()),
             fp_hash: Some(7),
             material: printdex_render::Material::Unknown,
         };
