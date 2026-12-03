@@ -255,6 +255,8 @@ pub fn selection_bar<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message
                     .font(theme::FONT_STRONG)
                     .color(p.n.ink),
                 Space::new().width(Length::Fill),
+                tag_menu(app, p),
+                collection_menu(app, p),
                 material_menu(app, p),
                 tipped(icon_button(
                     p,
@@ -325,5 +327,106 @@ fn material_menu(app: &App, p: Palette) -> Element<'_, Message> {
     super::dropdown::dropdown(anchor, menu, MATERIAL_MENU_WIDTH)
         .drop(app.motion.travel(Cue::Menu, DROP))
         .on_dismiss(Message::Files(Fx::ToggleMaterialMenu))
+        .into()
+}
+
+/// Width of the "Add tag" and "Add to collection" menus.
+const ORGANIZE_MENU_WIDTH: f32 = 240.0;
+
+fn menu_item<'a>(p: Palette, icon: Icon, label: String, msg: Fx) -> Element<'a, Message> {
+    button(
+        row![
+            icons::icon(icon, theme::ICON_DENSE, p.n.ink_3),
+            text(label).size(theme::SIZE_BODY).width(Length::Fill),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([4.0, theme::S4])
+    .style(move |_, status| p.button_ghost(status))
+    .on_press(Message::Files(msg))
+    .into()
+}
+
+/// "Add tag": a field for a new tag, then the most used tags that match.
+fn tag_menu(app: &App, p: Palette) -> Element<'_, Message> {
+    let anchor = icon_button(
+        p,
+        Icon::Tag,
+        t("files-add-tag"),
+        Palette::button_secondary,
+        Some(Message::Files(Fx::ToggleTagMenu)),
+    );
+    let menu = app.files.tag_menu.then(|| {
+        let p = p.faded(app.motion.appear(Cue::Menu));
+        let typed = app.files.tag_input.trim().to_lowercase();
+        let mut menu = column![
+            text_input(&t("tag-placeholder"), &app.files.tag_input)
+                .id(crate::files::bulk_tag_id())
+                .on_input(|s| Message::Files(Fx::TagInput(s)))
+                .on_submit(Message::Files(Fx::AddTag(app.files.tag_input.clone())))
+                .size(theme::SIZE_BODY)
+                .padding([5.0, theme::S4])
+                .style(move |_, status| p.search_field(status)),
+        ]
+        .spacing(theme::S1);
+        for tag in app
+            .org
+            .lists
+            .tags
+            .iter()
+            .filter(|tag| typed.is_empty() || tag.name.to_lowercase().contains(&typed))
+            .take(6)
+        {
+            menu = menu.push(menu_item(
+                p,
+                Icon::Tag,
+                tag.name.clone(),
+                Fx::AddTag(tag.name.clone()),
+            ));
+        }
+        container(menu)
+            .padding(theme::S2)
+            .width(Length::Fill)
+            .style(move |_| p.dialog())
+            .into()
+    });
+    super::dropdown::dropdown(anchor, menu, ORGANIZE_MENU_WIDTH)
+        .drop(app.motion.travel(Cue::Menu, DROP))
+        .on_dismiss(Message::Files(Fx::ToggleTagMenu))
+        .into()
+}
+
+/// "Add to collection": every collection, by name.
+fn collection_menu(app: &App, p: Palette) -> Element<'_, Message> {
+    let collections = &app.org.lists.collections;
+    let anchor = icon_button(
+        p,
+        Icon::Collection,
+        t("collection-add-model"),
+        Palette::button_secondary,
+        (!collections.is_empty()).then_some(Message::Files(Fx::ToggleCollectionMenu)),
+    );
+    let menu = app.files.collection_menu.then(|| {
+        let p = p.faded(app.motion.appear(Cue::Menu));
+        let mut menu = column![].spacing(theme::S1);
+        for c in collections {
+            menu = menu.push(menu_item(
+                p,
+                Icon::Collection,
+                c.name.clone(),
+                Fx::AddToCollection(c.id, c.name.clone()),
+            ));
+        }
+        container(menu)
+            .padding(theme::S2)
+            .width(Length::Fill)
+            .style(move |_| p.dialog())
+            .into()
+    });
+    super::dropdown::dropdown(anchor, menu, ORGANIZE_MENU_WIDTH)
+        .drop(app.motion.travel(Cue::Menu, DROP))
+        .on_dismiss(Message::Files(Fx::ToggleCollectionMenu))
         .into()
 }

@@ -66,7 +66,9 @@ pub fn empty_scope<'a>(p: Palette, scope: &Scope) -> Element<'a, Message> {
         Scope::Smart(Smart::AddedThisWeek) => (Icon::Recent, p.n.ink_3, "empty-added-week"),
         Scope::Collection(_) => (Icon::Collection, p.n.ink_3, "empty-collection"),
         Scope::Tag(_) => (Icon::Tag, p.n.ink_3, "empty-tag"),
-        Scope::Library(_) | Scope::All => (Icon::Folder, p.n.ink_3, "empty-folder"),
+        Scope::Library(_) | Scope::Folder(..) | Scope::All => {
+            (Icon::Folder, p.n.ink_3, "empty-folder")
+        }
     };
     centered(column![
         icons::icon(icon, theme::S9, color),

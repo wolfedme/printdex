@@ -9,7 +9,7 @@ use iced::futures::{Stream, stream};
 use iced::keyboard::{self, key};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{Id, operation};
-use iced::{Event, Size, Subscription, Task, event, window};
+use iced::{Event, Size, Subscription, Task, event, mouse, window};
 use printdex_core::diagnostics::{self, CrashReport};
 use printdex_core::{
     AttemptResult, CoreError, Engine, EngineEvent, Library, LibraryId, LibraryStatus, ModelDetail,
@@ -556,6 +556,9 @@ pub enum Message {
     OpenModel(ModelId),
     OpenSettings,
     Back,
+    /// The mouse's back button: out of a model or a screen, else up a
+    /// folder.
+    MouseBack,
     ShowSection(SettingsSection),
     /// A library's skipped paths, read after a scan.
     Skips(LibraryId, Box<(u64, Vec<printdex_core::SkippedFile>)>),
@@ -1103,7 +1106,7 @@ impl App {
             }
             Message::Rescan => {
                 let ids: Vec<LibraryId> = match self.search.query.scope {
-                    Scope::Library(id) => vec![id],
+                    Scope::Library(id) | Scope::Folder(id, _) => vec![id],
                     _ => self.libraries.iter().map(|l| l.id).collect(),
                 };
                 let tasks: Vec<_> = ids
@@ -1159,7 +1162,9 @@ impl App {
             Message::Escape
                 if self.files.dialog.is_some()
                     || self.files.open_menu
-                    || self.files.material_menu =>
+                    || self.files.material_menu
+                    || self.files.tag_menu
+                    || self.files.collection_menu =>
             {
                 self.update(Message::Files(crate::files::Fx::Cancel))
             }
@@ -1168,8 +1173,7 @@ impl App {
             }
             Message::Escape if self.prints.open() => {
                 if self.prints.form.is_some() {
-                    self.prints.form = None;
-                    self.prints.saving = false;
+                    return self.close_log_form();
                 } else {
                     self.prints.confirm_delete = None;
                     self.prints.note_for = None;
@@ -1490,6 +1494,17 @@ impl App {
                 self.screen = Screen::Settings;
                 Task::none()
             }
+            Message::MouseBack => match &self.search.query.scope {
+                _ if self.screen != Screen::Library => self.update(Message::Escape),
+                Scope::Folder(lib, path) => {
+                    let up = match path.rsplit_once('/') {
+                        Some((parent, _)) => Scope::Folder(*lib, parent.to_owned()),
+                        None => Scope::Library(*lib),
+                    };
+                    self.update(Message::SelectScope(up))
+                }
+                _ => Task::none(),
+            },
             Message::Back => {
                 self.screen = Screen::Library;
                 self.model = None;
@@ -2256,6 +2271,7 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
         Event::Window(window::Event::FileDropped(path)) => {
             Some(Message::Prints(Pr::FileDropped(path)))
         }
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => Some(Message::MouseBack),
         Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
             Some(Message::Files(crate::files::Fx::Modifiers(m)))
         }
@@ -2960,6 +2976,22 @@ mod tests {
         assert_eq!(a.selected, Some(y.id));
         deliver(&mut a, vec![x]);
         assert_eq!(a.selected, None);
+    }
+
+    #[test]
+    fn mouse_back_goes_up_a_folder() {
+        let mut a = app();
+        let lib = LibraryId::new();
+        let _ = a.update(Message::SelectScope(Scope::Folder(
+            lib,
+            "Minis/Dragons".into(),
+        )));
+        let _ = a.update(Message::MouseBack);
+        assert_eq!(a.search.query.scope, Scope::Folder(lib, "Minis".into()));
+        let _ = a.update(Message::MouseBack);
+        assert_eq!(a.search.query.scope, Scope::Library(lib));
+        let _ = a.update(Message::MouseBack);
+        assert_eq!(a.search.query.scope, Scope::Library(lib));
     }
 
     #[test]

@@ -40,17 +40,13 @@ impl MatChip {
 }
 
 /// Every chip the filter menu offers, in menu order.
-pub const MENU: [Chip; 10] = [
+/// Material is filtered by the pills beside the heading, not here.
+pub const MENU: [Chip; 5] = [
     Chip::Format(PrintableFormat::Stl),
     Chip::Format(PrintableFormat::ThreeMf),
     Chip::Format(PrintableFormat::Obj),
     Chip::MultiPart(false),
     Chip::MultiPart(true),
-    Chip::Material(MatChip::Pla),
-    Chip::Material(MatChip::Petg),
-    Chip::Material(MatChip::Abs),
-    Chip::Material(MatChip::Asa),
-    Chip::Material(MatChip::Tpu),
 ];
 
 /// Adds `chip`, or removes it when it is already active. The two parts

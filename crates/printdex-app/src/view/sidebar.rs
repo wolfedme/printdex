@@ -56,6 +56,34 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             active(&s),
             s,
         ));
+        // The library's folders unfold along the selected path.
+        let selected = match scope {
+            Scope::Library(id) if *id == lib.id && on_library => Some(""),
+            Scope::Folder(id, path) if *id == lib.id && on_library => Some(path.as_str()),
+            _ => None,
+        };
+        if let Some(selected) = selected {
+            for (path, count) in open_folders(app, lib.id, selected) {
+                let depth = path.matches('/').count() + 1;
+                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                let s = Scope::Folder(lib.id, path);
+                libraries = libraries.push(
+                    container(item(
+                        p,
+                        Icon::Folder,
+                        name,
+                        None,
+                        Some(count),
+                        active(&s),
+                        s,
+                    ))
+                    .padding(iced::Padding {
+                        left: FOLDER_INDENT * depth as f32,
+                        ..iced::Padding::ZERO
+                    }),
+                );
+            }
+        }
     }
     let add = button(
         row![
@@ -326,6 +354,37 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     .padding(theme::S5)
     .style(move |_| p.rail())
     .into()
+}
+
+/// Indent per folder level in the sidebar tree.
+const FOLDER_INDENT: f32 = 14.0;
+
+/// The folders of library `lib` the sidebar shows when `selected` ("" for
+/// the library root) is the scope: the top level, and the children of
+/// every folder on the way to the selected one, in tree order.
+fn open_folders(app: &App, lib: LibraryId, selected: &str) -> Vec<(String, u64)> {
+    let parent = |path: &str| path.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
+    let open = |dir: &str| {
+        dir.is_empty()
+            || selected == dir
+            || (selected.starts_with(dir) && selected.as_bytes().get(dir.len()) == Some(&b'/'))
+    };
+    let mut out: Vec<(String, u64)> = app
+        .org
+        .lists
+        .folders
+        .iter()
+        .filter(|f| f.library_id == lib && open(&parent(&f.path)))
+        .map(|f| (f.path.clone(), f.count))
+        .collect();
+    // Segment by segment, so "Minis/Dragons" follows "Minis", not
+    // "Minis-old".
+    out.sort_by(|a, b| {
+        a.0.split('/')
+            .map(str::to_lowercase)
+            .cmp(b.0.split('/').map(str::to_lowercase))
+    });
+    out
 }
 
 /// A group heading, with an optional "+" action.

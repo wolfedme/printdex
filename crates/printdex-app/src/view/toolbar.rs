@@ -99,7 +99,8 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     .height(theme::CONTROL_HEIGHT);
 
     let mut left = row![search].spacing(theme::S4).align_y(Alignment::Center);
-    for chip in &app.chips {
+    // Material chips show as the lit pills beside the heading instead.
+    for chip in app.chips.iter().filter(|c| !matches!(c, Chip::Material(_))) {
         left = left.push(active_chip(p, *chip, app.motion.chip_scale(*chip)));
     }
     let menu_open = app.filter_menu;
@@ -279,10 +280,10 @@ pub fn filter_bar(app: &App, p: Palette) -> Element<'_, Message> {
 
 /// Scope title and how many models show; a collection also gets Rename
 /// and Delete.
-pub fn header(app: &App, p: Palette) -> Element<'_, Message> {
-    let scope = &app.search.query.scope;
+/// The current scope's name and how many models it holds.
+pub fn scope_title(app: &App) -> (String, u64) {
     let lists = &app.org.lists;
-    let (title, in_scope) = match scope {
+    match &app.search.query.scope {
         Scope::All => (t("sidebar-all-models"), app.total_models()),
         Scope::Library(id) => (
             app.library(*id)
@@ -308,7 +309,20 @@ pub fn header(app: &App, p: Palette) -> Element<'_, Message> {
         Scope::Smart(Smart::FailedLast) => (t("smart-failed-last"), lists.smart.failed_last),
         Scope::Smart(Smart::AddedThisWeek) => (t("smart-added-week"), lists.smart.added_this_week),
         Scope::Smart(Smart::Missing) => (t("smart-missing"), lists.smart.missing),
-    };
+        Scope::Folder(lib, path) => (
+            path.rsplit('/').next().unwrap_or(path).to_owned(),
+            lists
+                .folders
+                .iter()
+                .find(|f| f.library_id == *lib && f.path == *path)
+                .map_or(0, |f| f.count),
+        ),
+    }
+}
+
+pub fn header(app: &App, p: Palette) -> Element<'_, Message> {
+    let scope = &app.search.query.scope;
+    let (title, in_scope) = scope_title(app);
     let filtered = !app.search.query.text.trim().is_empty() || !app.chips.is_empty();
     let caption = if filtered {
         t_args(
@@ -355,14 +369,11 @@ pub fn header(app: &App, p: Palette) -> Element<'_, Message> {
     .spacing(theme::S5)
     .align_y(Alignment::Center);
 
-    if !matches!(scope, Scope::Collection(_)) {
-        r = r
-            .push(Space::new().width(Length::Fill))
-            .push(quick_filters(app, p));
-    }
+    r = r
+        .push(Space::new().width(Length::Fill))
+        .push(quick_filters(app, p));
     if let Scope::Collection(id) = scope {
         let id = *id;
-        r = r.push(Space::new().width(Length::Fill));
         match &app.org.collection_edit {
             Some(CollectionEdit::ConfirmDelete(c)) if *c == id => {
                 r = r.push(
@@ -401,7 +412,16 @@ pub fn header(app: &App, p: Palette) -> Element<'_, Message> {
         }
     }
 
-    let mut col = iced::widget::column![r].spacing(theme::S4);
+    let mut col = iced::widget::column![].spacing(theme::S4);
+    if let Scope::Folder(lib, path) = scope {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let name = app
+            .library(*lib)
+            .map(|l| l.display_name.clone())
+            .unwrap_or_default();
+        col = col.push(widgets::crumbs(p, *lib, name, parent));
+    }
+    let mut col = col.push(r);
     if let Some(notice) = &app.org.notice {
         col = col.push(
             container(
@@ -432,13 +452,19 @@ pub fn header(app: &App, p: Palette) -> Element<'_, Message> {
         .into()
 }
 
-/// Material quick filters beside the heading: one pill per material with
-/// a ramp of its own, each with its swatch, toggling the same material
-/// chip the filter menu adds.
+/// Material filters beside the heading: one pill per material, each with
+/// the swatch its models are drawn in. The only place material is
+/// filtered, so it doubles as the colour legend.
 fn quick_filters<'a>(app: &App, p: Palette) -> Element<'a, Message> {
     use crate::filters::MatChip;
     let mut r = row![].spacing(theme::S3).align_y(Alignment::Center);
-    for m in [MatChip::Petg, MatChip::Pla, MatChip::Tpu, MatChip::Asa] {
+    for m in [
+        MatChip::Pla,
+        MatChip::Petg,
+        MatChip::Abs,
+        MatChip::Asa,
+        MatChip::Tpu,
+    ] {
         let chip = Chip::Material(m);
         let on = app.chips.contains(&chip);
         let material = m.material();

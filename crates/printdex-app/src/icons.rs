@@ -61,6 +61,7 @@ icon_files! {
     Undo => "undo-2.svg",
     App => "app-window.svg",
     ChevronDown => "chevron-down.svg",
+    ChevronLeft => "chevron-left.svg",
     Backup => "archive.svg",
     Sync => "arrow-left-right.svg",
     Lock => "lock.svg",

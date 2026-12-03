@@ -51,8 +51,8 @@ pub use numbers::{NumberQuery, format_number, parse_number_query};
 pub use organize::Organize;
 pub use prints::MAX_PHOTOS;
 pub use search::{
-    ModelHit, RecipeFacts, Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats, WEEK_MS,
-    to_fts_query,
+    FolderCount, ModelHit, RecipeFacts, Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats,
+    WEEK_MS, to_fts_query,
 };
 pub use sidecars::{SidecarState, SidecarTarget};
 pub use skips::SkippedFile;

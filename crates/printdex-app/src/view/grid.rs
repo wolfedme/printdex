@@ -157,15 +157,24 @@ fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'
             if folder.is_empty() {
                 return Space::new().into();
             }
-            row![
-                icons::icon(Icon::Folder, theme::ICON_CHIP, p.n.ink_3),
-                text(folder.to_owned())
-                    .size(theme::SIZE_CAPTION)
-                    .color(p.n.ink_3)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(theme::S2)
-            .align_y(Alignment::Center)
+            // The folder opens in the library: the press goes to it, not
+            // the card.
+            mouse_area(
+                row![
+                    icons::icon(Icon::Folder, theme::ICON_CHIP, p.n.ink_3),
+                    text(folder.to_owned())
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_3)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(theme::S2)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::SelectScope(printdex_core::Scope::Folder(
+                hit.library_id,
+                folder.to_owned(),
+            )))
+            .interaction(iced::mouse::Interaction::Pointer)
             .into()
         }))
         .height(CHIP_LINE)

@@ -130,12 +130,29 @@ fn list_row<'a>(app: &App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
             .color(p.n.ink_3)
             .wrapping(text::Wrapping::None)
             .width(NUMBER_COLUMN),
-        text(parent_path(&hit.rel_path).to_owned())
-            .size(theme::SIZE_DATA)
-            .font(theme::FONT_DATA)
-            .color(p.n.ink_3)
-            .wrapping(text::Wrapping::None)
-            .width(Length::FillPortion(3)),
+        container({
+            // The folder opens in the library; root models have none.
+            let folder = parent_path(&hit.rel_path);
+            let label = text(folder.to_owned())
+                .size(theme::SIZE_DATA)
+                .font(theme::FONT_DATA)
+                .color(p.n.ink_3)
+                .wrapping(text::Wrapping::None);
+            let cell: iced::Element<'_, Message> = if folder.is_empty() {
+                label.into()
+            } else {
+                mouse_area(label)
+                    .on_press(Message::SelectScope(printdex_core::Scope::Folder(
+                        hit.library_id,
+                        folder.to_owned(),
+                    )))
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .into()
+            };
+            cell
+        })
+        .clip(true)
+        .width(Length::FillPortion(3)),
         text(group(u64::from(hit.part_count)))
             .size(theme::SIZE_BODY)
             .font(theme::FONT_MEDIUM)

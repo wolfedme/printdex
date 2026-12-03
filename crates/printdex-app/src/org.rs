@@ -8,8 +8,8 @@ use std::sync::Arc;
 use iced::Task;
 use iced::widget::{markdown, operation, text_editor};
 use printdex_core::{
-    ChangeMode, CollectionId, CollectionInfo, CoreError, Engine, LibraryId, ModelData, ModelId,
-    Scope, SmartCounts, TagCount,
+    ChangeMode, CollectionId, CollectionInfo, CoreError, Engine, FolderCount, LibraryId, ModelData,
+    ModelId, Scope, SmartCounts, TagCount,
 };
 
 use crate::app::{App, Message, Screen};
@@ -39,6 +39,8 @@ pub struct Lists {
     pub tags: Vec<TagCount>,
     pub collections: Vec<CollectionInfo>,
     pub smart: SmartCounts,
+    /// Folders holding models, per library, sorted by path.
+    pub folders: Vec<FolderCount>,
 }
 
 /// Where a new collection is being named.
@@ -221,6 +223,7 @@ impl App {
                     tags: engine.tags().await?,
                     collections: engine.collections().await?,
                     smart: engine.smart_counts().await?,
+                    folders: engine.model_folders().await?,
                 })
             },
             |r| Message::Org(Org::Lists(r.map_err(Arc::new))),
@@ -254,6 +257,12 @@ impl App {
                     Scope::Collection(id) => {
                         !self.org.lists.collections.iter().any(|c| c.id == *id)
                     }
+                    Scope::Folder(lib, path) => !self
+                        .org
+                        .lists
+                        .folders
+                        .iter()
+                        .any(|f| f.library_id == *lib && f.path == *path),
                     _ => false,
                 };
                 if gone {
