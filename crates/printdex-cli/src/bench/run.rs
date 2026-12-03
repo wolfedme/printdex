@@ -1,6 +1,7 @@
 //! Timing harness: initial scan, unchanged rescan, subtree rescan, start
 //! to usable, search latency, idle CPU and memory.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -159,15 +160,26 @@ async fn idle_cpu(engine: &Engine, idle: Duration) -> anyhow::Result<f64> {
         let lib = engine.add_library(&dir, None).await?;
         engine.rescan(lib.id, CancellationToken::new()).await?;
     }
-    // The monitor lines its libraries up with the database when it starts
-    // (scans, watcher setup). Measure only after that work: the first
-    // finished scan, or `SETTLE_LIMIT`, whichever comes first.
+    // The monitor lines its libraries up with the database when it starts.
+    // Measure only after that work: every watched library has finished one
+    // scan, or `SETTLE_LIMIT`, whichever comes first. (Today the monitor runs
+    // no start-up scan, so the cap is hit; the catch-up rescan Task 7 adds at
+    // start makes this wait meaningful.)
+    let mut pending: HashSet<_> = engine
+        .libraries()
+        .await?
+        .into_iter()
+        .map(|l| l.id)
+        .collect();
     let mut events = engine.subscribe();
     let monitor = engine.start_monitor();
     let settle = async {
-        loop {
+        while !pending.is_empty() {
             match events.recv().await {
-                Ok(EngineEvent::ScanFinished { .. }) | Err(RecvError::Closed) => break,
+                Ok(EngineEvent::ScanFinished { library, .. }) => {
+                    pending.remove(&library);
+                }
+                Err(RecvError::Closed) => break,
                 Ok(_) | Err(RecvError::Lagged(_)) => {}
             }
         }
