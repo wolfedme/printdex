@@ -150,7 +150,9 @@ impl Drop for RecoveringGuard {
     }
 }
 
-fn is_recovering() -> bool {
+/// Whether this thread is inside a [`recovering`] scope.
+#[doc(hidden)]
+pub fn is_recovering() -> bool {
     RECOVERING.with(|d| d.get() > 0)
 }
 

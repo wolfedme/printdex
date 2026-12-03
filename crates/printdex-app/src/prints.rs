@@ -2,7 +2,8 @@
 //! print" form and attempt photos. The engine stores everything; this keeps
 //! the form and what is expanded or being confirmed.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -101,6 +102,57 @@ pub struct PrintsUi {
     toast_seq: u64,
     /// The attempt just saved, marked for a moment.
     pub fresh: Option<AttemptId>,
+    /// The file shown for each photo: a bounded display copy, or the photo
+    /// itself when small.
+    pub photo_display: HashMap<PathBuf, PathBuf>,
+    /// Photos whose display file was asked for (loading, done or failed).
+    photo_requested: HashSet<PathBuf>,
+    /// Photos whose display file failed: asked for again when the view
+    /// changes (another model, or the form opens or closes).
+    photo_failed: HashSet<PathBuf>,
+    /// The view the photos were last asked for in: open model, form open.
+    photo_view: Option<(Option<ModelId>, bool)>,
+}
+
+impl PrintsUi {
+    /// Which of the `wanted` photos (on screen in `view`) to ask the
+    /// engine for: those not asked for yet. A failed photo is asked for
+    /// again once the view changes.
+    fn photos_to_request(
+        &mut self,
+        view: (Option<ModelId>, bool),
+        wanted: Vec<PathBuf>,
+    ) -> Vec<PathBuf> {
+        if self.photo_view != Some(view) {
+            self.photo_view = Some(view);
+            for p in self.photo_failed.drain() {
+                self.photo_requested.remove(&p);
+            }
+        }
+        wanted
+            .into_iter()
+            .filter(|p| self.photo_requested.insert(p.clone()))
+            .collect()
+    }
+
+    /// Records the display file for `photo`, or that it failed.
+    fn photo_shown(&mut self, photo: PathBuf, shown: Option<PathBuf>) {
+        match shown {
+            Some(shown) => {
+                self.photo_failed.remove(&photo);
+                self.photo_display.insert(photo, shown);
+            }
+            None => {
+                self.photo_failed.insert(photo);
+            }
+        }
+    }
+
+    /// The file to show for `photo`, once it is ready; `None` while it
+    /// loads or when it can't be shown.
+    pub fn shown_photo(&self, photo: &Path) -> Option<&Path> {
+        self.photo_display.get(photo).map(PathBuf::as_path)
+    }
 }
 
 impl PrintsUi {
@@ -157,6 +209,8 @@ pub enum Pr {
     RemoveRecipeNote(usize),
     PickPhotos,
     PhotosPicked(Vec<PathBuf>),
+    /// The display file for a photo, or `None` when it can't be shown.
+    PhotoShown(PathBuf, Option<PathBuf>),
     RemovePendingPhoto(usize),
     /// A file dropped on the window.
     FileDropped(PathBuf),
@@ -239,6 +293,45 @@ impl App {
             }
         }
         names
+    }
+
+    /// Asks the engine for the display file of every photo on screen (the
+    /// open model's attempts and the form's picked photos) not asked for
+    /// yet.
+    pub fn request_photos(&mut self) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let id = self.open_model_id();
+        let view = (id, self.prints.form.is_some());
+        let mut wanted: Vec<PathBuf> = Vec::new();
+        if let Some((_, data)) = self.org.data.as_ref().filter(|(m, _)| Some(*m) == id) {
+            for a in &data.attempts {
+                wanted.extend(a.photos.iter().map(|p| p.path.clone()));
+            }
+        }
+        if let Some(form) = &self.prints.form {
+            wanted.extend(form.photos.iter().cloned());
+        }
+        let tasks: Vec<_> = self
+            .prints
+            .photos_to_request(view, wanted)
+            .into_iter()
+            .map(|path| {
+                let engine = engine.clone();
+                Task::perform(
+                    async move {
+                        let shown = engine.photo_display(&path).await;
+                        if let Err(e) = &shown {
+                            tracing::debug!(path = %path.display(), error = %e, "photo not shown");
+                        }
+                        (path, shown.ok())
+                    },
+                    |(path, shown)| Message::Prints(Pr::PhotoShown(path, shown)),
+                )
+            })
+            .collect();
+        Task::batch(tasks)
     }
 
     /// Loads printer names for suggestions.
@@ -584,6 +677,10 @@ impl App {
                 })
             }
             Pr::RemovePhoto(p) => run(engine, move |e| async move { e.remove_photo(p).await }),
+            Pr::PhotoShown(path, shown) => {
+                self.prints.photo_shown(path, shown);
+                Task::none()
+            }
             Pr::OpenPhoto(path) => crate::app::launch(move || opener::open(&path)),
             Pr::Printers(p) => {
                 self.prints.printers = p;
@@ -704,6 +801,33 @@ pub fn has_error(form: &LogForm, field: Field) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_photo_is_asked_again_when_the_view_changes() {
+        let mut ui = PrintsUi::default();
+        let (a, b) = (PathBuf::from("a.png"), PathBuf::from("b.png"));
+        let m = Some(ModelId::new());
+        let view = (m, false);
+        assert_eq!(
+            ui.photos_to_request(view, vec![a.clone(), b.clone()]),
+            vec![a.clone(), b.clone()]
+        );
+        ui.photo_shown(a.clone(), Some(PathBuf::from("a-shown.jpg")));
+        ui.photo_shown(b.clone(), None);
+        assert_eq!(ui.shown_photo(&a), Some(Path::new("a-shown.jpg")));
+        assert_eq!(ui.shown_photo(&b), None);
+        // Same view: nothing again (no retry loop on every message).
+        assert!(
+            ui.photos_to_request(view, vec![a.clone(), b.clone()])
+                .is_empty()
+        );
+        // The form opens: only the failed one is asked again.
+        assert_eq!(
+            ui.photos_to_request((m, true), vec![a.clone(), b.clone()]),
+            vec![b.clone()]
+        );
+        assert!(ui.photos_to_request((m, true), vec![a, b]).is_empty());
+    }
 
     fn tried(result: AttemptResult) -> printdex_core::Attempt {
         printdex_core::Attempt {

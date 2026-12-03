@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, Read};
 
-use crate::{Limits, Mesh, MeshError, Result, malformed};
+use crate::{Limits, Mesh, MeshError, Result, malformed, reserve_within};
 
 const HEADER: u64 = 80;
 /// Bytes per binary triangle record.
@@ -122,11 +122,13 @@ fn read_ascii<R: BufRead>(mut r: R, limits: Limits) -> Result<Mesh> {
                 }
                 verts.push(v);
                 if let [a, b, c] = *verts.as_slice() {
-                    if mesh.triangles() as u64 >= limits.max_triangles {
-                        return Err(MeshError::TooLarge {
-                            triangles: mesh.triangles() as u64 + 1,
-                        });
+                    let n = mesh.triangles() as u64;
+                    if n >= limits.max_triangles {
+                        return Err(MeshError::TooLarge { triangles: n + 1 });
                     }
+                    // Positions only: 36 bytes a triangle.
+                    let max = limits.max_triangles.saturating_mul(36);
+                    reserve_within(&mut mesh.positions, 3, 0, max, n + 1)?;
                     mesh.push_triangle(a, b, c);
                     verts.clear();
                 }
@@ -210,6 +212,20 @@ pub(crate) mod tests {
             read(b.as_slice(), b.len() as u64, limits),
             Err(MeshError::TooLarge { triangles: 3 })
         ));
+    }
+
+    #[test]
+    fn ascii_stl_never_holds_more_than_the_limit() {
+        let facet = " facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 1 0 0\n   vertex 0 1 0\n  endloop\n endfacet\n";
+        let s = format!("solid x\n{}endsolid x\n", facet.repeat(1000));
+        let limits = Limits {
+            max_triangles: 1000,
+            ..Limits::default()
+        };
+        let m = read(s.as_bytes(), s.len() as u64, limits).unwrap();
+        assert_eq!(m.triangles(), 1000);
+        // Grown by doubling it would hold 4096 positions.
+        assert!(m.positions.capacity() <= 3000, "{}", m.positions.capacity());
     }
 
     #[test]

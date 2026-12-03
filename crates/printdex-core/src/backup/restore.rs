@@ -759,9 +759,11 @@ impl Engine {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Ok(());
         };
-        let Ok(mut file) = crate::sidecar::SidecarFile::parse(&text) else {
+        let Ok(file) = crate::sidecar::SidecarFile::parse(&text) else {
             return Ok(());
         };
+        let mut file =
+            crate::sidecar::sanitize(file, &crate::sidecar::model_key(&t.rel_path, t.kind));
         // Stamped now, so the restored point in time wins over what the
         // database had.
         let now = now_ms();

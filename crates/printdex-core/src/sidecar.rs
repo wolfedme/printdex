@@ -15,7 +15,7 @@
 //!   imported record by record; the newest `updated_at` wins and nothing is
 //!   deleted.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,10 +31,12 @@ use crate::events::EngineEvent;
 use crate::grouping::ModelKind;
 use crate::ids::{AttemptId, ModelId, Uuid};
 use crate::model_data::{
-    Attempt, AttemptResult, ModelData, PartOverride, PrintSettings, Recipe, RecipeNote,
+    Attempt, AttemptResult, BED_TEMP, CUSTOM_KEY_MAX_BYTES, CUSTOM_MAX_ENTRIES, DURATION_MIN,
+    INFILL_PCT, LAYER_MM, ModelData, NOZZLE_MM, NOZZLE_TEMP, PartOverride, PrintSettings,
+    RECIPE_MAX_NOTES, Range, Recipe, RecipeNote, SETTING_TEXT_MAX_BYTES, TEXT_MAX_BYTES, WALLS,
 };
 use crate::supervise::{RESTART_BACKOFF, TaskName, spawn_supervised};
-use crate::time::system_time_to_ns;
+use crate::time::{now_ms, system_time_to_ns};
 
 /// File name of a folder model's sidecar; single-file models use
 /// `.<file name>` + this.
@@ -43,6 +45,21 @@ pub const FOLDER_SIDECAR: &str = ".printdex.toml";
 pub const SCHEMA: u32 = 1;
 /// Largest sidecar Printdex reads or writes.
 pub const MAX_BYTES: u64 = 1024 * 1024;
+/// Most tags (and most collections) one model keeps from a sidecar.
+pub const MAX_TAGS: usize = 200;
+/// Longest tag or collection name kept.
+pub const MAX_TAG_CHARS: usize = 100;
+/// Longest notes text kept (model notes, recipe notes, attempt notes).
+pub const MAX_TEXT_CHARS: usize = 100_000;
+/// Most attempts kept from one sidecar.
+pub const MAX_ATTEMPTS: usize = 2_000;
+/// How far past "now" a timestamp may be.
+const FUTURE_SLACK_MS: i64 = 24 * 60 * 60 * 1000;
+/// How far past "now" an attempt's print time may be before the attempt
+/// is dropped: a peer's clock can run ahead, and its prints are kept
+/// rather than lost.
+const ATTEMPT_FUTURE_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+
 /// Wait after the last change to a model before its sidecar is written.
 pub const DEBOUNCE: Duration = Duration::from_secs(1);
 
@@ -188,6 +205,190 @@ impl SidecarFile {
         };
         strip(self) == strip(other)
     }
+}
+
+fn clean_names(names: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for n in names {
+        let n: String = n.trim().chars().take(MAX_TAG_CHARS).collect();
+        let n = n.trim_end().to_string();
+        if n.is_empty() || !seen.insert(n.clone()) {
+            continue;
+        }
+        out.push(n);
+        if out.len() == MAX_TAGS {
+            break;
+        }
+    }
+    out
+}
+
+/// Cuts `text` to `chars` characters and `bytes` bytes, at a character
+/// boundary.
+fn clip_to(text: &mut String, chars: usize, bytes: usize) {
+    let end = text
+        .char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(i, _)| i)
+        .min(bytes);
+    let mut end = end;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
+/// Free text: the sidecar limit, and the database's byte limit, so one long
+/// note can't fail the whole import.
+fn clip(text: &mut String) {
+    clip_to(text, MAX_TEXT_CHARS, TEXT_MAX_BYTES);
+}
+
+fn in_range(range: Range, v: f64) -> bool {
+    range.check(v).is_ok()
+}
+
+/// Drops values the database would refuse (non-finite, zero, negative or
+/// out of range numbers), so the rest of the record still imports.
+fn clean_settings(s: &mut PrintSettings) {
+    s.nozzle_mm = s.nozzle_mm.filter(|v| in_range(NOZZLE_MM, f64::from(*v)));
+    s.layer_mm = s.layer_mm.filter(|v| in_range(LAYER_MM, f64::from(*v)));
+    s.infill_pct = s.infill_pct.filter(|v| in_range(INFILL_PCT, f64::from(*v)));
+    s.walls = s.walls.filter(|v| in_range(WALLS, f64::from(*v)));
+    s.nozzle_temp = s
+        .nozzle_temp
+        .filter(|v| in_range(NOZZLE_TEMP, f64::from(*v)));
+    s.bed_temp = s.bed_temp.filter(|v| in_range(BED_TEMP, f64::from(*v)));
+    for t in [
+        &mut s.filament,
+        &mut s.supports_where,
+        &mut s.orientation,
+        &mut s.printer,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        clip_to(t, usize::MAX, SETTING_TEXT_MAX_BYTES);
+    }
+    // Clipped names can collide: the first one kept wins.
+    let mut custom = BTreeMap::new();
+    for (mut k, mut v) in std::mem::take(&mut s.custom) {
+        if custom.len() == CUSTOM_MAX_ENTRIES {
+            break;
+        }
+        clip_to(&mut k, usize::MAX, CUSTOM_KEY_MAX_BYTES);
+        clip_to(&mut v, usize::MAX, SETTING_TEXT_MAX_BYTES);
+        custom.entry(k).or_insert(v);
+    }
+    s.custom = custom;
+}
+
+/// The id an attempt with the non-UUID id `junk` gets: a UUID (version
+/// 8) hashed from the model's place in its library (`model_key`: the
+/// same in every install sharing the library, different for each model,
+/// so templated sidecars with one junk id don't collide across models),
+/// the file's model id, `junk` and the print time. A counter goes into
+/// the hash too, past ids already `taken` in the file.
+fn derived_id(
+    model_key: &str,
+    model: &str,
+    junk: &str,
+    printed_at: i64,
+    taken: &BTreeSet<String>,
+) -> Uuid {
+    let mut n = 0u64;
+    loop {
+        let mut key = Vec::new();
+        for part in [model_key.as_bytes(), model.as_bytes(), junk.as_bytes()] {
+            key.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            key.extend_from_slice(part);
+        }
+        key.extend_from_slice(&printed_at.to_le_bytes());
+        key.extend_from_slice(&n.to_le_bytes());
+        let hash = xxhash_rust::xxh3::xxh3_128(&key).to_le_bytes();
+        let id = uuid::Builder::from_custom_bytes(hash).into_uuid();
+        if !taken.contains(&id.to_string()) {
+            return id;
+        }
+        n = n.wrapping_add(1);
+    }
+}
+
+/// Bounds the values of a parsed sidecar so a hand-edited or damaged file
+/// can't import absurd data. Idempotent: a sanitized file is unchanged by
+/// sanitizing again. `model_key` names the model the file is imported
+/// for by its place in its library ([`model_key`]). `now` is unix ms.
+pub(crate) fn sanitize_at(mut file: SidecarFile, model_key: &str, now: i64) -> SidecarFile {
+    let stamp = |t: i64| {
+        if (0..=now.saturating_add(FUTURE_SLACK_MS)).contains(&t) {
+            t
+        } else {
+            0
+        }
+    };
+    file.updated_at = stamp(file.updated_at);
+    clip(&mut file.notes);
+    file.tags = clean_names(std::mem::take(&mut file.tags));
+    file.collections = clean_names(std::mem::take(&mut file.collections));
+    let mut attempts = Vec::new();
+    let mut derived = BTreeSet::new();
+    for mut a in std::mem::take(&mut file.attempts) {
+        let ok = (0..=now.saturating_add(ATTEMPT_FUTURE_MS)).contains(&a.printed_at);
+        if !ok {
+            continue;
+        }
+        if Uuid::parse_str(&a.id).is_err() {
+            a.id = derived_id(model_key, &file.model_id, &a.id, a.printed_at, &derived).to_string();
+            derived.insert(a.id.clone());
+        }
+        a.updated_at = stamp(a.updated_at);
+        // The database's range (DURATION_MIN) governs: a duration outside
+        // it is dropped and the rest of the attempt kept.
+        a.duration_min = a
+            .duration_min
+            .filter(|d| in_range(DURATION_MIN, f64::from(*d)));
+        clip(&mut a.notes);
+        clean_settings(&mut a.settings);
+        attempts.push(a);
+        if attempts.len() == MAX_ATTEMPTS {
+            break;
+        }
+    }
+    if let Some(r) = &mut file.recipe {
+        r.updated_at = stamp(r.updated_at);
+        clean_settings(&mut r.settings);
+        for p in &mut r.parts {
+            clean_settings(&mut p.settings);
+        }
+        r.notes.truncate(RECIPE_MAX_NOTES);
+        for n in &mut r.notes {
+            clip(&mut n.text);
+        }
+        let known = r
+            .from_attempt
+            .as_deref()
+            .and_then(|f| Uuid::parse_str(f).ok());
+        if !known.is_some_and(|k| {
+            attempts
+                .iter()
+                .any(|a| Uuid::parse_str(&a.id).is_ok_and(|u| u == k))
+        }) {
+            r.from_attempt = None;
+        }
+    }
+    file.attempts = attempts;
+    file
+}
+
+/// [`sanitize_at`] at the current time.
+pub(crate) fn sanitize(file: SidecarFile, model_key: &str) -> SidecarFile {
+    sanitize_at(file, model_key, now_ms())
+}
+
+/// A model's name for [`sanitize`]: its path in its library and kind.
+pub(crate) fn model_key(rel_path: &str, kind: ModelKind) -> String {
+    format!("{}:{rel_path}", kind.as_str())
 }
 
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
@@ -538,13 +739,16 @@ pub async fn import_library(
                 continue;
             }
         };
-        let file = match SidecarFile::parse(&text) {
+        let parsed = match SidecarFile::parse(&text) {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "cannot parse sidecar, skipping");
                 continue;
             }
         };
+        let file = sanitize(parsed.clone(), &model_key(&key.0, key.1));
+        // A repaired file is written back, so fresh ids stay stable.
+        let repaired = file != parsed;
         let own = file.writer.is_empty()
             || file.writer == install.hyphenated().to_string()
             || predecessors.contains(&file.writer);
@@ -558,7 +762,7 @@ pub async fn import_library(
         db.set_sidecar_mtime(state.id, Some(real_mtime)).await?;
         summary.imported += 1;
         summary.foreign |= imported.foreign;
-        if imported.needs_write {
+        if imported.needs_write || repaired {
             summary.rewrite.push(state.id);
         }
     }
@@ -767,6 +971,100 @@ mod tests {
     use super::*;
     use crate::model_data::{Material, Supports};
 
+    fn att(id: &str, printed_at: i64) -> SidecarAttempt {
+        SidecarAttempt {
+            id: id.into(),
+            updated_at: printed_at,
+            printed_at,
+            result: AttemptResult::Success,
+            duration_min: None,
+            notes: String::new(),
+            parts: vec![],
+            settings: PrintSettings::default(),
+        }
+    }
+
+    #[test]
+    fn sanitize_bounds_and_is_idempotent() {
+        let now = 1_000_000_000_000;
+        let day = 24 * 60 * 60 * 1000;
+        let good = AttemptId::new().to_string();
+        let mut f = SidecarFile {
+            schema: 1,
+            updated_at: now + day + 1,
+            tags: vec![" a ".into(), "a".into(), "".into()],
+            attempts: (0..MAX_ATTEMPTS as i64 + 5)
+                .map(|i| att(&good, 1000 + i))
+                .collect(),
+            ..SidecarFile::default()
+        };
+        f.recipe = Some(SidecarRecipe {
+            from_attempt: Some(good.clone()),
+            ..SidecarRecipe::default()
+        });
+        let once = sanitize_at(f.clone(), "m", now);
+        assert_eq!(once.updated_at, 0);
+        assert_eq!(once.tags, ["a"]);
+        assert_eq!(once.attempts.len(), MAX_ATTEMPTS);
+        assert_eq!(once.recipe.as_ref().unwrap().from_attempt, Some(good));
+        assert_eq!(sanitize_at(once.clone(), "m", now), once);
+        // An attempt from a peer whose clock runs ahead is kept up to a
+        // year past now, its non-UUID id replaced; later, or before 1970,
+        // it is dropped.
+        let year = 365 * day;
+        f.attempts = vec![
+            att("junk", now + day + 1),
+            att("ahead", now + year),
+            att("late", now + year + 1),
+            att("early", -1),
+        ];
+        let once = sanitize_at(f, "m", now);
+        assert_eq!(once.attempts.len(), 2);
+        assert_eq!(once.attempts[0].printed_at, now + day + 1);
+        assert_eq!(once.attempts[1].printed_at, now + year);
+        assert!(once.attempts.iter().all(|a| Uuid::parse_str(&a.id).is_ok()));
+        assert_eq!(once.recipe.as_ref().unwrap().from_attempt, None);
+        assert_eq!(sanitize_at(once.clone(), "m", now), once);
+    }
+
+    #[test]
+    fn non_uuid_attempt_ids_get_the_same_uuid_every_time() {
+        let now = 1_000_000_000_000;
+        let file = |model: &str| SidecarFile {
+            schema: 1,
+            model_id: model.into(),
+            attempts: vec![
+                att("junk", 5),
+                att("junk", 5),
+                att("other", 5),
+                att("junk", 6),
+            ],
+            ..SidecarFile::default()
+        };
+        let ids_in = |f: SidecarFile, key: &str| -> Vec<String> {
+            sanitize_at(f, key, now)
+                .attempts
+                .into_iter()
+                .map(|a| a.id)
+                .collect()
+        };
+        let ids = |f: SidecarFile| ids_in(f, "folder:Bin");
+        // Two installs importing the same file make the same ids.
+        let a = ids(file("m1"));
+        assert_eq!(a, ids(file("m1")));
+        assert!(a.iter().all(|id| Uuid::parse_str(id).is_ok()));
+        // Each attempt gets its own, even with the same junk id and time.
+        assert_eq!(a.iter().collect::<BTreeSet<_>>().len(), 4);
+        // Another model's file makes other ids.
+        assert!(ids(file("m2")).iter().all(|id| !a.contains(id)));
+        // So does the same file at another model in the library.
+        assert!(
+            ids_in(file("m1"), "folder:Box")
+                .iter()
+                .all(|id| !a.contains(id))
+        );
+    }
+
     #[test]
     fn folder_and_file_model_paths() {
         let root = Path::new("/lib");
@@ -866,5 +1164,92 @@ mod tests {
         assert!(SidecarFile::parse("schema = 1\ntags = 3").is_err());
         assert!(SidecarFile::parse("tags = []").is_err());
         assert!(SidecarFile::parse("schema = 1").unwrap().is_empty());
+    }
+
+    /// One random mutant of `good`: a truncation, printable-ASCII flips, or
+    /// structural characters inserted at random places.
+    fn mutate(rng: &mut fastrand::Rng, good: &str, i: usize) -> String {
+        const STRUCTURAL: &[u8] = b"\"[]={}\n.,'#";
+        let mut b = good.as_bytes().to_vec();
+        match i % 3 {
+            0 => b.truncate(rng.usize(..=b.len())),
+            1 => {
+                for _ in 0..rng.usize(1..=6) {
+                    let k = rng.usize(..b.len());
+                    b[k] = rng.u8(0x20..0x7f);
+                }
+            }
+            _ => {
+                for _ in 0..rng.usize(1..=3) {
+                    let k = rng.usize(..=b.len());
+                    b.insert(k, STRUCTURAL[rng.usize(..STRUCTURAL.len())]);
+                }
+            }
+        }
+        String::from_utf8_lossy(&b).into_owned()
+    }
+
+    /// Deeply nested TOML values under key `a`, in four syntaxes.
+    fn deep_texts(prefix: &str) -> Vec<String> {
+        let n = 10_000;
+        vec![
+            format!("{prefix}a = {}{}\n", "[".repeat(n), "]".repeat(n)),
+            format!("{prefix}a = {}1{}\n", "{b = ".repeat(n), "}".repeat(n)),
+            format!("{prefix}[[{}]]\n", vec!["a"; n].join(".")),
+            format!("{prefix}[{}]\nx = 1\n", vec!["a"; n].join(".")),
+        ]
+    }
+
+    /// Runs `f` on a thread with a small stack, so unbounded recursion aborts
+    /// the test instead of passing by luck.
+    fn on_small_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(f)
+            .map_or_else(|e| panic!("spawn: {e}"), |h| h.join())
+            .unwrap_or_else(|_| panic!("parser thread died"))
+    }
+
+    #[test]
+    fn sidecar_parse_and_sanitize_never_panic() {
+        let mut rng = fastrand::Rng::with_seed(23);
+        let id = AttemptId::new().to_string();
+        let mut f = SidecarFile {
+            schema: 1,
+            notes: "n".into(),
+            tags: vec!["a".into(), "b".into()],
+            attempts: vec![att(&id, 1000)],
+            ..SidecarFile::default()
+        };
+        f.recipe = Some(SidecarRecipe {
+            from_attempt: Some(id),
+            ..SidecarRecipe::default()
+        });
+        let good = f.to_toml().unwrap();
+        let now = 1_000_000_000_000;
+        let (mut parsed, mut failed) = (0, 0);
+        for i in 0..2000 {
+            match SidecarFile::parse(&mutate(&mut rng, &good, i)) {
+                Ok(file) => {
+                    parsed += 1;
+                    let once = sanitize_at(file, "m", now);
+                    assert_eq!(sanitize_at(once.clone(), "m", now), once);
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        assert!(parsed > 0 && failed > 0, "parsed {parsed}, failed {failed}");
+    }
+
+    #[test]
+    fn sidecar_deep_nesting_is_rejected_by_the_depth_limit() {
+        for text in deep_texts("schema = 1\n") {
+            let err = on_small_stack(move || SidecarFile::parse(&text)).unwrap_err();
+            assert!(
+                err.contains("recursion") || err.contains("depth"),
+                "unexpected error: {}",
+                &err[..err.len().min(200)]
+            );
+        }
     }
 }

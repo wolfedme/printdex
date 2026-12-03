@@ -47,6 +47,8 @@ pub const THUMB_HEIGHT: u32 = 288;
 const CACHE_VERSION: &str = "v2";
 /// Mesh memory allowed in flight across all jobs, in MiB.
 pub const BUDGET_MIB: u32 = 768;
+/// Most triangles the 3D viewer loads, whatever the budget allows.
+pub const VIEWER_MAX_TRIANGLES: u64 = 20_000_000;
 /// Largest folder image decoded for a cover.
 const MAX_IMAGE_BYTES: u64 = 64 << 20;
 /// Default size limit of the thumbnail cache.
@@ -205,13 +207,20 @@ impl Queue {
 /// Memory weight of loading a file, in MiB, capped at the whole budget.
 pub(crate) fn weight(format: PrintableFormat, size: u64) -> u32 {
     // Rough bytes in memory per byte on disk: binary STL holds 36 of every
-    // 50 bytes plus projected positions; 3MF is compressed XML.
+    // 50 bytes plus projected positions; a plain OBJ spends 35 to 40 bytes
+    // on disk per triangle against 48 counted in memory; 3MF is
+    // compressed XML.
     let factor = match format {
         PrintableFormat::Stl => 1.5,
-        PrintableFormat::Obj => 1.0,
+        PrintableFormat::Obj => 2.0,
         PrintableFormat::ThreeMf => 6.0,
     };
-    let mib = (size as f64 * factor / f64::from(1u32 << 20))
+    mib(size as f64 * factor)
+}
+
+/// `bytes` in whole MiB, clamped to [1, BUDGET_MIB].
+fn mib(bytes: f64) -> u32 {
+    let mib = (bytes / f64::from(1u32 << 20))
         .ceil()
         .clamp(1.0, f64::from(BUDGET_MIB));
     #[expect(
@@ -221,6 +230,123 @@ pub(crate) fn weight(format: PrintableFormat, size: u64) -> u32 {
     )]
     let weight = mib as u32;
     weight
+}
+
+/// Memory weight of loading the file at `path`. For a 3MF this is the
+/// uncompressed size of its model parts, read from the zip's central
+/// directory (nothing is decompressed), since a small archive can hold
+/// huge XML; when that can't be read, [`weight`]'s estimate. Blocking.
+pub(crate) fn weight_of(format: PrintableFormat, path: &Path, size: u64) -> u32 {
+    if format == PrintableFormat::ThreeMf
+        && let Some(bytes) = threemf_model_bytes(path)
+    {
+        return mib(bytes as f64);
+    }
+    weight(format, size)
+}
+
+/// Sum of the uncompressed sizes of the `.model` entries of the 3MF at
+/// `path`, as the central directory states them.
+fn threemf_model_bytes(path: &Path) -> Option<u64> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+    let models: Vec<usize> = (0..zip.len())
+        .filter(|&i| {
+            zip.name_for_index(i)
+                .and_then(Result::ok)
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".model"))
+        })
+        .collect();
+    let mut total = 0u64;
+    for i in models {
+        total = total.saturating_add(zip.by_index_raw(i).ok()?.size());
+    }
+    Some(total)
+}
+
+/// [`weight_of`] off the async threads.
+async fn weight_of_source(src: &PartSource) -> u32 {
+    let (format, path, size) = (src.format, src.path.clone(), src.size);
+    if format != PrintableFormat::ThreeMf {
+        return weight(format, size);
+    }
+    tokio::task::spawn_blocking(move || weight_of(format, &path, size))
+        .await
+        .unwrap_or_else(|_| weight(format, size))
+}
+
+/// Memory a thumbnail holds per triangle, in bytes: the 36-byte mesh
+/// next to the renderer's 60-byte vertex buffer, more than the 48 the
+/// load itself takes.
+const THUMBNAIL: u64 = 100;
+/// Memory a 3D preview holds per triangle, in bytes: the loaded mesh
+/// while decimation welds and clusters it.
+const VIEWER: u64 = 80;
+
+/// The permit, in MiB, for a file of `weight` (MiB of loaded mesh at
+/// [`printdex_mesh::BYTES_PER_TRIANGLE`]) used at `per_triangle` bytes.
+fn permit_for(weight: u32, per_triangle: u64) -> u32 {
+    let per = per_triangle.max(printdex_mesh::BYTES_PER_TRIANGLE) as f64;
+    let bytes = f64::from(weight) * f64::from(1u32 << 20);
+    mib(bytes * per / printdex_mesh::BYTES_PER_TRIANGLE as f64)
+}
+
+/// Mesh limits for a use holding `per_triangle` bytes per triangle under
+/// a permit of `permit_mib`, with at most `max_triangles` triangles.
+fn budget_limits(permit_mib: u32, max_triangles: u64, per_triangle: u64) -> printdex_mesh::Limits {
+    let bytes = u64::from(permit_mib) << 20;
+    let mut limits = printdex_mesh::Limits::for_bytes_with(bytes, per_triangle);
+    limits.max_triangles = limits.max_triangles.min(max_triangles);
+    limits
+}
+
+/// Runs `job` on the CPU pool under the shared memory budget: first
+/// holding a permit for `weight` MiB of mesh used at `per_triangle` bytes
+/// each ([`permit_for`]) with mesh limits that fit it; when the
+/// file turns out bigger than its weight suggested (component instances,
+/// compact OBJ), once more holding the whole budget. Either way the load
+/// stays within the budget.
+async fn budgeted<T, F>(
+    budget: &Arc<Semaphore>,
+    weight: u32,
+    max_triangles: u64,
+    per_triangle: u64,
+    job: F,
+) -> Result<T, ThumbFailure>
+where
+    T: Send + 'static,
+    F: Fn(printdex_mesh::Limits) -> Result<T, ThumbFailure> + Send + Sync + 'static,
+{
+    let job = Arc::new(job);
+    let mut mib = permit_for(weight, per_triangle);
+    loop {
+        let Ok(permit) = budget.clone().acquire_many_owned(mib).await else {
+            return Err(ThumbFailure::Unreadable);
+        };
+        let limits = budget_limits(mib, max_triangles, per_triangle);
+        let run = job.clone();
+        // The job owns the permit: a dropped future (the viewer aborts a
+        // load when the selection changes) leaves the job running, and
+        // its memory stays counted until it ends.
+        let result = run_cpu(move || {
+            let result = crate::diagnostics::recovering(|| run(limits));
+            drop(permit);
+            result
+        })
+        .await;
+        match result {
+            Err(ThumbFailure::TooLarge)
+                if mib < BUDGET_MIB
+                    && budget_limits(BUDGET_MIB, max_triangles, per_triangle) != limits =>
+            {
+                // The semaphore is FIFO: this waits until every load
+                // queued ahead of it has finished, and loads queued after
+                // it wait for this one.
+                mib = BUDGET_MIB;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Handle to the thumbnail workers. Cheap to clone.
@@ -236,7 +362,7 @@ struct Inner {
     dir: PathBuf,
     queue: Mutex<Queue>,
     wake: Notify,
-    budget: Semaphore,
+    budget: Arc<Semaphore>,
     gpu: Arc<Gpu>,
     /// Cache size limit in bytes.
     limit: AtomicU64,
@@ -336,7 +462,7 @@ impl ThumbnailService {
             dir: cache_dir.join("thumbs").join(CACHE_VERSION),
             queue: Mutex::new(Queue::default()),
             wake: Notify::new(),
-            budget: Semaphore::new(BUDGET_MIB as usize),
+            budget: Arc::new(Semaphore::new(BUDGET_MIB as usize)),
             gpu: Arc::new(Gpu::default()),
             limit: AtomicU64::new(DEFAULT_CACHE_LIMIT),
             dirty: AtomicBool::new(true),
@@ -376,37 +502,19 @@ impl ThumbnailService {
                 return Err(ThumbFailure::Unreadable);
             }
         };
-        let Ok(_permit) = self
-            .inner
-            .budget
-            .acquire_many(weight(src.format, src.size))
-            .await
-        else {
-            return Err(ThumbFailure::Unreadable);
-        };
         let target = match detail {
             Detail::Preview => printdex_mesh::PREVIEW_TRIANGLES,
             Detail::Full => FULL_DETAIL_TRIANGLES,
         };
+        let weight = weight_of_source(&src).await;
         let (path, format, material) = (src.path.clone(), src.format, src.material);
-        run_cpu(move || {
-            crate::diagnostics::recovering(|| {
-                let mesh = load_mesh(&path, format)?;
-                let bounds = mesh.bounds().ok_or(ThumbFailure::Invalid)?;
-                let triangles = mesh.triangles();
-                let mesh = printdex_mesh::decimate(mesh, target);
-                let normals = (mesh.triangles() <= SMOOTH_PREVIEW_TRIANGLES)
-                    .then(|| printdex_mesh::corner_normals(&mesh));
-                Ok(Preview {
-                    normals,
-                    decimated: mesh.triangles() < triangles,
-                    mesh,
-                    dims: bounds.size(),
-                    triangles: triangles as u64,
-                    material,
-                })
-            })
-        })
+        budgeted(
+            &self.inner.budget,
+            weight,
+            VIEWER_MAX_TRIANGLES,
+            VIEWER,
+            move |limits| build_preview(&path, format, material, target, limits),
+        )
         .await
     }
 
@@ -626,6 +734,106 @@ fn mesh_format(f: PrintableFormat) -> printdex_mesh::Format {
     }
 }
 
+/// Memory weight in MiB of decoding a `width` x `height` image: the RGBA8
+/// pixels plus the thumbnail, clamped to [1, BUDGET_MIB].
+pub(crate) fn image_weight(width: u32, height: u32) -> u32 {
+    let pixels =
+        u64::from(width) * u64::from(height) + u64::from(THUMB_WIDTH) * u64::from(THUMB_HEIGHT);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "an estimate in MiB; precision beyond f64's 53 bits is irrelevant"
+    )]
+    let bytes = pixels.saturating_mul(4) as f64;
+    mib(bytes)
+}
+
+/// The image's declared size, read from its header without decoding.
+fn image_dimensions<R: std::io::BufRead + std::io::Seek>(
+    src: R,
+) -> Result<(u32, u32), ThumbFailure> {
+    image::ImageReader::new(src)
+        .with_guessed_format()
+        .map_err(|_| ThumbFailure::Invalid)?
+        .into_dimensions()
+        .map_err(|_| ThumbFailure::Invalid)
+}
+
+/// Reads at most [`MAX_IMAGE_BYTES`] of `path`; a file that grew past it
+/// since it was listed is too large, not read in full.
+fn read_image_capped(path: &Path) -> Result<Vec<u8>, ThumbFailure> {
+    use std::io::Read as _;
+    crate::fsx::faults::check(crate::fsx::faults::Op::Read, path)
+        .map_err(|_| ThumbFailure::Unreadable)?;
+    let file = std::fs::File::open(path).map_err(|_| ThumbFailure::Unreadable)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ThumbFailure::Unreadable)?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(ThumbFailure::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Decodes an image of declared size `dims` into a thumbnail PNG on the
+/// CPU pool while holding permits from the shared budget: the decoded
+/// pixels plus `encoded` bytes of file data. `read` runs only once the
+/// permits are held, so queued images keep no file data in memory.
+async fn budgeted_image<R>(
+    budget: &Arc<Semaphore>,
+    dims: (u32, u32),
+    encoded: u64,
+    read: R,
+) -> Result<Vec<u8>, ThumbFailure>
+where
+    R: FnOnce() -> Result<Vec<u8>, ThumbFailure> + Send + 'static,
+{
+    let mib = image_weight(dims.0, dims.1)
+        .saturating_add(mib(encoded as f64))
+        .min(BUDGET_MIB);
+    let Ok(permit) = budget.clone().acquire_many_owned(mib).await else {
+        return Err(ThumbFailure::Unreadable);
+    };
+    // Owned by the job, as in [`budgeted`].
+    run_cpu(move || {
+        let result = crate::diagnostics::recovering(|| image_to_png(&read()?));
+        drop(permit);
+        result
+    })
+    .await
+}
+
+/// The thumbnail PNG of the image file at `path` (`size` bytes when
+/// listed), its header read before anything is decoded or held.
+async fn budgeted_image_file(
+    budget: &Arc<Semaphore>,
+    path: PathBuf,
+    size: u64,
+) -> Result<Vec<u8>, ThumbFailure> {
+    let head = path.clone();
+    let dims = run_cpu(move || {
+        crate::diagnostics::recovering(|| {
+            crate::fsx::faults::check(crate::fsx::faults::Op::Read, &head)
+                .map_err(|_| ThumbFailure::Unreadable)?;
+            let file = std::fs::File::open(&head).map_err(|_| ThumbFailure::Unreadable)?;
+            image_dimensions(std::io::BufReader::new(file))
+        })
+    })
+    .await?;
+    budgeted_image(budget, dims, size, move || read_image_capped(&path)).await
+}
+
+/// The thumbnail PNG of an image already in memory.
+#[cfg(test)]
+async fn budgeted_image_bytes(
+    budget: &Arc<Semaphore>,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, ThumbFailure> {
+    let dims = image_dimensions(Cursor::new(&bytes))?;
+    let len = bytes.len() as u64;
+    budgeted_image(budget, dims, len, move || Ok(bytes)).await
+}
+
 /// Scales any image down to fit the thumbnail box and encodes it as PNG.
 fn image_to_png(bytes: &[u8]) -> Result<Vec<u8>, ThumbFailure> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
@@ -661,16 +869,42 @@ struct Rendered {
     triangles: u64,
 }
 
-fn load_mesh(path: &Path, format: PrintableFormat) -> Result<printdex_mesh::Mesh, ThumbFailure> {
+/// Loads the part at `path` for the viewer, decimated to `target`.
+fn build_preview(
+    path: &Path,
+    format: PrintableFormat,
+    material: printdex_render::Material,
+    target: usize,
+    limits: printdex_mesh::Limits,
+) -> Result<Preview, ThumbFailure> {
+    let mesh = load_mesh(path, format, limits)?;
+    let bounds = mesh.bounds().ok_or(ThumbFailure::Invalid)?;
+    let triangles = mesh.triangles();
+    let mesh = printdex_mesh::decimate(mesh, target);
+    let normals = (mesh.triangles() <= SMOOTH_PREVIEW_TRIANGLES)
+        .then(|| printdex_mesh::corner_normals(&mesh));
+    Ok(Preview {
+        normals,
+        decimated: mesh.triangles() < triangles,
+        mesh,
+        dims: bounds.size(),
+        triangles: triangles as u64,
+        material,
+    })
+}
+
+fn load_mesh(
+    path: &Path,
+    format: PrintableFormat,
+    limits: printdex_mesh::Limits,
+) -> Result<printdex_mesh::Mesh, ThumbFailure> {
     use printdex_mesh::MeshError;
     crate::fsx::faults::check(crate::fsx::faults::Op::Read, path)
         .map_err(|_| ThumbFailure::Unreadable)?;
-    printdex_mesh::load(path, mesh_format(format), printdex_mesh::Limits::default()).map_err(|e| {
-        match e {
-            MeshError::Io(_) => ThumbFailure::Unreadable,
-            MeshError::TooLarge { .. } => ThumbFailure::TooLarge,
-            MeshError::Malformed(_) => ThumbFailure::Invalid,
-        }
+    printdex_mesh::load(path, mesh_format(format), limits).map_err(|e| match e {
+        MeshError::Io(_) => ThumbFailure::Unreadable,
+        MeshError::TooLarge { .. } => ThumbFailure::TooLarge,
+        MeshError::Malformed(_) => ThumbFailure::Invalid,
     })
 }
 
@@ -688,13 +922,25 @@ fn top_row(img: &printdex_render::Image) -> u32 {
         .map_or(img.height, |y| u32::try_from(y).unwrap_or(img.height))
 }
 
+/// Whether the file at `path` still has the size and mtime the scan stored.
+fn matches_scan(path: &Path, size: u64, mtime_ns: i64) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| {
+        m.len() == size
+            && m.modified()
+                .map(crate::time::system_time_to_ns)
+                .unwrap_or(0)
+                == mtime_ns
+    })
+}
+
 fn render_part(
     path: &Path,
     format: PrintableFormat,
     material: printdex_render::Material,
     gpu: &Gpu,
+    limits: printdex_mesh::Limits,
 ) -> Result<Rendered, ThumbFailure> {
-    let mesh = load_mesh(path, format)?;
+    let mesh = load_mesh(path, format, limits)?;
     let Some(bounds) = mesh.bounds() else {
         return Err(ThumbFailure::Invalid);
     };
@@ -848,13 +1094,21 @@ impl Inner {
         if let Some(hit) = self.cached(&key).await {
             return hit;
         }
-        let Ok(_permit) = self.budget.acquire_many(weight(src.format, src.size)).await else {
-            return Outcome::Failed(ThumbFailure::Unreadable);
-        };
+        let weight = weight_of_source(src).await;
         let (path, format, material, gpu) =
             (src.path.clone(), src.format, src.material, self.gpu.clone());
-        match run_cpu(move || {
-            crate::diagnostics::recovering(|| render_part(&path, format, material, &gpu))
+        let (size, mtime_ns) = (src.size, src.mtime_ns);
+        match budgeted(&self.budget, weight, u64::MAX, THUMBNAIL, move |limits| {
+            // A file that is not what the scan saw (a copy in progress)
+            // is not remembered as broken: the next rescan sees it whole.
+            if !matches_scan(&path, size, mtime_ns) {
+                return Err(ThumbFailure::Unreadable);
+            }
+            let rendered = render_part(&path, format, material, &gpu, limits);
+            if !matches_scan(&path, size, mtime_ns) {
+                return Err(ThumbFailure::Unreadable);
+            }
+            rendered
         })
         .await
         {
@@ -886,16 +1140,7 @@ impl Inner {
         if img.size > MAX_IMAGE_BYTES {
             return Outcome::Failed(ThumbFailure::TooLarge);
         }
-        let path = img.path.clone();
-        let png = run_cpu(move || {
-            crate::diagnostics::recovering(|| {
-                crate::fsx::faults::check(crate::fsx::faults::Op::Read, &path)
-                    .map_err(|_| ThumbFailure::Unreadable)?;
-                let bytes = std::fs::read(&path).map_err(|_| ThumbFailure::Unreadable)?;
-                image_to_png(&bytes)
-            })
-        })
-        .await;
+        let png = budgeted_image_file(&self.budget, img.path.clone(), img.size).await;
         match png {
             Ok(png) => match self.keep(&key, png).await {
                 Some(source) => Outcome::Ready(source, ThumbKind::Image),
@@ -988,6 +1233,333 @@ mod tests {
         assert_eq!(weight(PrintableFormat::Stl, 10), 1);
         assert_eq!(weight(PrintableFormat::Stl, 300 << 20), 450);
         assert_eq!(weight(PrintableFormat::ThreeMf, 1 << 30), BUDGET_MIB);
+    }
+
+    #[test]
+    fn threemf_weight_uses_uncompressed_size() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bomb.3mf");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        w.start_file("3D/3dmodel.model", opts).unwrap();
+        w.write_all(b"<model><!--").unwrap();
+        let zeros = vec![b'0'; 1 << 20];
+        for _ in 0..200 {
+            w.write_all(&zeros).unwrap();
+        }
+        w.write_all(b"--></model>").unwrap();
+        w.finish().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size < 1 << 20, "compressed to {size} bytes");
+        assert!(weight_of(PrintableFormat::ThreeMf, &path, size) >= 200);
+        // Unreadable archives fall back to six times the file size.
+        let junk = dir.path().join("junk.3mf");
+        std::fs::write(&junk, vec![7u8; 3 << 20]).unwrap();
+        assert_eq!(weight_of(PrintableFormat::ThreeMf, &junk, 3 << 20), 18);
+        assert_eq!(weight_of(PrintableFormat::Stl, &junk, 10), 1);
+    }
+
+    fn twelve_triangle_stl(dir: &Path) -> PathBuf {
+        let mut m = printdex_mesh::Mesh::default();
+        for _ in 0..12 {
+            m.positions
+                .extend_from_slice(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0]]);
+        }
+        let mut bytes = vec![0u8; 80];
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+        for t in m.positions.chunks(3) {
+            bytes.extend_from_slice(&[0u8; 12]);
+            for p in t {
+                for v in p {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            bytes.extend_from_slice(&[0u8; 2]);
+        }
+        let path = dir.join("twelve.stl");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn preview_refuses_over_viewer_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = twelve_triangle_stl(dir.path());
+        let build = |cap| {
+            build_preview(
+                &path,
+                PrintableFormat::Stl,
+                printdex_render::Material::Unknown,
+                printdex_mesh::PREVIEW_TRIANGLES,
+                budget_limits(1, cap, VIEWER),
+            )
+        };
+        assert_eq!(build(11).unwrap_err(), ThumbFailure::TooLarge);
+        assert_eq!(build(VIEWER_MAX_TRIANGLES).unwrap().triangles, 12);
+        // The permit bounds it too: one MiB holds 13107 triangles at the
+        // viewer's 80 bytes each (load plus decimation).
+        assert_eq!(
+            budget_limits(1, VIEWER_MAX_TRIANGLES, VIEWER).max_triangles,
+            13_107
+        );
+        assert_eq!(
+            budget_limits(BUDGET_MIB, VIEWER_MAX_TRIANGLES, VIEWER),
+            printdex_mesh::Limits::for_bytes_with(u64::from(BUDGET_MIB) << 20, 80)
+        );
+    }
+
+    #[test]
+    fn each_use_counts_its_own_working_memory() {
+        // A thumbnail holds the mesh and the renderer's vertex buffer:
+        // 100 bytes per triangle, so one MiB allows 10485 triangles.
+        assert_eq!(budget_limits(1, u64::MAX, THUMBNAIL).max_triangles, 10_485);
+        // Its permit grows to match: a file weighed at 48 MiB of mesh
+        // takes 100 MiB for a thumbnail and 80 MiB for the viewer.
+        assert_eq!(permit_for(48, THUMBNAIL), 100);
+        assert_eq!(permit_for(48, VIEWER), 80);
+        assert_eq!(permit_for(BUDGET_MIB, THUMBNAIL), BUDGET_MIB);
+        assert_eq!(permit_for(1, THUMBNAIL), 3);
+    }
+
+    /// An OBJ grid of `2 * (n - 1)^2` triangles written the way common
+    /// exporters write one: six decimals, plain `f a b c` faces.
+    fn obj_grid(dir: &Path, n: usize) -> PathBuf {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        for y in 0..n {
+            for x in 0..n {
+                let (fx, fy) = (x as f64 * 0.137 - 30.0, y as f64 * 0.113 - 25.0);
+                let z = (fx * 0.2).sin() * (fy * 0.3).cos() * 4.0;
+                writeln!(s, "v {fx:.6} {fy:.6} {z:.6}").unwrap();
+            }
+        }
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let a = y * n + x + 1;
+                let (b, c, d) = (a + 1, a + n, a + n + 1);
+                writeln!(s, "f {a} {b} {d}\nf {a} {d} {c}").unwrap();
+            }
+        }
+        let path = dir.join("grid.obj");
+        std::fs::write(&path, s).unwrap();
+        path
+    }
+
+    #[test]
+    fn typical_obj_loads_at_its_first_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = obj_grid(dir.path(), 501);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let permit = permit_for(weight(PrintableFormat::Obj, size), THUMBNAIL);
+        let limits = budget_limits(permit, u64::MAX, THUMBNAIL);
+        let mesh = load_mesh(&path, PrintableFormat::Obj, limits).unwrap();
+        assert_eq!(mesh.triangles(), 500_000);
+    }
+
+    #[tokio::test]
+    async fn underweighted_load_retries_with_the_whole_budget() {
+        let budget = Arc::new(Semaphore::new(BUDGET_MIB as usize));
+        let full = budget_limits(BUDGET_MIB, u64::MAX, THUMBNAIL).max_triangles;
+        // Needs more than one MiB holds: retried once with everything.
+        let need = |n: u64| {
+            move |l: printdex_mesh::Limits| {
+                if l.max_triangles >= n {
+                    Ok(l.max_triangles)
+                } else {
+                    Err(ThumbFailure::TooLarge)
+                }
+            }
+        };
+        assert_eq!(
+            budgeted(&budget, 1, u64::MAX, THUMBNAIL, need(100_000)).await,
+            Ok(full)
+        );
+        // More than the whole budget holds stays too large.
+        assert_eq!(
+            budgeted(&budget, 1, u64::MAX, THUMBNAIL, need(full + 1)).await,
+            Err(ThumbFailure::TooLarge)
+        );
+        // A cap the first permit already reaches is not retried.
+        assert_eq!(
+            budgeted(&budget, 1, 10, THUMBNAIL, need(11)).await,
+            Err(ThumbFailure::TooLarge)
+        );
+        assert_eq!(budget.available_permits(), BUDGET_MIB as usize);
+    }
+
+    #[tokio::test]
+    async fn dropped_load_keeps_its_permit_until_the_job_ends() {
+        let budget = Arc::new(Semaphore::new(BUDGET_MIB as usize));
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let (finish, finish_rx) = std::sync::mpsc::channel::<()>();
+        let finish_rx = std::sync::Mutex::new(finish_rx);
+        let started_tx = std::sync::Mutex::new(started_tx);
+        let b = budget.clone();
+        let task = tokio::spawn(async move {
+            budgeted(&b, 10, u64::MAX, THUMBNAIL, move |_| {
+                let _ = started_tx.lock().unwrap().send(());
+                let _ = finish_rx.lock().unwrap().recv();
+                Ok(())
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started.recv().unwrap())
+            .await
+            .unwrap();
+        // The viewer aborts a load when the selection changes.
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let held = BUDGET_MIB as usize - permit_for(10, THUMBNAIL) as usize;
+        assert_eq!(
+            budget.available_permits(),
+            held,
+            "freed while still parsing"
+        );
+        finish.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while budget.available_permits() != BUDGET_MIB as usize {
+            assert!(std::time::Instant::now() < deadline, "never given back");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_image_decode_keeps_its_permit_until_the_job_ends() {
+        let budget = Arc::new(Semaphore::new(BUDGET_MIB as usize));
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let (finish, finish_rx) = std::sync::mpsc::channel::<()>();
+        let b = budget.clone();
+        let task = tokio::spawn(async move {
+            budgeted_image(&b, (4000, 3000), 0, move || {
+                let _ = started_tx.send(());
+                let _ = finish_rx.recv();
+                Err(ThumbFailure::Invalid)
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started.recv().unwrap())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            budget.available_permits() < BUDGET_MIB as usize,
+            "freed while decoding"
+        );
+        finish.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while budget.available_permits() != BUDGET_MIB as usize {
+            assert!(std::time::Instant::now() < deadline, "never given back");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    fn png_header(w: u32, h: u32) -> Vec<u8> {
+        fn crc(data: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        (c >> 1) ^ 0xEDB8_8320
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        let mut ihdr = b"IHDR".to_vec();
+        ihdr.extend(w.to_be_bytes());
+        ihdr.extend(h.to_be_bytes());
+        ihdr.extend([8, 6, 0, 0, 0]);
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        out.extend(&ihdr);
+        out.extend(crc(&ihdr).to_be_bytes());
+        // The decoder reads up to the first IDAT before reporting a size.
+        let idat = b"IDAT".to_vec();
+        out.extend([0, 0, 0, 0]);
+        out.extend(&idat);
+        out.extend(crc(&idat).to_be_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn image_decode_takes_budget_by_pixels() {
+        assert_eq!(image_weight(16_000, 16_000), BUDGET_MIB);
+        assert_eq!(image_weight(1, 1), 1);
+        assert!(image_weight(4000, 3000) > 40 && image_weight(4000, 3000) < 60);
+        let bytes = png_header(16_000, 16_000);
+        assert_eq!(image_dimensions(Cursor::new(&bytes)), Ok((16_000, 16_000)));
+        // Another load holds some budget: the huge image must wait for it.
+        let budget = Arc::new(Semaphore::new(BUDGET_MIB as usize));
+        let held = budget.acquire_many(1).await.unwrap();
+        let waiting = budgeted_image_bytes(&budget, bytes.clone());
+        let timed = tokio::time::timeout(std::time::Duration::from_millis(100), waiting).await;
+        assert!(timed.is_err(), "decode started without its permits");
+        assert_eq!(budget.available_permits(), BUDGET_MIB as usize - 1);
+        drop(held);
+        // With the budget free it acquires, fails to decode the truncated
+        // data, and gives every permit back.
+        assert_eq!(
+            budgeted_image_bytes(&budget, bytes).await,
+            Err(ThumbFailure::Invalid)
+        );
+        assert_eq!(budget.available_permits(), BUDGET_MIB as usize);
+    }
+
+    async fn service(dir: &Path) -> ThumbnailService {
+        let db = Db::open(&dir.join("t.db")).await.unwrap();
+        let (tx, _) = broadcast::channel(8);
+        ThumbnailService::start(db, tx.clone(), dir, Arc::new(DiskFullNotice::new(tx)))
+    }
+
+    fn png_file(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        image::RgbaImage::new(8, 8).save(&path).unwrap();
+        path
+    }
+
+    async fn stays_pending_until_released<T>(
+        svc: &ThumbnailService,
+        fut: impl std::future::Future<Output = T>,
+    ) -> T {
+        let all = svc.inner.budget.acquire_many(BUDGET_MIB).await.unwrap();
+        let mut fut = Box::pin(fut);
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut fut).await;
+        assert!(early.is_err(), "decoded without holding budget permits");
+        drop(all);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(30), fut)
+            .await
+            .unwrap();
+        assert_eq!(svc.inner.budget.available_permits(), BUDGET_MIB as usize);
+        out
+    }
+
+    #[tokio::test]
+    async fn image_thumbnail_waits_for_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service(dir.path()).await;
+        let path = png_file(dir.path(), "a.png");
+        let src = ImageSource {
+            size: std::fs::metadata(&path).unwrap().len(),
+            path,
+            rel_path: "a.png".into(),
+            mtime_ns: 1,
+        };
+        let out = stays_pending_until_released(&svc, svc.inner.image(&src)).await;
+        assert!(matches!(out, Outcome::Ready(..)));
+    }
+
+    #[test]
+    fn image_read_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_IMAGE_BYTES + 10).unwrap();
+        assert_eq!(read_image_capped(&path), Err(ThumbFailure::TooLarge));
     }
 
     #[tokio::test]

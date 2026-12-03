@@ -59,6 +59,10 @@ pub enum CoreError {
     },
     #[error("photo is not a supported image, too large, or one too many")]
     PhotoInvalid,
+    /// The photo declares more pixels than Printdex will decode
+    /// ([`crate::photos::MAX_PHOTO_PIXELS`]).
+    #[error("photo is too large ({width} × {height} pixels)")]
+    PhotoTooLarge { width: u32, height: u32 },
     #[error("cancelled")]
     Cancelled,
     #[error("not a usable file or folder name")]

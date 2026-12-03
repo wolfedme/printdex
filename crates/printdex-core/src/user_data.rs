@@ -5,7 +5,7 @@
 //! [`EngineEvent::ModelDataChanged`] (plus [`EngineEvent::OrganizeChanged`]
 //! when tag or collection lists change).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::db::Library;
 use crate::engine::Engine;
@@ -301,6 +301,53 @@ impl Engine {
             }
         })
         .await
+    }
+
+    /// The file the app should show for the photo at `path`: the photo
+    /// itself when small, otherwise a copy scaled to [`DISPLAY_EDGE`] on
+    /// the long edge, cached under `photos/display/` and made on first
+    /// call (on the CPU pool).
+    ///
+    /// [`DISPLAY_EDGE`]: crate::photos::DISPLAY_EDGE
+    ///
+    /// At most two copies are made at once, engine-wide; a small photo or
+    /// one already copied doesn't wait for them.
+    pub async fn photo_display(&self, path: &Path) -> Result<PathBuf> {
+        let dir = self.db.photo_dir().join(crate::photos::DISPLAY_DIR);
+        let src = path.to_path_buf();
+        let (d, s) = (dir.clone(), src.clone());
+        if let Some(ready) =
+            crate::cpu::run_cpu(move || crate::photos::display_ready(&d, &s)).await?
+        {
+            return Ok(ready);
+        }
+        // The semaphore is never closed.
+        let permit = self
+            .photo_decodes
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::Cancelled)?;
+        // The copy owns the slot: when the caller drops this future the
+        // decode goes on, and stays counted until it ends.
+        crate::cpu::run_cpu(move || {
+            let made = crate::diagnostics::recovering(|| crate::photos::display_copy(&dir, &src));
+            drop(permit);
+            made
+        })
+        .await
+    }
+
+    /// Tests: takes every display-copy decode slot until the permit drops,
+    /// so [`Engine::photo_display`] calls that need a decode wait. `None`
+    /// never happens (the gate is never closed).
+    #[doc(hidden)]
+    pub async fn hold_photo_decodes(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.photo_decodes
+            .clone()
+            .acquire_many_owned(crate::photos::DISPLAY_DECODES)
+            .await
+            .ok()
     }
 
     /// Removes a photo.
