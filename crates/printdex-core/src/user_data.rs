@@ -322,12 +322,20 @@ impl Engine {
             return Ok(ready);
         }
         // The semaphore is never closed.
-        let _permit = self
+        let permit = self
             .photo_decodes
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| CoreError::Cancelled)?;
-        crate::cpu::run_cpu(move || crate::photos::display_copy(&dir, &src)).await
+        // The copy owns the slot: when the caller drops this future the
+        // decode goes on, and stays counted until it ends.
+        crate::cpu::run_cpu(move || {
+            let made = crate::photos::display_copy(&dir, &src);
+            drop(permit);
+            made
+        })
+        .await
     }
 
     /// Tests: takes every display-copy decode slot until the permit drops,

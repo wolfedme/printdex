@@ -211,3 +211,54 @@ async fn photo_display_on_a_full_disk_is_disk_full() {
     let shown = engine.photo_display(&photo.path).await.unwrap();
     assert!(shown.starts_with(&display));
 }
+
+#[tokio::test]
+async fn dropped_photo_display_keeps_its_decode_slot_until_the_copy_ends() {
+    use printdex_core::fsx::faults::{self, Action, Op};
+    use std::sync::{Mutex, mpsc};
+    let (d, engine, a) = fx().await;
+    let src = d.path().join("wide.png");
+    write_png(&src, 2100, 100);
+    let photo = engine.add_photo(a, &src).await.unwrap();
+    let display = d.path().join("data/photos/display");
+    fs::create_dir_all(&display).unwrap();
+    // The copy stops just before it writes, until told to go on.
+    let (started_tx, started) = mpsc::channel::<()>();
+    let (go, go_rx) = mpsc::channel::<()>();
+    let (started_tx, go_rx) = (Mutex::new(started_tx), Mutex::new(go_rx));
+    let _g = faults::arm(
+        &display,
+        Op::Write,
+        0,
+        Action::Before(Box::new(move |_| {
+            let _ = started_tx.lock().unwrap().send(());
+            let _ = go_rx.lock().unwrap().recv();
+        })),
+    );
+    let e2 = engine.clone();
+    let path = photo.path.clone();
+    let call = tokio::spawn(async move { e2.photo_display(&path).await });
+    tokio::task::spawn_blocking(move || started.recv().unwrap())
+        .await
+        .unwrap();
+    // The app drops the call (the tile scrolled away); the copy goes on.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            engine.hold_photo_decodes()
+        )
+        .await
+        .is_err(),
+        "the slot was given back while the copy still ran"
+    );
+    go.send(()).unwrap();
+    let all = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        engine.hold_photo_decodes(),
+    )
+    .await
+    .unwrap();
+    assert!(all.is_some());
+}

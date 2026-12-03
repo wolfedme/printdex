@@ -309,7 +309,7 @@ fn budget_limits(permit_mib: u32, max_triangles: u64, per_triangle: u64) -> prin
 /// compact OBJ), once more holding the whole budget. Either way the load
 /// stays within the budget.
 async fn budgeted<T, F>(
-    budget: &Semaphore,
+    budget: &Arc<Semaphore>,
     weight: u32,
     max_triangles: u64,
     per_triangle: u64,
@@ -322,13 +322,20 @@ where
     let job = Arc::new(job);
     let mut mib = permit_for(weight, per_triangle);
     loop {
-        let Ok(permit) = budget.acquire_many(mib).await else {
+        let Ok(permit) = budget.clone().acquire_many_owned(mib).await else {
             return Err(ThumbFailure::Unreadable);
         };
         let limits = budget_limits(mib, max_triangles, per_triangle);
         let run = job.clone();
-        let result = run_cpu(move || crate::diagnostics::recovering(|| run(limits))).await;
-        drop(permit);
+        // The job owns the permit: a dropped future (the viewer aborts a
+        // load when the selection changes) leaves the job running, and
+        // its memory stays counted until it ends.
+        let result = run_cpu(move || {
+            let result = crate::diagnostics::recovering(|| run(limits));
+            drop(permit);
+            result
+        })
+        .await;
         match result {
             Err(ThumbFailure::TooLarge)
                 if mib < BUDGET_MIB
@@ -357,7 +364,7 @@ struct Inner {
     dir: PathBuf,
     queue: Mutex<Queue>,
     wake: Notify,
-    budget: Semaphore,
+    budget: Arc<Semaphore>,
     gpu: Arc<Gpu>,
     /// Cache size limit in bytes.
     limit: AtomicU64,
@@ -457,7 +464,7 @@ impl ThumbnailService {
             dir: cache_dir.join("thumbs").join(CACHE_VERSION),
             queue: Mutex::new(Queue::default()),
             wake: Notify::new(),
-            budget: Semaphore::new(BUDGET_MIB as usize),
+            budget: Arc::new(Semaphore::new(BUDGET_MIB as usize)),
             gpu: Arc::new(Gpu::default()),
             limit: AtomicU64::new(DEFAULT_CACHE_LIMIT),
             dirty: AtomicBool::new(true),
@@ -775,7 +782,7 @@ fn read_image_capped(path: &Path) -> Result<Vec<u8>, ThumbFailure> {
 /// pixels plus `encoded` bytes of file data. `read` runs only once the
 /// permits are held, so queued images keep no file data in memory.
 async fn budgeted_image<R>(
-    budget: &Semaphore,
+    budget: &Arc<Semaphore>,
     dims: (u32, u32),
     encoded: u64,
     read: R,
@@ -786,18 +793,22 @@ where
     let mib = image_weight(dims.0, dims.1)
         .saturating_add(mib(encoded as f64))
         .min(BUDGET_MIB);
-    let Ok(permit) = budget.acquire_many(mib).await else {
+    let Ok(permit) = budget.clone().acquire_many_owned(mib).await else {
         return Err(ThumbFailure::Unreadable);
     };
-    let result = run_cpu(move || crate::diagnostics::recovering(|| image_to_png(&read()?))).await;
-    drop(permit);
-    result
+    // Owned by the job, as in [`budgeted`].
+    run_cpu(move || {
+        let result = crate::diagnostics::recovering(|| image_to_png(&read()?));
+        drop(permit);
+        result
+    })
+    .await
 }
 
 /// The thumbnail PNG of the image file at `path` (`size` bytes when
 /// listed), its header read before anything is decoded or held.
 async fn budgeted_image_file(
-    budget: &Semaphore,
+    budget: &Arc<Semaphore>,
     path: PathBuf,
     size: u64,
 ) -> Result<Vec<u8>, ThumbFailure> {
@@ -815,7 +826,10 @@ async fn budgeted_image_file(
 }
 
 /// The thumbnail PNG of an image already in memory.
-async fn budgeted_image_bytes(budget: &Semaphore, bytes: Vec<u8>) -> Result<Vec<u8>, ThumbFailure> {
+async fn budgeted_image_bytes(
+    budget: &Arc<Semaphore>,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, ThumbFailure> {
     let dims = image_dimensions(Cursor::new(&bytes))?;
     let len = bytes.len() as u64;
     budgeted_image(budget, dims, len, move || Ok(bytes)).await
@@ -1391,7 +1405,7 @@ mod tests {
 
     #[tokio::test]
     async fn underweighted_load_retries_with_the_whole_budget() {
-        let budget = Semaphore::new(BUDGET_MIB as usize);
+        let budget = Arc::new(Semaphore::new(BUDGET_MIB as usize));
         let full = budget_limits(BUDGET_MIB, u64::MAX, THUMBNAIL).max_triangles;
         // Needs more than one MiB holds: retried once with everything.
         let need = |n: u64| {
@@ -1418,6 +1432,73 @@ mod tests {
             Err(ThumbFailure::TooLarge)
         );
         assert_eq!(budget.available_permits(), BUDGET_MIB as usize);
+    }
+
+    #[tokio::test]
+    async fn dropped_load_keeps_its_permit_until_the_job_ends() {
+        let budget = Arc::new(Semaphore::new(BUDGET_MIB as usize));
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let (finish, finish_rx) = std::sync::mpsc::channel::<()>();
+        let finish_rx = std::sync::Mutex::new(finish_rx);
+        let started_tx = std::sync::Mutex::new(started_tx);
+        let b = budget.clone();
+        let task = tokio::spawn(async move {
+            budgeted(&b, 10, u64::MAX, THUMBNAIL, move |_| {
+                let _ = started_tx.lock().unwrap().send(());
+                let _ = finish_rx.lock().unwrap().recv();
+                Ok(())
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started.recv().unwrap())
+            .await
+            .unwrap();
+        // The viewer aborts a load when the selection changes.
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let held = BUDGET_MIB as usize - permit_for(10, THUMBNAIL) as usize;
+        assert_eq!(
+            budget.available_permits(),
+            held,
+            "freed while still parsing"
+        );
+        finish.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while budget.available_permits() != BUDGET_MIB as usize {
+            assert!(std::time::Instant::now() < deadline, "never given back");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_image_decode_keeps_its_permit_until_the_job_ends() {
+        let budget = Arc::new(Semaphore::new(BUDGET_MIB as usize));
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let (finish, finish_rx) = std::sync::mpsc::channel::<()>();
+        let b = budget.clone();
+        let task = tokio::spawn(async move {
+            budgeted_image(&b, (4000, 3000), 0, move || {
+                let _ = started_tx.send(());
+                let _ = finish_rx.recv();
+                Err(ThumbFailure::Invalid)
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started.recv().unwrap())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            budget.available_permits() < BUDGET_MIB as usize,
+            "freed while decoding"
+        );
+        finish.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while budget.available_permits() != BUDGET_MIB as usize {
+            assert!(std::time::Instant::now() < deadline, "never given back");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     fn png_header(w: u32, h: u32) -> Vec<u8> {
@@ -1458,7 +1539,7 @@ mod tests {
         let bytes = png_header(16_000, 16_000);
         assert_eq!(image_dimensions(Cursor::new(&bytes)), Ok((16_000, 16_000)));
         // Another load holds some budget: the huge image must wait for it.
-        let budget = Semaphore::new(BUDGET_MIB as usize);
+        let budget = Arc::new(Semaphore::new(BUDGET_MIB as usize));
         let held = budget.acquire_many(1).await.unwrap();
         let waiting = budgeted_image_bytes(&budget, bytes.clone());
         let timed = tokio::time::timeout(std::time::Duration::from_millis(100), waiting).await;
