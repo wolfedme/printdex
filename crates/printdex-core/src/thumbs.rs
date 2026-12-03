@@ -209,10 +209,12 @@ impl Queue {
 /// Memory weight of loading a file, in MiB, capped at the whole budget.
 pub(crate) fn weight(format: PrintableFormat, size: u64) -> u32 {
     // Rough bytes in memory per byte on disk: binary STL holds 36 of every
-    // 50 bytes plus projected positions; 3MF is compressed XML.
+    // 50 bytes plus projected positions; a plain OBJ spends 35 to 40 bytes
+    // on disk per triangle against 48 counted in memory; 3MF is
+    // compressed XML.
     let factor = match format {
         PrintableFormat::Stl => 1.5,
-        PrintableFormat::Obj => 1.0,
+        PrintableFormat::Obj => 2.0,
         PrintableFormat::ThreeMf => 6.0,
     };
     mib(size as f64 * factor)
@@ -1312,6 +1314,40 @@ mod tests {
             budget_limits(BUDGET_MIB, VIEWER_MAX_TRIANGLES),
             printdex_mesh::Limits::for_bytes(u64::from(BUDGET_MIB) << 20)
         );
+    }
+
+    /// An OBJ grid of `2 * (n - 1)^2` triangles written the way common
+    /// exporters write one: six decimals, plain `f a b c` faces.
+    fn obj_grid(dir: &Path, n: usize) -> PathBuf {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        for y in 0..n {
+            for x in 0..n {
+                let (fx, fy) = (x as f64 * 0.137 - 30.0, y as f64 * 0.113 - 25.0);
+                let z = (fx * 0.2).sin() * (fy * 0.3).cos() * 4.0;
+                writeln!(s, "v {fx:.6} {fy:.6} {z:.6}").unwrap();
+            }
+        }
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                let a = y * n + x + 1;
+                let (b, c, d) = (a + 1, a + n, a + n + 1);
+                writeln!(s, "f {a} {b} {d}\nf {a} {d} {c}").unwrap();
+            }
+        }
+        let path = dir.join("grid.obj");
+        std::fs::write(&path, s).unwrap();
+        path
+    }
+
+    #[test]
+    fn typical_obj_loads_at_its_first_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = obj_grid(dir.path(), 501);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let permit = weight(PrintableFormat::Obj, size);
+        let mesh = load_mesh(&path, PrintableFormat::Obj, budget_limits(permit, u64::MAX)).unwrap();
+        assert_eq!(mesh.triangles(), 500_000);
     }
 
     #[tokio::test]
