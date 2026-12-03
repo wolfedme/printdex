@@ -198,6 +198,7 @@ async fn network_library_rescans_on_timer() {
     let mut rx = f.engine.subscribe();
     let monitor = f.engine.start_monitor_with(fast());
     let t = Instant::now();
+    wait_caught_up(&mut rx).await;
     let summary = next(&mut rx, Duration::from_secs(10), finished)
         .await
         .expect("a timed rescan");
@@ -250,14 +251,27 @@ async fn offline_then_online_triggers_rescan() {
 #[tokio::test(flavor = "multi_thread")]
 async fn watch_failure_falls_back_to_timer() {
     let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    // Changed while Printdex was closed: the timer mode catches up at start
+    // too, not only after its first period.
+    touch(&f.root, "Gear/gear.stl");
     let mut rx = f.engine.subscribe();
     let monitor = f.engine.start_monitor_with(MonitorConfig {
         fail_watch: true,
         ..fast()
     });
+    let t = Instant::now();
     let summary = next(&mut rx, Duration::from_secs(10), finished)
         .await
-        .expect("a timed rescan instead of watching");
+        .expect("a catch-up rescan instead of watching");
+    assert!(!summary.partial);
+    assert_eq!(summary.models_added, 1, "Gear");
+    assert!(
+        t.elapsed() < Duration::from_millis(700),
+        "before the first timer period"
+    );
+    let summary = next(&mut rx, Duration::from_secs(10), finished)
+        .await
+        .expect("then timed rescans");
     assert!(!summary.partial);
     monitor.stop().await;
 }
@@ -379,4 +393,39 @@ fn watch_limit_preflight_picks_timer_mode() {
         too_many.to_string().contains("801") && too_many.to_string().contains("1000"),
         "the logged reason names both: {too_many}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overflow_during_a_scan_causes_one_follow_up_not_a_chain() {
+    let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    let mut rx = f.engine.subscribe();
+    // Every scan's walk overflows the watcher's queue (reported once the
+    // debounce is over, while the catch-up runs). One follow-up rescans for
+    // it; the follow-up's own overflow postpones the next full rescan by 15
+    // "minutes" (15 s here) instead of starting another one at once.
+    let monitor = f.engine.start_monitor_with(MonitorConfig {
+        fake_overflow_on_scan: true,
+        minute: Duration::from_secs(1),
+        ..fast()
+    });
+    let mut full = 0;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while let Some(s) = next(
+        &mut rx,
+        deadline.saturating_duration_since(Instant::now()),
+        finished,
+    )
+    .await
+    {
+        assert!(!s.partial);
+        full += 1;
+    }
+    assert_eq!(full, 2, "the catch-up and one follow-up");
+    // Real changes are still seen at once.
+    touch(&f.root, "Hook/hook-v2.stl");
+    let summary = next(&mut rx, Duration::from_secs(10), finished)
+        .await
+        .expect("a rescan for the change");
+    assert!(summary.partial);
+    monitor.stop().await;
 }
