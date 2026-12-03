@@ -9,6 +9,19 @@ use crate::ids::{AttemptId, PhotoId};
 /// Largest photo accepted, in bytes.
 pub const MAX_PHOTO_BYTES: u64 = 25 * 1024 * 1024;
 
+/// Largest photo accepted, in pixels (width × height): a small file can
+/// declare a picture that takes gigabytes to decode.
+pub const MAX_PHOTO_PIXELS: u64 = 100_000_000;
+
+/// Longest edge, in pixels, of the copy of a photo the app shows.
+pub const DISPLAY_EDGE: u32 = 2048;
+
+/// Most memory one display-copy decode may allocate.
+const DECODE_MAX_ALLOC: u64 = 512 << 20;
+
+/// Folder under the photo folder that holds display copies.
+pub(crate) const DISPLAY_DIR: &str = "display";
+
 /// The stored file extension for an image's bytes, by content (not name).
 pub fn photo_extension(head: &[u8]) -> Option<&'static str> {
     match image::guess_format(head).ok()? {
@@ -43,6 +56,7 @@ pub fn store_photo(
         .and_then(|mut f| f.read(&mut head))
         .map_err(io)?;
     let ext = photo_extension(head.get(..n).unwrap_or_default()).ok_or(CoreError::PhotoInvalid)?;
+    check_pixels(dimensions(src)?)?;
     let dir = photo_dir.join(attempt.to_string());
     let full = |path: PathBuf, source: std::io::Error| {
         if crate::fsx::is_storage_full(&source) {
@@ -62,10 +76,133 @@ pub fn store_photo(
     Ok(name)
 }
 
+/// The width and height an image file declares, read from its header
+/// only.
+fn dimensions(path: &Path) -> Result<(u32, u32)> {
+    image::ImageReader::open(path)
+        .map_err(|source| CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .with_guessed_format()
+        .map_err(|_| CoreError::PhotoInvalid)?
+        .into_dimensions()
+        .map_err(|_| CoreError::PhotoInvalid)
+}
+
+/// [`CoreError::PhotoTooLarge`] when `w`×`h` is over [`MAX_PHOTO_PIXELS`].
+fn check_pixels((width, height): (u32, u32)) -> Result<()> {
+    if u64::from(width) * u64::from(height) > MAX_PHOTO_PIXELS {
+        return Err(CoreError::PhotoTooLarge { width, height });
+    }
+    Ok(())
+}
+
+/// Extensions a display copy can have.
+const DISPLAY_EXTS: [&str; 2] = ["jpg", "png"];
+
+/// The display copy's file stem for `src`: a hash of its path, size and
+/// modification time.
+fn display_stem(src: &Path, meta: &std::fs::Metadata) -> String {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let mut key = src.to_string_lossy().into_owned().into_bytes();
+    key.extend_from_slice(&meta.len().to_le_bytes());
+    key.extend_from_slice(&mtime.to_le_bytes());
+    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&key))
+}
+
+/// The file to show for the photo at `src`: `src` itself when its long edge
+/// is at most [`DISPLAY_EDGE`], otherwise a scaled copy in `display_dir`
+/// (made on first use, then reused). Blocking and CPU-heavy.
+///
+/// The copy is named by a hash of `src`'s path, size and modification time,
+/// so a changed file gets a new copy.
+pub fn display_copy(display_dir: &Path, src: &Path) -> Result<PathBuf> {
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| CoreError::Io { path, source }
+    };
+    let meta = std::fs::metadata(src).map_err(io(src))?;
+    if !meta.is_file() || meta.len() > MAX_PHOTO_BYTES {
+        return Err(CoreError::PhotoInvalid);
+    }
+    let (w, h) = dimensions(src)?;
+    check_pixels((w, h))?;
+    if w.max(h) <= DISPLAY_EDGE {
+        return Ok(src.to_path_buf());
+    }
+    let stem = display_stem(src, &meta);
+    for ext in DISPLAY_EXTS {
+        let done = display_dir.join(format!("{stem}.{ext}"));
+        if done.is_file() {
+            return Ok(done);
+        }
+    }
+
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::open(src)
+        .map_err(io(src))?
+        .with_guessed_format()
+        .map_err(|_| CoreError::PhotoInvalid)?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(DECODE_MAX_ALLOC);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|_| CoreError::PhotoInvalid)?;
+    let orientation = decoder.orientation().ok();
+    let mut img =
+        image::DynamicImage::from_decoder(decoder).map_err(|_| CoreError::PhotoInvalid)?;
+    if let Some(o) = orientation {
+        img.apply_orientation(o);
+    }
+    let small = img.thumbnail(DISPLAY_EDGE, DISPLAY_EDGE);
+    drop(img);
+    let mut out = std::io::Cursor::new(Vec::new());
+    let ext = if small.color().has_alpha() {
+        small
+            .to_rgba8()
+            .write_to(&mut out, image::ImageFormat::Png)
+            .map_err(|_| CoreError::PhotoInvalid)?;
+        "png"
+    } else {
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88)
+            .encode_image(&small.to_rgb8())
+            .map_err(|_| CoreError::PhotoInvalid)?;
+        "jpg"
+    };
+    let dest = display_dir.join(format!("{stem}.{ext}"));
+    let full = |path: PathBuf, source: std::io::Error| {
+        if crate::fsx::is_storage_full(&source) {
+            CoreError::DiskFull(display_dir.to_path_buf())
+        } else {
+            CoreError::Io { path, source }
+        }
+    };
+    std::fs::create_dir_all(display_dir).map_err(|e| full(display_dir.to_path_buf(), e))?;
+    crate::fsx::durable_write(&dest, &out.into_inner(), crate::fsx::Durability::Cache)
+        .map_err(|e| full(dest.clone(), e))?;
+    Ok(dest)
+}
+
 /// Deletes stored photo files and empty attempt folders. Blocking; errors are
 /// logged.
 pub fn delete_files(paths: &[std::path::PathBuf]) {
     for p in paths {
+        // A stored photo is `<photo_dir>/<attempt>/<file>`; its display
+        // copy, if any, is in `<photo_dir>/display/`.
+        if let (Ok(meta), Some(photo_dir)) =
+            (std::fs::metadata(p), p.parent().and_then(Path::parent))
+        {
+            let stem = display_stem(p, &meta);
+            for ext in DISPLAY_EXTS {
+                // Safe because the name is this photo's own display-copy hash.
+                let _ =
+                    std::fs::remove_file(photo_dir.join(DISPLAY_DIR).join(format!("{stem}.{ext}")));
+            }
+        }
         // Safe because callers pass only photos whose rows a delete (here or synced) already removed.
         if let Err(e) = std::fs::remove_file(p)
             && e.kind() != std::io::ErrorKind::NotFound

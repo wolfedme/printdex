@@ -475,18 +475,9 @@ fn entry<'a>(
         let mut photos = row![].spacing(theme::S3);
         for ph in &a.photos {
             photos = photos.push(
-                mouse_area(
-                    container(
-                        image(image::Handle::from_path(&ph.path))
-                            .width(PHOTO)
-                            .height(PHOTO)
-                            .content_fit(iced::ContentFit::Cover),
-                    )
-                    .clip(true)
-                    .style(move |_| p.well()),
-                )
-                .interaction(iced::mouse::Interaction::Pointer)
-                .on_press(pr(Pr::OpenPhoto(ph.path.clone()))),
+                mouse_area(photo_box(p, app.prints.shown_photo(&ph.path)))
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .on_press(pr(Pr::OpenPhoto(ph.path.clone()))),
             );
         }
         col = col.push(photos.wrap().vertical_spacing(theme::S3));
@@ -1123,10 +1114,18 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         };
         let mut photos = row![].spacing(theme::S3);
         for ph in existing {
-            photos = photos.push(photo_tile(p, &ph.path, pr(Pr::RemovePhoto(ph.id))));
+            photos = photos.push(photo_tile(
+                p,
+                app.prints.shown_photo(&ph.path),
+                pr(Pr::RemovePhoto(ph.id)),
+            ));
         }
         for (i, path) in f.photos.iter().enumerate() {
-            photos = photos.push(photo_tile(p, path, pr(Pr::RemovePendingPhoto(i))));
+            photos = photos.push(photo_tile(
+                p,
+                app.prints.shown_photo(path),
+                pr(Pr::RemovePendingPhoto(i)),
+            ));
         }
         body = body.push(photos.wrap().vertical_spacing(theme::S3));
         body = body.push(
@@ -1191,16 +1190,32 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
     .into()
 }
 
-fn photo_tile<'a>(p: Palette, path: &std::path::Path, remove: Message) -> Element<'a, Message> {
-    iced::widget::stack![
-        container(
-            image(image::Handle::from_path(path))
-                .width(PHOTO)
-                .height(PHOTO)
-                .content_fit(iced::ContentFit::Cover),
-        )
+/// A photo square: the bounded display file once loaded, an empty well
+/// while it loads or when it can't be shown.
+fn photo_box<'a>(p: Palette, shown: Option<&std::path::Path>) -> Element<'a, Message> {
+    let inner: Element<'a, Message> = match shown {
+        Some(path) => image(image::Handle::from_path(path))
+            .width(PHOTO)
+            .height(PHOTO)
+            .content_fit(iced::ContentFit::Cover)
+            .into(),
+        None => Space::new().into(),
+    };
+    container(inner)
+        .width(PHOTO)
+        .height(PHOTO)
         .clip(true)
-        .style(move |_| p.well()),
+        .style(move |_| p.well())
+        .into()
+}
+
+fn photo_tile<'a>(
+    p: Palette,
+    shown: Option<&std::path::Path>,
+    remove: Message,
+) -> Element<'a, Message> {
+    iced::widget::stack![
+        photo_box(p, shown),
         container(
             button(icons::icon(Icon::Close, theme::ICON_CHIP, p.n.ink))
                 .padding(2)

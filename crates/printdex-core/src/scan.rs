@@ -340,6 +340,10 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
             max: *max,
         },
         CoreError::PhotoInvalid => CoreError::PhotoInvalid,
+        CoreError::PhotoTooLarge { width, height } => CoreError::PhotoTooLarge {
+            width: *width,
+            height: *height,
+        },
         CoreError::DataTooNew(p) => CoreError::DataTooNew(p.clone()),
         CoreError::DataCorrupt(p) => CoreError::DataCorrupt(p.clone()),
         CoreError::DataReadOnly(p) => CoreError::DataReadOnly(p.clone()),

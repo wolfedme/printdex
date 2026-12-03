@@ -15,6 +15,7 @@ mod file_ops;
 mod identity;
 mod monitor;
 mod open;
+mod photos_bounds;
 mod prints;
 mod sidecars;
 mod supervise;

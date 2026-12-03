@@ -431,6 +431,7 @@ form-error-outcome = Pick how it went: Success, Partial or Failed.
 form-error-duration = Write the print time like 2h 15m, or in minutes.
 form-error-date = Use a date like 2026-11-17, today or earlier.
 form-error-photo = That photo can’t be added. Use PNG, JPEG or WebP.
+form-error-photo-too-large = This photo is too large ({ $width } × { $height } pixels).
 card-supports = Supports
 card-printed = Printed { $n }×
 list-last-print = Last print

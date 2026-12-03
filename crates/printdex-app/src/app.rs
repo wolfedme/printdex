@@ -678,7 +678,8 @@ impl App {
         let task = self.handle(message);
         self.request_thumbnails();
         let viewer = self.sync_viewer();
-        Task::batch([task, viewer])
+        let photos = self.request_photos();
+        Task::batch([task, viewer, photos])
     }
 
     /// Loads the selected part into the 3D preview, or closes the preview
@@ -2072,6 +2073,9 @@ pub fn error_text(e: &CoreError) -> String {
         CoreError::CollectionExists => t("error-collection-exists"),
         CoreError::CollectionNameInvalid => t("error-collection-name"),
         CoreError::TextTooLong => t("error-text-too-long"),
+        e @ CoreError::PhotoTooLarge { .. } => {
+            crate::log_form::error_message(e).map_or_else(|| t("error-other"), |(_, text)| text)
+        }
         CoreError::DiskFull(path) => t_args(
             "error-disk-full",
             &[("path", Arg::str(path.display().to_string()))],

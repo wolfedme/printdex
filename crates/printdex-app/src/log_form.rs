@@ -239,6 +239,16 @@ pub fn error_message(e: &CoreError) -> Option<(Field, String)> {
         CoreError::SettingOutOfRange { field, min, max } => Some(range_message(field, *min, *max)),
         CoreError::TextTooLong => Some((Field::Text, t("error-text-too-long"))),
         CoreError::PhotoInvalid => Some((Field::Text, t("form-error-photo"))),
+        CoreError::PhotoTooLarge { width, height } => Some((
+            Field::Text,
+            t_args(
+                "form-error-photo-too-large",
+                &[
+                    ("width", Arg::str(width.to_string())),
+                    ("height", Arg::str(height.to_string())),
+                ],
+            ),
+        )),
         _ => None,
     }
 }
@@ -671,6 +681,17 @@ impl LogForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_too_large_names_its_size() {
+        let (field, text) = error_message(&CoreError::PhotoTooLarge {
+            width: 30_000,
+            height: 20_000,
+        })
+        .unwrap();
+        assert_eq!(field, Field::Text);
+        assert_eq!(text, "This photo is too large (30000 × 20000 pixels).");
+    }
 
     fn recipe() -> Recipe {
         Recipe {

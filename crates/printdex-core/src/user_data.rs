@@ -5,7 +5,7 @@
 //! [`EngineEvent::ModelDataChanged`] (plus [`EngineEvent::OrganizeChanged`]
 //! when tag or collection lists change).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::db::Library;
 use crate::engine::Engine;
@@ -301,6 +301,18 @@ impl Engine {
             }
         })
         .await
+    }
+
+    /// The file the app should show for the photo at `path`: the photo
+    /// itself when small, otherwise a copy scaled to [`DISPLAY_EDGE`] on
+    /// the long edge, cached under `photos/display/` and made on first
+    /// call (on the CPU pool).
+    ///
+    /// [`DISPLAY_EDGE`]: crate::photos::DISPLAY_EDGE
+    pub async fn photo_display(&self, path: &Path) -> Result<PathBuf> {
+        let dir = self.db.photo_dir().join(crate::photos::DISPLAY_DIR);
+        let src = path.to_path_buf();
+        crate::cpu::run_cpu(move || crate::photos::display_copy(&dir, &src)).await
     }
 
     /// Removes a photo.

@@ -25,7 +25,12 @@ pub(crate) fn stage_files(
     extras: &[std::path::PathBuf],
 ) -> Result<()> {
     if photos.is_dir() {
-        link_tree(photos, &staging.join("photos"))?;
+        // Display copies are a cache, remade on demand: not backed up.
+        link_tree(
+            photos,
+            &staging.join("photos"),
+            Some(crate::photos::DISPLAY_DIR),
+        )?;
     }
     for file in extras {
         if let (true, Some(name)) = (file.is_file(), file.file_name()) {
@@ -37,14 +42,18 @@ pub(crate) fn stage_files(
 
 /// `link_or_copy` for every file under `from` (photos are
 /// `<attempt>/<photo>.<ext>`).
-fn link_tree(from: &Path, to: &Path) -> Result<()> {
+/// A top-level folder named `skip` is left out.
+fn link_tree(from: &Path, to: &Path, skip: Option<&str>) -> Result<()> {
     std::fs::create_dir_all(to).map_err(io(to))?;
     for entry in std::fs::read_dir(from).map_err(io(from))? {
         let entry = entry.map_err(io(from))?;
         let (src, dest) = (entry.path(), to.join(entry.file_name()));
         let kind = entry.file_type().map_err(io(&src))?;
         if kind.is_dir() {
-            link_tree(&src, &dest)?;
+            if skip.is_some_and(|s| entry.file_name() == s) {
+                continue;
+            }
+            link_tree(&src, &dest, None)?;
         } else if kind.is_file() {
             link_or_copy(&src, &dest)?;
         }

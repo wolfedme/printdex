@@ -2,7 +2,8 @@
 //! print" form and attempt photos. The engine stores everything; this keeps
 //! the form and what is expanded or being confirmed.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -101,6 +102,19 @@ pub struct PrintsUi {
     toast_seq: u64,
     /// The attempt just saved, marked for a moment.
     pub fresh: Option<AttemptId>,
+    /// The file shown for each photo: a bounded display copy, or the photo
+    /// itself when small.
+    pub photo_display: HashMap<PathBuf, PathBuf>,
+    /// Photos whose display file was asked for (loading, done or failed).
+    photo_requested: HashSet<PathBuf>,
+}
+
+impl PrintsUi {
+    /// The file to show for `photo`, once it is ready; `None` while it
+    /// loads or when it can't be shown.
+    pub fn shown_photo(&self, photo: &Path) -> Option<&Path> {
+        self.photo_display.get(photo).map(PathBuf::as_path)
+    }
 }
 
 impl PrintsUi {
@@ -157,6 +171,8 @@ pub enum Pr {
     RemoveRecipeNote(usize),
     PickPhotos,
     PhotosPicked(Vec<PathBuf>),
+    /// The display file for a photo, or `None` when it can't be shown.
+    PhotoShown(PathBuf, Option<PathBuf>),
     RemovePendingPhoto(usize),
     /// A file dropped on the window.
     FileDropped(PathBuf),
@@ -239,6 +255,43 @@ impl App {
             }
         }
         names
+    }
+
+    /// Asks the engine for the display file of every photo on screen (the
+    /// open model's attempts and the form's picked photos) not asked for
+    /// yet.
+    pub fn request_photos(&mut self) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let id = self.open_model_id();
+        let mut wanted: Vec<PathBuf> = Vec::new();
+        if let Some((_, data)) = self.org.data.as_ref().filter(|(m, _)| Some(*m) == id) {
+            for a in &data.attempts {
+                wanted.extend(a.photos.iter().map(|p| p.path.clone()));
+            }
+        }
+        if let Some(form) = &self.prints.form {
+            wanted.extend(form.photos.iter().cloned());
+        }
+        let tasks: Vec<_> = wanted
+            .into_iter()
+            .filter(|p| self.prints.photo_requested.insert(p.clone()))
+            .map(|path| {
+                let engine = engine.clone();
+                Task::perform(
+                    async move {
+                        let shown = engine.photo_display(&path).await;
+                        if let Err(e) = &shown {
+                            tracing::debug!(path = %path.display(), error = %e, "photo not shown");
+                        }
+                        (path, shown.ok())
+                    },
+                    |(path, shown)| Message::Prints(Pr::PhotoShown(path, shown)),
+                )
+            })
+            .collect();
+        Task::batch(tasks)
     }
 
     /// Loads printer names for suggestions.
@@ -584,6 +637,12 @@ impl App {
                 })
             }
             Pr::RemovePhoto(p) => run(engine, move |e| async move { e.remove_photo(p).await }),
+            Pr::PhotoShown(path, shown) => {
+                if let Some(shown) = shown {
+                    self.prints.photo_display.insert(path, shown);
+                }
+                Task::none()
+            }
             Pr::OpenPhoto(path) => crate::app::launch(move || opener::open(&path)),
             Pr::Printers(p) => {
                 self.prints.printers = p;
