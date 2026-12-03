@@ -8,6 +8,7 @@ use std::time::Duration;
 use iced::Task;
 use iced::keyboard::Modifiers;
 use iced::widget::{Id, operation};
+use indexmap::IndexSet;
 use printdex_core::{
     CoreError, LibraryId, Material, ModelId, OpKind, OpState, OpSummary, PrintableFormat,
 };
@@ -50,8 +51,13 @@ pub enum Dialog {
 #[derive(Default)]
 pub struct FilesUi {
     /// Models picked with Ctrl/Shift-click, in click order. Empty means
-    /// the selection is just `App::selected`.
-    pub picked: Vec<ModelId>,
+    /// the selection is just `App::selected`. Change it only through
+    /// [`App::set_picked`] and friends, which keep `picked_read_only`.
+    pub picked: IndexSet<ModelId>,
+    /// Whether a picked model is in a read-only library. Kept when the
+    /// selection, the results or the libraries change, so drawing the
+    /// selection bar does not walk the selection.
+    pub picked_read_only: bool,
     /// Where a Shift-click range starts.
     pub anchor: Option<ModelId>,
     pub modifiers: Modifiers,
@@ -191,6 +197,9 @@ impl App {
     /// Whether a library holding any of the action targets was found not
     /// writable by its last scan: Rename, Move and Trash are off then.
     pub fn targets_read_only(&self) -> bool {
+        if !matches!(self.screen, Screen::Model(_)) && !self.files.picked.is_empty() {
+            return self.files.picked_read_only;
+        }
         self.action_targets()
             .iter()
             .filter_map(|id| self.lib_of(*id))
@@ -204,7 +213,7 @@ impl App {
             return vec![id];
         }
         if !self.files.picked.is_empty() {
-            return self.files.picked.clone();
+            return self.files.picked.iter().copied().collect();
         }
         self.selected.into_iter().collect()
     }
@@ -212,6 +221,30 @@ impl App {
     /// Whether `id` is part of a multi-selection.
     pub fn picked(&self, id: ModelId) -> bool {
         self.files.picked.contains(&id)
+    }
+
+    /// Replaces the multi-selection.
+    pub(crate) fn set_picked(&mut self, ids: impl IntoIterator<Item = ModelId>) {
+        self.files.picked = ids.into_iter().collect();
+        self.sync_picked();
+    }
+
+    /// Works out [`FilesUi::picked_read_only`] again: call it when the
+    /// selection, the results or the libraries change.
+    pub(crate) fn sync_picked(&mut self) {
+        let ro: std::collections::HashSet<LibraryId> = self
+            .libraries
+            .iter()
+            .filter(|l| l.read_only)
+            .map(|l| l.id)
+            .collect();
+        self.files.picked_read_only = !ro.is_empty()
+            && !self.files.picked.is_empty()
+            && self
+                .search
+                .hits
+                .iter()
+                .any(|h| ro.contains(&h.library_id) && self.files.picked.contains(&h.id));
     }
 
     fn name_of(&self, id: ModelId) -> String {
@@ -251,14 +284,14 @@ impl App {
                 && let Some(cur) = self.selected
                 && cur != id
             {
-                self.files.picked.push(cur);
+                self.files.picked.insert(cur);
             }
-            if let Some(i) = self.files.picked.iter().position(|p| *p == id) {
-                self.files.picked.remove(i);
-            } else {
-                self.files.picked.push(id);
+            // Removing keeps the click order of the others.
+            if !self.files.picked.shift_remove(&id) {
+                self.files.picked.insert(id);
             }
             self.files.anchor = Some(id);
+            self.sync_picked();
             false
         } else if m.shift() {
             let anchor = self.files.anchor.or(self.selected).unwrap_or(id);
@@ -266,12 +299,13 @@ impl App {
             if let (Some(a), Some(b)) = (pos(anchor), pos(id)) {
                 let (lo, hi) = (a.min(b), a.max(b));
                 if let Some(span) = self.search.hits.get(lo..=hi) {
-                    self.files.picked = span.iter().map(|h| h.id).collect();
+                    let ids: Vec<ModelId> = span.iter().map(|h| h.id).collect();
+                    self.set_picked(ids);
                 }
             }
             false
         } else {
-            self.files.picked.clear();
+            self.set_picked([]);
             self.files.anchor = Some(id);
             true
         }
@@ -286,12 +320,13 @@ impl App {
             }
             Fx::SelectAll => {
                 if self.screen == Screen::Library {
-                    self.files.picked = self.search.hits.iter().map(|h| h.id).collect();
+                    let ids: Vec<ModelId> = self.search.hits.iter().map(|h| h.id).collect();
+                    self.set_picked(ids);
                 }
                 Task::none()
             }
             Fx::ClearSelection => {
-                self.files.picked.clear();
+                self.set_picked([]);
                 Task::none()
             }
             Fx::AskRename => {
@@ -439,7 +474,7 @@ impl App {
                 // The engine's FileOpDone brings the toast.
                 self.files.busy = false;
                 self.files.dialog = None;
-                self.files.picked.clear();
+                self.set_picked([]);
                 Task::none()
             }
             Fx::Done(Err(e)) => {

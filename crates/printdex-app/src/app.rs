@@ -334,6 +334,9 @@ pub struct App {
     /// Refreshes done for model changes (tests).
     #[cfg(test)]
     pub change_refreshes: Vec<ChangeRefresh>,
+    /// The text of each search run (tests).
+    #[cfg(test)]
+    pub search_runs: Vec<String>,
     /// Active filter chips, in the order they were added.
     pub chips: Vec<Chip>,
     pub filter_menu: bool,
@@ -559,6 +562,9 @@ pub enum Message {
     /// [`CHANGE_WINDOW`] closed: show the model changes gathered in it.
     ChangesSettled,
     SearchChanged(String),
+    /// [`crate::search::SEARCH_DEBOUNCE`] passed after the keystroke that
+    /// started this query run.
+    SearchSettled(u64),
     Results(Ticket, Result<(Vec<ModelHit>, u64), Arc<CoreError>>),
     SelectScope(Scope),
     /// A sort picked inside a collection (not saved).
@@ -689,6 +695,8 @@ impl App {
             changes: PendingChanges::default(),
             #[cfg(test)]
             change_refreshes: Vec::new(),
+            #[cfg(test)]
+            search_runs: Vec::new(),
             motion: {
                 let mut m = Motion::new(std::time::Instant::now());
                 m.reduce = settings.reduce_motion;
@@ -1022,6 +1030,7 @@ impl App {
                     .collect();
                 let checks: Vec<_> = checks.into_iter().chain(skips).collect();
                 self.libraries = libraries;
+                self.sync_picked();
                 self.counts = counts;
                 self.offline
                     .retain(|id, _| self.libraries.iter().any(|l| l.id == *id));
@@ -1032,6 +1041,8 @@ impl App {
                 }
                 Task::batch(checks)
             }
+            // A newer query started: drop these before any other work.
+            Message::Results(ticket, _) if !self.search.is_current(&ticket) => Task::none(),
             Message::Libraries(Err(e)) | Message::Results(_, Err(e)) => {
                 self.show_error(&e);
                 self.search.loading = false;
@@ -1060,6 +1071,10 @@ impl App {
                 }
             }
             Message::SearchChanged(text) => match self.search.update(|q| q.text = text) {
+                Some(ticket) => self.debounce_search(ticket),
+                None => Task::none(),
+            },
+            Message::SearchSettled(generation) => match self.search.settle(generation) {
                 Some(ticket) => self.run_search(ticket),
                 None => Task::none(),
             },
@@ -1071,8 +1086,11 @@ impl App {
                         "library browsable"
                     );
                 }
-                if self.search.accept(&ticket, hits, total) && self.selected_index().is_none() {
-                    self.selected = None;
+                if self.search.accept(&ticket, hits, total) {
+                    if self.selected_index().is_none() {
+                        self.selected = None;
+                    }
+                    self.sync_picked();
                 }
                 Task::none()
             }
@@ -1108,6 +1126,7 @@ impl App {
                 let id = lib.id;
                 if self.library(id).is_none() {
                     self.libraries.push(lib);
+                    self.sync_picked();
                 }
                 self.scans.insert(id, scan_starting());
                 self.first_scans.insert(id);
@@ -1775,11 +1794,13 @@ impl App {
                 if let Some(l) = self.libraries.iter_mut().find(|l| l.id == lib.id) {
                     *l = lib;
                 }
+                self.sync_picked();
                 let ticket = self.search.refresh();
                 Task::batch([self.load_libraries(), self.run_search(ticket)])
             }
             EngineEvent::LibraryRemoved(id) => {
                 self.libraries.retain(|l| l.id != id);
+                self.sync_picked();
                 self.counts.remove(&id);
                 self.skips.remove(&id);
                 if self.skips_open == Some(id) {
@@ -1890,6 +1911,7 @@ impl App {
                 if let Some(l) = self.libraries.iter_mut().find(|l| l.id == lib.id) {
                     *l = lib;
                 }
+                self.sync_picked();
                 Task::none()
             }
             EngineEvent::ThumbnailReady {
@@ -2137,7 +2159,21 @@ impl App {
         )
     }
 
-    fn run_search(&self, ticket: Ticket) -> Task<Message> {
+    /// Runs typed text once typing rests for
+    /// [`crate::search::SEARCH_DEBOUNCE`]; a later keystroke supersedes it.
+    fn debounce_search(&mut self, ticket: Ticket) -> Task<Message> {
+        let generation = ticket.generation;
+        self.search.debounce(ticket);
+        // The timer starts when the task first runs (it needs the runtime).
+        Task::perform(
+            async { tokio::time::sleep(crate::search::SEARCH_DEBOUNCE).await },
+            move |()| Message::SearchSettled(generation),
+        )
+    }
+
+    fn run_search(&mut self, ticket: Ticket) -> Task<Message> {
+        #[cfg(test)]
+        self.search_runs.push(ticket.query.text.clone());
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
@@ -2669,6 +2705,11 @@ mod tests {
         ids
     }
 
+    /// The multi-selection, in click order.
+    fn picked(a: &App) -> Vec<ModelId> {
+        a.files.picked.iter().copied().collect()
+    }
+
     fn with_mods(a: &mut App, m: keyboard::Modifiers) {
         let _ = a.update(Message::Files(crate::files::Fx::Modifiers(m)));
     }
@@ -2681,9 +2722,9 @@ mod tests {
         assert!(a.files.picked.is_empty(), "a plain click picks one");
         with_mods(&mut a, keyboard::Modifiers::COMMAND);
         let _ = a.update(Message::Select(ids[2]));
-        assert_eq!(a.files.picked, [ids[0], ids[2]]);
+        assert_eq!(picked(&a), [ids[0], ids[2]]);
         let _ = a.update(Message::Select(ids[0]));
-        assert_eq!(a.files.picked, [ids[2]]);
+        assert_eq!(picked(&a), [ids[2]]);
         with_mods(&mut a, keyboard::Modifiers::empty());
         let _ = a.update(Message::Select(ids[3]));
         assert!(a.files.picked.is_empty());
@@ -2697,17 +2738,17 @@ mod tests {
         let _ = a.update(Message::Select(ids[1]));
         with_mods(&mut a, keyboard::Modifiers::SHIFT);
         let _ = a.update(Message::Select(ids[3]));
-        assert_eq!(a.files.picked, &ids[1..=3]);
+        assert_eq!(picked(&a), &ids[1..=3]);
         // Back past the anchor.
         let _ = a.update(Message::Select(ids[0]));
-        assert_eq!(a.files.picked, &ids[0..=1]);
+        assert_eq!(picked(&a), &ids[0..=1]);
         // Enter does not open a multi-selection; Esc clears it.
         let _ = a.update(Message::OpenSelected);
         assert_eq!(a.screen, Screen::Library);
         let _ = a.update(Message::Escape);
         assert!(a.files.picked.is_empty());
         let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
-        assert_eq!(a.files.picked, ids);
+        assert_eq!(picked(&a), ids);
     }
 
     #[test]
@@ -2979,6 +3020,69 @@ mod tests {
         let mut a = app();
         let _ = a.update(Message::SearchChanged("dra".into()));
         assert_eq!(a.search.query.text, "dra");
+        assert!(a.search.loading);
+    }
+
+    #[test]
+    fn typing_debounces_search() {
+        let mut a = app();
+        let mut gens = Vec::new();
+        for text in ["d", "dr", "dra"] {
+            let _ = a.update(Message::SearchChanged(text.into()));
+            gens.push(a.search.generation());
+        }
+        // Nothing runs while typing.
+        assert!(a.search_runs.is_empty());
+        assert!(a.search.loading);
+        // The timers of the earlier keystrokes find their ticket superseded.
+        for &g in &gens[..2] {
+            let _ = a.update(Message::SearchSettled(g));
+        }
+        assert!(a.search_runs.is_empty());
+        let _ = a.update(Message::SearchSettled(gens[2]));
+        assert_eq!(a.search_runs, ["dra"]);
+        // A late duplicate timer runs nothing more.
+        let _ = a.update(Message::SearchSettled(gens[2]));
+        assert_eq!(a.search_runs, ["dra"]);
+    }
+
+    #[test]
+    fn debounced_search_yields_to_a_refresh() {
+        let mut a = app();
+        let _ = a.update(Message::SearchChanged("orc".into()));
+        let typed = a.search.generation();
+        // A refresh in the window runs the typed text at once ...
+        let _ = a.update(Message::SelectScope(Scope::Smart(
+            printdex_core::Smart::NeverPrinted,
+        )));
+        assert_eq!(a.search_runs, ["orc"]);
+        // ... so the keystroke's timer has nothing left to run.
+        let _ = a.update(Message::SearchSettled(typed));
+        assert_eq!(a.search_runs, ["orc"]);
+    }
+
+    #[test]
+    fn superseded_search_results_are_dropped() {
+        let mut a = app();
+        let _ = a.update(Message::SearchChanged("d".into()));
+        let old = Ticket {
+            generation: a.search.generation(),
+            query: a.search.query.clone(),
+        };
+        let _ = a.update(Message::SearchSettled(old.generation));
+        let _ = a.update(Message::SearchChanged("dr".into()));
+        let _ = a.update(Message::Results(
+            old.clone(),
+            Ok((vec![hit("Dog"), hit("Dragon")], 2)),
+        ));
+        assert!(a.search.hits.is_empty());
+        assert!(a.search.loading);
+        // A stale failure neither shows nor stops the newer query.
+        let _ = a.update(Message::Results(
+            old,
+            Err(Arc::new(CoreError::ModelNotFound)),
+        ));
+        assert!(a.error.is_none());
         assert!(a.search.loading);
     }
 
@@ -3513,6 +3617,71 @@ mod tests {
     }
 
     #[test]
+    fn selection_view_is_linear() {
+        let mut a = app();
+        let hits: Vec<ModelHit> = (0..5_000).map(|i| hit(&format!("m{i:04}"))).collect();
+        deliver(&mut a, hits.clone());
+        let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
+        assert_eq!(a.files.picked.len(), 5_000);
+        // What the grid and the selection bar ask on each frame. With a
+        // linear `picked` this was 20 x 12.5M comparisons.
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            assert!(!a.targets_read_only());
+            assert!(hits.iter().all(|h| a.picked(h.id)));
+        }
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_millis(250), "{took:?}");
+    }
+
+    #[test]
+    fn selection_read_only_is_stored_and_follows_changes() {
+        let mut a = app();
+        let (mut ro, rw) = (library("Locked"), library("Open"));
+        ro.read_only = true;
+        let ro_id = ro.id;
+        let _ = a.update(Message::Libraries(Ok((
+            vec![ro.clone(), rw.clone()],
+            Default::default(),
+        ))));
+        let mut hits: Vec<ModelHit> = ["a", "b", "c"].into_iter().map(hit).collect();
+        for h in &mut hits {
+            h.library_id = rw.id;
+        }
+        hits[2].library_id = ro.id;
+        deliver(&mut a, hits.clone());
+        let _ = a.update(Message::Select(hits[0].id));
+        with_mods(&mut a, keyboard::Modifiers::COMMAND);
+        let _ = a.update(Message::Select(hits[1].id));
+        assert!(!a.files.picked_read_only);
+        // A read-only library's model joins the selection ...
+        let _ = a.update(Message::Select(hits[2].id));
+        assert!(a.files.picked_read_only);
+        assert!(a.targets_read_only());
+        // ... and leaves it.
+        let _ = a.update(Message::Select(hits[2].id));
+        assert!(!a.files.picked_read_only);
+        // The library's state changes under the selection.
+        let mut locked = rw.clone();
+        locked.read_only = true;
+        let _ = a.update(Message::Engine(EngineEvent::LibraryChanged(locked)));
+        assert!(a.files.picked_read_only);
+        let _ = a.update(Message::Engine(EngineEvent::LibraryChanged(rw.clone())));
+        assert!(!a.files.picked_read_only);
+        // New results move a picked model into the read-only library.
+        let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
+        assert!(a.files.picked_read_only);
+        hits[2].library_id = rw.id;
+        deliver(&mut a, hits.clone());
+        assert!(!a.files.picked_read_only);
+        hits[0].library_id = ro_id;
+        deliver(&mut a, hits);
+        assert!(a.files.picked_read_only);
+        let _ = a.update(Message::Files(crate::files::Fx::ClearSelection));
+        assert!(!a.files.picked_read_only);
+    }
+
+    #[test]
     fn read_only_library_turns_file_actions_off() {
         let mut a = app();
         let (mut ro, rw) = (library("Locked"), library("Open"));
@@ -3527,12 +3696,12 @@ mod tests {
         a.selected = Some(in_ro.id);
         assert!(a.targets_read_only());
         // One model in a read-only library is enough.
-        a.files.picked = vec![in_rw.id, in_ro.id];
+        a.set_picked([in_rw.id, in_ro.id]);
         assert!(a.targets_read_only());
-        a.files.picked = vec![in_rw.id];
+        a.set_picked([in_rw.id]);
         assert!(!a.targets_read_only());
         // And the actions do nothing there.
-        a.files.picked = vec![in_ro.id];
+        a.set_picked([in_ro.id]);
         let _ = a.update(Message::Files(crate::files::Fx::AskTrash));
         assert!(a.files.dialog.is_none());
     }
