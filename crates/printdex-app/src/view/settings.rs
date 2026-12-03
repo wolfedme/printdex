@@ -1044,6 +1044,10 @@ fn updates(app: &App, p: Palette) -> Element<'_, Message> {
         .size(20)
         .style(move |_, status| p.toggler(status))
         .on_toggle(|on| Message::Updates(Ux::Consent(on)));
+    let pre = toggler(s.update_prereleases)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(|on| Message::Updates(Ux::Prereleases(on)));
     let (status, color) = match &app.updates.state {
         UpdateState::Idle => (t("updates-idle"), p.n.ink_2),
         UpdateState::Checking => (t("updates-checking"), p.n.ink_2),
@@ -1089,6 +1093,12 @@ fn updates(app: &App, p: Palette) -> Element<'_, Message> {
         title,
         widgets::hairline(p),
         setting(p, t("updates-auto"), t("updates-auto-hint"), auto.into()),
+        setting(
+            p,
+            t("updates-prereleases"),
+            t("updates-prereleases-hint"),
+            pre.into()
+        ),
         row![
             text(status)
                 .size(theme::SIZE_BODY)

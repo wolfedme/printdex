@@ -25,6 +25,8 @@ iced.workspace = true
 minisign-verify.workspace = true
 serde_json.workspace = true
 velopack.workspace = true
+# Pre-release order for the update channel; same major velopack uses.
+semver = "1"
 # Only to read velopack's HTTP status errors; same version velopack uses.
 ureq = { version = "3", default-features = false }
 # Codecs for thumbnails (PNG) through iced's image widget.
