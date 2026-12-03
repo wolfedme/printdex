@@ -39,12 +39,6 @@ use std::collections::BTreeMap;
 
 use crate::walk::{FileEntry, FileKind, PrintableFormat};
 
-/// Version of the grouping rule and of what counts as a printable file
-/// (`walk::classify`). Bump it whenever either changes: an unchanged rescan
-/// regroups a library only when the models in the database were written
-/// under another version.
-pub const RULES_VERSION: i64 = 1;
-
 /// How a model maps onto the file system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModelKind {

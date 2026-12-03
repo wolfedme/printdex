@@ -260,29 +260,6 @@ impl Db {
         Ok(())
     }
 
-    /// The [`crate::grouping::RULES_VERSION`] the models of `id` were last
-    /// grouped by (0: never, or before versions were kept).
-    pub(crate) async fn scan_rules(&self, id: LibraryId) -> Result<i64> {
-        let v = sqlx::query_scalar!("SELECT scan_rules FROM libraries WHERE id = ?", id)
-            .fetch_one(self.writer())
-            .await?;
-        self.note_rows(1);
-        Ok(v)
-    }
-
-    /// Records that a full scan grouped the models of `id` by `version`.
-    pub(crate) async fn set_scan_rules(&self, id: LibraryId, version: i64) -> Result<()> {
-        sqlx::query!(
-            "UPDATE libraries SET scan_rules = ? WHERE id = ? AND scan_rules IS NOT ?",
-            version,
-            id,
-            version
-        )
-        .execute(self.writer())
-        .await?;
-        Ok(())
-    }
-
     /// Records when a full scan of `id` finished.
     pub async fn set_last_full_scan(&self, id: LibraryId, at_ms: i64) -> Result<()> {
         let now = now_ms();

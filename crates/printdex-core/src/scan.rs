@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::cpu::run_cpu;
-use crate::db::{Db, KnownFile, Library, SkippedFile};
+use crate::db::{Db, KnownFile, KnownModel, Library, SkippedFile};
 use crate::error::{CoreError, Result};
 use crate::events::{EngineEvent, ScanPhase};
 use crate::fingerprint::{Fingerprint, fingerprint_with};
@@ -129,18 +129,13 @@ pub fn needs_fingerprint(known: &HashMap<&str, &KnownFile>, entry: &FileEntry) -
     }
 }
 
-/// Whether the walked `files` are exactly the present rows in `known`, each
-/// with the size and mtime stored for it, and every other file is still
-/// outside every folder model. A file no model holds (a note next to a
-/// loose part) has no row; it would be new only inside a folder model.
-async fn unchanged_files(
-    db: &Db,
-    lib: crate::ids::LibraryId,
-    files: &[FileEntry],
-    known: &HashMap<&str, &KnownFile>,
-) -> Result<bool> {
+/// Whether every walked printable, and every other walked file with a
+/// present row, matches a present row of the same kind with the size and
+/// mtime stored for it, and no present row is left over. A non-printable
+/// file without a present row may be one no model holds; [`models_match`]
+/// decides.
+fn unchanged_files(files: &[FileEntry], known: &HashMap<&str, &KnownFile>) -> bool {
     let mut matched = 0;
-    let mut loose = std::collections::BTreeSet::new();
     for f in files {
         let is_part = match f.kind {
             FileKind::Sidecar => continue,
@@ -156,24 +151,65 @@ async fn unchanged_files(
             {
                 matched += 1;
             }
-            None if !is_part => {
-                // Each folder it lies in (folder models are never the root).
-                let mut dir = f.rel_path.as_str();
-                while let Some((parent, _)) = dir.rsplit_once('/') {
-                    if !loose.insert(parent) {
-                        break;
-                    }
-                    dir = parent;
-                }
-            }
-            _ => return Ok(false),
+            // A missing asset row stays missing while no model holds the
+            // file again; [`models_match`] checks that.
+            None if !is_part => {}
+            Some(k) if !is_part && !k.is_part && !k.present => {}
+            _ => return false,
         }
     }
-    if matched != known.values().filter(|k| k.present).count() {
-        return Ok(false);
+    matched == known.values().filter(|k| k.present).count()
+}
+
+/// Whether the present `models` and the rows' model ids are exactly what
+/// `groups` makes of `files`: one present model per group, at its path,
+/// with its kind and name, holding each of its files' rows and nothing
+/// else. Checked after [`unchanged_files`], so every present row is one
+/// walked file.
+fn models_match(
+    groups: &[ModelGroup<'_>],
+    files: &[FileEntry],
+    known: &HashMap<&str, &KnownFile>,
+    models: &[KnownModel],
+) -> bool {
+    let present: HashMap<crate::ids::ModelId, &KnownModel> = models
+        .iter()
+        .filter(|m| m.missing_since.is_none())
+        .map(|m| (m.id, m))
+        .collect();
+    if present.len() != groups.len() {
+        return false;
     }
-    let loose: Vec<&str> = loose.into_iter().collect();
-    Ok(!db.any_folder_model(lib, &loose).await?)
+    let mut seen = std::collections::HashSet::with_capacity(groups.len());
+    let mut rows = 0;
+    for g in groups {
+        let mut owners = g.parts.iter().chain(&g.assets).map(|&i| {
+            files
+                .get(i)
+                .and_then(|f| known.get(f.rel_path.as_str()))
+                .filter(|k| k.present)
+                .map(|k| k.model_id)
+        });
+        let Some(Some(id)) = owners.next() else {
+            return false;
+        };
+        if !owners.all(|o| o == Some(id)) {
+            return false;
+        }
+        let Some(m) = present.get(&id) else {
+            return false;
+        };
+        if m.rel_path != g.rel_path
+            || m.kind != g.kind.as_str()
+            || m.name != g.name()
+            || !seen.insert(id)
+        {
+            return false;
+        }
+        rows += g.parts.len() + g.assets.len();
+    }
+    // A row no group holds any more (an asset outside every folder model).
+    rows == known.values().filter(|k| k.present).count()
 }
 
 /// Fingerprints `files[i]` for each `i` in `which` on the rayon pool, and
@@ -520,13 +556,10 @@ async fn run_scan_with(
         .filter(|(_, f)| needs_fingerprint(&known, f))
         .map(|(i, _)| i)
         .collect();
-    // Nothing to read, nothing unreadable and every file as stored: the
-    // models are what the last scan wrote, so grouping and writing are
-    // skipped (the steps after them still run).
-    let unchanged = which.is_empty()
-        && keep.is_empty()
-        && unchanged_files(db, lib.id, &files, &known).await?
-        && db.scan_rules(lib.id).await? == crate::grouping::RULES_VERSION;
+    // Nothing to read, nothing unreadable and every file as stored: if the
+    // stored models are also what grouping makes of the files, nothing is
+    // written (checked below, once grouped).
+    let files_unchanged = which.is_empty() && keep.is_empty() && unchanged_files(&files, &known);
 
     let mut fingerprints = HashMap::with_capacity(which.len());
     let mut materials = HashMap::new();
@@ -594,47 +627,46 @@ async fn run_scan_with(
     }
     let mut sidecar_files = walked_sidecars;
     sweep_sidecar_folders(&lib.path, &sidecar_files).await;
+    // Paths that could not be read this time keep their old shape in the
+    // grouping, so a flaky share never re-roots a model.
+    let opaque: Vec<Opaque> = keep
+        .iter()
+        .map(|rel| {
+            let prefix = format!("{rel}/");
+            Opaque {
+                rel_path: rel.clone(),
+                is_file: known.get(rel.as_str()).is_some_and(|k| k.is_part),
+                had_printables: known
+                    .iter()
+                    .any(|(p, k)| k.is_part && (*p == rel.as_str() || p.starts_with(&prefix))),
+            }
+        })
+        .collect();
+    let groups = group_models_with(&files, &opaque);
+    let models = db.known_models(lib.id, scope.as_deref()).await?;
+    let unchanged = files_unchanged && models_match(&groups, &files, &known, &models);
+    tracing::debug!(unchanged, files = files.len(), "scan compared");
     let stats = if unchanged {
+        progress(ScanPhase::Writing, 0, 0);
         // Parts a file operation left unfilled, as `apply_scan` does.
         db.fill_path_materials().await?;
         ApplyStats::default()
     } else {
-        // Paths that could not be read this time keep their old shape in
-        // the grouping, so a flaky share never re-roots a model.
-        let opaque: Vec<Opaque> = keep
-            .iter()
-            .map(|rel| {
-                let prefix = format!("{rel}/");
-                Opaque {
-                    rel_path: rel.clone(),
-                    is_file: known.get(rel.as_str()).is_some_and(|k| k.is_part),
-                    had_printables: known
-                        .iter()
-                        .any(|(p, k)| k.is_part && (*p == rel.as_str() || p.starts_with(&prefix))),
-                }
-            })
-            .collect();
-        let groups = group_models_with(&files, &opaque);
         progress(ScanPhase::Writing, 0, groups.len());
-        let stats = db
-            .apply_scan(
-                lib.id,
-                ScanWrite {
-                    files: &files,
-                    fingerprints,
-                    materials,
-                    groups,
-                    keep,
-                    scope,
-                },
-                &known_rows,
-            )
-            .await?;
-        if subtrees.is_none() {
-            db.set_scan_rules(lib.id, crate::grouping::RULES_VERSION)
-                .await?;
-        }
-        stats
+        db.apply_scan(
+            lib.id,
+            ScanWrite {
+                files: &files,
+                fingerprints,
+                materials,
+                groups,
+                keep,
+                scope,
+            },
+            &known_rows,
+            &models,
+        )
+        .await?
     };
     // The scan itself is done; a failed list update must not undo that.
     if let Err(e) = db.replace_skips(lib.id, subtrees, &skip_rows).await {

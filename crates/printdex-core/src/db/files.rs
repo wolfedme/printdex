@@ -43,12 +43,40 @@ pub struct KnownFile {
     pub(crate) format: Option<PrintableFormat>,
 }
 
-struct ModelRow {
-    id: ModelId,
-    rel_path: String,
-    name: String,
-    kind: String,
-    missing_since: Option<i64>,
+/// A model row as a scan compares and writes against it.
+#[derive(Clone, Debug)]
+pub(crate) struct KnownModel {
+    pub(crate) id: ModelId,
+    pub(crate) rel_path: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) missing_since: Option<i64>,
+}
+
+/// The two queries of a paged load of `$cols` from `$table`: the first page
+/// (`rel_path >= ?`) and the pages after it (`rel_path > ?`). Each binds the
+/// library, the lower bound, the upper bound and the page size.
+macro_rules! paged {
+    ($cols:literal, $table:literal) => {
+        [
+            concat!(
+                "SELECT ",
+                $cols,
+                " FROM ",
+                $table,
+                " WHERE library_id = ? AND rel_path >= ? AND rel_path < ?",
+                " ORDER BY rel_path LIMIT ?"
+            ),
+            concat!(
+                "SELECT ",
+                $cols,
+                " FROM ",
+                $table,
+                " WHERE library_id = ? AND rel_path > ? AND rel_path < ?",
+                " ORDER BY rel_path LIMIT ?"
+            ),
+        ]
+    };
 }
 
 /// A new model row.
@@ -160,131 +188,132 @@ impl Db {
         page: i64,
     ) -> Result<Vec<KnownFile>> {
         use sqlx::Row;
+        const PARTS: [&str; 2] = paged!(
+            "rel_path, size, mtime_ns, missing_since, id, model_id, fp_hash, material_fp, format",
+            "parts"
+        );
+        const ASSETS: [&str; 2] = paged!(
+            "rel_path, size, mtime_ns, missing_since, id, model_id",
+            "assets"
+        );
         let mut out = Vec::new();
         for (lo, hi) in scope_ranges(scope) {
             for is_part in [true, false] {
-                // Page by path, so sqlx's copy of the rows stays small next
-                // to the decoded ones. Plain queries: this is the largest
-                // load of a rescan, and through the `query!` macro it took
-                // ~3 s for 200k parts against ~1.2 s like this. Only parts
-                // have fingerprints and a format.
-                let mut after: Option<String> = None;
-                loop {
-                    let sql = match (is_part, after.is_some()) {
-                        (true, false) => {
-                            "SELECT rel_path, size, mtime_ns, missing_since, id, model_id,
-                                    fp_hash, material_fp, format
-                             FROM parts WHERE library_id = ? AND rel_path >= ? AND rel_path < ?
-                             ORDER BY rel_path LIMIT ?"
-                        }
-                        (true, true) => {
-                            "SELECT rel_path, size, mtime_ns, missing_since, id, model_id,
-                                    fp_hash, material_fp, format
-                             FROM parts WHERE library_id = ? AND rel_path > ? AND rel_path < ?
-                             ORDER BY rel_path LIMIT ?"
-                        }
-                        (false, false) => {
-                            "SELECT rel_path, size, mtime_ns, missing_since, id, model_id
-                             FROM assets WHERE library_id = ? AND rel_path >= ? AND rel_path < ?
-                             ORDER BY rel_path LIMIT ?"
-                        }
-                        (false, true) => {
-                            "SELECT rel_path, size, mtime_ns, missing_since, id, model_id
-                             FROM assets WHERE library_id = ? AND rel_path > ? AND rel_path < ?
-                             ORDER BY rel_path LIMIT ?"
-                        }
+                let sql = if is_part { PARTS } else { ASSETS };
+                self.load_paged(sql, lib, &lo, &hi, page, |r| {
+                    // Only parts have fingerprints and a format.
+                    let (fp_hash, material_fp, format) = if is_part {
+                        (
+                            r.try_get::<Option<i64>, _>("fp_hash")?
+                                .map(i64::cast_unsigned),
+                            r.try_get::<Option<i64>, _>("material_fp")?
+                                .map(i64::cast_unsigned),
+                            PrintableFormat::from_db(r.try_get("format")?),
+                        )
+                    } else {
+                        (None, None, None)
                     };
-                    let rows = sqlx::query(sql)
-                        .bind(lib)
-                        .bind(after.as_deref().unwrap_or(&lo))
-                        .bind(&hi)
-                        .bind(page)
-                        .fetch_all(self.writer())
-                        .await?;
-                    self.note_rows(rows.len());
-                    for r in &rows {
-                        let (fp_hash, material_fp, format) = if is_part {
-                            (
-                                r.try_get::<Option<i64>, _>(6)?.map(i64::cast_unsigned),
-                                r.try_get::<Option<i64>, _>(7)?.map(i64::cast_unsigned),
-                                PrintableFormat::from_db(r.try_get(8)?),
-                            )
-                        } else {
-                            (None, None, None)
-                        };
-                        out.push(KnownFile {
-                            rel_path: r.try_get(0)?,
-                            size: super::size_from_db(r.try_get(1)?),
-                            mtime_ns: r.try_get(2)?,
-                            present: r.try_get::<Option<i64>, _>(3)?.is_none(),
-                            is_part,
-                            id: r.try_get(4)?,
-                            model_id: r.try_get(5)?,
-                            fp_hash,
-                            material_fp,
-                            format,
-                        });
-                    }
-                    if i64::try_from(rows.len()).unwrap_or(i64::MAX) < page {
-                        break;
-                    }
-                    after = out.last().map(|k| k.rel_path.clone());
-                }
+                    out.push(KnownFile {
+                        rel_path: r.try_get("rel_path")?,
+                        size: super::size_from_db(r.try_get("size")?),
+                        mtime_ns: r.try_get("mtime_ns")?,
+                        present: r.try_get::<Option<i64>, _>("missing_since")?.is_none(),
+                        is_part,
+                        id: r.try_get("id")?,
+                        model_id: r.try_get("model_id")?,
+                        fp_hash,
+                        material_fp,
+                        format,
+                    });
+                    Ok(())
+                })
+                .await?;
             }
         }
         out.retain(|k| in_scope(&k.rel_path, scope));
         Ok(out)
     }
 
-    /// Whether one of `paths` is a present folder model of `lib`.
-    pub(crate) async fn any_folder_model(&self, lib: LibraryId, paths: &[&str]) -> Result<bool> {
-        for chunk in paths.chunks(ROWS_PER_STATEMENT * 5) {
-            let mut q = QueryBuilder::new("SELECT 1 FROM models WHERE library_id = ");
-            q.push_bind(lib)
-                .push(" AND kind = 'folder' AND missing_since IS NULL AND rel_path IN (");
-            push_list(&mut q, chunk);
-            q.push(") LIMIT 1");
-            if q.build().fetch_optional(self.writer()).await?.is_some() {
-                self.note_rows(1);
-                return Ok(true);
-            }
+    /// Every model of `lib` under `scope`, missing or not. Loaded once per
+    /// scan, like [`Db::known_files`].
+    pub(crate) async fn known_models(
+        &self,
+        lib: LibraryId,
+        scope: Option<&[String]>,
+    ) -> Result<Vec<KnownModel>> {
+        use sqlx::Row;
+        const MODELS: [&str; 2] = paged!("id, rel_path, name, kind, missing_since", "models");
+        let mut out = Vec::new();
+        for (lo, hi) in scope_ranges(scope) {
+            self.load_paged(MODELS, lib, &lo, &hi, LOAD_PAGE, |r| {
+                out.push(KnownModel {
+                    id: r.try_get("id")?,
+                    rel_path: r.try_get("rel_path")?,
+                    name: r.try_get("name")?,
+                    kind: r.try_get("kind")?,
+                    missing_since: r.try_get("missing_since")?,
+                });
+                Ok(())
+            })
+            .await?;
         }
-        Ok(false)
+        out.retain(|m| in_scope(&m.rel_path, scope));
+        Ok(out)
     }
 
-    /// Writes a scan's models, parts and assets against `known`, the rows
-    /// [`Db::known_files`] loaded for the scan's scope. Rows are matched by
-    /// relative path and keep their ids; rows the scan did not see are
-    /// marked missing, never deleted. Unchanged rows are not written at all.
-    pub async fn apply_scan(
+    /// Runs a [`paged!`] load over `rel_path` in `lo..hi`, `page` rows per
+    /// query, calling `each` on every row. Paged so sqlx's copy of the rows
+    /// stays small next to the decoded ones; plain queries because these
+    /// are the largest loads of a rescan, and through the `query!` macro
+    /// they took ~3 s for 200k parts against ~1.2 s like this.
+    async fn load_paged(
+        &self,
+        sql: [&'static str; 2],
+        lib: LibraryId,
+        lo: &str,
+        hi: &str,
+        page: i64,
+        mut each: impl FnMut(&sqlx::sqlite::SqliteRow) -> Result<()>,
+    ) -> Result<()> {
+        use sqlx::Row;
+        let [first, next] = sql;
+        let mut after: Option<String> = None;
+        loop {
+            let rows = sqlx::query(if after.is_some() { next } else { first })
+                .bind(lib)
+                .bind(after.as_deref().unwrap_or(lo))
+                .bind(hi)
+                .bind(page)
+                .fetch_all(self.writer())
+                .await?;
+            self.note_rows(rows.len());
+            for r in &rows {
+                each(r)?;
+            }
+            if i64::try_from(rows.len()).unwrap_or(i64::MAX) < page {
+                return Ok(());
+            }
+            after = rows.last().map(|r| r.try_get("rel_path")).transpose()?;
+        }
+    }
+
+    /// Writes a scan's models, parts and assets against `known` and
+    /// `models`, the rows [`Db::known_files`] and [`Db::known_models`]
+    /// loaded for the scan's scope. Rows are matched by relative path and
+    /// keep their ids; rows the scan did not see are marked missing, never
+    /// deleted. Unchanged rows are not written at all.
+    pub(crate) async fn apply_scan(
         &self,
         lib: LibraryId,
         write: ScanWrite<'_>,
         known: &[KnownFile],
+        models: &[KnownModel],
     ) -> Result<ApplyStats> {
         self.note_apply();
-        let scope = write.scope.as_deref();
-        let mut models = Vec::new();
-        for (lo, hi) in scope_ranges(scope) {
-            models.extend(
-                sqlx::query_as!(
-                    ModelRow,
-                    r#"SELECT id as "id!: ModelId", rel_path, name, kind, missing_since
-                       FROM models WHERE library_id = ? AND rel_path >= ? AND rel_path < ?"#,
-                    lib,
-                    lo,
-                    hi
-                )
-                .fetch_all(self.writer())
-                .await?,
-            );
-        }
-        self.note_rows(models.len());
-        models.retain(|m| in_scope(&m.rel_path, scope));
         let (parts, assets): (Vec<&KnownFile>, Vec<&KnownFile>) =
             known.iter().partition(|k| k.is_part);
 
-        let models_by_path: HashMap<&str, &ModelRow> =
+        let models_by_path: HashMap<&str, &KnownModel> =
             models.iter().map(|m| (m.rel_path.as_str(), m)).collect();
         let parts_by_path: HashMap<&str, &KnownFile> =
             parts.iter().map(|p| (p.rel_path.as_str(), *p)).collect();
@@ -314,7 +343,7 @@ impl Db {
         let key_of = |p: &KnownFile| p.fp_hash.map(|h| (p.size, h));
         // Both vectors are built together so `cand_rows[c]` lines up with
         // `candidates[c]`.
-        let (cand_rows, candidates): (Vec<&ModelRow>, Vec<Candidate>) = models
+        let (cand_rows, candidates): (Vec<&KnownModel>, Vec<Candidate>) = models
             .iter()
             .filter(|m| !path_matched.contains(&m.id))
             .filter_map(|m| {
@@ -362,7 +391,7 @@ impl Db {
                     .collect(),
             })
             .collect();
-        let moved_to: HashMap<usize, &ModelRow> = match_moves(&arrivals, &candidates)
+        let moved_to: HashMap<usize, &KnownModel> = match_moves(&arrivals, &candidates)
             .into_iter()
             .filter_map(|(a, c)| Some((arriving.get(a)?.0, *cand_rows.get(c)?)))
             .collect();
@@ -530,7 +559,7 @@ impl Db {
         }
 
         let kept = |path: &str| write.keep.iter().any(|k| overlaps(path, k));
-        for m in &models {
+        for m in models {
             if m.missing_since.is_none() && !seen_models.contains(&m.id) && !kept(&m.rel_path) {
                 stats.models_missing += 1;
                 missing_models.push(m.id);

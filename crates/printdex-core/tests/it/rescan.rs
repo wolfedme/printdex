@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use printdex_core::fs::ChaosFs;
-use printdex_core::{CoreError, Engine, Library, ScanSummary};
+use printdex_core::ids::Uuid;
+use printdex_core::{CoreError, Engine, Library, ModelId, ScanSummary};
 use sqlx::{Connection, SqliteConnection};
 use tokio_util::sync::CancellationToken;
 
@@ -172,9 +173,10 @@ async fn unchanged_rescan_loads_rows_once_and_skips_apply() {
     let s = f.scan().await;
     let loaded = f.engine.rows_loaded() - loaded;
     let files = TREE.len() as u64;
+    let models = 4;
     assert!(
-        loaded <= files + 1,
-        "{loaded} rows loaded for {files} files"
+        loaded <= files + models,
+        "{loaded} rows loaded for {files} files and {models} models"
     );
     assert_eq!(f.engine.scan_applies(), applies, "apply_scan was entered");
     assert_eq!((s.files_seen, s.fingerprinted), (files, 0));
@@ -317,7 +319,9 @@ async fn skipped_file_change_is_recorded() {
     let rows = f.dump().await;
     let bad = f.root.join("Props").join(OsStr::from_bytes(b"x\xff.stl"));
     fs::write(&bad, b"x").unwrap();
-    f.scan().await;
+    // Deliberately the fast path: the file is skipped either way, and the
+    // skip list is replaced after it.
+    assert!(!f.scan_applied().await);
     assert_eq!(f.engine.skipped_files(f.lib.id, 10).await.unwrap().0, 1);
     assert_eq!(f.dump().await, rows);
     fs::remove_file(&bad).unwrap();
@@ -348,15 +352,102 @@ async fn missing_root_is_offline_not_missing() {
     assert_eq!(f.dump().await, rows);
 }
 
-#[tokio::test]
-async fn new_scan_rules_regroup_once() {
-    let f = Fx::new().await;
-    // A database last grouped by an older Printdex.
-    sqlx::query("UPDATE libraries SET scan_rules = 0")
-        .execute(&mut f.sql().await)
+/// Every model as `kind|rel_path|name|present`, sorted.
+async fn models(c: &mut SqliteConnection) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT kind || '|' || rel_path || '|' || name || '|' || (missing_since IS NULL)
+         FROM models ORDER BY rel_path",
+    )
+    .fetch_all(c)
+    .await
+    .unwrap()
+}
+
+/// The models a fresh database gets from scanning `root` as it is now.
+async fn fresh_models(root: &Path) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let engine = Engine::open(&data).await.unwrap();
+    let lib = engine.add_library(root, None).await.unwrap();
+    engine
+        .rescan(lib.id, CancellationToken::new())
         .await
         .unwrap();
+    let db = data.join("printdex.db");
+    let mut c = SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    models(&mut c).await
+}
+
+#[tokio::test]
+async fn rescan_after_a_move_matches_a_fresh_scan() {
+    let f = Fx::new().await;
+    let id: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM models WHERE rel_path = 'Props/sword.stl'")
+            .fetch_one(&mut f.sql().await)
+            .await
+            .unwrap();
+    let id = ModelId(Uuid::from_slice(&id).unwrap());
+    // Alone in a new folder: the files make it a folder model.
+    f.engine.move_models(&[id], f.lib.id, "Box").await.unwrap();
+    f.scan().await;
+    let got = models(&mut f.sql().await).await;
+    let want = fresh_models(&f.root).await;
+    assert!(want.contains(&"folder|Box|Box|1".to_owned()), "{want:?}");
+    // Rows the move left missing stay; the present ones match.
+    let present = |v: Vec<String>| {
+        v.into_iter()
+            .filter(|m| m.ends_with("|1"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(present(got), present(want));
+}
+
+#[tokio::test]
+async fn unchanged_rescan_repairs_models_unlike_the_grouping() {
+    let f = Fx::new().await;
+    let want = models(&mut f.sql().await).await;
+    for edit in [
+        "UPDATE models SET kind = 'file' WHERE rel_path = 'Dragon'",
+        "UPDATE models SET name = 'Wyrm' WHERE rel_path = 'Dragon'",
+        "UPDATE models SET rel_path = 'Dragon/STLs' WHERE rel_path = 'Dragon'",
+        "UPDATE parts SET model_id = (SELECT id FROM models WHERE rel_path = 'Orc/orc.3mf')
+         WHERE rel_path = 'Dragon/STLs/b.stl'",
+        "UPDATE models SET missing_since = 1 WHERE rel_path = 'Orc/orc.3mf'",
+        "INSERT INTO models (id, library_id, rel_path, name, kind, created_at, updated_at)
+         SELECT randomblob(16), library_id, 'Ghost', 'Ghost', 'folder', 1, 1 FROM models LIMIT 1",
+    ] {
+        sqlx::query(edit).execute(&mut f.sql().await).await.unwrap();
+        assert!(f.scan_applied().await, "{edit}");
+        let got = models(&mut f.sql().await).await;
+        let got: Vec<String> = got.into_iter().filter(|m| !m.contains("|Ghost|")).collect();
+        assert_eq!(got, want, "{edit}");
+        assert!(!f.scan_applied().await, "{edit}: settled");
+    }
+
+    // An asset row for a file no model holds (here: the note next to a
+    // loose part, as of its size and mtime on disk).
+    let note = f.root.join("Props/notes.txt");
+    let mtime = fs::metadata(&note)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    sqlx::query(
+        "INSERT INTO assets (id, model_id, library_id, rel_path, size, mtime_ns, created_at, updated_at)
+         SELECT randomblob(16), id, library_id, 'Props/notes.txt', ?, ?, 1, 1
+         FROM models WHERE rel_path = 'Props/sword.stl'",
+    )
+    .bind(i64::try_from(fs::metadata(&note).unwrap().len()).unwrap())
+    .bind(i64::try_from(mtime).unwrap())
+    .execute(&mut f.sql().await)
+    .await
+    .unwrap();
     assert!(f.scan_applied().await);
+    assert_eq!(f.asset_present("Props/notes.txt").await, Some(false));
     assert!(!f.scan_applied().await);
 }
 
