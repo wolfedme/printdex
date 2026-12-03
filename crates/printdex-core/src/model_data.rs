@@ -16,6 +16,15 @@ pub const TAG_MAX_CHARS: usize = 64;
 pub const COLLECTION_MAX_CHARS: usize = 80;
 /// Longest free-text field (notes, attempt notes), in bytes.
 pub const TEXT_MAX_BYTES: usize = 64 * 1024;
+/// Longest short settings text (filament, supports, orientation, printer)
+/// and longest custom setting value, in bytes.
+pub const SETTING_TEXT_MAX_BYTES: usize = 1024;
+/// Most custom settings one set of print settings holds.
+pub const CUSTOM_MAX_ENTRIES: usize = 100;
+/// Longest custom setting name, in bytes.
+pub const CUSTOM_KEY_MAX_BYTES: usize = 256;
+/// Most notes one recipe holds.
+pub const RECIPE_MAX_NOTES: usize = 100;
 
 /// A filament material. Unknown names are kept as typed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -298,12 +307,12 @@ impl PrintSettings {
         ];
         if texts
             .iter()
-            .any(|t| t.as_ref().is_some_and(|t| t.len() > 1024))
-            || self.custom.len() > 100
+            .any(|t| t.as_ref().is_some_and(|t| t.len() > SETTING_TEXT_MAX_BYTES))
+            || self.custom.len() > CUSTOM_MAX_ENTRIES
             || self
                 .custom
                 .iter()
-                .any(|(k, v)| k.len() > 256 || v.len() > 1024)
+                .any(|(k, v)| k.len() > CUSTOM_KEY_MAX_BYTES || v.len() > SETTING_TEXT_MAX_BYTES)
         {
             return Err(CoreError::TextTooLong);
         }
@@ -384,7 +393,9 @@ impl Recipe {
         for p in &self.parts {
             p.settings.validate()?;
         }
-        if self.notes.len() > 100 || self.notes.iter().any(|n| n.text.len() > TEXT_MAX_BYTES) {
+        if self.notes.len() > RECIPE_MAX_NOTES
+            || self.notes.iter().any(|n| n.text.len() > TEXT_MAX_BYTES)
+        {
             return Err(CoreError::TextTooLong);
         }
         Ok(())

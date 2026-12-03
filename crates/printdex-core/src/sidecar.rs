@@ -15,7 +15,7 @@
 //!   imported record by record; the newest `updated_at` wins and nothing is
 //!   deleted.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,8 +31,9 @@ use crate::events::EngineEvent;
 use crate::grouping::ModelKind;
 use crate::ids::{AttemptId, ModelId, Uuid};
 use crate::model_data::{
-    Attempt, AttemptResult, BED_TEMP, DURATION_MIN, INFILL_PCT, LAYER_MM, ModelData, NOZZLE_MM,
-    NOZZLE_TEMP, PartOverride, PrintSettings, Range, Recipe, RecipeNote, TEXT_MAX_BYTES, WALLS,
+    Attempt, AttemptResult, BED_TEMP, CUSTOM_KEY_MAX_BYTES, CUSTOM_MAX_ENTRIES, DURATION_MIN,
+    INFILL_PCT, LAYER_MM, ModelData, NOZZLE_MM, NOZZLE_TEMP, PartOverride, PrintSettings,
+    RECIPE_MAX_NOTES, Range, Recipe, RecipeNote, SETTING_TEXT_MAX_BYTES, TEXT_MAX_BYTES, WALLS,
 };
 use crate::supervise::{RESTART_BACKOFF, TaskName, spawn_supervised};
 use crate::time::{now_ms, system_time_to_ns};
@@ -266,8 +267,19 @@ fn clean_settings(s: &mut PrintSettings) {
     .into_iter()
     .flatten()
     {
-        clip_to(t, usize::MAX, 1024);
+        clip_to(t, usize::MAX, SETTING_TEXT_MAX_BYTES);
     }
+    // Clipped names can collide: the first one kept wins.
+    let mut custom = BTreeMap::new();
+    for (mut k, mut v) in std::mem::take(&mut s.custom) {
+        if custom.len() == CUSTOM_MAX_ENTRIES {
+            break;
+        }
+        clip_to(&mut k, usize::MAX, CUSTOM_KEY_MAX_BYTES);
+        clip_to(&mut v, usize::MAX, SETTING_TEXT_MAX_BYTES);
+        custom.entry(k).or_insert(v);
+    }
+    s.custom = custom;
 }
 
 /// Bounds the values of a parsed sidecar so a hand-edited or damaged file
@@ -313,6 +325,7 @@ pub(crate) fn sanitize_at(mut file: SidecarFile, now: i64) -> SidecarFile {
         for p in &mut r.parts {
             clean_settings(&mut p.settings);
         }
+        r.notes.truncate(RECIPE_MAX_NOTES);
         for n in &mut r.notes {
             clip(&mut n.text);
         }

@@ -180,3 +180,67 @@ result = "failed"
         text
     );
 }
+
+#[tokio::test]
+async fn oversized_custom_settings_and_recipe_notes_are_clipped_not_lost() {
+    // 150 custom settings (over the 100 the database takes), with one
+    // over-long key and value, on both the attempt and the recipe, and
+    // 150 recipe notes (over 100).
+    let mut custom = String::new();
+    for i in 0..150 {
+        custom.push_str(&format!("k{i:03} = \"v{i}\"\n"));
+    }
+    custom.push_str(&format!(
+        "\"{}\" = \"{}\"\n",
+        "K".repeat(400),
+        "V".repeat(2000)
+    ));
+    let mut notes = String::new();
+    for i in 0..150 {
+        notes.push_str(&format!("[[recipe.notes]]\ntext = \"note {i}\"\n"));
+    }
+    let toml = format!(
+        r#"schema = 1
+updated_at = 5000
+
+[[attempts]]
+id = "{ID1}"
+printed_at = 1763000000000
+result = "success"
+notes = "keep me"
+[attempts.settings]
+layer_mm = 0.2
+[attempts.settings.custom]
+{custom}
+[recipe]
+updated_at = 5000
+[recipe.settings]
+layer_mm = 0.3
+[recipe.settings.custom]
+{custom}
+{notes}"#
+    );
+    let f = Fx::new(&toml).await;
+    f.scan().await;
+    let data = f.engine.model_data(f.model().await).await.unwrap().unwrap();
+    assert_eq!(data.attempts.len(), 1, "the attempt was refused");
+    let a = &data.attempts[0];
+    assert_eq!(a.notes, "keep me");
+    assert_eq!(a.settings.layer_mm, Some(0.2));
+    assert_eq!(a.settings.custom.len(), 100);
+    assert!(
+        a.settings
+            .custom
+            .iter()
+            .all(|(k, v)| k.len() <= 256 && v.len() <= 1024)
+    );
+    let r = data.recipe.expect("the recipe was refused");
+    assert_eq!(r.settings.layer_mm, Some(0.3));
+    assert_eq!(r.settings.custom.len(), 100);
+    assert_eq!(r.notes.len(), 100);
+    assert_eq!(r.notes[0].text, "note 0");
+    // The rewritten file keeps them too.
+    let written = f.file();
+    assert_eq!(written.attempts.len(), 1);
+    assert_eq!(written.recipe.unwrap().notes.len(), 100);
+}
