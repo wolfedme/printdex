@@ -6,9 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use printdex_core::Engine;
 use printdex_core::events::EngineEvent;
 use printdex_core::fs::{ChaosFs, Fs, RealFs};
+use printdex_core::{ChangeMode, Engine, WatchMode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
@@ -160,15 +160,20 @@ async fn idle_cpu(engine: &Engine, idle: Duration) -> anyhow::Result<f64> {
         let lib = engine.add_library(&dir, None).await?;
         engine.rescan(lib.id, CancellationToken::new()).await?;
     }
-    // The monitor lines its libraries up with the database when it starts.
-    // Measure only after that work: every watched library has finished one
-    // scan, or `SETTLE_LIMIT`, whichever comes first. (Today the monitor runs
-    // no start-up scan, so the cap is hit; the catch-up rescan Task 7 adds at
-    // start makes this wait meaningful.)
+    // Once its watcher is armed, the monitor runs one catch-up rescan per
+    // watched library. Measure only after that work: every library it will
+    // catch up has finished one scan, or `SETTLE_LIMIT` (a safety cap: a
+    // watcher that fails to start runs no catch-up), whichever comes first.
+    // Libraries on a timer or too large to watch run no start-up scan and
+    // are not waited for.
     let mut pending: HashSet<_> = engine
         .libraries()
         .await?
         .into_iter()
+        .filter(|l| {
+            l.change_mode.resolve(l.kind) == ChangeMode::Watch
+                && printdex_core::monitor::library_watch_mode(l) == WatchMode::Watch
+        })
         .map(|l| l.id)
         .collect();
     let mut events = engine.subscribe();

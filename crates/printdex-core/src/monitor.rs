@@ -9,12 +9,19 @@
 //!   they touch, and rescanned as a subtree scan. Too many paths, or a
 //!   watcher that dropped events, rescans the whole library. A watcher that
 //!   cannot start (inotify limit, unsupported filesystem) falls back to a
-//!   timer.
+//!   timer, and so does a library with more folders than the OS lets
+//!   Printdex watch (see [`watch_mode`]). Once the watcher is armed, one
+//!   catch-up rescan of the whole library picks up what changed while
+//!   Printdex was closed; events the watcher lost while it was being set
+//!   up are covered by it, events lost later rescan the whole library.
 //! - **Every N minutes**: a full (incremental) rescan on a timer.
 //! - **Manual**: only the online checks.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc};
@@ -51,6 +58,13 @@ pub struct MonitorConfig {
     /// Tests: pretend the watcher cannot start.
     #[doc(hidden)]
     pub fail_watch: bool,
+    /// Tests: the watcher reports lost events while it is being set up,
+    /// and once more right after (where a real one reads its overflow).
+    #[doc(hidden)]
+    pub fake_overflow: bool,
+    /// Tests: the watcher reports lost events this long after arming.
+    #[doc(hidden)]
+    pub fake_lost_after: Option<Duration>,
 }
 
 impl Default for MonitorConfig {
@@ -64,6 +78,8 @@ impl Default for MonitorConfig {
             busy_retry: Duration::from_secs(5),
             redetect: true,
             fail_watch: false,
+            fake_overflow: false,
+            fake_lost_after: None,
         }
     }
 }
@@ -232,6 +248,74 @@ async fn supervise(
     }
 }
 
+/// Whether a library is watched, or checked on a timer because watching
+/// it would take too much of the OS's watch limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchMode {
+    Watch,
+    /// `folders` (from the last full scan) is over 80 % of `limit`.
+    TooManyFolders {
+        folders: u64,
+        limit: u64,
+    },
+}
+
+impl std::fmt::Display for WatchMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WatchMode::Watch => f.write_str("watching"),
+            WatchMode::TooManyFolders { folders, limit } => write!(
+                f,
+                "{folders} folders would take over 80 % of the {limit} watches the system allows"
+            ),
+        }
+    }
+}
+
+/// Whether a library of `dirs` folders can be watched when the system
+/// allows `max_watches` watches (one per folder; `None`: no known limit).
+/// Above 80 % of the limit the library is checked on a timer instead, so
+/// `watch()` neither fails half-way nor starves other programs.
+pub fn watch_mode(dirs: u64, max_watches: Option<u64>) -> WatchMode {
+    match max_watches {
+        Some(limit) if dirs.saturating_mul(5) > limit.saturating_mul(4) => {
+            WatchMode::TooManyFolders {
+                folders: dirs,
+                limit,
+            }
+        }
+        _ => WatchMode::Watch,
+    }
+}
+
+/// The system's limit on watches: Linux's
+/// `/proc/sys/fs/inotify/max_user_watches`, read once per process. `None`
+/// elsewhere (no such limit) or when it cannot be read.
+pub fn max_watches() -> Option<u64> {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if cfg!(target_os = "linux") {
+            std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// How the monitor treats `lib` when its change mode resolves to watching:
+/// [`watch_mode`] over the folders its last full scan walked. (Unknown
+/// before the first full scan: watched.)
+pub fn library_watch_mode(lib: &Library) -> WatchMode {
+    match lib.folder_count {
+        Some(dirs) => watch_mode(dirs, max_watches()),
+        None => WatchMode::Watch,
+    }
+}
+
 /// What the watcher thread tells the library worker.
 enum WatchMsg {
     Paths(Vec<PathBuf>),
@@ -239,22 +323,50 @@ enum WatchMsg {
     Lost(String),
 }
 
+/// Starts watching `root`. Lost events reported before `watch()` returns
+/// are dropped: the catch-up rescan that follows arming covers them.
+/// (On Linux, adding one watch per folder makes the kernel queue overflow
+/// on a large library; without this every start rescanned twice.)
 fn start_watcher(
     root: &Path,
     tx: mpsc::UnboundedSender<WatchMsg>,
+    config: &MonitorConfig,
 ) -> notify::Result<notify::RecommendedWatcher> {
     use notify::{EventKind, RecursiveMode, Watcher};
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        let msg = match res {
-            Ok(ev) if ev.need_rescan() => WatchMsg::Lost("watcher asked for a rescan".into()),
-            // Reading files (our own scans, a slicer) changes nothing.
-            Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => return,
-            Ok(ev) => WatchMsg::Paths(ev.paths),
-            Err(e) => WatchMsg::Lost(e.to_string()),
-        };
-        let _ = tx.send(msg);
-    })?;
+    let armed = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let armed = armed.clone();
+        move |res: notify::Result<notify::Event>| {
+            let msg = match res {
+                Ok(ev) if ev.need_rescan() => WatchMsg::Lost("watcher asked for a rescan".into()),
+                // Reading files (our own scans, a slicer) changes nothing.
+                Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => return,
+                Ok(ev) => WatchMsg::Paths(ev.paths),
+                Err(e) => WatchMsg::Lost(e.to_string()),
+            };
+            if matches!(msg, WatchMsg::Lost(_)) && !armed.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = tx.send(msg);
+        }
+    };
+    let overflow = || Ok(notify::Event::default().set_flag(notify::event::Flag::Rescan));
+    let mut watcher = notify::recommended_watcher(handle.clone())?;
+    if config.fake_overflow {
+        handle(overflow());
+    }
     watcher.watch(root, RecursiveMode::Recursive)?;
+    armed.store(true, Ordering::Release);
+    if config.fake_overflow {
+        handle(overflow());
+    }
+    if let Some(after) = config.fake_lost_after {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            handle(overflow());
+        });
+    }
     Ok(watcher)
 }
 
@@ -367,18 +479,33 @@ async fn run_library(
     let mut mode = lib.change_mode.resolve(lib.kind);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut _watcher = None;
+    let mut pending = Pending::default();
+    if mode == ChangeMode::Watch
+        && let reason @ WatchMode::TooManyFolders { .. } = library_watch_mode(&lib)
+    {
+        tracing::info!(library = %lib.display_name, %reason,
+            "not watching library; checking it every {} minutes instead", ChangeMode::SHARE_MINUTES);
+        mode = ChangeMode::Every(ChangeMode::SHARE_MINUTES);
+    }
     if mode == ChangeMode::Watch {
         let root = lib.path.clone();
-        let fail = config.fail_watch;
+        let watch_config = config.clone();
         let started = tokio::task::spawn_blocking(move || {
-            if fail {
+            if watch_config.fail_watch {
                 return Err(notify::Error::generic("watching disabled (test)"));
             }
-            start_watcher(&root, tx)
+            start_watcher(&root, tx, &watch_config)
         })
         .await;
         match started {
-            Ok(Ok(w)) => _watcher = Some(w),
+            Ok(Ok(w)) => {
+                _watcher = Some(w);
+                // Armed: one full rescan catches up with what changed while
+                // nothing watched. Debounced, so lost events the watcher
+                // reads just after arming merge into it.
+                pending.full = true;
+                pending.debounce(&config);
+            }
             Ok(Err(e)) => {
                 tracing::warn!(library = %lib.display_name, error = %e,
                     "cannot watch library; checking it every {} minutes instead", ChangeMode::SHARE_MINUTES);
@@ -402,7 +529,6 @@ async fn run_library(
     let mut probe = tokio::time::interval(config.probe_every);
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut online: Option<bool> = None;
-    let mut pending = Pending::default();
 
     loop {
         crate::fsx::faults::checkpoint_at(TaskName::Monitor, "library");

@@ -34,3 +34,7 @@ CREATE TRIGGER models_au AFTER UPDATE OF name, rel_path ON models BEGIN
 -- and files Printdex moved (a scan sets it as it writes the row). Without
 -- it every round of `fill_path_materials` scanned the whole table.
 CREATE INDEX parts_path_material_null ON parts(id) WHERE path_material IS NULL;
+
+-- Folders the last full scan walked: the monitor checks it against the
+-- inotify watch limit before watching (one watch per folder).
+ALTER TABLE libraries ADD COLUMN folder_count INTEGER;

@@ -3640,6 +3640,7 @@ mod tests {
             sidecar_enabled: false,
             last_full_scan_at: None,
             read_only: false,
+            folder_count: None,
         }
     }
 
@@ -4208,6 +4209,16 @@ mod tests {
         assert_eq!(
             crate::view::settings::change_summary(&shares),
             "Network share, checked every 15 minutes"
+        );
+        assert_eq!(
+            crate::view::settings::summary_for(
+                &a.libraries[1],
+                printdex_core::WatchMode::TooManyFolders {
+                    folders: 900,
+                    limit: 1000
+                }
+            ),
+            "Local folder, checking every 15 minutes (too many folders to watch)"
         );
         assert_eq!(crate::view::settings::mode_choices().len(), 6);
     }

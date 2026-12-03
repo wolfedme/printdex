@@ -640,6 +640,7 @@ mod tests {
             sidecar_enabled: true,
             last_full_scan_at: None,
             read_only: false,
+            folder_count: None,
         };
         db.insert_library(&lib).await.unwrap();
         Fx {
@@ -979,6 +980,7 @@ mod tests {
                 sidecar_enabled: true,
                 last_full_scan_at: None,
                 read_only: false,
+                folder_count: None,
             };
             self.db.insert_library(&lib).await.unwrap();
             lib.id

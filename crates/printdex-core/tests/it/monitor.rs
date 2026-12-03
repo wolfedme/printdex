@@ -115,9 +115,7 @@ async fn watch_event_triggers_subtree_rescan_after_debounce() {
     let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
     let mut rx = f.engine.subscribe();
     let monitor = f.engine.start_monitor_with(fast());
-    wait_online(&mut rx).await;
-    // Give the watcher a moment to register its watches.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_caught_up(&mut rx).await;
     let wrote = Instant::now();
     touch(&f.root, "Hook/hook-v2.stl");
     let summary = next(&mut rx, Duration::from_secs(10), finished)
@@ -146,8 +144,7 @@ async fn deleted_folder_seen_by_watcher_goes_missing() {
     let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
     let mut rx = f.engine.subscribe();
     let monitor = f.engine.start_monitor_with(fast());
-    wait_online(&mut rx).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_caught_up(&mut rx).await;
     fs::remove_dir_all(f.root.join("Bin")).unwrap();
     let summary = next(&mut rx, Duration::from_secs(10), finished)
         .await
@@ -167,8 +164,7 @@ async fn many_events_fall_back_to_full_rescan() {
         max_paths: 3,
         ..fast()
     });
-    wait_online(&mut rx).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_caught_up(&mut rx).await;
     for i in 0..6 {
         touch(&f.root, &format!("New{i}/part.stl"));
     }
@@ -185,8 +181,7 @@ async fn sidecar_writes_do_not_trigger_rescans() {
     let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
     let mut rx = f.engine.subscribe();
     let monitor = f.engine.start_monitor_with(fast());
-    wait_online(&mut rx).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_caught_up(&mut rx).await;
     fs::write(f.root.join("Hook/.printdex.toml"), "x = 1\n").unwrap();
     assert!(
         next(&mut rx, Duration::from_millis(1200), started)
@@ -283,4 +278,105 @@ async fn changing_the_mode_restarts_the_library() {
     assert!(!summary.partial);
     let _ = &f.data;
     monitor.stop().await;
+}
+
+/// The catch-up rescan the monitor runs once its watcher is armed: a full
+/// rescan, before any change the test makes.
+async fn wait_caught_up(rx: &mut broadcast::Receiver<EngineEvent>) {
+    let summary = next(rx, Duration::from_secs(10), finished)
+        .await
+        .expect("the catch-up rescan");
+    assert!(!summary.partial, "the catch-up rescan covers the library");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_overflow_does_not_rescan_twice() {
+    let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    let mut rx = f.engine.subscribe();
+    // The fake watcher reports lost events while `watch()` sets up, and
+    // again right after it returns (a real one reads the overflow then).
+    let monitor = f.engine.start_monitor_with(MonitorConfig {
+        fake_overflow: true,
+        ..fast()
+    });
+    let mut scans = 0;
+    let mut full = 0;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Some(e) = next(
+        &mut rx,
+        deadline.saturating_duration_since(Instant::now()),
+        |e| match e {
+            EngineEvent::ScanStarted { .. } => Some(None),
+            EngineEvent::ScanFinished { summary, .. } => Some(Some(summary)),
+            _ => None,
+        },
+    )
+    .await
+    {
+        match e {
+            None => scans += 1,
+            Some(s) => full += usize::from(!s.partial),
+        }
+    }
+    assert_eq!(scans, 1, "exactly one catch-up rescan after arming");
+    assert_eq!(full, 1, "and it is a full one");
+    monitor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catch_up_rescan_finds_changes_made_while_closed() {
+    let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    // Changed while nothing watches the library.
+    touch(&f.root, "Hook/hook-v2.stl");
+    touch(&f.root, "Gear/gear.stl");
+    let mut rx = f.engine.subscribe();
+    let monitor = f.engine.start_monitor_with(fast());
+    let summary = next(&mut rx, Duration::from_secs(10), finished)
+        .await
+        .expect("a catch-up rescan without any watcher event");
+    assert!(!summary.partial);
+    assert_eq!(summary.models_added, 1, "Gear");
+    let hook = f.engine.search("hook", 10).await.unwrap().remove(0);
+    assert_eq!(hook.part_count, 2);
+    let lib = f.engine.libraries().await.unwrap().remove(0);
+    assert_eq!(lib.folder_count, Some(4), "the root, Hook, Bin and Gear");
+    monitor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_lost_after_arming_rescan_the_whole_library() {
+    let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    let mut rx = f.engine.subscribe();
+    // Subtree rescans trust stored rows for the rest of the library, so
+    // a batch lost once the watcher runs must rescan all of it.
+    let monitor = f.engine.start_monitor_with(MonitorConfig {
+        fake_lost_after: Some(Duration::from_millis(1500)),
+        ..fast()
+    });
+    wait_caught_up(&mut rx).await;
+    let summary = next(&mut rx, Duration::from_secs(10), finished)
+        .await
+        .expect("a rescan for the lost events");
+    assert!(!summary.partial, "lost events rescan the whole library");
+    monitor.stop().await;
+}
+
+#[test]
+fn watch_limit_preflight_picks_timer_mode() {
+    use printdex_core::monitor::{WatchMode, watch_mode};
+    assert_eq!(watch_mode(10, None), WatchMode::Watch, "no known limit");
+    assert_eq!(watch_mode(10, Some(8192)), WatchMode::Watch);
+    assert_eq!(watch_mode(800, Some(1000)), WatchMode::Watch, "80 % fits");
+    let too_many = watch_mode(801, Some(1000));
+    assert_eq!(
+        too_many,
+        WatchMode::TooManyFolders {
+            folders: 801,
+            limit: 1000
+        }
+    );
+    assert!(
+        too_many.to_string().contains("801") && too_many.to_string().contains("1000"),
+        "the logged reason names both: {too_many}"
+    );
 }

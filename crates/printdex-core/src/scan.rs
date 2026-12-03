@@ -483,6 +483,7 @@ async fn run_scan_with(
             (None, walked, db.known_files(lib.id, None).await?)
         }
     };
+    let folders = walked.dirs;
     let mut files = walked.files;
     let files_seen = files.len();
     after_walk(&files);
@@ -652,7 +653,7 @@ async fn run_scan_with(
         tracing::warn!(error = %e, "could not record the skipped files");
     }
     if subtrees.is_none() {
-        db.set_last_full_scan(lib.id, now_ms()).await?;
+        db.set_last_full_scan(lib.id, now_ms(), folders).await?;
         // Only a library that was just read is probed; an offline one never
         // gets here, so its flag keeps what the last scan found.
         let root = lib.path.clone();
@@ -975,6 +976,7 @@ mod tests {
                 sidecar_enabled: true,
                 last_full_scan_at: None,
                 read_only: false,
+                folder_count: None,
             };
             db.insert_library(&lib).await.unwrap();
             let (tx, _) = broadcast::channel(256);

@@ -103,6 +103,8 @@ pub struct SkippedPath {
 pub struct WalkOutput {
     pub files: Vec<FileEntry>,
     pub skipped: Vec<SkippedPath>,
+    /// Folders listed (the walk's starting folders included).
+    pub dirs: u64,
 }
 
 /// Folders that NAS systems, operating systems and archivers create and that
@@ -273,6 +275,7 @@ fn visit(fs: &dyn Fs, dir: &Path, rel: &str, out: &Mutex<WalkOutput>, cancel: &C
             return;
         }
     };
+    lock(out).dirs += 1;
     let join = |name: &str| {
         if rel.is_empty() {
             name.to_owned()
@@ -370,6 +373,7 @@ mod tests {
         assert_eq!(out.files[1].size, 2);
         assert_eq!(out.files[1].kind, FileKind::Other);
         assert!(out.files.iter().all(|f| f.mtime_ns > 0));
+        assert_eq!(out.dirs, 3, "the root, a and a/b");
     }
 
     #[test]
