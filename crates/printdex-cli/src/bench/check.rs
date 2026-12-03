@@ -32,6 +32,19 @@ pub struct Budgets {
     pub rescan_fingerprinted: u64,
     pub idle_cpu_pct: f64,
     pub rss_mb: u64,
+    /// Budgets added later: a missing one is not checked.
+    #[serde(default)]
+    pub rss_scan_mb: Option<u64>,
+    #[serde(default)]
+    pub rss_scan_peak_mb: Option<u64>,
+    #[serde(default)]
+    pub rss_rescan_peak_mb: Option<u64>,
+    #[serde(default)]
+    pub search_broad_p95_us: Option<u64>,
+    #[serde(default)]
+    pub chip_ms: Option<u64>,
+    #[serde(default)]
+    pub settle_ms: Option<u64>,
 }
 
 /// One line of the comparison.
@@ -82,11 +95,39 @@ pub fn compare(report: &BenchReport, b: &Baseline) -> Vec<Finding> {
     );
     budget("idle_cpu_pct", report.idle_cpu_pct, bu.idle_cpu_pct, " %");
     budget("rss_mb", report.rss_mb as f64, bu.rss_mb as f64, " MB");
+    let later: [(&'static str, u64, Option<u64>, &str); 6] = [
+        ("rss_scan_mb", report.rss_scan_mb, bu.rss_scan_mb, " MB"),
+        (
+            "rss_scan_peak_mb",
+            report.rss_scan_peak_mb,
+            bu.rss_scan_peak_mb,
+            " MB",
+        ),
+        (
+            "rss_rescan_peak_mb",
+            report.rss_rescan_peak_mb,
+            bu.rss_rescan_peak_mb,
+            " MB",
+        ),
+        (
+            "search_broad_p95_us",
+            report.search_broad_p95_us,
+            bu.search_broad_p95_us,
+            " µs",
+        ),
+        ("chip_ms", report.chip_ms, bu.chip_ms, " ms"),
+        ("settle_ms", report.settle_ms, bu.settle_ms, " ms"),
+    ];
+    for (metric, value, limit, unit) in later {
+        if let Some(limit) = limit {
+            budget(metric, value as f64, limit as f64, unit);
+        }
+    }
 
     let Some(base) = &b.baseline else {
         return out;
     };
-    let timings: [(&'static str, u64, u64, u64); 6] = [
+    let timings: [(&'static str, u64, u64, u64); 8] = [
         (
             "initial_scan_ms",
             report.initial_scan_ms,
@@ -118,6 +159,13 @@ pub fn compare(report: &BenchReport, b: &Baseline) -> Vec<Finding> {
             base.search_p95_us,
             b.slack_us,
         ),
+        (
+            "search_broad_p95_us",
+            report.search_broad_p95_us,
+            base.search_broad_p95_us,
+            b.slack_us,
+        ),
+        ("chip_ms", report.chip_ms, base.chip_ms, b.slack_ms),
     ];
     for (metric, now, was, slack) in timings {
         let limit = (was as f64 * (1.0 + b.tolerance)).max((was + slack) as f64);
@@ -148,6 +196,12 @@ mod tests {
                 rescan_fingerprinted: 0,
                 idle_cpu_pct: 1.0,
                 rss_mb: 250,
+                rss_scan_mb: Some(150),
+                rss_scan_peak_mb: None,
+                rss_rescan_peak_mb: None,
+                search_broad_p95_us: None,
+                chip_ms: Some(100),
+                settle_ms: None,
             },
             tolerance: 0.2,
             slack_ms: 10,
@@ -167,6 +221,9 @@ mod tests {
             search_p95_us: 4000,
             idle_cpu_pct: 0.1,
             rss_mb: 80,
+            rss_scan_mb: 60,
+            rss_scan_peak_mb: 900,
+            chip_ms: 30,
             ..BenchReport::default()
         }
     }
@@ -185,6 +242,17 @@ mod tests {
         let metrics: Vec<_> = f.iter().map(|f| f.metric).collect();
         assert_eq!(metrics, ["search_p95_us", "rescan_fingerprinted"]);
         assert!(f.iter().all(|f| f.fails));
+    }
+
+    #[test]
+    fn later_budgets_are_checked_only_when_set() {
+        let mut r = report();
+        r.rss_scan_mb = 200;
+        r.chip_ms = 150;
+        // rss_scan_peak_mb is far over anything, but has no budget.
+        let f = compare(&r, &baseline(None, true));
+        let metrics: Vec<_> = f.iter().map(|f| f.metric).collect();
+        assert_eq!(metrics, ["rss_scan_mb", "chip_ms"]);
     }
 
     #[test]
@@ -207,5 +275,6 @@ mod tests {
         let text = include_str!("../../../../bench/baseline.json");
         let b: Baseline = serde_json::from_str(text).unwrap();
         assert_eq!(b.budgets.rescan_fingerprinted, 0);
+        assert!(b.budgets.rss_scan_mb.is_some());
     }
 }

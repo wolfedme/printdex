@@ -237,10 +237,16 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
             println!("search_p95_us: {}", r.search_p95_us);
             println!("search_max_us: {}", r.search_max_us);
             println!("queries: {}", r.queries);
+            println!("search_broad_p95_us: {}", r.search_broad_p95_us);
+            println!("search_specific_p95_us: {}", r.search_specific_p95_us);
+            println!("chip_ms: {}", r.chip_ms);
             if idle_secs > 0 {
+                println!("settle_ms: {}", r.settle_ms);
                 println!("idle_cpu_pct: {:.2}", r.idle_cpu_pct);
             }
             println!("rss_scan_mb: {}", r.rss_scan_mb);
+            println!("rss_scan_peak_mb: {}", r.rss_scan_peak_mb);
+            println!("rss_rescan_peak_mb: {}", r.rss_rescan_peak_mb);
             println!("rss_mb: {}", r.rss_mb);
             if let Some(path) = report {
                 std::fs::write(&path, serde_json::to_string_pretty(&r)?)?;
