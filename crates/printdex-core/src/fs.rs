@@ -27,6 +27,9 @@ pub enum EntryKind {
 pub struct DirEntry {
     pub name: OsString,
     pub kind: EntryKind,
+    /// A file's size and mtime when the listing carried them for free
+    /// (Windows); `None` means ask [`Fs::metadata`].
+    pub meta: Option<Meta>,
 }
 
 /// Size and modification time of a file (symlinks followed).
@@ -68,9 +71,20 @@ impl Fs for RealFs {
                 Ok(_) => EntryKind::Other,
                 Err(e) => return Err(e),
             };
+            // Windows lists size and mtime with each name, so
+            // `DirEntry::metadata` costs nothing there; elsewhere it is a
+            // stat of its own, which the walk makes only when it needs it.
+            #[cfg(windows)]
+            let meta = match kind {
+                EntryKind::File => entry.metadata().ok().map(|m| meta_of(&m)),
+                _ => None,
+            };
+            #[cfg(not(windows))]
+            let meta = None;
             out.push(DirEntry {
                 name: entry.file_name(),
                 kind,
+                meta,
             });
         }
         Ok(out)
@@ -78,17 +92,20 @@ impl Fs for RealFs {
 
     fn metadata(&self, path: &Path) -> io::Result<Meta> {
         faults::check(Op::Read, path)?;
-        let m = std::fs::metadata(path)?;
-        Ok(Meta {
-            len: m.len(),
-            mtime_ns: m.modified().map(system_time_to_ns).unwrap_or(0),
-            is_dir: m.is_dir(),
-        })
+        Ok(meta_of(&std::fs::metadata(path)?))
     }
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
         faults::check(Op::Read, path)?;
         Ok(Box::new(std::fs::File::open(path)?))
+    }
+}
+
+fn meta_of(m: &std::fs::Metadata) -> Meta {
+    Meta {
+        len: m.len(),
+        mtime_ns: m.modified().map(system_time_to_ns).unwrap_or(0),
+        is_dir: m.is_dir(),
     }
 }
 
@@ -100,6 +117,9 @@ pub struct ChaosFs {
     /// Fail one call in `fail_every` (0: never).
     fail_every: u64,
     calls: AtomicU64,
+    /// Calls waiting out their latency right now, and the most at once.
+    in_flight: AtomicU64,
+    peak_in_flight: AtomicU64,
     unmounted: Mutex<Vec<PathBuf>>,
 }
 
@@ -155,11 +175,19 @@ impl ChaosFs {
         self.calls.load(Ordering::Relaxed)
     }
 
+    /// The most calls that were waiting out their latency at once.
+    pub fn peak_in_flight(&self) -> u64 {
+        self.peak_in_flight.load(Ordering::Relaxed)
+    }
+
     fn check(&self, path: &Path) -> io::Result<()> {
         let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak_in_flight.fetch_max(now, Ordering::Relaxed);
         if !self.latency.is_zero() {
             std::thread::sleep(self.latency);
         }
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
         let gone = self
             .unmounted
             .lock()

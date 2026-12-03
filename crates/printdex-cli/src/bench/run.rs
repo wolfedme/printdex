@@ -69,6 +69,14 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
     let cache = data.path().join("cache");
     let engine = Engine::open_with_fs(data.path(), &cache, fs.clone()).await?;
     let lib = engine.add_library(library, None).await?;
+    if !opts.chaos_latency.is_zero() {
+        // A slow share: walked like one (the monitor is not running yet
+        // to detect the kind again).
+        printdex_core::db::Db::open(&data.path().join("printdex.db"))
+            .await?
+            .set_library_kind(lib.id, printdex_core::LibraryKind::Network)
+            .await?;
+    }
 
     let t = Instant::now();
     engine.rescan(lib.id, CancellationToken::new()).await?;

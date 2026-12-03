@@ -518,6 +518,10 @@ async fn moved_folder_keeps_data() {
     fx.a.engine.set_notes(da, "bigger print").await.unwrap();
     fx.round().await;
     assert_eq!(fx.b.notes("fort").await, "bigger print");
+    for who in ["a", "b"] {
+        let db = fx.dir.path().join(who).join("data/printdex.db");
+        crate::part_columns::assert_part_columns(&db).await;
+    }
 }
 
 #[tokio::test]

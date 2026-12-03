@@ -938,3 +938,47 @@ async fn stall_does_not_block_ui_queries() {
     assert!(!scan.is_finished(), "the stall was over too soon to tell");
     scan.await.unwrap().unwrap();
 }
+
+/// A share answers each call slowly but takes many at once: a Network
+/// library's walk keeps at least 12 calls in flight, and lists exactly
+/// what a local walk lists.
+#[test]
+fn network_walk_runs_many_calls_in_flight() {
+    use printdex_core::db::LibraryKind;
+    use printdex_core::walk::walk_from;
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..400 {
+        touch(dir.path(), &format!("M{}/p{i}.stl", i % 8));
+    }
+    let cancel = CancellationToken::new();
+    let all = [String::new()];
+    let local = walk_from(
+        &printdex_core::fs::RealFs,
+        dir.path(),
+        &all,
+        LibraryKind::Local,
+        &cancel,
+    )
+    .unwrap();
+    let latency = Duration::from_millis(20);
+    let fs = ChaosFs::new().with_latency(latency);
+    let started = std::time::Instant::now();
+    let net = walk_from(&fs, dir.path(), &all, LibraryKind::Network, &cancel).unwrap();
+    let took = started.elapsed();
+    // 411 calls (400 stats, 9 listings, the root check) take ~590 ms at
+    // 16 in flight; the in-flight count is the exact measure, the clock a
+    // loose one that sleep overshoot on a busy runner cannot trip.
+    assert!(
+        fs.peak_in_flight() >= 12,
+        "{} in flight",
+        fs.peak_in_flight()
+    );
+    assert!(
+        took < latency * u32::try_from(fs.calls()).unwrap() / 8,
+        "{took:?} for {} calls",
+        fs.calls()
+    );
+    assert_eq!(net.files, local.files);
+    assert_eq!(net.dirs, local.dirs);
+    assert!(net.skipped.is_empty());
+}

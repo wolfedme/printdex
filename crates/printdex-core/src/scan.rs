@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::cpu::run_cpu;
-use crate::db::{Db, KnownFile, KnownModel, Library, SkippedFile};
+use crate::db::{Db, KnownFile, KnownModel, Library, LibraryKind, SkippedFile};
 use crate::error::{CoreError, Result};
 use crate::events::{EngineEvent, ScanPhase};
 use crate::fingerprint::{Fingerprint, fingerprint_with};
@@ -479,7 +479,7 @@ async fn run_scan_with(
             (Some(scope), walked, known)
         }
         _ => {
-            let walked = walk(&fs, &root, vec![String::new()], &walk_cancel).await?;
+            let walked = walk(&fs, &root, vec![String::new()], lib.kind, &walk_cancel).await?;
             (None, walked, db.known_files(lib.id, None).await?)
         }
     };
@@ -765,10 +765,11 @@ async fn walk(
     fs: &Arc<dyn Fs>,
     root: &Path,
     subtrees: Vec<String>,
+    kind: LibraryKind,
     cancel: &CancellationToken,
 ) -> Result<WalkOutput> {
     let (walk_fs, walk_root, cancel) = (fs.clone(), root.to_path_buf(), cancel.clone());
-    tokio::task::spawn_blocking(move || walk_from(&*walk_fs, &walk_root, &subtrees, &cancel))
+    tokio::task::spawn_blocking(move || walk_from(&*walk_fs, &walk_root, &subtrees, kind, &cancel))
         .await
         .map_err(|e| CoreError::Io {
             path: root.to_path_buf(),
@@ -907,7 +908,7 @@ async fn scoped_walk(
         dirs.push(dir);
     }
     let mut scope = outermost(dirs.iter().cloned().chain(tops.iter().cloned()).collect());
-    let mut walked = walk(fs, &lib.path, scope.clone(), cancel).await?;
+    let mut walked = walk(fs, &lib.path, scope.clone(), lib.kind, cancel).await?;
     if walked
         .skipped
         .iter()
@@ -916,7 +917,7 @@ async fn scoped_walk(
     {
         let top = |d: &String| d.split('/').next().unwrap_or_default().to_owned();
         scope = outermost(dirs.iter().map(top).chain(tops).collect());
-        walked = walk(fs, &lib.path, scope.clone(), cancel).await?;
+        walked = walk(fs, &lib.path, scope.clone(), lib.kind, cancel).await?;
     }
     let known = db.known_files(lib.id, Some(&scope)).await?;
     Ok((scope, walked, known))

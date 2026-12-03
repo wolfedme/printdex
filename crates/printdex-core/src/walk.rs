@@ -1,11 +1,12 @@
 //! Parallel library walk: lists files with size and mtime, reads no contents.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use rayon::prelude::*;
 use tokio_util::sync::CancellationToken;
 
+use crate::db::LibraryKind;
 use crate::error::{CoreError, Result};
 use crate::fs::{EntryKind, Fs};
 
@@ -24,6 +25,16 @@ impl PrintableFormat {
             PrintableFormat::Stl => "stl",
             PrintableFormat::ThreeMf => "3mf",
             PrintableFormat::Obj => "obj",
+        }
+    }
+
+    /// Its bit in `models.formats`: one per format, set when the model has
+    /// a present part in it.
+    pub fn bit(self) -> u8 {
+        match self {
+            PrintableFormat::Stl => 1,
+            PrintableFormat::ThreeMf => 2,
+            PrintableFormat::Obj => 4,
         }
     }
 
@@ -190,13 +201,55 @@ pub fn root_readable(fs: &dyn Fs, root: &Path) -> bool {
 
 /// Walks `root` in parallel. Blocking; run it with `spawn_blocking`.
 pub fn walk_library(fs: &dyn Fs, root: &Path, cancel: &CancellationToken) -> Result<WalkOutput> {
-    walk_from(fs, root, &[String::new()], cancel)
+    walk_from(fs, root, &[String::new()], LibraryKind::Local, cancel)
 }
 
 /// Walks only `subtrees` (folders or files, relative to `root`, `""` for
-/// all of it). A subtree that no longer exists yields no files, and one a
-/// full walk would skip (hidden, NAS junk) yields none either.
+/// all of it), on the walk pool for a library of `kind`. A subtree that no
+/// longer exists yields no files, and one a full walk would skip (hidden,
+/// NAS junk) yields none either.
 pub fn walk_from(
+    fs: &dyn Fs,
+    root: &Path,
+    subtrees: &[String],
+    kind: LibraryKind,
+    cancel: &CancellationToken,
+) -> Result<WalkOutput> {
+    match walk_pool(kind) {
+        Some(pool) => pool.install(|| walk_on_pool(fs, root, subtrees, cancel)),
+        None => walk_on_pool(fs, root, subtrees, cancel),
+    }
+}
+
+/// Threads a walk of a network share keeps busy: each call waits on a
+/// round trip, so many in flight hide the latency (SMB and NFS servers
+/// answer them in parallel).
+pub const NETWORK_WALK_THREADS: usize = 16;
+/// Threads for a walk of a local or removable disk.
+pub const LOCAL_WALK_THREADS: usize = 4;
+
+/// The pool a walk of a library of `kind` runs on, built on first use and
+/// kept. `None` when its threads could not be started: the walk then runs
+/// on the global pool.
+fn walk_pool(kind: LibraryKind) -> Option<&'static rayon::ThreadPool> {
+    static NETWORK: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    static LOCAL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let (cell, threads, name) = match kind {
+        LibraryKind::Network => (&NETWORK, NETWORK_WALK_THREADS, "walk-net"),
+        LibraryKind::Local | LibraryKind::Removable => (&LOCAL, LOCAL_WALK_THREADS, "walk"),
+    };
+    cell.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(move |i| format!("{name}-{i}"))
+            .build()
+            .inspect_err(|e| tracing::warn!(error = %e, "walking on the shared pool"))
+            .ok()
+    })
+    .as_ref()
+}
+
+fn walk_on_pool(
     fs: &dyn Fs,
     root: &Path,
     subtrees: &[String],
@@ -296,16 +349,16 @@ fn visit(fs: &dyn Fs, dir: &Path, rel: &str, out: &Mutex<WalkOutput>, cancel: &C
         match e.kind {
             EntryKind::Dir if Rules::keep_dir(name) => dirs.push((dir.join(name), join(name))),
             EntryKind::File if Rules::keep_file(name) => {
-                files.push((dir.join(name), join(name), classify(name)));
+                files.push((dir.join(name), join(name), classify(name), e.meta));
             }
             _ => {}
         }
     }
-    files.par_iter().for_each(|(path, rel_path, kind)| {
+    files.par_iter().for_each(|(path, rel_path, kind, listed)| {
         if cancel.is_cancelled() {
             return;
         }
-        match fs.metadata(path) {
+        match listed.map_or_else(|| fs.metadata(path), Ok) {
             Ok(meta) => lock(out).files.push(FileEntry {
                 rel_path: rel_path.clone(),
                 size: meta.len,
@@ -413,6 +466,7 @@ mod tests {
             &RealFs,
             d.path(),
             &["b".into(), "gone".into()],
+            LibraryKind::Local,
             &CancellationToken::new(),
         )
         .unwrap();
@@ -435,6 +489,7 @@ mod tests {
                 ".hidden/y.stl".into(),
                 "a/@eaDir".into(),
             ],
+            LibraryKind::Local,
             &CancellationToken::new(),
         )
         .unwrap();
@@ -453,6 +508,46 @@ mod tests {
         if let Ok(out) = out {
             assert!(out.files.len() + out.skipped.len() >= 20);
         }
+    }
+
+    /// Lists like Windows does: size and mtime come with each name, and
+    /// counts the stats made on top.
+    #[derive(Debug, Default)]
+    struct ListedMetaFs {
+        stats: std::sync::atomic::AtomicU64,
+    }
+
+    impl Fs for ListedMetaFs {
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<crate::fs::DirEntry>> {
+            let mut entries = RealFs.read_dir(path)?;
+            for e in &mut entries {
+                if e.kind == EntryKind::File {
+                    e.meta = Some(RealFs.metadata(&path.join(&e.name))?);
+                }
+            }
+            Ok(entries)
+        }
+        fn metadata(&self, path: &Path) -> std::io::Result<crate::fs::Meta> {
+            self.stats
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            RealFs.metadata(path)
+        }
+        fn open(&self, path: &Path) -> std::io::Result<Box<dyn crate::fs::ReadSeek>> {
+            RealFs.open(path)
+        }
+    }
+
+    #[test]
+    fn listed_metadata_saves_a_stat_per_file() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            touch(d.path(), &format!("m{}/p{i}.stl", i % 3), b"12345");
+        }
+        let fs = ListedMetaFs::default();
+        let out = walk_library(&fs, d.path(), &CancellationToken::new()).unwrap();
+        assert_eq!(out.files, walk(d.path()).files);
+        // The root's own check only.
+        assert_eq!(fs.stats.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]

@@ -315,17 +315,14 @@ fn push_from_where(
                 .push_bind(format!("{path}0"));
         }
     }
+    // Both read the model row: its present parts and their formats are
+    // kept there (migration 0014's triggers).
     if !filter.formats.is_empty() {
-        q.push(" AND EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL AND p.format IN (");
-        let mut sep = q.separated(", ");
-        for f in &filter.formats {
-            sep.push_bind(f.as_str());
-        }
-        q.push("))");
+        let mask = filter.formats.iter().fold(0, |m, f| m | i64::from(f.bit()));
+        q.push(" AND m.formats & ").push_bind(mask).push(" <> 0");
     }
     if let Some(multi) = filter.multi_part {
-        q.push(" AND ((SELECT count(*) FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL) >= 2) = ")
-            .push_bind(multi);
+        q.push(" AND (m.part_count >= 2) = ").push_bind(multi);
     }
     if !filter.materials.is_empty() {
         // The recipe's (else latest print's) material decides; a model
@@ -367,7 +364,7 @@ fn push_search(
 ) {
     q.push(format!(
         "SELECT m.id, m.library_id, m.name, m.rel_path, m.kind, m.created_at, m.number, m.missing_since,
-                (SELECT CASE WHEN m.kind = 'file' THEN min(count(*), 1) ELSE count(*) END FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL) as part_count,
+                CASE WHEN m.kind = 'file' THEN min(m.part_count, 1) ELSE m.part_count END as part_count,
                 (SELECT r.settings FROM recipes r WHERE r.model_id = m.id) as recipe,
                 {} as last_result, {} as last_at,
                 (SELECT count(*) FROM attempts a WHERE a.model_id = m.id AND a.result = 'success') as successes,
@@ -1058,6 +1055,23 @@ mod tests {
             1
         );
         assert_eq!(f.db.count_models(&Scope::All, "", &multi).await.unwrap(), 1);
+    }
+
+    /// The format and multi-part chips read `models.formats` and
+    /// `models.part_count`: no subquery on `parts` per model.
+    #[test]
+    fn format_and_part_chips_read_model_columns() {
+        let filter = SearchFilter {
+            formats: vec![PrintableFormat::Stl, PrintableFormat::ThreeMf],
+            multi_part: Some(true),
+            ..SearchFilter::default()
+        };
+        let mut q = QueryBuilder::new("SELECT m.id");
+        push_from_where(&mut q, &Scope::All, &Text::All, &filter);
+        let sql = q.sql().as_str().to_owned();
+        assert!(!sql.contains("parts p"), "{sql}");
+        assert!(sql.contains("m.formats"), "{sql}");
+        assert!(sql.contains("m.part_count"), "{sql}");
     }
 
     #[tokio::test]

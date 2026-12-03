@@ -18,6 +18,7 @@ mod first_scan;
 mod identity;
 mod monitor;
 mod open;
+mod part_columns;
 mod photos_bounds;
 mod prints;
 mod rescan;
