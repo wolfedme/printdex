@@ -7,6 +7,7 @@ mod backup_models;
 mod backup_repo;
 mod backup_restore;
 mod backup_scheduler;
+mod bad_files;
 mod chaos;
 mod disk_full;
 mod engine;

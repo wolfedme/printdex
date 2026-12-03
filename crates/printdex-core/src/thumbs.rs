@@ -886,6 +886,17 @@ fn top_row(img: &printdex_render::Image) -> u32 {
         .map_or(img.height, |y| u32::try_from(y).unwrap_or(img.height))
 }
 
+/// Whether the file at `path` still has the size and mtime the scan stored.
+fn matches_scan(path: &Path, size: u64, mtime_ns: i64) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| {
+        m.len() == size
+            && m.modified()
+                .map(crate::time::system_time_to_ns)
+                .unwrap_or(0)
+                == mtime_ns
+    })
+}
+
 fn render_part(
     path: &Path,
     format: PrintableFormat,
@@ -1087,8 +1098,18 @@ impl Inner {
         let weight = weight_of_source(src).await;
         let (path, format, material, gpu) =
             (src.path.clone(), src.format, src.material, self.gpu.clone());
+        let (size, mtime_ns) = (src.size, src.mtime_ns);
         match budgeted(&self.budget, weight, u64::MAX, move |limits| {
-            render_part(&path, format, material, &gpu, limits)
+            // A file that is not what the scan saw (a copy in progress)
+            // is not remembered as broken: the next rescan sees it whole.
+            if !matches_scan(&path, size, mtime_ns) {
+                return Err(ThumbFailure::Unreadable);
+            }
+            let rendered = render_part(&path, format, material, &gpu, limits);
+            if !matches_scan(&path, size, mtime_ns) {
+                return Err(ThumbFailure::Unreadable);
+            }
+            rendered
         })
         .await
         {

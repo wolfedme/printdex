@@ -120,6 +120,23 @@ mod tests {
     }
 
     #[test]
+    fn huge_and_zero_indices_are_malformed() {
+        for src in [
+            &b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4000000000\n"[..],
+            b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n",
+        ] {
+            assert!(matches!(load(src), Err(crate::MeshError::Malformed(_))));
+        }
+    }
+
+    #[test]
+    fn missing_mtl_still_loads() {
+        let m =
+            load(b"mtllib missing.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl x\nf 1 2 3\n").unwrap();
+        assert_eq!(m.triangles(), 1);
+    }
+
+    #[test]
     fn faces_with_fewer_than_three_corners_add_nothing() {
         let m = load(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf\nf 1\nf 1 2\nf 1 2 3\n").unwrap();
         assert_eq!(m.triangles(), 1);
