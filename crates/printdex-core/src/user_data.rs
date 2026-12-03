@@ -331,7 +331,7 @@ impl Engine {
         // The copy owns the slot: when the caller drops this future the
         // decode goes on, and stays counted until it ends.
         crate::cpu::run_cpu(move || {
-            let made = crate::photos::display_copy(&dir, &src);
+            let made = crate::diagnostics::recovering(|| crate::photos::display_copy(&dir, &src));
             drop(permit);
             made
         })

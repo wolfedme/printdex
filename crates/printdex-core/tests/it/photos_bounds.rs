@@ -262,3 +262,33 @@ async fn dropped_photo_display_keeps_its_decode_slot_until_the_copy_ends() {
     .unwrap();
     assert!(all.is_some());
 }
+
+#[tokio::test]
+async fn photo_display_decodes_as_recovering() {
+    use printdex_core::fsx::faults::{self, Action, Op};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (d, engine, a) = fx().await;
+    let src = d.path().join("wide.png");
+    write_png(&src, 2100, 100);
+    let photo = engine.add_photo(a, &src).await.unwrap();
+    let display = d.path().join("data/photos/display");
+    fs::create_dir_all(&display).unwrap();
+    // A panic in the decoder is recorded as recovered, not as a crash.
+    let seen = Arc::new(AtomicBool::new(false));
+    let s2 = seen.clone();
+    let g = faults::arm(
+        &display,
+        Op::Write,
+        0,
+        Action::Before(Box::new(move |_| {
+            s2.store(
+                printdex_core::diagnostics::is_recovering(),
+                Ordering::SeqCst,
+            );
+        })),
+    );
+    engine.photo_display(&photo.path).await.unwrap();
+    assert_eq!(g.fired(), 1);
+    assert!(seen.load(Ordering::SeqCst));
+}
