@@ -189,10 +189,26 @@ struct DirNode<'a> {
     phantom_printable: bool,
 }
 
-fn is_part_folder(name: &str) -> bool {
+pub(crate) fn is_part_folder(name: &str) -> bool {
     PART_FOLDER_NAMES
         .iter()
         .any(|p| p.eq_ignore_ascii_case(name))
+}
+
+/// The outermost folder at or above `dir` (relative, `/`-joined) whose own
+/// grouping never makes its parent a folder model: `dir` cut short before
+/// its first part folder below the top level. Grouping only the files
+/// under the result gives them the models a whole-library grouping does,
+/// as long as no folder above it is a folder model.
+pub(crate) fn grouping_root(dir: &str) -> &str {
+    let mut end = 0;
+    for (n, seg) in dir.split('/').enumerate() {
+        if n > 0 && is_part_folder(seg) {
+            return &dir[..end];
+        }
+        end += seg.len() + usize::from(n > 0);
+    }
+    dir
 }
 
 fn join(parent: &str, name: &str) -> String {
@@ -345,6 +361,15 @@ fn collect(node: &DirNode<'_>, parts: &mut Vec<usize>, assets: &mut Vec<usize>) 
 mod tests {
     use super::*;
     use crate::walk::classify;
+
+    #[test]
+    fn grouping_root_stops_above_part_folders() {
+        assert_eq!(grouping_root("Minis/Orc"), "Minis/Orc");
+        assert_eq!(grouping_root("Minis/Orc/STLs/sup"), "Minis/Orc");
+        assert_eq!(grouping_root("Minis/stl/Orc/parts"), "Minis");
+        assert_eq!(grouping_root("stl/Orc"), "stl/Orc");
+        assert_eq!(grouping_root("stl"), "stl");
+    }
 
     #[test]
     fn unreadable_subfolder_does_not_reroot_container() {

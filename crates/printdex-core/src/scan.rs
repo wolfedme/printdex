@@ -16,11 +16,11 @@ use crate::error::{CoreError, Result};
 use crate::events::{EngineEvent, ScanPhase};
 use crate::fingerprint::{Fingerprint, fingerprint_with};
 use crate::fs::Fs;
-use crate::grouping::{ModelGroup, Opaque, group_models_with};
+use crate::grouping::{ModelGroup, Opaque, group_models_with, grouping_root, is_part_folder, stem};
 use crate::model_data::Material;
 use crate::time::now_ms;
 use crate::walk::PrintableFormat;
-use crate::walk::{FileEntry, FileKind, SkipReason, classify, root_readable, walk_from};
+use crate::walk::{FileEntry, FileKind, SkipReason, WalkOutput, root_readable, walk_from};
 
 /// Files fingerprinted per CPU-pool job (one progress event each).
 const FINGERPRINT_CHUNK: usize = 256;
@@ -37,7 +37,8 @@ pub struct ScanWrite<'a> {
     /// Relative paths (folders or files) the scan could not read this round.
     /// Existing rows at, under or containing them are not marked missing.
     pub keep: Vec<String>,
-    /// Top-level paths a subtree scan covers; rows outside are left alone.
+    /// The folders (or root files) a subtree scan covers; rows outside are
+    /// left alone.
     /// `None` for a full scan.
     pub scope: Option<Vec<String>>,
 }
@@ -469,55 +470,29 @@ async fn run_scan_with(
     // Dropping this scan (instead of cancelling it) must stop the walk too.
     let walk_cancel = cancel.child_token();
     let _stop_walk = walk_cancel.clone().drop_guard();
-    let walk_fs = fs.clone();
-    let walk_subtrees: Vec<String> =
-        subtrees.map_or_else(|| vec![String::new()], <[String]>::to_vec);
-    let walked = tokio::task::spawn_blocking(move || {
-        walk_from(&*walk_fs, &root, &walk_subtrees, &walk_cancel)
-    })
-    .await
-    .map_err(|e| CoreError::Io {
-        path: lib.path.clone(),
-        source: std::io::Error::other(e.to_string()),
-    })??;
+    // A subtree scan walks, reads and writes only the folders whose
+    // grouping the changes can affect (see [`scoped_walk`]); the rest of the
+    // library keeps what the database says and stays out of memory.
+    let (scope, walked, known) = match subtrees {
+        Some(paths) if !paths.iter().any(String::is_empty) => {
+            let (scope, walked, known) = scoped_walk(&fs, db, lib, paths, &walk_cancel).await?;
+            (Some(scope), walked, known)
+        }
+        _ => {
+            let walked = walk(&fs, &root, vec![String::new()], &walk_cancel).await?;
+            (None, walked, db.known_files(lib.id, None).await?)
+        }
+    };
     let mut files = walked.files;
     let files_seen = files.len();
     after_walk(&files);
     progress(ScanPhase::Walking, files_seen, files_seen);
 
-    // A subtree scan reads and writes only the top-level folders it
-    // touches: grouping a top-level folder never depends on its siblings,
-    // so the rest of the library can stay out of memory.
-    let scope = subtrees.and_then(scope_of);
-    let known = db.known_files(lib.id, scope.as_deref()).await?;
-    // Outside the walked subtrees, the library is what the database says:
-    // the present files go in unchanged, so the diff leaves them alone.
     let walked_sidecars: Vec<(String, i64)> = files
         .iter()
         .filter(|f| f.kind == FileKind::Sidecar)
         .map(|f| (f.rel_path.clone(), f.mtime_ns))
         .collect();
-    if let Some(subtrees) = subtrees {
-        let inside = |p: &str| {
-            subtrees.iter().any(|s| {
-                s.is_empty()
-                    || p == s
-                    || (p.starts_with(s.as_str()) && p[s.len()..].starts_with('/'))
-            })
-        };
-        files.extend(
-            known
-                .iter()
-                .filter(|k| k.present && !inside(&k.rel_path))
-                .map(|k| FileEntry {
-                    rel_path: k.rel_path.clone(),
-                    size: k.size,
-                    mtime_ns: k.mtime_ns,
-                    kind: classify(k.rel_path.rsplit('/').next().unwrap_or_default()),
-                }),
-        );
-        files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    }
     // A library that had files and now yields none is far more likely an
     // unmounted share (empty mount point) or a share failing mid-walk than a
     // deliberately emptied folder. Refuse instead of marking it all missing.
@@ -646,10 +621,11 @@ async fn run_scan_with(
     let models = db.known_models(lib.id, scope.as_deref()).await?;
     let unchanged = files_unchanged && models_match(&groups, &files, &known, &models);
     tracing::debug!(unchanged, files = files.len(), "scan compared");
+    // Skips are replaced under the folders walked.
+    let walked_scope = scope.clone().or_else(|| subtrees.map(<[String]>::to_vec));
     let stats = if unchanged {
+        // No part was added or moved: no path material to look up.
         progress(ScanPhase::Writing, 0, 0);
-        // Parts a file operation left unfilled, as `apply_scan` does.
-        db.fill_path_materials().await?;
         ApplyStats::default()
     } else {
         progress(ScanPhase::Writing, 0, groups.len());
@@ -669,7 +645,10 @@ async fn run_scan_with(
         .await?
     };
     // The scan itself is done; a failed list update must not undo that.
-    if let Err(e) = db.replace_skips(lib.id, subtrees, &skip_rows).await {
+    if let Err(e) = db
+        .replace_skips(lib.id, walked_scope.as_deref(), &skip_rows)
+        .await
+    {
         tracing::warn!(error = %e, "could not record the skipped files");
     }
     if subtrees.is_none() {
@@ -780,20 +759,166 @@ async fn run_scan_with(
     })
 }
 
-/// The top-level folders (or root files) that `subtrees` lie in, or `None`
-/// when one of them is the whole library.
-fn scope_of(subtrees: &[String]) -> Option<Vec<String>> {
-    let mut tops: Vec<String> = Vec::with_capacity(subtrees.len());
-    for s in subtrees {
-        let top = s.split('/').next().unwrap_or_default();
-        if top.is_empty() {
-            return None;
+/// Walks `subtrees` of `root` on the blocking pool.
+async fn walk(
+    fs: &Arc<dyn Fs>,
+    root: &Path,
+    subtrees: Vec<String>,
+    cancel: &CancellationToken,
+) -> Result<WalkOutput> {
+    let (walk_fs, walk_root, cancel) = (fs.clone(), root.to_path_buf(), cancel.clone());
+    tokio::task::spawn_blocking(move || walk_from(&*walk_fs, &walk_root, &subtrees, &cancel))
+        .await
+        .map_err(|e| CoreError::Io {
+            path: root.to_path_buf(),
+            source: std::io::Error::other(e.to_string()),
+        })?
+}
+
+/// The folder `path` is in (`""` for the root).
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Whether `path` lies strictly inside folder `dir`.
+fn is_under(path: &str, dir: &str) -> bool {
+    path.len() > dir.len() && path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/')
+}
+
+/// `paths` without the ones inside (or equal to) another, sorted.
+fn outermost(mut paths: Vec<String>) -> Vec<String> {
+    paths.sort_unstable();
+    paths.dedup();
+    let mut out: Vec<String> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if !out.iter().any(|o| is_under(&p, o)) {
+            out.push(p);
         }
-        tops.push(top.to_owned());
     }
-    tops.sort_unstable();
-    tops.dedup();
-    Some(tops)
+    out
+}
+
+/// Stored parts looked at per folder by [`stays_container`] before it
+/// gives up.
+const CONTAINER_PROBES: usize = 32;
+
+/// Whether folder `dir` is a container both before and after the changes
+/// at `changed`: a subfolder of it other than `except`, not a part folder
+/// and with no change in or around it, holds a stored printable. Such a
+/// folder keeps its grouping and its printables whatever happens in its
+/// other subfolders. Looks at the first stored part of each subfolder
+/// only.
+async fn stays_container(
+    db: &Db,
+    lib: crate::ids::LibraryId,
+    dir: &str,
+    except: &str,
+    changed: &[String],
+) -> Result<bool> {
+    let to = format!("{dir}0"); // '0' sorts right after '/'
+    let (mut from, mut inclusive) = (format!("{dir}/"), true);
+    for _ in 0..CONTAINER_PROBES {
+        let Some(path) = db.next_present_part(lib, &from, inclusive, &to).await? else {
+            return Ok(false);
+        };
+        let rest = path.get(dir.len() + 1..).unwrap_or_default();
+        let Some((child, _)) = rest.split_once('/') else {
+            // A file right in `dir`.
+            (from, inclusive) = (path, false);
+            continue;
+        };
+        let sub = format!("{dir}/{child}");
+        let touched = changed
+            .iter()
+            .any(|p| *p == sub || is_under(p, &sub) || is_under(&sub, p));
+        if child != except && !is_part_folder(child) && !touched {
+            return Ok(true);
+        }
+        (from, inclusive) = (format!("{sub}0"), true);
+    }
+    Ok(false)
+}
+
+/// The folders a rescan of the changed `paths` walks, reads and writes,
+/// with that walk and the stored rows under them.
+///
+/// Each change starts at its folder (a changed folder itself), raised
+/// above any part folder below the top level, so no folder above it is a
+/// folder model (see [`grouping_root`]). It then rises one folder at a
+/// time until its parent is sure to stay a container (see
+/// [`stays_container`]): then the change cannot turn the parent's
+/// grouping around (a folder gaining or losing its only printables, a
+/// part folder, a 3MF under a folder model), and the files under the
+/// folder group alone as they do in the whole library. The worst case is
+/// the top-level folder, which never affects its siblings. A file at the
+/// root takes in its other formats beside it. A folder that cannot be
+/// read widens every change to its top-level folder, whose grouping keeps
+/// unreadable paths as they were.
+async fn scoped_walk(
+    fs: &Arc<dyn Fs>,
+    db: &Db,
+    lib: &Library,
+    paths: &[String],
+    cancel: &CancellationToken,
+) -> Result<(Vec<String>, WalkOutput, Vec<KnownFile>)> {
+    let (stat_fs, root, changed) = (fs.clone(), lib.path.clone(), paths.to_vec());
+    let (starts, tops) = tokio::task::spawn_blocking(move || {
+        let mut starts = Vec::new();
+        let mut tops = Vec::new();
+        let mut root_list = None;
+        for p in changed {
+            let is_dir = stat_fs.metadata(&root.join(&p)).is_ok_and(|m| m.is_dir);
+            let dir = if is_dir { p.as_str() } else { parent_dir(&p) };
+            if dir.is_empty() {
+                // At the root: a single-file model with its other formats.
+                let want = stem(&p).to_lowercase();
+                let list: &Vec<crate::fs::DirEntry> =
+                    root_list.get_or_insert_with(|| stat_fs.read_dir(&root).unwrap_or_default());
+                tops.extend(
+                    list.iter()
+                        .filter(|e| e.kind == crate::fs::EntryKind::File)
+                        .filter_map(|e| e.name.to_str())
+                        .filter(|name| stem(name).to_lowercase() == want)
+                        .map(str::to_owned),
+                );
+                tops.push(p);
+            } else {
+                starts.push(grouping_root(dir).to_owned());
+            }
+        }
+        (starts, tops)
+    })
+    .await
+    .map_err(|e| CoreError::Io {
+        path: lib.path.clone(),
+        source: std::io::Error::other(e.to_string()),
+    })?;
+
+    let mut dirs = Vec::with_capacity(starts.len());
+    for mut dir in outermost(starts) {
+        while dir.contains('/') {
+            let (parent, name) = dir.rsplit_once('/').unwrap_or_default();
+            if stays_container(db, lib.id, parent, name, paths).await? {
+                break;
+            }
+            dir.truncate(parent.len());
+        }
+        dirs.push(dir);
+    }
+    let mut scope = outermost(dirs.iter().cloned().chain(tops.iter().cloned()).collect());
+    let mut walked = walk(fs, &lib.path, scope.clone(), cancel).await?;
+    if walked
+        .skipped
+        .iter()
+        .any(|s| s.reason == SkipReason::Unreadable)
+        && dirs.iter().any(|d| d.contains('/'))
+    {
+        let top = |d: &String| d.split('/').next().unwrap_or_default().to_owned();
+        scope = outermost(dirs.iter().map(top).chain(tops).collect());
+        walked = walk(fs, &lib.path, scope.clone(), cancel).await?;
+    }
+    let known = db.known_files(lib.id, Some(&scope)).await?;
+    Ok((scope, walked, known))
 }
 
 /// `/`-joined relative path for display; a name that is not UTF-8 shows
@@ -991,17 +1116,6 @@ mod tests {
         )
         .await
         .unwrap()
-    }
-
-    #[test]
-    fn scope_is_the_top_level_folders() {
-        let s = |v: &[&str]| scope_of(&v.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>());
-        assert_eq!(
-            s(&["Minis/Orc", "Minis/Elf/stl", "Busts"]),
-            Some(vec!["Busts".into(), "Minis".into()])
-        );
-        assert_eq!(s(&["hook.stl"]), Some(vec!["hook.stl".into()]));
-        assert_eq!(s(&["Minis", ""]), None);
     }
 
     #[tokio::test]

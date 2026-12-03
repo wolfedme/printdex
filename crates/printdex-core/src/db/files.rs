@@ -261,6 +261,34 @@ impl Db {
         Ok(out)
     }
 
+    /// The path of the first present part of `lib` from `from` (itself
+    /// too when `inclusive`) up to `to`, in path order.
+    pub(crate) async fn next_present_part(
+        &self,
+        lib: LibraryId,
+        from: &str,
+        inclusive: bool,
+        to: &str,
+    ) -> Result<Option<String>> {
+        let sql = if inclusive {
+            "SELECT rel_path FROM parts
+             WHERE library_id = ?1 AND rel_path >= ?2 AND rel_path < ?3 AND missing_since IS NULL
+             ORDER BY rel_path LIMIT 1"
+        } else {
+            "SELECT rel_path FROM parts
+             WHERE library_id = ?1 AND rel_path > ?2 AND rel_path < ?3 AND missing_since IS NULL
+             ORDER BY rel_path LIMIT 1"
+        };
+        let row: Option<String> = sqlx::query_scalar(sql)
+            .bind(lib)
+            .bind(from)
+            .bind(to)
+            .fetch_optional(self.reader())
+            .await?;
+        self.note_rows(usize::from(row.is_some()));
+        Ok(row)
+    }
+
     /// Runs a [`paged!`] load over `rel_path` in `lo..hi`, `page` rows per
     /// query, calling `each` on every row. Paged so sqlx's copy of the rows
     /// stays small next to the decoded ones; plain queries because these
@@ -328,6 +356,8 @@ impl Db {
         let mut seen_models = HashSet::new();
         let mut seen_parts = HashSet::new();
         let mut seen_assets = HashSet::new();
+        // A part row now at another path (a moved model's).
+        let mut parts_moved = false;
 
         // Models that moved: groups at a path with no model row, matched by
         // part fingerprints to models not found at their old path.
@@ -500,6 +530,7 @@ impl Db {
                         match old {
                             Some(row) => {
                                 seen_parts.insert(row.id);
+                                parts_moved = true;
                                 updates.push(Update::Part {
                                     id: PartId(row.id),
                                     model: model_id,
@@ -713,10 +744,13 @@ impl Db {
         mark_missing(&mut w, "parts", &missing_parts, now).await?;
         mark_missing(&mut w, "assets", &missing_assets, now).await?;
         w.finish().await?;
-        // Parts a file operation left unfilled (it failed or the app
-        // stopped before its own fill): one indexed lookup when there are
-        // none.
-        self.fill_path_materials().await?;
+        // Parts a file operation left unfilled (it failed before its own
+        // fill; one that stopped the app is filled on the next open): one
+        // indexed lookup when there are none, skipped when no part was
+        // added or moved.
+        if parts_moved || !new_parts.is_empty() {
+            self.fill_path_materials().await?;
+        }
         Ok(stats)
     }
 

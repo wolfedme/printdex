@@ -21,6 +21,7 @@ mod open;
 mod photos_bounds;
 mod prints;
 mod rescan;
+mod scoped_rescan;
 mod sidecar_values;
 mod sidecars;
 mod supervise;

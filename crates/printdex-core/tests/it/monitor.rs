@@ -124,8 +124,8 @@ async fn watch_event_triggers_subtree_rescan_after_debounce() {
         .await
         .expect("a rescan");
     assert!(wrote.elapsed() >= Duration::from_millis(300), "debounced");
-    assert!(summary.partial, "only the changed path is walked");
-    assert_eq!(summary.files_seen, 1);
+    assert!(summary.partial, "only the changed model's folder is walked");
+    assert_eq!(summary.files_seen, 2, "Hook/hook.stl and Hook/hook-v2.stl");
     assert_eq!(summary.fingerprinted, 1);
     assert_eq!(summary.models_missing, 0, "the rest of the library stays");
     let hook = f
