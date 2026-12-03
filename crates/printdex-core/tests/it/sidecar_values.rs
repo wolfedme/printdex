@@ -244,3 +244,25 @@ layer_mm = 0.3
     assert_eq!(written.attempts.len(), 1);
     assert_eq!(written.recipe.unwrap().notes.len(), 100);
 }
+
+#[tokio::test]
+async fn non_uuid_attempt_id_is_the_same_in_every_install() {
+    let toml = r#"schema = 1
+updated_at = 5000
+
+[[attempts]]
+id = "not-a-uuid"
+printed_at = 1763000000000
+result = "success"
+"#;
+    // Two installs import the file before either rewrites it.
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let f = Fx::new(toml).await;
+        f.scan().await;
+        let data = f.engine.model_data(f.model().await).await.unwrap().unwrap();
+        assert_eq!(data.attempts.len(), 1);
+        ids.push(data.attempts[0].id);
+    }
+    assert_eq!(ids[0], ids[1]);
+}

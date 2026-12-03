@@ -282,6 +282,29 @@ fn clean_settings(s: &mut PrintSettings) {
     s.custom = custom;
 }
 
+/// The id an attempt with the non-UUID id `junk` gets: a UUID (version
+/// 8) hashed from the model, `junk` and the print time, so every install
+/// importing the file before it is rewritten makes the same one. A
+/// counter goes into the hash too, past ids already `taken` in the file.
+fn derived_id(model: &str, junk: &str, printed_at: i64, taken: &BTreeSet<String>) -> Uuid {
+    let mut n = 0u64;
+    loop {
+        let mut key = Vec::new();
+        for part in [model.as_bytes(), junk.as_bytes()] {
+            key.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            key.extend_from_slice(part);
+        }
+        key.extend_from_slice(&printed_at.to_le_bytes());
+        key.extend_from_slice(&n.to_le_bytes());
+        let hash = xxhash_rust::xxh3::xxh3_128(&key).to_le_bytes();
+        let id = uuid::Builder::from_custom_bytes(hash).into_uuid();
+        if !taken.contains(&id.to_string()) {
+            return id;
+        }
+        n = n.wrapping_add(1);
+    }
+}
+
 /// Bounds the values of a parsed sidecar so a hand-edited or damaged file
 /// can't import absurd data. Idempotent: a sanitized file is unchanged by
 /// sanitizing again. `now` is unix ms.
@@ -298,13 +321,15 @@ pub(crate) fn sanitize_at(mut file: SidecarFile, now: i64) -> SidecarFile {
     file.tags = clean_names(std::mem::take(&mut file.tags));
     file.collections = clean_names(std::mem::take(&mut file.collections));
     let mut attempts = Vec::new();
+    let mut derived = BTreeSet::new();
     for mut a in std::mem::take(&mut file.attempts) {
         let ok = (0..=now.saturating_add(FUTURE_SLACK_MS)).contains(&a.printed_at);
         if !ok {
             continue;
         }
         if Uuid::parse_str(&a.id).is_err() {
-            a.id = AttemptId::new().to_string();
+            a.id = derived_id(&file.model_id, &a.id, a.printed_at, &derived).to_string();
+            derived.insert(a.id.clone());
         }
         a.updated_at = stamp(a.updated_at);
         a.duration_min = a
@@ -974,6 +999,37 @@ mod tests {
         assert!(Uuid::parse_str(&once.attempts[0].id).is_ok());
         assert_eq!(once.recipe.as_ref().unwrap().from_attempt, None);
         assert_eq!(sanitize_at(once.clone(), now), once);
+    }
+
+    #[test]
+    fn non_uuid_attempt_ids_get_the_same_uuid_every_time() {
+        let now = 1_000_000_000_000;
+        let file = |model: &str| SidecarFile {
+            schema: 1,
+            model_id: model.into(),
+            attempts: vec![
+                att("junk", 5),
+                att("junk", 5),
+                att("other", 5),
+                att("junk", 6),
+            ],
+            ..SidecarFile::default()
+        };
+        let ids = |f: SidecarFile| -> Vec<String> {
+            sanitize_at(f, now)
+                .attempts
+                .into_iter()
+                .map(|a| a.id)
+                .collect()
+        };
+        // Two installs importing the same file make the same ids.
+        let a = ids(file("m1"));
+        assert_eq!(a, ids(file("m1")));
+        assert!(a.iter().all(|id| Uuid::parse_str(id).is_ok()));
+        // Each attempt gets its own, even with the same junk id and time.
+        assert_eq!(a.iter().collect::<BTreeSet<_>>().len(), 4);
+        // Another model's file makes other ids.
+        assert!(ids(file("m2")).iter().all(|id| !a.contains(id)));
     }
 
     #[test]
