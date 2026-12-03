@@ -221,42 +221,44 @@ mod tests {
 
     #[test]
     fn apps_parse_never_panics() {
+        use crate::settings::{ConfigStatus, fuzz_support::mutate};
         let mut rng = fastrand::Rng::with_seed(31);
         let mut a = Apps::default();
         a.set(PrintableFormat::Stl, Some(PathBuf::from("/usr/bin/slicer")));
         a.set(PrintableFormat::Obj, Some(PathBuf::from("/opt/x y/orca")));
-        let good = a.to_toml().into_bytes();
+        let good = a.to_toml();
         let dir = tempfile::tempdir().unwrap();
+        let (mut parsed, mut failed) = (0, 0);
         for i in 0..2000 {
-            let mut b = good.clone();
-            if i % 2 == 0 {
-                b.truncate(rng.usize(..=b.len()));
-            } else {
-                for _ in 0..6 {
-                    let k = rng.usize(..b.len());
-                    b[k] = rng.u8(..);
-                }
-            }
-            std::fs::write(dir.path().join(FILE_NAME), &b).unwrap();
+            let text = mutate(&mut rng, &good, i);
+            std::fs::write(dir.path().join(FILE_NAME), &text).unwrap();
             let (apps, status) = Apps::load_with_status_using(dir.path(), |_| None);
-            assert!(matches!(
-                status,
-                crate::settings::ConfigStatus::Ok | crate::settings::ConfigStatus::BrokenKept
-            ));
-            assert_eq!(Apps::parse(&apps.to_toml()), apps);
+            if text.parse::<toml::Table>().is_ok() {
+                parsed += 1;
+                assert_eq!(status, ConfigStatus::Ok);
+                assert_eq!(Apps::parse(&apps.to_toml()), apps);
+            } else {
+                failed += 1;
+                assert_eq!(status, ConfigStatus::BrokenKept);
+                assert_eq!(apps, Apps::default());
+            }
         }
+        assert!(parsed > 0 && failed > 0, "parsed {parsed}, failed {failed}");
     }
 
     #[test]
-    fn apps_deep_nesting_does_not_overflow() {
-        let n = 10_000;
-        let text = format!("a = {}{}\n", "[".repeat(n), "]".repeat(n));
-        let apps = std::thread::Builder::new()
-            .stack_size(512 * 1024)
-            .spawn(move || Apps::parse(&text))
-            .unwrap()
-            .join()
-            .unwrap();
-        assert_eq!(apps, Apps::default());
+    fn apps_deep_nesting_is_rejected_by_the_depth_limit() {
+        use crate::settings::{
+            ConfigStatus,
+            fuzz_support::{deep_texts, on_small_stack},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for text in deep_texts("") {
+            std::fs::write(dir.path().join(FILE_NAME), &text).unwrap();
+            let p = dir.path().to_path_buf();
+            let (apps, status) = on_small_stack(move || Apps::load_with_status_using(&p, |_| None));
+            assert_eq!(status, ConfigStatus::BrokenKept);
+            assert_eq!(apps, Apps::default());
+        }
     }
 }

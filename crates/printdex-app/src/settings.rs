@@ -301,6 +301,55 @@ impl Settings {
     }
 }
 
+/// Shared by the config-file harnesses (`settings`, `apps`).
+#[cfg(test)]
+pub(crate) mod fuzz_support {
+
+    /// One random mutant of `good`: a truncation, printable-ASCII flips, or
+    /// structural characters inserted at random places.
+    pub(crate) fn mutate(rng: &mut fastrand::Rng, good: &str, i: usize) -> String {
+        const STRUCTURAL: &[u8] = b"\"[]={}\n.,'#";
+        let mut b = good.as_bytes().to_vec();
+        match i % 3 {
+            0 => b.truncate(rng.usize(..=b.len())),
+            1 => {
+                for _ in 0..rng.usize(1..=6) {
+                    let k = rng.usize(..b.len());
+                    b[k] = rng.u8(0x20..0x7f);
+                }
+            }
+            _ => {
+                for _ in 0..rng.usize(1..=3) {
+                    let k = rng.usize(..=b.len());
+                    b.insert(k, STRUCTURAL[rng.usize(..STRUCTURAL.len())]);
+                }
+            }
+        }
+        String::from_utf8_lossy(&b).into_owned()
+    }
+
+    /// Deeply nested TOML values under key `a`, in four syntaxes.
+    pub(crate) fn deep_texts(prefix: &str) -> Vec<String> {
+        let n = 10_000;
+        vec![
+            format!("{prefix}a = {}{}\n", "[".repeat(n), "]".repeat(n)),
+            format!("{prefix}a = {}1{}\n", "{b = ".repeat(n), "}".repeat(n)),
+            format!("{prefix}[[{}]]\n", vec!["a"; n].join(".")),
+            format!("{prefix}[{}]\nx = 1\n", vec!["a"; n].join(".")),
+        ]
+    }
+
+    /// Runs `f` on a thread with a small stack, so unbounded recursion aborts
+    /// the test instead of passing by luck.
+    pub(crate) fn on_small_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(f)
+            .map_or_else(|e| panic!("spawn: {e}"), |h| h.join())
+            .unwrap_or_else(|_| panic!("parser thread died"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,47 +499,39 @@ mod tests {
 
     #[test]
     fn settings_parse_never_panics() {
+        use super::fuzz_support::mutate;
         let mut rng = fastrand::Rng::with_seed(29);
-        let good = changed().to_toml().into_bytes();
+        let good = changed().to_toml();
         let dir = tempfile::tempdir().unwrap();
+        let (mut parsed, mut failed) = (0, 0);
         for i in 0..2000 {
-            let mut b = good.clone();
-            if i % 2 == 0 {
-                b.truncate(rng.usize(..=b.len()));
-            } else {
-                for _ in 0..6 {
-                    let k = rng.usize(..b.len());
-                    b[k] = rng.u8(..);
-                }
-            }
-            std::fs::write(dir.path().join(FILE_NAME), &b).unwrap();
+            let text = mutate(&mut rng, &good, i);
+            std::fs::write(dir.path().join(FILE_NAME), &text).unwrap();
             let (s, status) = Settings::load_with_status_using(dir.path(), |_| None);
-            assert!(matches!(
-                status,
-                ConfigStatus::Ok | ConfigStatus::BrokenKept
-            ));
-            // A valid Settings: it survives a write and read.
-            assert_eq!(Settings::parse(&s.to_toml()), s);
+            if text.parse::<toml::Table>().is_ok() {
+                parsed += 1;
+                assert_eq!(status, ConfigStatus::Ok);
+                assert_eq!(Settings::parse(&s.to_toml()), s);
+            } else {
+                failed += 1;
+                assert_eq!(status, ConfigStatus::BrokenKept);
+                assert_eq!(s, Settings::default());
+            }
         }
+        assert!(parsed > 0 && failed > 0, "parsed {parsed}, failed {failed}");
     }
 
     #[test]
-    fn settings_deep_nesting_does_not_overflow() {
-        let n = 10_000;
-        let text = format!("a = {}{}\n", "[".repeat(n), "]".repeat(n));
+    fn settings_deep_nesting_is_rejected_by_the_depth_limit() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(FILE_NAME), &text).unwrap();
-        let p = dir.path().to_path_buf();
-        let (s, status) = std::thread::Builder::new()
-            .stack_size(512 * 1024)
-            .spawn(move || Settings::load_with_status_using(&p, |_| None))
-            .unwrap()
-            .join()
-            .unwrap();
-        assert_eq!(s, Settings::default());
-        assert!(matches!(
-            status,
-            ConfigStatus::Ok | ConfigStatus::BrokenKept
-        ));
+        for text in super::fuzz_support::deep_texts("") {
+            std::fs::write(dir.path().join(FILE_NAME), &text).unwrap();
+            let p = dir.path().to_path_buf();
+            let (s, status) = super::fuzz_support::on_small_stack(move || {
+                Settings::load_with_status_using(&p, |_| None)
+            });
+            assert_eq!(status, ConfigStatus::BrokenKept);
+            assert_eq!(s, Settings::default());
+        }
     }
 }
