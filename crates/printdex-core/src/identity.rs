@@ -58,11 +58,21 @@ pub fn match_moves(arrivals: &[Arrival], candidates: &[Candidate]) -> HashMap<us
         let mut scored: Vec<(usize, f64)> = hits
             .into_iter()
             .filter_map(|(c, n)| {
-                let cand = candidates.get(c).filter(|cand| cand.kind == arr.kind)?;
+                let cand = candidates.get(c).filter(|cand| {
+                    cand.kind == arr.kind
+                        || (cand.kind == ModelKind::Folder && arr.kind == ModelKind::SingleFile)
+                })?;
                 let old_share = n as f64 / cand.keys.len() as f64;
                 let new_share = n as f64 / arr.keys.len() as f64;
                 let ok = match arr.kind {
-                    ModelKind::SingleFile => n == 1 && cand.keys.len() == 1 && arr.keys.len() == 1,
+                    // A folder model that became a project file when the
+                    // grouping rule changed (2026-12): the same files, so
+                    // the same model.
+                    _ if cand.kind != arr.kind => old_share >= MIN_SHARE && new_share >= MIN_SHARE,
+                    // One file: the same file. A part in several formats
+                    // matches like a folder.
+                    ModelKind::SingleFile if cand.keys.len() == 1 && arr.keys.len() == 1 => n == 1,
+                    ModelKind::SingleFile => old_share >= MIN_SHARE && new_share >= MIN_SHARE,
                     ModelKind::Folder => old_share >= MIN_SHARE && new_share >= MIN_SHARE,
                 };
                 ok.then_some((c, old_share.min(new_share)))
@@ -182,6 +192,25 @@ mod tests {
         );
         assert_eq!(m.len(), 1);
         assert_eq!(m.get(&1), Some(&0));
+    }
+
+    #[test]
+    fn folder_model_becomes_project_file() {
+        // Orc/ held orc.3mf and orc.stl; now Orc/orc.3mf is the model.
+        let m = match_moves(
+            &[arrival(ModelKind::SingleFile, &[1, 2])],
+            &[folder(&[1, 2])],
+        );
+        assert_eq!(m.get(&0), Some(&0));
+        // A folder split into several projects keeps none of them.
+        let m = match_moves(
+            &[
+                arrival(ModelKind::SingleFile, &[1]),
+                arrival(ModelKind::SingleFile, &[2]),
+            ],
+            &[folder(&[1, 2])],
+        );
+        assert!(m.is_empty());
     }
 
     #[test]

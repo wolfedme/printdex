@@ -59,7 +59,8 @@ pub struct ModelHit {
     pub kind: ModelKind,
     /// Catalogue number in its library (№ 0412).
     pub number: Option<u32>,
-    /// Parts present on disk.
+    /// Parts present on disk; a single file saved in several formats is
+    /// one part.
     pub part_count: u32,
     pub missing: bool,
     /// When Printdex first saw the model, unix milliseconds.
@@ -362,7 +363,7 @@ impl Db {
         let text = text_query(input);
         let mut q = QueryBuilder::<Sqlite>::new(format!(
             "SELECT m.id, m.library_id, m.name, m.rel_path, m.kind, m.created_at, m.number, m.missing_since,
-                    (SELECT count(*) FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL) as part_count,
+                    (SELECT CASE WHEN m.kind = 'file' THEN min(count(*), 1) ELSE count(*) END FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL) as part_count,
                     (SELECT r.settings FROM recipes r WHERE r.model_id = m.id) as recipe,
                     {} as last_result, {} as last_at,
                     (SELECT count(*) FROM attempts a WHERE a.model_id = m.id AND a.result = 'success') as successes,

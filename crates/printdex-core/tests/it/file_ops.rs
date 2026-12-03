@@ -1124,3 +1124,107 @@ async fn trash_unavailable_is_named_and_leaves_files() {
         assert!(f.engine.model(id).await.unwrap().is_some());
     }
 }
+
+/// A 3MF with an STL of the same part beside it is one model; file
+/// actions carry both files.
+#[tokio::test]
+async fn project_file_actions_carry_other_formats() {
+    let f = Fx::new(&[
+        "Benchy/benchy.3mf",
+        "Benchy/Benchy.stl",
+        "Benchy/flag.stl",
+        "Storage/Bin/bin.stl",
+    ])
+    .await;
+    let id = f.find("benchy").await;
+    let hit = f
+        .engine
+        .search("benchy", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.id == id)
+        .unwrap();
+    assert_eq!(hit.part_count, 1, "one part in two formats");
+    assert_eq!(f.engine.model(id).await.unwrap().unwrap().parts.len(), 2);
+
+    // Rename: both files take the new name, each keeps its extension.
+    f.engine.rename_model(id, "Boat").await.unwrap();
+    assert!(f.root().join("Benchy/Boat.3mf").exists());
+    assert!(f.root().join("Benchy/Boat.stl").exists());
+    assert!(!f.root().join("Benchy/Benchy.stl").exists());
+    assert!(f.root().join("Benchy/flag.stl").exists());
+    let mut parts: Vec<String> = f
+        .engine
+        .model(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .parts
+        .into_iter()
+        .map(|p| p.rel_path)
+        .collect();
+    parts.sort();
+    assert_eq!(parts, ["Benchy/Boat.3mf", "Benchy/Boat.stl"]);
+    // A rescan finds the same single model.
+    f.engine
+        .rescan(f.lib.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(f.find("Boat").await, id);
+    assert_eq!(f.engine.model(id).await.unwrap().unwrap().parts.len(), 2);
+
+    // Move: both go.
+    let op = f
+        .engine
+        .move_models(&[id], f.lib.id, "Storage")
+        .await
+        .unwrap();
+    assert!(f.root().join("Storage/Boat.3mf").exists());
+    assert!(f.root().join("Storage/Boat.stl").exists());
+    assert!(!f.root().join("Benchy/Boat.stl").exists());
+    // Undo: both come back.
+    f.engine.undo(op.id).await.unwrap();
+    assert!(f.root().join("Benchy/Boat.3mf").exists());
+    assert!(f.root().join("Benchy/Boat.stl").exists());
+    assert!(!f.root().join("Storage/Boat.stl").exists());
+}
+
+#[tokio::test]
+async fn project_move_refused_when_another_format_would_collide() {
+    let f = Fx::new(&[
+        "benchy.3mf",
+        "benchy.stl",
+        "Storage/benchy.stl",
+        "Storage/Bin/bin.stl",
+    ])
+    .await;
+    let id = f.find("benchy").await;
+    let r = f.engine.move_models(&[id], f.lib.id, "Storage").await;
+    assert!(
+        matches!(r, Err(CoreError::NameTaken(ref n)) if n == "benchy.stl"),
+        "{r:?}"
+    );
+    assert!(f.root().join("benchy.3mf").exists());
+    assert!(f.root().join("benchy.stl").exists());
+    assert_eq!(
+        fs::read_to_string(f.root().join("Storage/benchy.stl")).unwrap(),
+        "Storage/benchy.stl"
+    );
+}
+
+#[tokio::test]
+async fn project_trash_and_undo_take_all_formats() {
+    let f = Fx::new(&["Kit/arm.3mf", "Kit/arm.obj", "Other/x.stl"]).await;
+    let id = f.find("arm").await;
+    f.engine.add_tag(id, "keeper").await.unwrap();
+    let op = f.engine.trash_models(&[id]).await.unwrap();
+    assert!(!f.root().join("Kit/arm.3mf").exists());
+    assert!(!f.root().join("Kit/arm.obj").exists());
+    if !printdex_core::file_ops::CAN_RESTORE {
+        return;
+    }
+    f.engine.undo(op.id).await.unwrap();
+    assert!(f.root().join("Kit/arm.3mf").exists());
+    assert!(f.root().join("Kit/arm.obj").exists());
+}

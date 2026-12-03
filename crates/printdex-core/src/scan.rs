@@ -913,7 +913,7 @@ mod tests {
         fs::remove_dir_all(f.root.join("Orc")).unwrap();
         let s = f.scan().await;
         assert_eq!(s.models_missing, 1);
-        assert!(f.model("Orc").await.1.is_some());
+        assert!(f.model("Orc/orc.3mf").await.1.is_some());
         assert_eq!(
             f.count("SELECT count(*) FROM parts WHERE rel_path = 'Orc/orc.3mf' AND missing_since IS NOT NULL")
                 .await,
@@ -927,7 +927,7 @@ mod tests {
     async fn restored_folder_returns() {
         let f = Fixture::new(TREE).await;
         f.scan().await;
-        let id = f.model("Orc").await.0;
+        let id = f.model("Orc/orc.3mf").await.0;
         fs::rename(
             f.root.join("Orc"),
             f.root.parent().unwrap().join("Orc-away"),
@@ -941,7 +941,7 @@ mod tests {
         .unwrap();
         let s = f.scan().await;
         assert_eq!(s.models_returned, 1);
-        assert_eq!(f.model("Orc").await, (id, None));
+        assert_eq!(f.model("Orc/orc.3mf").await, (id, None));
         assert_eq!(
             f.count("SELECT count(*) FROM parts WHERE missing_since IS NOT NULL")
                 .await,
@@ -1325,10 +1325,10 @@ mod tests {
             }
         };
         assert_eq!(names(vec![Material::Petg]).await, vec!["Clips"]);
-        assert_eq!(names(vec![Material::Asa]).await, vec!["Box"]);
+        assert_eq!(names(vec![Material::Asa]).await, vec!["box"]);
         assert_eq!(
             names(vec![Material::Asa, Material::Petg]).await,
-            vec!["Box", "Clips"]
+            vec!["box", "Clips"]
         );
         assert!(names(vec![Material::Pla]).await.is_empty());
 
