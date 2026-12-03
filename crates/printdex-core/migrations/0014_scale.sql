@@ -29,3 +29,8 @@ CREATE TRIGGER models_ad AFTER DELETE ON models BEGIN
   DELETE FROM models_fts WHERE rowid = old.rowid; END;
 CREATE TRIGGER models_au AFTER UPDATE OF name, rel_path ON models BEGIN
   UPDATE models_fts SET name = new.name, rel_path = new.rel_path WHERE rowid = new.rowid; END;
+
+-- Parts whose path material was not looked at yet: rows from before 0009
+-- and files Printdex moved (a scan sets it as it writes the row). Without
+-- it every round of `fill_path_materials` scanned the whole table.
+CREATE INDEX parts_path_material_null ON parts(id) WHERE path_material IS NULL;

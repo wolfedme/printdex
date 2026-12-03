@@ -14,6 +14,7 @@ mod disk_full;
 mod engine;
 mod filament;
 mod file_ops;
+mod first_scan;
 mod identity;
 mod monitor;
 mod open;

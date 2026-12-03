@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE models SET number = ?1 + ranked.rn - 1\n                 FROM (SELECT id, row_number() OVER (ORDER BY created_at, rel_path) AS rn\n                       FROM models WHERE library_id = ?2 AND number IS NULL) AS ranked\n                 WHERE models.id = ranked.id AND ranked.rn <= ?3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "9d3c81fc5e4c95eda382f51adc8cbb4b9243dbe5f2e9de49b2b6cd9da08be7f6"
+}

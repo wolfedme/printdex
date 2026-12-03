@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE assets SET model_id = ?, size = ?, mtime_ns = ?, missing_since = NULL,\n                                           updated_at = ?\n                         WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "8a78bc13ca8f7a7855f6437c6cd10aa3ba9282c49b58a0d35a023723225fb521"
+}

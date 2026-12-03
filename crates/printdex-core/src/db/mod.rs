@@ -73,6 +73,9 @@ pub struct Db {
     /// Write transactions begun so far (tests).
     #[cfg(any(test, feature = "test-support"))]
     write_txs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Statements the scan's write path ran so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    write_stmts: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Db {
@@ -156,6 +159,8 @@ impl Db {
             path: path.to_path_buf(),
             #[cfg(any(test, feature = "test-support"))]
             write_txs: std::sync::Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            write_stmts: std::sync::Arc::default(),
         };
         let ready = async {
             // Parts from before path materials were stored (migration 0009).
@@ -192,6 +197,22 @@ impl Db {
     #[cfg(any(test, feature = "test-support"))]
     pub fn write_transactions(&self) -> u64 {
         self.write_txs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Notes `n` statements run by the scan's write path (counted in tests).
+    #[inline]
+    pub(crate) fn note_statements(&self, n: u64) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.write_stmts
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = n;
+    }
+
+    /// Statements the scan's write path ran on this database so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_statements(&self) -> u64 {
+        self.write_stmts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The folder attempt photos are stored in.

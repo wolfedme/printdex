@@ -158,6 +158,13 @@ impl Engine {
         self.db.write_transactions()
     }
 
+    /// Statements the scan's write path ran so far (tests).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_statements(&self) -> u64 {
+        self.db.write_statements()
+    }
+
     /// Tags in use, most used first.
     pub async fn tags(&self) -> Result<Vec<TagCount>> {
         self.db.tags().await

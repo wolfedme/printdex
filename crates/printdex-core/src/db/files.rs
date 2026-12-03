@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
+
 use crate::db::Db;
 use crate::error::Result;
 use crate::grouping::ModelKind;
@@ -14,6 +16,10 @@ use crate::walk::FileKind;
 
 /// Rows per write transaction.
 const BATCH_ROWS: usize = 5_000;
+
+/// Rows per multi-row statement: 100 parts bind 1,300 values, well under
+/// SQLite's limit of 32,766.
+const ROWS_PER_STATEMENT: usize = 100;
 
 /// What the database knows about a file from earlier scans.
 #[derive(Clone, Debug)]
@@ -57,21 +63,45 @@ struct AssetRow {
     missing_since: Option<i64>,
 }
 
-/// One planned write.
-enum Op<'a> {
-    InsertModel {
+/// A new model row.
+struct NewModel<'a> {
+    id: ModelId,
+    rel_path: &'a str,
+    name: &'a str,
+    kind: &'static str,
+}
+
+/// A new part row.
+struct NewPart<'a> {
+    id: PartId,
+    model: ModelId,
+    rel_path: &'a str,
+    format: &'static str,
+    size: i64,
+    mtime_ns: i64,
+    fp_hash: Option<i64>,
+    /// The 3MF material read this scan, if it was read.
+    material: Option<Option<&'a str>>,
+}
+
+/// A new asset row.
+struct NewAsset<'a> {
+    id: AssetId,
+    model: ModelId,
+    rel_path: &'a str,
+    size: i64,
+    mtime_ns: i64,
+}
+
+/// One planned change to an existing row.
+enum Update<'a> {
+    Model {
         id: ModelId,
         rel_path: &'a str,
         name: &'a str,
         kind: &'static str,
     },
-    UpdateModel {
-        id: ModelId,
-        rel_path: &'a str,
-        name: &'a str,
-        kind: &'static str,
-    },
-    InsertPart {
+    Part {
         id: PartId,
         model: ModelId,
         rel_path: &'a str,
@@ -79,35 +109,14 @@ enum Op<'a> {
         size: i64,
         mtime_ns: i64,
         fp_hash: Option<i64>,
-        /// The 3MF material read this scan, if it was read.
         material: Option<Option<&'a str>>,
     },
-    UpdatePart {
-        id: PartId,
-        model: ModelId,
-        rel_path: &'a str,
-        format: &'static str,
-        size: i64,
-        mtime_ns: i64,
-        fp_hash: Option<i64>,
-        material: Option<Option<&'a str>>,
-    },
-    InsertAsset {
-        id: AssetId,
-        model: ModelId,
-        rel_path: &'a str,
-        size: i64,
-        mtime_ns: i64,
-    },
-    UpdateAsset {
+    Asset {
         id: AssetId,
         model: ModelId,
         size: i64,
         mtime_ns: i64,
     },
-    MissingModel(ModelId),
-    MissingPart(PartId),
-    MissingAsset(AssetId),
 }
 
 /// Whether `a` and `b` are the same path or one lies inside the other.
@@ -250,7 +259,10 @@ impl Db {
             assets.iter().map(|a| (a.rel_path.as_str(), a)).collect();
 
         let mut stats = ApplyStats::default();
-        let mut ops = Vec::new();
+        let mut updates = Vec::new();
+        let (mut new_models, mut new_parts, mut new_assets) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut missing_models, mut missing_parts, mut missing_assets) =
+            (Vec::new(), Vec::new(), Vec::new());
         let mut seen_models = HashSet::new();
         let mut seen_parts = HashSet::new();
         let mut seen_assets = HashSet::new();
@@ -346,7 +358,7 @@ impl Db {
                         from: row.rel_path.clone(),
                         to: group.rel_path.clone(),
                     });
-                    ops.push(Op::UpdateModel {
+                    updates.push(Update::Model {
                         id: row.id,
                         rel_path: &group.rel_path,
                         name: &group.name,
@@ -363,7 +375,7 @@ impl Db {
                         || ModelKind::from_db(&row.kind) != Some(group.kind)
                         || row.missing_since.is_some();
                     if changed {
-                        ops.push(Op::UpdateModel {
+                        updates.push(Update::Model {
                             id: row.id,
                             rel_path: &group.rel_path,
                             name: &group.name,
@@ -376,7 +388,7 @@ impl Db {
                 None => {
                     let id = ModelId::new();
                     stats.models_added += 1;
-                    ops.push(Op::InsertModel {
+                    new_models.push(NewModel {
                         id,
                         rel_path: &group.rel_path,
                         name: &group.name,
@@ -409,7 +421,7 @@ impl Db {
                             || material.is_some()
                             || row.missing_since.is_some();
                         if changed {
-                            ops.push(Op::UpdatePart {
+                            updates.push(Update::Part {
                                 id: row.id,
                                 model: model_id,
                                 rel_path: &file.rel_path,
@@ -428,7 +440,7 @@ impl Db {
                         match old {
                             Some(row) => {
                                 seen_parts.insert(row.id);
-                                ops.push(Op::UpdatePart {
+                                updates.push(Update::Part {
                                     id: row.id,
                                     model: model_id,
                                     rel_path: &file.rel_path,
@@ -439,7 +451,7 @@ impl Db {
                                     material,
                                 });
                             }
-                            None => ops.push(Op::InsertPart {
+                            None => new_parts.push(NewPart {
                                 id: PartId::new(),
                                 model: model_id,
                                 rel_path: &file.rel_path,
@@ -467,7 +479,7 @@ impl Db {
                             || row.mtime_ns != file.mtime_ns
                             || row.missing_since.is_some();
                         if changed {
-                            ops.push(Op::UpdateAsset {
+                            updates.push(Update::Asset {
                                 id: row.id,
                                 model: model_id,
                                 size,
@@ -475,7 +487,7 @@ impl Db {
                             });
                         }
                     }
-                    None => ops.push(Op::InsertAsset {
+                    None => new_assets.push(NewAsset {
                         id: AssetId::new(),
                         model: model_id,
                         rel_path: &file.rel_path,
@@ -490,194 +502,270 @@ impl Db {
         for m in &models {
             if m.missing_since.is_none() && !seen_models.contains(&m.id) && !kept(&m.rel_path) {
                 stats.models_missing += 1;
-                ops.push(Op::MissingModel(m.id));
+                missing_models.push(m.id);
             }
         }
         for p in &parts {
             if p.missing_since.is_none() && !seen_parts.contains(&p.id) && !kept(&p.rel_path) {
-                ops.push(Op::MissingPart(p.id));
+                missing_parts.push(p.id);
             }
         }
         for a in &assets {
             if a.missing_since.is_none() && !seen_assets.contains(&a.id) && !kept(&a.rel_path) {
-                ops.push(Op::MissingAsset(a.id));
+                missing_assets.push(a.id);
             }
         }
 
         let now = now_ms();
-        for batch in ops.chunks(BATCH_ROWS) {
-            let mut tx = self.begin_write().await?;
-            for op in batch {
-                match *op {
-                    Op::InsertModel {
-                        id,
+        let mut w = Writer {
+            db: self,
+            tx: None,
+            rows: 0,
+        };
+        // New rows go in many to a statement: one statement per row was
+        // most of a first scan's time. Models first: parts and assets refer
+        // to them.
+        for chunk in new_models.chunks(ROWS_PER_STATEMENT) {
+            let mut q = QueryBuilder::new(
+                "INSERT INTO models (id, library_id, rel_path, name, kind, created_at, updated_at) ",
+            );
+            q.push_values(chunk, |mut b, m| {
+                b.push_bind(m.id)
+                    .push_bind(lib)
+                    .push_bind(m.rel_path)
+                    .push_bind(m.name)
+                    .push_bind(m.kind)
+                    .push_bind(now)
+                    .push_bind(now);
+            });
+            q.build().execute(w.conn(chunk.len()).await?).await?;
+        }
+        for chunk in new_parts.chunks(ROWS_PER_STATEMENT) {
+            let mut q = QueryBuilder::new(
+                "INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns,
+                                    fp_hash, file_material, material_fp, path_material,
+                                    created_at, updated_at) ",
+            );
+            q.push_values(chunk, |mut b, p| {
+                let (read, file_material) = (p.material.is_some(), p.material.flatten());
+                b.push_bind(p.id)
+                    .push_bind(p.model)
+                    .push_bind(lib)
+                    .push_bind(p.rel_path)
+                    .push_bind(p.format)
+                    .push_bind(p.size)
+                    .push_bind(p.mtime_ns)
+                    .push_bind(p.fp_hash)
+                    .push_bind(file_material)
+                    .push_bind(p.fp_hash.filter(|_| read))
+                    .push_bind(path_material(p.rel_path))
+                    .push_bind(now)
+                    .push_bind(now);
+            });
+            q.build().execute(w.conn(chunk.len()).await?).await?;
+        }
+        for chunk in new_assets.chunks(ROWS_PER_STATEMENT) {
+            let mut q = QueryBuilder::new(
+                "INSERT INTO assets (id, model_id, library_id, rel_path, size, mtime_ns,
+                                     created_at, updated_at) ",
+            );
+            q.push_values(chunk, |mut b, a| {
+                b.push_bind(a.id)
+                    .push_bind(a.model)
+                    .push_bind(lib)
+                    .push_bind(a.rel_path)
+                    .push_bind(a.size)
+                    .push_bind(a.mtime_ns)
+                    .push_bind(now)
+                    .push_bind(now);
+            });
+            q.build().execute(w.conn(chunk.len()).await?).await?;
+        }
+
+        for update in &updates {
+            let conn = w.conn(1).await?;
+            match *update {
+                Update::Model {
+                    id,
+                    rel_path,
+                    name,
+                    kind,
+                } => {
+                    sqlx::query!(
+                        "UPDATE models SET rel_path = ?, name = ?, kind = ?, missing_since = NULL,
+                                           updated_at = ?
+                         WHERE id = ?",
                         rel_path,
                         name,
                         kind,
-                    } => {
-                        sqlx::query!(
-                            "INSERT INTO models (id, library_id, rel_path, name, kind, created_at, updated_at)
-                             VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            id, lib, rel_path, name, kind, now, now
-                        )
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    Op::UpdateModel {
-                        id,
-                        rel_path,
-                        name,
-                        kind,
-                    } => {
-                        sqlx::query!(
-                            "UPDATE models SET rel_path = ?, name = ?, kind = ?, missing_since = NULL,
-                                               updated_at = ?
-                             WHERE id = ?",
-                            rel_path, name, kind, now, id
-                        )
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    Op::InsertPart {
-                        id,
-                        model,
-                        rel_path,
-                        format,
-                        size,
-                        mtime_ns,
-                        fp_hash,
-                        material,
-                    } => {
-                        let (read, file_material) = (material.is_some(), material.flatten());
-                        let material_fp = fp_hash.filter(|_| read);
-                        sqlx::query!(
-                            "INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns,
-                                                fp_hash, file_material, material_fp, created_at, updated_at)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            id, model, lib, rel_path, format, size, mtime_ns, fp_hash, file_material,
-                            material_fp, now, now
-                        )
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    Op::UpdatePart {
-                        id,
-                        model,
-                        rel_path,
-                        format,
-                        size,
-                        mtime_ns,
-                        fp_hash,
-                        material,
-                    } => {
-                        // Unread this scan: keep what was read before.
-                        let (read, file_material) = (material.is_some(), material.flatten());
-                        sqlx::query!(
-                            "UPDATE parts SET model_id = ?1, rel_path = ?2, format = ?3, size = ?4,
-                                              mtime_ns = ?5, fp_hash = ?6, missing_since = NULL,
-                                              updated_at = ?7,
-                                              file_material = CASE WHEN ?8 THEN ?9 ELSE file_material END,
-                                              material_fp = CASE WHEN ?8 THEN ?6 ELSE material_fp END,
-                                              path_material = CASE WHEN rel_path IS ?2 THEN path_material END
-                             WHERE id = ?10",
-                            model, rel_path, format, size, mtime_ns, fp_hash, now, read,
-                            file_material, id
-                        )
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    Op::InsertAsset {
-                        id,
-                        model,
-                        rel_path,
-                        size,
-                        mtime_ns,
-                    } => {
-                        sqlx::query!(
-                            "INSERT INTO assets (id, model_id, library_id, rel_path, size, mtime_ns,
-                                                 created_at, updated_at)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            id, model, lib, rel_path, size, mtime_ns, now, now
-                        )
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    Op::UpdateAsset {
-                        id,
-                        model,
-                        size,
-                        mtime_ns,
-                    } => {
-                        sqlx::query!(
-                            "UPDATE assets SET model_id = ?, size = ?, mtime_ns = ?, missing_since = NULL,
-                                               updated_at = ?
-                             WHERE id = ?",
-                            model, size, mtime_ns, now, id
-                        )
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    Op::MissingModel(id) => {
-                        sqlx::query!(
-                            "UPDATE models SET missing_since = ?, updated_at = ? WHERE id = ?",
-                            now,
-                            now,
-                            id
-                        )
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    Op::MissingPart(id) => {
-                        sqlx::query!(
-                            "UPDATE parts SET missing_since = ?, updated_at = ? WHERE id = ?",
-                            now,
-                            now,
-                            id
-                        )
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    Op::MissingAsset(id) => {
-                        sqlx::query!(
-                            "UPDATE assets SET missing_since = ?, updated_at = ? WHERE id = ?",
-                            now,
-                            now,
-                            id
-                        )
-                        .execute(&mut *tx)
-                        .await?;
-                    }
+                        now,
+                        id
+                    )
+                    .execute(conn)
+                    .await?;
+                }
+                Update::Part {
+                    id,
+                    model,
+                    rel_path,
+                    format,
+                    size,
+                    mtime_ns,
+                    fp_hash,
+                    material,
+                } => {
+                    // Unread this scan: keep what was read before.
+                    let (read, file_material) = (material.is_some(), material.flatten());
+                    let path_material = path_material(rel_path);
+                    sqlx::query!(
+                        "UPDATE parts SET model_id = ?1, rel_path = ?2, format = ?3, size = ?4,
+                                          mtime_ns = ?5, fp_hash = ?6, missing_since = NULL,
+                                          updated_at = ?7,
+                                          file_material = CASE WHEN ?8 THEN ?9 ELSE file_material END,
+                                          material_fp = CASE WHEN ?8 THEN ?6 ELSE material_fp END,
+                                          path_material = ?10
+                         WHERE id = ?11",
+                        model, rel_path, format, size, mtime_ns, fp_hash, now, read,
+                        file_material, path_material, id
+                    )
+                    .execute(conn)
+                    .await?;
+                }
+                Update::Asset {
+                    id,
+                    model,
+                    size,
+                    mtime_ns,
+                } => {
+                    sqlx::query!(
+                        "UPDATE assets SET model_id = ?, size = ?, mtime_ns = ?, missing_since = NULL,
+                                           updated_at = ?
+                         WHERE id = ?",
+                        model, size, mtime_ns, now, id
+                    )
+                    .execute(conn)
+                    .await?;
                 }
             }
-            tx.commit().await?;
         }
-        self.fill_path_materials().await?;
+
+        mark_missing(&mut w, "models", &missing_models, now).await?;
+        mark_missing(&mut w, "parts", &missing_parts, now).await?;
+        mark_missing(&mut w, "assets", &missing_assets, now).await?;
+        w.finish().await?;
         Ok(stats)
     }
 
     /// Looks up the material word in the path of every part that has not
-    /// been looked at since it was added or moved.
+    /// been looked at since it was added or moved: rows from before path
+    /// materials were stored, and files moved by Printdex. A scan sets it
+    /// as it writes the row.
     pub(crate) async fn fill_path_materials(&self) -> Result<()> {
         loop {
+            // Index `parts_path_material_null` holds just these rows.
             let rows = sqlx::query!(
                 r#"SELECT id as "id!: PartId", rel_path FROM parts
                    WHERE path_material IS NULL LIMIT 5000"#
             )
             .fetch_all(self.writer())
             .await?;
+            self.note_statements(1);
             if rows.is_empty() {
                 return Ok(());
             }
-            let mut tx = self.begin_write().await?;
+            let mut by_material: HashMap<String, Vec<PartId>> = HashMap::new();
             for r in rows {
-                let key = Material::infer_from_path(&r.rel_path)
-                    .map(|m| m.key())
-                    .unwrap_or_default();
-                sqlx::query!("UPDATE parts SET path_material = ? WHERE id = ?", key, r.id)
-                    .execute(&mut *tx)
-                    .await?;
+                by_material
+                    .entry(path_material(&r.rel_path))
+                    .or_default()
+                    .push(r.id);
+            }
+            let mut tx = self.begin_write().await?;
+            for (material, ids) in &by_material {
+                for chunk in ids.chunks(ROWS_PER_STATEMENT) {
+                    let mut q = QueryBuilder::new("UPDATE parts SET path_material = ");
+                    q.push_bind(material.as_str()).push(" WHERE id IN (");
+                    push_list(&mut q, chunk);
+                    q.push(")");
+                    q.build().execute(&mut *tx).await?;
+                    self.note_statements(1);
+                }
             }
             tx.commit().await?;
         }
+    }
+}
+
+/// `path_material` for a part at `rel_path`: the material word in its path,
+/// or `''` for none.
+fn path_material(rel_path: &str) -> String {
+    Material::infer_from_path(rel_path)
+        .map(|m| m.key())
+        .unwrap_or_default()
+}
+
+/// Pushes `items` as a bound, comma-separated list (the inside of `IN (…)`).
+fn push_list<T>(q: &mut QueryBuilder<Sqlite>, items: &[T])
+where
+    T: Copy + for<'t> sqlx::Encode<'t, Sqlite> + sqlx::Type<Sqlite>,
+{
+    let mut list = q.separated(", ");
+    for &item in items {
+        list.push_bind(item);
+    }
+}
+
+/// Marks rows `ids` of `table` missing since `now`.
+async fn mark_missing<T>(w: &mut Writer<'_>, table: &str, ids: &[T], now: i64) -> Result<()>
+where
+    T: Copy + for<'t> sqlx::Encode<'t, Sqlite> + sqlx::Type<Sqlite>,
+{
+    for chunk in ids.chunks(ROWS_PER_STATEMENT) {
+        let mut q = QueryBuilder::new(format!("UPDATE {table} SET missing_since = "));
+        q.push_bind(now)
+            .push(", updated_at = ")
+            .push_bind(now)
+            .push(" WHERE id IN (");
+        push_list(&mut q, chunk);
+        q.push(")");
+        q.build().execute(w.conn(chunk.len()).await?).await?;
+    }
+    Ok(())
+}
+
+/// Runs a scan's writes in transactions of about [`BATCH_ROWS`] rows, so
+/// other writers get a turn between them.
+struct Writer<'d> {
+    db: &'d Db,
+    tx: Option<sqlx::Transaction<'static, Sqlite>>,
+    /// Rows written in the open transaction.
+    rows: usize,
+}
+
+impl Writer<'_> {
+    /// The connection for the next statement, which writes `rows` rows:
+    /// the open transaction, or a new one once it is full.
+    async fn conn(&mut self, rows: usize) -> Result<&mut SqliteConnection> {
+        if self.rows + rows > BATCH_ROWS
+            && let Some(tx) = self.tx.take()
+        {
+            tx.commit().await?;
+            self.rows = 0;
+        }
+        let tx = match self.tx.take() {
+            Some(tx) => tx,
+            None => self.db.begin_write().await?,
+        };
+        self.rows += rows;
+        self.db.note_statements(1);
+        Ok(&mut **self.tx.insert(tx))
+    }
+
+    /// Commits the open transaction.
+    async fn finish(self) -> Result<()> {
+        if let Some(tx) = self.tx {
+            tx.commit().await?;
+        }
+        Ok(())
     }
 }
