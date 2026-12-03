@@ -20,6 +20,7 @@ mod monitor;
 mod open;
 mod photos_bounds;
 mod prints;
+mod rescan;
 mod sidecar_values;
 mod sidecars;
 mod supervise;

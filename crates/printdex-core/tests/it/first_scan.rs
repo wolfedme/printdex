@@ -137,8 +137,8 @@ async fn check_rows(c: &mut SqliteConnection, root: &Path) {
         .iter()
         .map(|g| {
             (
-                g.rel_path.clone(),
-                g.name.clone(),
+                g.rel_path.to_string(),
+                g.name().to_owned(),
                 g.kind.as_str().to_owned(),
             )
         })
@@ -191,7 +191,7 @@ async fn check_rows(c: &mut SqliteConnection, root: &Path) {
                 .unwrap_or_default();
             want_parts.push((
                 f.rel_path.clone(),
-                g.rel_path.clone(),
+                g.rel_path.to_string(),
                 format.as_str().to_owned(),
                 i64::try_from(f.size).unwrap(),
                 f.mtime_ns,
@@ -202,7 +202,7 @@ async fn check_rows(c: &mut SqliteConnection, root: &Path) {
             let f = &walked.files[i];
             want_assets.push((
                 f.rel_path.clone(),
-                g.rel_path.clone(),
+                g.rel_path.to_string(),
                 i64::try_from(f.size).unwrap(),
                 f.mtime_ns,
             ));

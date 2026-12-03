@@ -26,14 +26,14 @@ use crate::walk::{FileEntry, FileKind, SkipReason, classify, root_readable, walk
 const FINGERPRINT_CHUNK: usize = 256;
 
 /// Everything a scan writes to the database.
-pub struct ScanWrite {
-    pub files: Vec<FileEntry>,
+pub struct ScanWrite<'a> {
+    pub files: &'a [FileEntry],
     /// Index into `files`; only new or changed parts.
     pub fingerprints: HashMap<usize, Fingerprint>,
     /// Index into `files`: the material key read from each fingerprinted
     /// 3MF (`None` when it names none).
     pub materials: HashMap<usize, Option<String>>,
-    pub groups: Vec<ModelGroup>,
+    pub groups: Vec<ModelGroup<'a>>,
     /// Relative paths (folders or files) the scan could not read this round.
     /// Existing rows at, under or containing them are not marked missing.
     pub keep: Vec<String>,
@@ -127,6 +127,53 @@ pub fn needs_fingerprint(known: &HashMap<&str, &KnownFile>, entry: &FileEntry) -
                     && k.material_fp != k.fp_hash)
         }
     }
+}
+
+/// Whether the walked `files` are exactly the present rows in `known`, each
+/// with the size and mtime stored for it, and every other file is still
+/// outside every folder model. A file no model holds (a note next to a
+/// loose part) has no row; it would be new only inside a folder model.
+async fn unchanged_files(
+    db: &Db,
+    lib: crate::ids::LibraryId,
+    files: &[FileEntry],
+    known: &HashMap<&str, &KnownFile>,
+) -> Result<bool> {
+    let mut matched = 0;
+    let mut loose = std::collections::BTreeSet::new();
+    for f in files {
+        let is_part = match f.kind {
+            FileKind::Sidecar => continue,
+            FileKind::Printable(_) => true,
+            FileKind::Other => false,
+        };
+        match known.get(f.rel_path.as_str()) {
+            Some(k)
+                if k.present
+                    && k.is_part == is_part
+                    && k.size == f.size
+                    && k.mtime_ns == f.mtime_ns =>
+            {
+                matched += 1;
+            }
+            None if !is_part => {
+                // Each folder it lies in (folder models are never the root).
+                let mut dir = f.rel_path.as_str();
+                while let Some((parent, _)) = dir.rsplit_once('/') {
+                    if !loose.insert(parent) {
+                        break;
+                    }
+                    dir = parent;
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    if matched != known.values().filter(|k| k.present).count() {
+        return Ok(false);
+    }
+    let loose: Vec<&str> = loose.into_iter().collect();
+    Ok(!db.any_folder_model(lib, &loose).await?)
 }
 
 /// Fingerprints `files[i]` for each `i` in `which` on the rayon pool, and
@@ -462,13 +509,24 @@ async fn run_scan_with(
             _ => return Err(CoreError::LibraryOffline(lib.path.clone())),
         }
     }
-    let known: HashMap<&str, &KnownFile> = known.iter().map(|k| (k.rel_path.as_str(), k)).collect();
+    let known_rows = known;
+    let known: HashMap<&str, &KnownFile> = known_rows
+        .iter()
+        .map(|k| (k.rel_path.as_str(), k))
+        .collect();
     let which: Vec<usize> = files
         .iter()
         .enumerate()
         .filter(|(_, f)| needs_fingerprint(&known, f))
         .map(|(i, _)| i)
         .collect();
+    // Nothing to read, nothing unreadable and every file as stored: the
+    // models are what the last scan wrote, so grouping and writing are
+    // skipped (the steps after them still run).
+    let unchanged = which.is_empty()
+        && keep.is_empty()
+        && unchanged_files(db, lib.id, &files, &known).await?
+        && db.scan_rules(lib.id).await? == crate::grouping::RULES_VERSION;
 
     let mut fingerprints = HashMap::with_capacity(which.len());
     let mut materials = HashMap::new();
@@ -534,38 +592,50 @@ async fn run_scan_with(
     if !root_readable(&*fs, &lib.path) {
         return Err(CoreError::LibraryOffline(lib.path.clone()));
     }
-    // Paths that could not be read this time keep their old shape in the
-    // grouping, so a flaky share never re-roots a model.
-    let opaque: Vec<Opaque> = keep
-        .iter()
-        .map(|rel| {
-            let prefix = format!("{rel}/");
-            Opaque {
-                rel_path: rel.clone(),
-                is_file: known.get(rel.as_str()).is_some_and(|k| k.is_part),
-                had_printables: known
-                    .iter()
-                    .any(|(p, k)| k.is_part && (*p == rel.as_str() || p.starts_with(&prefix))),
-            }
-        })
-        .collect();
-    let groups = group_models_with(&files, &opaque);
     let mut sidecar_files = walked_sidecars;
     sweep_sidecar_folders(&lib.path, &sidecar_files).await;
-    progress(ScanPhase::Writing, 0, groups.len());
-    let stats = db
-        .apply_scan(
-            lib.id,
-            ScanWrite {
-                files,
-                fingerprints,
-                materials,
-                groups,
-                keep,
-                scope,
-            },
-        )
-        .await?;
+    let stats = if unchanged {
+        // Parts a file operation left unfilled, as `apply_scan` does.
+        db.fill_path_materials().await?;
+        ApplyStats::default()
+    } else {
+        // Paths that could not be read this time keep their old shape in
+        // the grouping, so a flaky share never re-roots a model.
+        let opaque: Vec<Opaque> = keep
+            .iter()
+            .map(|rel| {
+                let prefix = format!("{rel}/");
+                Opaque {
+                    rel_path: rel.clone(),
+                    is_file: known.get(rel.as_str()).is_some_and(|k| k.is_part),
+                    had_printables: known
+                        .iter()
+                        .any(|(p, k)| k.is_part && (*p == rel.as_str() || p.starts_with(&prefix))),
+                }
+            })
+            .collect();
+        let groups = group_models_with(&files, &opaque);
+        progress(ScanPhase::Writing, 0, groups.len());
+        let stats = db
+            .apply_scan(
+                lib.id,
+                ScanWrite {
+                    files: &files,
+                    fingerprints,
+                    materials,
+                    groups,
+                    keep,
+                    scope,
+                },
+                &known_rows,
+            )
+            .await?;
+        if subtrees.is_none() {
+            db.set_scan_rules(lib.id, crate::grouping::RULES_VERSION)
+                .await?;
+        }
+        stats
+    };
     // The scan itself is done; a failed list update must not undo that.
     if let Err(e) = db.replace_skips(lib.id, subtrees, &skip_rows).await {
         tracing::warn!(error = %e, "could not record the skipped files");
@@ -816,6 +886,37 @@ mod tests {
                 .last_full_scan_at
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn known_files_pages_lose_no_rows() {
+        let f = Fixture::new(&[
+            "A/a.stl",
+            "A/b.stl",
+            "A/cover.jpg",
+            "B/c.stl",
+            "B/d.stl",
+            "B/notes.txt",
+            "Busts-old/e.stl",
+            "Busts/f.stl",
+            "g.stl",
+        ])
+        .await;
+        f.scan().await;
+        let rows = |k: Vec<KnownFile>| {
+            k.into_iter()
+                .map(|k| (k.rel_path, k.is_part, k.present))
+                .collect::<Vec<_>>()
+        };
+        let busts = ["Busts".to_owned(), "g.stl".to_owned()];
+        for scope in [None, Some(&busts[..])] {
+            let all = rows(f.db.known_files(f.lib.id, scope).await.unwrap());
+            assert_eq!(all.len(), if scope.is_none() { 9 } else { 2 });
+            for page in [1, 2, 3] {
+                let paged = f.db.known_files_paged(f.lib.id, scope, page).await.unwrap();
+                assert_eq!(rows(paged), all, "page {page}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1197,6 +1298,9 @@ mod tests {
             material_fp: None,
             is_part: true,
             present: true,
+            id: crate::ids::Uuid::nil(),
+            model_id: crate::ids::ModelId::new(),
+            format: Some(crate::walk::PrintableFormat::Stl),
         };
         let mut known = HashMap::new();
         assert!(needs_fingerprint(&known, &e));

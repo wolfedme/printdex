@@ -76,6 +76,12 @@ pub struct Db {
     /// Statements the scan's write path ran so far (tests).
     #[cfg(any(test, feature = "test-support"))]
     write_stmts: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Rows scans loaded so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    scan_rows: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Times `apply_scan` was entered (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    scan_applies: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Db {
@@ -161,6 +167,10 @@ impl Db {
             write_txs: std::sync::Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             write_stmts: std::sync::Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            scan_rows: std::sync::Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            scan_applies: std::sync::Arc::default(),
         };
         let ready = async {
             // Parts from before path materials were stored (migration 0009).
@@ -215,6 +225,38 @@ impl Db {
     #[cfg(any(test, feature = "test-support"))]
     pub fn write_statements(&self) -> u64 {
         self.write_stmts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Notes `n` rows a scan loaded (counted in tests).
+    #[inline]
+    pub(crate) fn note_rows(&self, n: usize) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.scan_rows
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = n;
+    }
+
+    /// Rows scans loaded from the database so far (tests). Counted: the
+    /// stored parts and assets, the models `apply_scan` loads and the
+    /// rows of the unchanged-rescan checks.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn rows_loaded(&self) -> u64 {
+        self.scan_rows.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Notes that `apply_scan` was entered (counted in tests).
+    #[inline]
+    pub(crate) fn note_apply(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.scan_applies
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Times `apply_scan` was entered so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scan_applies(&self) -> u64 {
+        self.scan_applies.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The folder attempt photos are stored in.

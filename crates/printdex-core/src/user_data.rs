@@ -166,6 +166,22 @@ impl Engine {
         self.db.write_statements()
     }
 
+    /// Rows scans loaded so far (tests); see
+    /// [`crate::db::Db::rows_loaded`] for what is counted.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn rows_loaded(&self) -> u64 {
+        self.db.rows_loaded()
+    }
+
+    /// Times a scan regrouped and wrote rows (entered `apply_scan`) so far
+    /// (tests).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scan_applies(&self) -> u64 {
+        self.db.scan_applies()
+    }
+
     /// Tags in use, most used first.
     pub async fn tags(&self) -> Result<Vec<TagCount>> {
         self.db.tags().await

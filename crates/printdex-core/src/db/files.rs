@@ -8,11 +8,11 @@ use crate::db::Db;
 use crate::error::Result;
 use crate::grouping::ModelKind;
 use crate::identity::{Arrival, Candidate, Key, match_moves};
-use crate::ids::{AssetId, LibraryId, ModelId, PartId};
+use crate::ids::{AssetId, LibraryId, ModelId, PartId, Uuid};
 use crate::model_data::Material;
 use crate::scan::{ApplyStats, Moved, ScanWrite};
 use crate::time::now_ms;
-use crate::walk::FileKind;
+use crate::walk::{FileKind, PrintableFormat};
 
 /// Rows per write transaction.
 const BATCH_ROWS: usize = 5_000;
@@ -20,6 +20,9 @@ const BATCH_ROWS: usize = 5_000;
 /// Rows per multi-row statement: 100 parts bind 1,300 values, well under
 /// SQLite's limit of 32,766.
 const ROWS_PER_STATEMENT: usize = 100;
+
+/// Rows per query when a scan loads the stored parts and assets.
+const LOAD_PAGE: i64 = 20_000;
 
 /// What the database knows about a file from earlier scans.
 #[derive(Clone, Debug)]
@@ -33,6 +36,11 @@ pub struct KnownFile {
     pub is_part: bool,
     /// Seen by the last scan that reached it (`missing_since IS NULL`).
     pub present: bool,
+    /// The part's or the asset's id (`is_part` says which).
+    pub(crate) id: Uuid,
+    pub(crate) model_id: ModelId,
+    /// A part's stored format (`None` for an asset).
+    pub(crate) format: Option<PrintableFormat>,
 }
 
 struct ModelRow {
@@ -40,26 +48,6 @@ struct ModelRow {
     rel_path: String,
     name: String,
     kind: String,
-    missing_since: Option<i64>,
-}
-
-struct PartRow {
-    id: PartId,
-    model_id: ModelId,
-    rel_path: String,
-    format: String,
-    size: i64,
-    mtime_ns: i64,
-    fp_hash: Option<i64>,
-    missing_since: Option<i64>,
-}
-
-struct AssetRow {
-    id: AssetId,
-    model_id: ModelId,
-    rel_path: String,
-    size: i64,
-    mtime_ns: i64,
     missing_since: Option<i64>,
 }
 
@@ -152,61 +140,131 @@ fn overlaps(a: &str, b: &str) -> bool {
 }
 
 impl Db {
-    /// Every part and asset of `lib` recorded so far, missing or not.
+    /// Every part and asset of `lib` recorded so far, missing or not, under
+    /// `scope`. A scan loads these once: they decide what to fingerprint
+    /// and whether anything changed, and [`Db::apply_scan`] writes against
+    /// them.
     pub async fn known_files(
         &self,
         lib: LibraryId,
         scope: Option<&[String]>,
     ) -> Result<Vec<KnownFile>> {
+        self.known_files_paged(lib, scope, LOAD_PAGE).await
+    }
+
+    /// [`Db::known_files`], `page` rows per query.
+    pub(crate) async fn known_files_paged(
+        &self,
+        lib: LibraryId,
+        scope: Option<&[String]>,
+        page: i64,
+    ) -> Result<Vec<KnownFile>> {
+        use sqlx::Row;
         let mut out = Vec::new();
         for (lo, hi) in scope_ranges(scope) {
-            let parts = sqlx::query!(
-                r#"SELECT rel_path, size, mtime_ns, fp_hash, material_fp, missing_since FROM parts
-                   WHERE library_id = ? AND rel_path >= ? AND rel_path < ?"#,
-                lib,
-                lo,
-                hi
-            )
-            .fetch_all(self.writer())
-            .await?;
-            let assets = sqlx::query!(
-                r#"SELECT rel_path, size, mtime_ns, missing_since FROM assets
-                   WHERE library_id = ? AND rel_path >= ? AND rel_path < ?"#,
-                lib,
-                lo,
-                hi
-            )
-            .fetch_all(self.writer())
-            .await?;
-            out.extend(parts.into_iter().map(|r| KnownFile {
-                rel_path: r.rel_path,
-                size: super::size_from_db(r.size),
-                mtime_ns: r.mtime_ns,
-                fp_hash: r.fp_hash.map(i64::cast_unsigned),
-                material_fp: r.material_fp.map(i64::cast_unsigned),
-                is_part: true,
-                present: r.missing_since.is_none(),
-            }));
-            out.extend(assets.into_iter().map(|r| KnownFile {
-                rel_path: r.rel_path,
-                size: super::size_from_db(r.size),
-                mtime_ns: r.mtime_ns,
-                fp_hash: None,
-                material_fp: None,
-                is_part: false,
-                present: r.missing_since.is_none(),
-            }));
+            for is_part in [true, false] {
+                // Page by path, so sqlx's copy of the rows stays small next
+                // to the decoded ones. Plain queries: this is the largest
+                // load of a rescan, and through the `query!` macro it took
+                // ~3 s for 200k parts against ~1.2 s like this. Only parts
+                // have fingerprints and a format.
+                let mut after: Option<String> = None;
+                loop {
+                    let sql = match (is_part, after.is_some()) {
+                        (true, false) => {
+                            "SELECT rel_path, size, mtime_ns, missing_since, id, model_id,
+                                    fp_hash, material_fp, format
+                             FROM parts WHERE library_id = ? AND rel_path >= ? AND rel_path < ?
+                             ORDER BY rel_path LIMIT ?"
+                        }
+                        (true, true) => {
+                            "SELECT rel_path, size, mtime_ns, missing_since, id, model_id,
+                                    fp_hash, material_fp, format
+                             FROM parts WHERE library_id = ? AND rel_path > ? AND rel_path < ?
+                             ORDER BY rel_path LIMIT ?"
+                        }
+                        (false, false) => {
+                            "SELECT rel_path, size, mtime_ns, missing_since, id, model_id
+                             FROM assets WHERE library_id = ? AND rel_path >= ? AND rel_path < ?
+                             ORDER BY rel_path LIMIT ?"
+                        }
+                        (false, true) => {
+                            "SELECT rel_path, size, mtime_ns, missing_since, id, model_id
+                             FROM assets WHERE library_id = ? AND rel_path > ? AND rel_path < ?
+                             ORDER BY rel_path LIMIT ?"
+                        }
+                    };
+                    let rows = sqlx::query(sql)
+                        .bind(lib)
+                        .bind(after.as_deref().unwrap_or(&lo))
+                        .bind(&hi)
+                        .bind(page)
+                        .fetch_all(self.writer())
+                        .await?;
+                    self.note_rows(rows.len());
+                    for r in &rows {
+                        let (fp_hash, material_fp, format) = if is_part {
+                            (
+                                r.try_get::<Option<i64>, _>(6)?.map(i64::cast_unsigned),
+                                r.try_get::<Option<i64>, _>(7)?.map(i64::cast_unsigned),
+                                PrintableFormat::from_db(r.try_get(8)?),
+                            )
+                        } else {
+                            (None, None, None)
+                        };
+                        out.push(KnownFile {
+                            rel_path: r.try_get(0)?,
+                            size: super::size_from_db(r.try_get(1)?),
+                            mtime_ns: r.try_get(2)?,
+                            present: r.try_get::<Option<i64>, _>(3)?.is_none(),
+                            is_part,
+                            id: r.try_get(4)?,
+                            model_id: r.try_get(5)?,
+                            fp_hash,
+                            material_fp,
+                            format,
+                        });
+                    }
+                    if i64::try_from(rows.len()).unwrap_or(i64::MAX) < page {
+                        break;
+                    }
+                    after = out.last().map(|k| k.rel_path.clone());
+                }
+            }
         }
         out.retain(|k| in_scope(&k.rel_path, scope));
         Ok(out)
     }
 
-    /// Writes a scan's models, parts and assets. Rows are matched by
-    /// relative path and keep their ids; rows the scan did not see are marked
-    /// missing, never deleted. Unchanged rows are not written at all.
-    pub async fn apply_scan(&self, lib: LibraryId, write: ScanWrite) -> Result<ApplyStats> {
+    /// Whether one of `paths` is a present folder model of `lib`.
+    pub(crate) async fn any_folder_model(&self, lib: LibraryId, paths: &[&str]) -> Result<bool> {
+        for chunk in paths.chunks(ROWS_PER_STATEMENT * 5) {
+            let mut q = QueryBuilder::new("SELECT 1 FROM models WHERE library_id = ");
+            q.push_bind(lib)
+                .push(" AND kind = 'folder' AND missing_since IS NULL AND rel_path IN (");
+            push_list(&mut q, chunk);
+            q.push(") LIMIT 1");
+            if q.build().fetch_optional(self.writer()).await?.is_some() {
+                self.note_rows(1);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Writes a scan's models, parts and assets against `known`, the rows
+    /// [`Db::known_files`] loaded for the scan's scope. Rows are matched by
+    /// relative path and keep their ids; rows the scan did not see are
+    /// marked missing, never deleted. Unchanged rows are not written at all.
+    pub async fn apply_scan(
+        &self,
+        lib: LibraryId,
+        write: ScanWrite<'_>,
+        known: &[KnownFile],
+    ) -> Result<ApplyStats> {
+        self.note_apply();
         let scope = write.scope.as_deref();
-        let (mut models, mut parts, mut assets) = (Vec::new(), Vec::new(), Vec::new());
+        let mut models = Vec::new();
         for (lo, hi) in scope_ranges(scope) {
             models.extend(
                 sqlx::query_as!(
@@ -220,43 +278,18 @@ impl Db {
                 .fetch_all(self.writer())
                 .await?,
             );
-            parts.extend(
-                sqlx::query_as!(
-                    PartRow,
-                    r#"SELECT id as "id!: PartId", model_id as "model_id: ModelId", rel_path, format,
-                              size, mtime_ns, fp_hash, missing_since
-                       FROM parts WHERE library_id = ? AND rel_path >= ? AND rel_path < ?"#,
-                    lib,
-                    lo,
-                    hi
-                )
-                .fetch_all(self.writer())
-                .await?,
-            );
-            assets.extend(
-                sqlx::query_as!(
-                    AssetRow,
-                    r#"SELECT id as "id!: AssetId", model_id as "model_id: ModelId", rel_path,
-                              size, mtime_ns, missing_since
-                       FROM assets WHERE library_id = ? AND rel_path >= ? AND rel_path < ?"#,
-                    lib,
-                    lo,
-                    hi
-                )
-                .fetch_all(self.writer())
-                .await?,
-            );
         }
+        self.note_rows(models.len());
         models.retain(|m| in_scope(&m.rel_path, scope));
-        parts.retain(|p| in_scope(&p.rel_path, scope));
-        assets.retain(|a| in_scope(&a.rel_path, scope));
+        let (parts, assets): (Vec<&KnownFile>, Vec<&KnownFile>) =
+            known.iter().partition(|k| k.is_part);
 
         let models_by_path: HashMap<&str, &ModelRow> =
             models.iter().map(|m| (m.rel_path.as_str(), m)).collect();
-        let parts_by_path: HashMap<&str, &PartRow> =
-            parts.iter().map(|p| (p.rel_path.as_str(), p)).collect();
-        let assets_by_path: HashMap<&str, &AssetRow> =
-            assets.iter().map(|a| (a.rel_path.as_str(), a)).collect();
+        let parts_by_path: HashMap<&str, &KnownFile> =
+            parts.iter().map(|p| (p.rel_path.as_str(), *p)).collect();
+        let assets_by_path: HashMap<&str, &KnownFile> =
+            assets.iter().map(|a| (a.rel_path.as_str(), *a)).collect();
 
         let mut stats = ApplyStats::default();
         let mut updates = Vec::new();
@@ -272,16 +305,13 @@ impl Db {
         let path_matched: HashSet<ModelId> = write
             .groups
             .iter()
-            .filter_map(|g| models_by_path.get(g.rel_path.as_str()).map(|m| m.id))
+            .filter_map(|g| models_by_path.get(g.rel_path.as_ref()).map(|m| m.id))
             .collect();
-        let mut parts_of: HashMap<ModelId, Vec<&PartRow>> = HashMap::new();
-        for p in &parts {
+        let mut parts_of: HashMap<ModelId, Vec<&KnownFile>> = HashMap::new();
+        for &p in &parts {
             parts_of.entry(p.model_id).or_default().push(p);
         }
-        let key_of = |p: &PartRow| {
-            p.fp_hash
-                .map(|h| (super::size_from_db(p.size), h.cast_unsigned()))
-        };
+        let key_of = |p: &KnownFile| p.fp_hash.map(|h| (p.size, h));
         // Both vectors are built together so `cand_rows[c]` lines up with
         // `candidates[c]`.
         let (cand_rows, candidates): (Vec<&ModelRow>, Vec<Candidate>) = models
@@ -313,7 +343,7 @@ impl Db {
             .groups
             .iter()
             .enumerate()
-            .filter(|(_, g)| !models_by_path.contains_key(g.rel_path.as_str()))
+            .filter(|(_, g)| !models_by_path.contains_key(g.rel_path.as_ref()))
             .collect();
         let arrivals: Vec<Arrival> = arriving
             .iter()
@@ -337,7 +367,7 @@ impl Db {
             .filter_map(|(a, c)| Some((arriving.get(a)?.0, *cand_rows.get(c)?)))
             .collect();
         // Old parts of moved models, by key, to carry their ids over.
-        let mut reusable: HashMap<(ModelId, Key), Vec<&PartRow>> = HashMap::new();
+        let mut reusable: HashMap<(ModelId, Key), Vec<&KnownFile>> = HashMap::new();
         for row in moved_to.values() {
             for p in parts_of.get(&row.id).into_iter().flatten() {
                 if let Some(k) = key_of(p) {
@@ -348,20 +378,21 @@ impl Db {
 
         for (g, group) in write.groups.iter().enumerate() {
             let kind = group.kind.as_str();
+            let (rel_path, name) = (group.rel_path.as_ref(), group.name());
             let moved = moved_to.get(&g);
-            let model_id = match models_by_path.get(group.rel_path.as_str()).or(moved) {
-                Some(row) if row.rel_path != group.rel_path => {
+            let model_id = match models_by_path.get(rel_path).or(moved) {
+                Some(row) if row.rel_path != rel_path => {
                     // Moved or renamed: same model, new place.
                     stats.moved.push(Moved {
                         model: row.id,
                         kind: group.kind,
                         from: row.rel_path.clone(),
-                        to: group.rel_path.clone(),
+                        to: rel_path.to_owned(),
                     });
                     updates.push(Update::Model {
                         id: row.id,
-                        rel_path: &group.rel_path,
-                        name: &group.name,
+                        rel_path,
+                        name,
                         kind,
                     });
                     seen_models.insert(row.id);
@@ -371,14 +402,14 @@ impl Db {
                     if row.missing_since.is_some() {
                         stats.models_returned += 1;
                     }
-                    let changed = row.name != group.name
+                    let changed = row.name != name
                         || ModelKind::from_db(&row.kind) != Some(group.kind)
                         || row.missing_since.is_some();
                     if changed {
                         updates.push(Update::Model {
                             id: row.id,
-                            rel_path: &group.rel_path,
-                            name: &group.name,
+                            rel_path,
+                            name,
                             kind,
                         });
                     }
@@ -390,8 +421,8 @@ impl Db {
                     stats.models_added += 1;
                     new_models.push(NewModel {
                         id,
-                        rel_path: &group.rel_path,
-                        name: &group.name,
+                        rel_path,
+                        name,
                         kind,
                     });
                     id
@@ -405,27 +436,27 @@ impl Db {
                 let FileKind::Printable(format) = file.kind else {
                     continue;
                 };
-                let format = format.as_str();
                 let size = super::size_to_db(file.size);
                 let fp_hash = write.fingerprints.get(&i).map(|f| f.hash.cast_signed());
                 let material = write.materials.get(&i).map(|m| m.as_deref());
                 match parts_by_path.get(file.rel_path.as_str()) {
                     Some(row) => {
                         seen_parts.insert(row.id);
-                        let new_hash = fp_hash.or(row.fp_hash);
+                        let row_hash = row.fp_hash.map(u64::cast_signed);
+                        let new_hash = fp_hash.or(row_hash);
                         let changed = row.model_id != model_id
-                            || row.format != format
-                            || row.size != size
+                            || row.format != Some(format)
+                            || row.size != file.size
                             || row.mtime_ns != file.mtime_ns
-                            || row.fp_hash != new_hash
+                            || row_hash != new_hash
                             || material.is_some()
-                            || row.missing_since.is_some();
+                            || !row.present;
                         if changed {
                             updates.push(Update::Part {
-                                id: row.id,
+                                id: PartId(row.id),
                                 model: model_id,
                                 rel_path: &file.rel_path,
-                                format,
+                                format: format.as_str(),
                                 size,
                                 mtime_ns: file.mtime_ns,
                                 fp_hash: new_hash,
@@ -441,13 +472,13 @@ impl Db {
                             Some(row) => {
                                 seen_parts.insert(row.id);
                                 updates.push(Update::Part {
-                                    id: row.id,
+                                    id: PartId(row.id),
                                     model: model_id,
                                     rel_path: &file.rel_path,
-                                    format,
+                                    format: format.as_str(),
                                     size,
                                     mtime_ns: file.mtime_ns,
-                                    fp_hash: fp_hash.or(row.fp_hash),
+                                    fp_hash: fp_hash.or(row.fp_hash.map(u64::cast_signed)),
                                     material,
                                 });
                             }
@@ -455,7 +486,7 @@ impl Db {
                                 id: PartId::new(),
                                 model: model_id,
                                 rel_path: &file.rel_path,
-                                format,
+                                format: format.as_str(),
                                 size,
                                 mtime_ns: file.mtime_ns,
                                 fp_hash,
@@ -475,12 +506,12 @@ impl Db {
                     Some(row) => {
                         seen_assets.insert(row.id);
                         let changed = row.model_id != model_id
-                            || row.size != size
+                            || row.size != file.size
                             || row.mtime_ns != file.mtime_ns
-                            || row.missing_since.is_some();
+                            || !row.present;
                         if changed {
                             updates.push(Update::Asset {
-                                id: row.id,
+                                id: AssetId(row.id),
                                 model: model_id,
                                 size,
                                 mtime_ns: file.mtime_ns,
@@ -506,13 +537,13 @@ impl Db {
             }
         }
         for p in &parts {
-            if p.missing_since.is_none() && !seen_parts.contains(&p.id) && !kept(&p.rel_path) {
-                missing_parts.push(p.id);
+            if p.present && !seen_parts.contains(&p.id) && !kept(&p.rel_path) {
+                missing_parts.push(PartId(p.id));
             }
         }
         for a in &assets {
-            if a.missing_since.is_none() && !seen_assets.contains(&a.id) && !kept(&a.rel_path) {
-                missing_assets.push(a.id);
+            if a.present && !seen_assets.contains(&a.id) && !kept(&a.rel_path) {
+                missing_assets.push(AssetId(a.id));
             }
         }
 

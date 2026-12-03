@@ -34,3 +34,8 @@ CREATE TRIGGER models_au AFTER UPDATE OF name, rel_path ON models BEGIN
 -- and files Printdex moved (a scan sets it as it writes the row). Without
 -- it every round of `fill_path_materials` scanned the whole table.
 CREATE INDEX parts_path_material_null ON parts(id) WHERE path_material IS NULL;
+
+-- Version of the grouping and file-kind rules a library's models were last
+-- written with (`grouping::RULES_VERSION`). An unchanged full rescan skips
+-- regrouping only while it matches, so new rules regroup once.
+ALTER TABLE libraries ADD COLUMN scan_rules INTEGER NOT NULL DEFAULT 0;

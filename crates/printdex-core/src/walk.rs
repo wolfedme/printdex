@@ -26,6 +26,16 @@ impl PrintableFormat {
             PrintableFormat::Obj => "obj",
         }
     }
+
+    /// Parses the stored name.
+    pub fn from_db(s: &str) -> Option<Self> {
+        match s {
+            "stl" => Some(PrintableFormat::Stl),
+            "3mf" => Some(PrintableFormat::ThreeMf),
+            "obj" => Some(PrintableFormat::Obj),
+            _ => None,
+        }
+    }
 }
 
 /// What a file is, by its extension.
