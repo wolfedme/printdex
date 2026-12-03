@@ -176,11 +176,26 @@ pub fn to_fts_query(input: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 
+/// Above this many text matches a search is listed by name instead of
+/// ranked with bm25: ranking 273k matches of "s" took ~350 ms, a name-index
+/// walk stops at the limit.
+pub(crate) const BROAD_MATCHES: usize = 20_000;
+
+/// Whether a text search with about `match_estimate` matches is ranked by
+/// relevance (else it is listed by name). `broad` is [`BROAD_MATCHES`]
+/// outside tests.
+pub(crate) fn rank_by_bm25(match_estimate: usize, broad: usize) -> bool {
+    match_estimate <= broad
+}
+
 /// What a search matches on.
 enum Text {
     /// Blank: everything.
     All,
     Fts(String),
+    /// An FTS query matching more than [`BROAD_MATCHES`] models: listed by
+    /// name, since ranking them all costs more than a keystroke may.
+    Broad(String),
     /// A catalogue number; plain digits also match text.
     Number(NumberQuery, Option<String>),
 }
@@ -234,6 +249,14 @@ fn push_from_where(
         Text::All => {}
         Text::Fts(fts) => {
             q.push(" AND models_fts MATCH ").push_bind(fts.clone());
+        }
+        Text::Broad(fts) => {
+            // `+` keeps the planner from driving the query by the matches
+            // (then sorting them all): it walks the name index instead,
+            // probing the matches, and stops at the limit.
+            q.push(" AND +m.rowid IN (SELECT rowid FROM models_fts WHERE models_fts MATCH ")
+                .push_bind(fts.clone())
+                .push(")");
         }
         Text::Number(n, None) => {
             q.push(" AND m.number = ").push_bind(i64::from(n.number));
@@ -311,6 +334,56 @@ fn push_from_where(
         }
         q.push(")) END");
     }
+}
+
+/// Whether `sort` in `scope` ranks text matches by relevance.
+fn ranks(sort: SortOrder, scope: &Scope) -> bool {
+    !matches!(
+        (sort, scope),
+        (SortOrder::RecentlyAdded, _) | (SortOrder::Collection, Scope::Collection(_))
+    )
+}
+
+/// Pushes a whole search query (`SELECT … LIMIT limit`) onto `q`.
+fn push_search(
+    q: &mut QueryBuilder<Sqlite>,
+    scope: &Scope,
+    text: &Text,
+    filter: &SearchFilter,
+    sort: SortOrder,
+    limit: u32,
+) {
+    q.push(format!(
+        "SELECT m.id, m.library_id, m.name, m.rel_path, m.kind, m.created_at, m.number, m.missing_since,
+                (SELECT CASE WHEN m.kind = 'file' THEN min(count(*), 1) ELSE count(*) END FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL) as part_count,
+                (SELECT r.settings FROM recipes r WHERE r.model_id = m.id) as recipe,
+                {} as last_result, {} as last_at,
+                (SELECT count(*) FROM attempts a WHERE a.model_id = m.id AND a.result = 'success') as successes,
+                {} as material,
+                (SELECT p.rel_path FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
+                   ORDER BY p.rel_path LIMIT 1) as cover_path,
+                (SELECT p.file_material FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
+                   ORDER BY p.rel_path LIMIT 1) as cover_material",
+        latest("result"),
+        latest("printed_at"),
+        material_sql()
+    ));
+    push_from_where(q, scope, text, filter);
+    q.push(" ORDER BY ");
+    if let Text::Number(n, _) = text {
+        // The model with that number first.
+        q.push("(m.number = ")
+            .push_bind(i64::from(n.number))
+            .push(") DESC, ");
+    }
+    match (sort, scope, text) {
+        (SortOrder::Collection, Scope::Collection(_), _) => q.push("cm.position, "),
+        (SortOrder::RecentlyAdded, _, _) => q.push("m.created_at DESC, "),
+        (_, _, Text::Fts(_)) => q.push("bm25(models_fts, 10.0, 1.0, 4.0, 1.0, 1.0), "),
+        _ => q.push(""),
+    };
+    q.push("m.name COLLATE NOCASE, m.rel_path LIMIT ")
+        .push_bind(i64::from(limit));
 }
 
 fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
@@ -393,8 +466,9 @@ impl Db {
     /// Models matching `input` (prefix match on name, path, tags, notes and
     /// recipe text, name ranked highest), or all models when `input` is
     /// blank, in `scope` and narrowed by `filter`. With [`SortOrder::Name`],
-    /// text searches are ranked by relevance and blank searches sorted by
-    /// name; [`SortOrder::RecentlyAdded`] puts the newest first;
+    /// text searches are ranked by relevance (sorted by name when they
+    /// match more than [`BROAD_MATCHES`] models across all libraries) and
+    /// blank searches sorted by name; [`SortOrder::RecentlyAdded`] puts the newest first;
     /// [`SortOrder::Collection`] keeps a collection's order. Missing models
     /// are left out.
     pub async fn search_models_in(
@@ -405,38 +479,38 @@ impl Db {
         sort: SortOrder,
         limit: u32,
     ) -> Result<Vec<ModelHit>> {
-        let text = text_query(input);
-        let mut q = QueryBuilder::<Sqlite>::new(format!(
-            "SELECT m.id, m.library_id, m.name, m.rel_path, m.kind, m.created_at, m.number, m.missing_since,
-                    (SELECT CASE WHEN m.kind = 'file' THEN min(count(*), 1) ELSE count(*) END FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL) as part_count,
-                    (SELECT r.settings FROM recipes r WHERE r.model_id = m.id) as recipe,
-                    {} as last_result, {} as last_at,
-                    (SELECT count(*) FROM attempts a WHERE a.model_id = m.id AND a.result = 'success') as successes,
-                    {} as material,
-                    (SELECT p.rel_path FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
-                       ORDER BY p.rel_path LIMIT 1) as cover_path,
-                    (SELECT p.file_material FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
-                       ORDER BY p.rel_path LIMIT 1) as cover_material",
-            latest("result"),
-            latest("printed_at"),
-            material_sql()
-        ));
-        push_from_where(&mut q, scope, &text, filter);
-        q.push(" ORDER BY ");
-        if let Text::Number(n, _) = &text {
-            // The model with that number first.
-            q.push("(m.number = ")
-                .push_bind(i64::from(n.number))
-                .push(") DESC, ");
+        self.search_models_with(scope, input, filter, sort, limit, BROAD_MATCHES)
+            .await
+    }
+
+    /// [`Db::search_models_in`] with the bm25 threshold as a parameter.
+    pub(crate) async fn search_models_with(
+        &self,
+        scope: &Scope,
+        input: &str,
+        filter: &SearchFilter,
+        sort: SortOrder,
+        limit: u32,
+        broad: usize,
+    ) -> Result<Vec<ModelHit>> {
+        let mut text = text_query(input);
+        if let Text::Fts(fts) = &text
+            && ranks(sort, scope)
+        {
+            // Stops counting just past the threshold, so it stays cheap.
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM (SELECT 1 FROM models_fts WHERE models_fts MATCH ? LIMIT ?)",
+            )
+            .bind(fts)
+            .bind(i64::try_from(broad.saturating_add(1)).unwrap_or(i64::MAX))
+            .fetch_one(self.reader())
+            .await?;
+            if !rank_by_bm25(usize::try_from(n).unwrap_or(0), broad) {
+                text = Text::Broad(fts.clone());
+            }
         }
-        match (sort, scope, &text) {
-            (SortOrder::Collection, Scope::Collection(_), _) => q.push("cm.position, "),
-            (SortOrder::RecentlyAdded, _, _) => q.push("m.created_at DESC, "),
-            (_, _, Text::Fts(_)) => q.push("bm25(models_fts, 10.0, 1.0, 4.0, 1.0, 1.0), "),
-            _ => q.push(""),
-        };
-        q.push("m.name COLLATE NOCASE, m.rel_path LIMIT ")
-            .push_bind(i64::from(limit));
+        let mut q = QueryBuilder::<Sqlite>::new("");
+        push_search(&mut q, scope, &text, filter, sort, limit);
         let rows = q.build().fetch_all(self.reader()).await?;
         rows.iter().map(hit_from_row).collect()
     }
@@ -1237,5 +1311,90 @@ mod tests {
         };
         assert_eq!(f.hits("", &wood, SortOrder::Name).await, ["B"]);
         assert_eq!(f.db.count_models(&Scope::All, "", &petg).await.unwrap(), 1);
+    }
+
+    /// `EXPLAIN QUERY PLAN` details of the outer query (not its
+    /// subqueries) for a search run as the app runs it.
+    async fn plan(f: &Fx, text: &Text) -> Vec<String> {
+        let mut q = QueryBuilder::<Sqlite>::new("EXPLAIN QUERY PLAN ");
+        push_search(
+            &mut q,
+            &Scope::All,
+            text,
+            &SearchFilter::default(),
+            SortOrder::Name,
+            5_000,
+        );
+        q.build()
+            .fetch_all(f.db.reader())
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.get::<i64, _>("parent") == 0)
+            .map(|r| r.get::<String, _>("detail"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn blank_query_uses_name_index() {
+        let f = fx().await;
+        for n in ["beta", "Alpha", "gamma"] {
+            f.model(n, n, false).await;
+        }
+        let plan = plan(&f, &Text::All).await;
+        assert!(
+            plan.iter().any(|d| d.contains("models_name_nocase")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("TEMP B-TREE FOR ORDER BY")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn rank_by_bm25_up_to_broad_matches() {
+        assert!(rank_by_bm25(0, BROAD_MATCHES));
+        assert!(rank_by_bm25(BROAD_MATCHES, BROAD_MATCHES));
+        assert!(!rank_by_bm25(BROAD_MATCHES + 1, BROAD_MATCHES));
+    }
+
+    async fn broad_names(f: &Fx, broad: usize) -> Vec<String> {
+        f.db.search_models_with(
+            &Scope::All,
+            "s",
+            &SearchFilter::default(),
+            SortOrder::Name,
+            50,
+            broad,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| h.name)
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn broad_prefix_orders_by_name() {
+        let f = fx().await;
+        // Matched by path only, but first by name.
+        f.model("Stuff/Alpha", "Alpha", false).await;
+        f.model("Misc/Sword", "Sword", false).await;
+        f.model("Misc/Other", "Other", false).await;
+        // Few matches: relevance (the name match first).
+        assert_eq!(broad_names(&f, BROAD_MATCHES).await, ["Sword", "Alpha"]);
+        // More than the threshold: name order, no bm25.
+        assert_eq!(broad_names(&f, 1).await, ["Alpha", "Sword"]);
+        // The broad form walks the name index rather than sorting.
+        let plan = plan(&f, &Text::Broad(to_fts_query("s").unwrap())).await;
+        assert!(
+            plan.iter().any(|d| d.contains("models_name_nocase")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("TEMP B-TREE FOR ORDER BY")),
+            "{plan:?}"
+        );
     }
 }
