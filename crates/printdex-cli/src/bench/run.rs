@@ -6,8 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use printdex_core::Engine;
+use printdex_core::events::EngineEvent;
 use printdex_core::fs::{ChaosFs, Fs, RealFs};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
 use super::r#gen::{VOCABULARY, pick};
@@ -34,6 +36,9 @@ pub struct BenchReport {
     pub idle_cpu_pct: f64,
     /// Resident memory of the bench process at the end, in MB.
     pub rss_mb: u64,
+    /// Resident memory right after the initial scan, in MB.
+    #[serde(default)]
+    pub rss_scan_mb: u64,
 }
 
 /// How to run the bench.
@@ -67,6 +72,7 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
     let t = Instant::now();
     engine.rescan(lib.id, CancellationToken::new()).await?;
     let initial_scan_ms = ms(t);
+    let rss_scan_mb = rss_mb();
 
     let t = Instant::now();
     let rescan = engine.rescan(lib.id, CancellationToken::new()).await?;
@@ -128,12 +134,22 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
         search_max_us: times.last().copied().unwrap_or(0),
         queries: opts.queries,
         idle_cpu_pct,
-        rss_mb: process_stats().map(|(_, rss)| rss / 1_048_576).unwrap_or(0),
+        rss_mb: rss_mb(),
+        rss_scan_mb,
     })
 }
 
+/// Longest wait for the monitor's start-up work before measuring idle CPU.
+const SETTLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Resident memory of this process in MB (0 when unknown).
+fn rss_mb() -> u64 {
+    process_stats().map(|(_, rss)| rss / 1_048_576).unwrap_or(0)
+}
+
 /// Adds two small extra libraries, starts the monitor and measures the
-/// CPU the process uses over `idle`, after a settling second.
+/// CPU the process uses over `idle`, once the monitor's start-up work is
+/// done (plus a settling second).
 async fn idle_cpu(engine: &Engine, idle: Duration) -> anyhow::Result<f64> {
     let extra = tempfile::tempdir()?;
     for name in ["a", "b"] {
@@ -143,7 +159,20 @@ async fn idle_cpu(engine: &Engine, idle: Duration) -> anyhow::Result<f64> {
         let lib = engine.add_library(&dir, None).await?;
         engine.rescan(lib.id, CancellationToken::new()).await?;
     }
+    // The monitor lines its libraries up with the database when it starts
+    // (scans, watcher setup). Measure only after that work: the first
+    // finished scan, or `SETTLE_LIMIT`, whichever comes first.
+    let mut events = engine.subscribe();
     let monitor = engine.start_monitor();
+    let settle = async {
+        loop {
+            match events.recv().await {
+                Ok(EngineEvent::ScanFinished { .. }) | Err(RecvError::Closed) => break,
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+            }
+        }
+    };
+    let _ = tokio::time::timeout(SETTLE_LIMIT, settle).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let before = process_stats().map(|(cpu, _)| cpu);
     let t = Instant::now();

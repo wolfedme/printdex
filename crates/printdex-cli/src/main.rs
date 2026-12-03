@@ -205,6 +205,7 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
         BenchCommand::Gen { dir, parts, seed } => {
             let r = bench::r#gen::generate(&dir, &bench::r#gen::GenSpec { parts, seed })?;
             println!("models: {}", r.models);
+            println!("model_folders: {}", r.model_dirs);
             println!("parts: {}", r.parts);
             println!("assets: {}", r.assets);
             println!("bytes: {}", r.bytes);
@@ -239,6 +240,7 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
             if idle_secs > 0 {
                 println!("idle_cpu_pct: {:.2}", r.idle_cpu_pct);
             }
+            println!("rss_scan_mb: {}", r.rss_scan_mb);
             println!("rss_mb: {}", r.rss_mb);
             if let Some(path) = report {
                 std::fs::write(&path, serde_json::to_string_pretty(&r)?)?;
