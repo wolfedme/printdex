@@ -67,11 +67,16 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 
 /// A PNG whose header declares `w`×`h` RGB pixels, with almost no data.
 fn bomb_png(w: u32, h: u32) -> Vec<u8> {
+    bomb_png_as(w, h, 8, 2)
+}
+
+/// [`bomb_png`] with a PNG bit depth and color type (2 RGB, 6 RGBA).
+fn bomb_png_as(w: u32, h: u32, depth: u8, color: u8) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut ihdr = Vec::new();
     ihdr.extend_from_slice(&w.to_be_bytes());
     ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    ihdr.extend_from_slice(&[depth, color, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
     chunk(
         &mut out,
@@ -118,6 +123,27 @@ async fn add_photo_refuses_pixel_bomb() {
         other => panic!("expected PhotoTooLarge, got {other:?}"),
     }
     assert!(files_under(&d.path().join("data/photos")).is_empty());
+}
+
+#[tokio::test]
+async fn add_photo_refuses_what_the_display_copy_cannot_decode() {
+    let (d, engine, a) = fx().await;
+    // 72 MP is within the pixel limit, but at 16-bit RGBA (8 bytes a
+    // pixel, 576 MB) over what a display-copy decode may allocate: the
+    // tile would stay empty for good, so it is refused at import.
+    let src = d.path().join("deep.png");
+    fs::write(&src, bomb_png_as(9000, 8000, 16, 6)).unwrap();
+    match engine.add_photo(a, &src).await {
+        Err(CoreError::PhotoTooLarge { width, height }) => {
+            assert_eq!((width, height), (9000, 8000));
+        }
+        other => panic!("expected PhotoTooLarge, got {other:?}"),
+    }
+    assert!(files_under(&d.path().join("data/photos")).is_empty());
+    // The same picture at 8-bit RGB (216 MB) is stored.
+    let src = d.path().join("plain.png");
+    fs::write(&src, bomb_png_as(9000, 8000, 8, 2)).unwrap();
+    engine.add_photo(a, &src).await.unwrap();
 }
 
 #[tokio::test]

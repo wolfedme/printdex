@@ -61,7 +61,7 @@ pub fn store_photo(
         .and_then(|mut f| f.read(&mut head))
         .map_err(io)?;
     let ext = photo_extension(head.get(..n).unwrap_or_default()).ok_or(CoreError::PhotoInvalid)?;
-    check_pixels(dimensions(src)?)?;
+    check_pixels(header(src)?)?;
     let dir = photo_dir.join(attempt.to_string());
     let full = |path: PathBuf, source: std::io::Error| {
         if crate::fsx::is_storage_full(&source) {
@@ -81,24 +81,45 @@ pub fn store_photo(
     Ok(name)
 }
 
-/// The width and height an image file declares, read from its header
-/// only.
-fn dimensions(path: &Path) -> Result<(u32, u32)> {
-    image::ImageReader::open(path)
+/// What an image file's header declares, read from the header only.
+#[derive(Clone, Copy)]
+struct Header {
+    width: u32,
+    height: u32,
+    /// Bytes each decoded pixel takes (8 for 16-bit RGBA).
+    bytes_per_pixel: u64,
+}
+
+fn header(path: &Path) -> Result<Header> {
+    use image::ImageDecoder;
+    let decoder = image::ImageReader::open(path)
         .map_err(|source| CoreError::Io {
             path: path.to_path_buf(),
             source,
         })?
         .with_guessed_format()
         .map_err(|_| CoreError::PhotoInvalid)?
-        .into_dimensions()
-        .map_err(|_| CoreError::PhotoInvalid)
+        .into_decoder()
+        .map_err(|_| CoreError::PhotoInvalid)?;
+    let (width, height) = decoder.dimensions();
+    Ok(Header {
+        width,
+        height,
+        bytes_per_pixel: u64::from(decoder.color_type().bytes_per_pixel()),
+    })
 }
 
-/// [`CoreError::PhotoTooLarge`] when `w`×`h` is over [`MAX_PHOTO_PIXELS`].
-fn check_pixels((width, height): (u32, u32)) -> Result<()> {
-    if u64::from(width) * u64::from(height) > MAX_PHOTO_PIXELS {
-        return Err(CoreError::PhotoTooLarge { width, height });
+/// [`CoreError::PhotoTooLarge`] when the picture is over
+/// [`MAX_PHOTO_PIXELS`], or its decoded pixels over what a display copy
+/// may allocate ([`DECODE_MAX_ALLOC`]; a 16-bit photo takes 6 or 8 bytes
+/// a pixel), so a stored photo can always be shown.
+fn check_pixels(h: Header) -> Result<()> {
+    let pixels = u64::from(h.width) * u64::from(h.height);
+    if pixels > MAX_PHOTO_PIXELS || pixels.saturating_mul(h.bytes_per_pixel) > DECODE_MAX_ALLOC {
+        return Err(CoreError::PhotoTooLarge {
+            width: h.width,
+            height: h.height,
+        });
     }
     Ok(())
 }
@@ -134,9 +155,9 @@ pub fn display_ready(display_dir: &Path, src: &Path) -> Result<Option<PathBuf>> 
     if !meta.is_file() || meta.len() > MAX_PHOTO_BYTES {
         return Err(CoreError::PhotoInvalid);
     }
-    let (w, h) = dimensions(src)?;
-    check_pixels((w, h))?;
-    if w.max(h) <= DISPLAY_EDGE {
+    let head = header(src)?;
+    check_pixels(head)?;
+    if head.width.max(head.height) <= DISPLAY_EDGE {
         return Ok(Some(src.to_path_buf()));
     }
     let stem = display_stem(src, &meta);
