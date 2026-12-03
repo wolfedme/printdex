@@ -131,6 +131,30 @@ pub enum ModelView {
     Missing(ModelId),
 }
 
+/// How long model changes gather before the grid, lists and previews are
+/// refreshed once for all of them (a bulk edit sends one event per model).
+pub const CHANGE_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Model changes waiting for [`CHANGE_WINDOW`] to close.
+#[derive(Debug, Default)]
+pub struct PendingChanges {
+    /// A refresh is scheduled.
+    pub armed: bool,
+    pub ids: std::collections::HashSet<ModelId>,
+    /// Engine events were lost (the app fell behind): refresh everything.
+    pub everything: bool,
+}
+
+/// One refresh [`App::refresh_changes`] did (tests).
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeRefresh {
+    pub models: usize,
+    /// The open model whose data was reloaded.
+    pub reloaded: Option<ModelId>,
+    pub everything: bool,
+}
+
 impl ModelView {
     pub fn id(&self) -> ModelId {
         match self {
@@ -305,6 +329,11 @@ pub struct App {
     pub error: Option<String>,
     pub screen: Screen,
     pub model: Option<ModelView>,
+    /// Model changes not yet shown (see [`CHANGE_WINDOW`]).
+    pub changes: PendingChanges,
+    /// Refreshes done for model changes (tests).
+    #[cfg(test)]
+    pub change_refreshes: Vec<ChangeRefresh>,
     /// Active filter chips, in the order they were added.
     pub chips: Vec<Chip>,
     pub filter_menu: bool,
@@ -525,6 +554,10 @@ pub enum Message {
     Restore(crate::restore_ui::Rx),
     Libraries(Result<LibrarySnapshot, Arc<CoreError>>),
     Engine(EngineEvent),
+    /// The app fell behind the engine and this many events were lost.
+    EventsLagged(u64),
+    /// [`CHANGE_WINDOW`] closed: show the model changes gathered in it.
+    ChangesSettled,
     SearchChanged(String),
     Results(Ticket, Result<(Vec<ModelHit>, u64), Arc<CoreError>>),
     SelectScope(Scope),
@@ -653,6 +686,9 @@ impl App {
             error: None,
             screen: Screen::Library,
             model: None,
+            changes: PendingChanges::default(),
+            #[cfg(test)]
+            change_refreshes: Vec::new(),
             motion: {
                 let mut m = Motion::new(std::time::Instant::now());
                 m.reduce = settings.reduce_motion;
@@ -1002,6 +1038,12 @@ impl App {
                 Task::none()
             }
             Message::Engine(event) => self.on_engine_event(event),
+            Message::EventsLagged(n) => {
+                tracing::debug!(n, "UI lagged behind engine events; refreshing everything");
+                self.changes.everything = true;
+                self.arm_changes()
+            }
+            Message::ChangesSettled => self.refresh_changes(),
             Message::QuerySort(sort) => match self.search.update(|q| q.sort = sort) {
                 Some(ticket) => self.run_search(ticket),
                 None => Task::none(),
@@ -1611,6 +1653,63 @@ impl App {
         }
     }
 
+    /// Schedules the refresh for gathered model changes, unless one is
+    /// already scheduled.
+    fn arm_changes(&mut self) -> Task<Message> {
+        if self.changes.armed {
+            return Task::none();
+        }
+        self.changes.armed = true;
+        // The timer starts when the task first runs (it needs the runtime).
+        Task::perform(async { tokio::time::sleep(CHANGE_WINDOW).await }, |()| {
+            Message::ChangesSettled
+        })
+    }
+
+    /// Shows the model changes gathered in [`CHANGE_WINDOW`] at once: one
+    /// search (tags and recipes change what cards show and what matches),
+    /// one list load (tag counts, smart filters), previews asked again
+    /// (material), and the open model's data reloaded if it changed. After
+    /// lost events, everything is refreshed.
+    fn refresh_changes(&mut self) -> Task<Message> {
+        let PendingChanges {
+            ids, everything, ..
+        } = std::mem::take(&mut self.changes);
+        if ids.is_empty() && !everything {
+            return Task::none();
+        }
+        let ticket = self.search.refresh();
+        let mut targets: Vec<ThumbTarget> = ids.iter().map(|&id| ThumbTarget::Model(id)).collect();
+        if everything {
+            targets.extend(self.search.hits.iter().map(|h| ThumbTarget::Model(h.id)));
+        }
+        let mut tasks = vec![self.run_search(ticket), self.load_lists()];
+        let open = self.model.as_ref().map(ModelView::id);
+        let reloaded = open.filter(|id| everything || ids.contains(id));
+        if let Some(id) = reloaded {
+            // The preview material may have changed.
+            targets.push(ThumbTarget::Model(id));
+            if let Some(ModelView::Loaded { detail, .. }) = &self.model {
+                targets.extend(detail.parts.iter().map(|p| ThumbTarget::Part(p.id)));
+            }
+            tasks.push(self.load_data(id));
+            if everything {
+                tasks.push(self.load_model(id));
+            }
+        }
+        if everything {
+            tasks.push(self.load_libraries());
+        }
+        self.thumbs.refresh(targets);
+        #[cfg(test)]
+        self.change_refreshes.push(ChangeRefresh {
+            models: ids.len(),
+            reloaded,
+            everything,
+        });
+        Task::batch(tasks)
+    }
+
     pub(crate) fn load_model(&self, id: ModelId) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
@@ -1727,26 +1826,9 @@ impl App {
                 ])
             }
             EngineEvent::ModelDataChanged(id) => {
-                // Tags and recipes change what cards show and what matches.
-                let ticket = self.search.refresh();
-                let open = self.model.as_ref().map(ModelView::id) == Some(id);
-                if open {
-                    // The preview material may have changed.
-                    let mut targets = vec![ThumbTarget::Model(id)];
-                    if let Some(ModelView::Loaded { detail, .. }) = &self.model {
-                        targets.extend(detail.parts.iter().map(|p| ThumbTarget::Part(p.id)));
-                    }
-                    self.thumbs.refresh(targets);
-                } else {
-                    self.thumbs.refresh([ThumbTarget::Model(id)]);
-                }
-                let data = if open {
-                    self.load_data(id)
-                } else {
-                    Task::none()
-                };
-                // Smart filter counts follow the print log.
-                Task::batch([self.run_search(ticket), data, self.load_lists()])
+                // A bulk edit sends one per model: gather them.
+                self.changes.ids.insert(id);
+                self.arm_changes()
             }
             EngineEvent::FileOpDone(op) => {
                 let toast = self.file_op_done(op);
@@ -2351,16 +2433,19 @@ impl Hash for EngineSub {
 }
 
 fn engine_events(sub: &EngineSub) -> impl Stream<Item = Message> + use<> {
-    let rx = sub.0.subscribe();
+    event_stream(sub.0.subscribe())
+}
+
+/// Engine events as messages. Events lost because the app fell behind
+/// become [`Message::EventsLagged`], so the app refreshes everything once.
+fn event_stream(rx: tokio::sync::broadcast::Receiver<EngineEvent>) -> impl Stream<Item = Message> {
     stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(event) => return Some((Message::Engine(event), rx)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::debug!(n, "UI lagged behind engine events");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+        match rx.recv().await {
+            Ok(event) => Some((Message::Engine(event), rx)),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                Some((Message::EventsLagged(n), rx))
             }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
         }
     })
 }
@@ -3167,10 +3252,112 @@ mod tests {
             printdex_core::ThumbKind::Render,
         );
         let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(id)));
+        let _ = a.update(Message::ChangesSettled);
         // Cards rerun (tags match) and the preview is asked again (material).
         assert!(a.search.loading);
         assert!(a.thumbs.pending(ThumbTarget::Model(id)));
         assert!(a.thumbs.get(ThumbTarget::Model(id)).is_some());
+    }
+
+    #[test]
+    fn burst_of_model_changes_refreshes_once() {
+        let mut a = app();
+        deliver(&mut a, vec![]);
+        let ids: Vec<ModelId> = (0..1_000).map(|_| ModelId::new()).collect();
+        for &id in &ids {
+            let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(id)));
+        }
+        // Nothing runs until the window closes.
+        assert!(!a.search.loading);
+        assert!(a.change_refreshes.is_empty());
+        assert!(a.changes.armed);
+        assert_eq!(a.changes.ids.len(), 1_000);
+        let _ = a.update(Message::ChangesSettled);
+        assert!(a.search.loading);
+        assert_eq!(
+            a.change_refreshes,
+            [ChangeRefresh {
+                models: 1_000,
+                reloaded: None,
+                everything: false,
+            }]
+        );
+        assert!(
+            ids.iter()
+                .all(|&id| a.thumbs.pending(ThumbTarget::Model(id)))
+        );
+        // The window is spent: a late timer does nothing, a new change
+        // arms a new one.
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(a.change_refreshes.len(), 1);
+        assert!(!a.changes.armed);
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(ids[0])));
+        assert!(a.changes.armed);
+    }
+
+    #[test]
+    fn open_model_change_in_burst_reloads_detail() {
+        let mut a = app();
+        let open = open_with_data(&mut a, ModelData::default());
+        for _ in 0..500 {
+            let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(
+                ModelId::new(),
+            )));
+        }
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(open)));
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(open)));
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(a.change_refreshes.len(), 1);
+        assert_eq!(a.change_refreshes[0].models, 501);
+        assert_eq!(a.change_refreshes[0].reloaded, Some(open));
+        assert!(a.thumbs.pending(ThumbTarget::Model(open)));
+
+        // A burst without the open model leaves its data alone.
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(
+            ModelId::new(),
+        )));
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(a.change_refreshes[1].reloaded, None);
+    }
+
+    #[test]
+    fn lost_events_refresh_everything_once() {
+        let mut a = app();
+        let open = open_with_data(&mut a, ModelData::default());
+        let _ = a.update(Message::EventsLagged(40));
+        let _ = a.update(Message::EventsLagged(7));
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(
+            ModelId::new(),
+        )));
+        assert!(a.change_refreshes.is_empty());
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(
+            a.change_refreshes,
+            [ChangeRefresh {
+                models: 1,
+                reloaded: Some(open),
+                everything: true,
+            }]
+        );
+        assert!(a.search.loading);
+    }
+
+    #[tokio::test]
+    async fn lagged_subscription_becomes_a_message() {
+        use iced::futures::StreamExt;
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        for _ in 0..5 {
+            tx.send(EngineEvent::OrganizeChanged).unwrap();
+        }
+        drop(tx);
+        let got: Vec<Message> = event_stream(rx).collect().await;
+        assert!(matches!(got[0], Message::EventsLagged(3)), "{got:?}");
+        assert_eq!(got.len(), 3);
+        assert!(
+            got[1..]
+                .iter()
+                .all(|m| matches!(m, Message::Engine(EngineEvent::OrganizeChanged)))
+        );
     }
 
     #[test]
