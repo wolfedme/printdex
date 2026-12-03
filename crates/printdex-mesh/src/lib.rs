@@ -148,9 +148,18 @@ impl Limits {
     /// Limits that keep a load within `budget_bytes` of memory (and never
     /// above the defaults).
     pub fn for_bytes(budget_bytes: u64) -> Limits {
+        Limits::for_bytes_with(budget_bytes, BYTES_PER_TRIANGLE)
+    }
+
+    /// [`Limits::for_bytes`] for a use that holds `per_triangle` bytes for
+    /// each triangle (the load's [`BYTES_PER_TRIANGLE`] plus whatever it
+    /// builds from the mesh, such as a render's vertex buffer). Never
+    /// counts less than [`BYTES_PER_TRIANGLE`].
+    pub fn for_bytes_with(budget_bytes: u64, per_triangle: u64) -> Limits {
         let d = Limits::default();
+        let per = per_triangle.max(BYTES_PER_TRIANGLE);
         Limits {
-            max_triangles: d.max_triangles.min(budget_bytes / BYTES_PER_TRIANGLE),
+            max_triangles: d.max_triangles.min(budget_bytes / per),
             max_entry_bytes: d.max_entry_bytes.min(budget_bytes),
         }
     }
@@ -288,6 +297,19 @@ mod tests {
             positions: vec![[f32::NAN; 3], [f32::INFINITY; 3]],
         };
         assert_eq!(none.bounds(), None);
+    }
+
+    #[test]
+    fn limits_for_bytes_with_a_cost_per_triangle() {
+        // A use that holds 100 bytes per triangle gets fewer triangles.
+        assert_eq!(Limits::for_bytes_with(1 << 20, 100).max_triangles, 10_485);
+        assert_eq!(Limits::for_bytes_with(1 << 20, 80).max_triangles, 13_107);
+        // Never cheaper than loading alone.
+        assert_eq!(
+            Limits::for_bytes_with(1 << 20, 1),
+            Limits::for_bytes(1 << 20)
+        );
+        assert_eq!(Limits::for_bytes_with(u64::MAX, 100), Limits::default());
     }
 
     #[test]

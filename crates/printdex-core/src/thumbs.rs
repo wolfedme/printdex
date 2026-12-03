@@ -277,16 +277,34 @@ async fn weight_of_source(src: &PartSource) -> u32 {
         .unwrap_or_else(|_| weight(format, size))
 }
 
-/// Mesh limits for a load holding a permit of `permit_mib`, with at most
-/// `max_triangles` triangles.
-fn budget_limits(permit_mib: u32, max_triangles: u64) -> printdex_mesh::Limits {
-    let mut limits = printdex_mesh::Limits::for_bytes(u64::from(permit_mib) << 20);
+/// Memory a thumbnail holds per triangle, in bytes: the 36-byte mesh
+/// next to the renderer's 60-byte vertex buffer, more than the 48 the
+/// load itself takes.
+const THUMBNAIL: u64 = 100;
+/// Memory a 3D preview holds per triangle, in bytes: the loaded mesh
+/// while decimation welds and clusters it.
+const VIEWER: u64 = 80;
+
+/// The permit, in MiB, for a file of `weight` (MiB of loaded mesh at
+/// [`printdex_mesh::BYTES_PER_TRIANGLE`]) used at `per_triangle` bytes.
+fn permit_for(weight: u32, per_triangle: u64) -> u32 {
+    let per = per_triangle.max(printdex_mesh::BYTES_PER_TRIANGLE) as f64;
+    let bytes = f64::from(weight) * f64::from(1u32 << 20);
+    mib(bytes * per / printdex_mesh::BYTES_PER_TRIANGLE as f64)
+}
+
+/// Mesh limits for a use holding `per_triangle` bytes per triangle under
+/// a permit of `permit_mib`, with at most `max_triangles` triangles.
+fn budget_limits(permit_mib: u32, max_triangles: u64, per_triangle: u64) -> printdex_mesh::Limits {
+    let bytes = u64::from(permit_mib) << 20;
+    let mut limits = printdex_mesh::Limits::for_bytes_with(bytes, per_triangle);
     limits.max_triangles = limits.max_triangles.min(max_triangles);
     limits
 }
 
 /// Runs `job` on the CPU pool under the shared memory budget: first
-/// holding a permit of `weight` MiB with mesh limits that fit it; when the
+/// holding a permit for `weight` MiB of mesh used at `per_triangle` bytes
+/// each ([`permit_for`]) with mesh limits that fit it; when the
 /// file turns out bigger than its weight suggested (component instances,
 /// compact OBJ), once more holding the whole budget. Either way the load
 /// stays within the budget.
@@ -294,6 +312,7 @@ async fn budgeted<T, F>(
     budget: &Semaphore,
     weight: u32,
     max_triangles: u64,
+    per_triangle: u64,
     job: F,
 ) -> Result<T, ThumbFailure>
 where
@@ -301,18 +320,19 @@ where
     F: Fn(printdex_mesh::Limits) -> Result<T, ThumbFailure> + Send + Sync + 'static,
 {
     let job = Arc::new(job);
-    let mut mib = weight.min(BUDGET_MIB);
+    let mut mib = permit_for(weight, per_triangle);
     loop {
         let Ok(permit) = budget.acquire_many(mib).await else {
             return Err(ThumbFailure::Unreadable);
         };
-        let limits = budget_limits(mib, max_triangles);
+        let limits = budget_limits(mib, max_triangles, per_triangle);
         let run = job.clone();
         let result = run_cpu(move || crate::diagnostics::recovering(|| run(limits))).await;
         drop(permit);
         match result {
             Err(ThumbFailure::TooLarge)
-                if mib < BUDGET_MIB && budget_limits(BUDGET_MIB, max_triangles) != limits =>
+                if mib < BUDGET_MIB
+                    && budget_limits(BUDGET_MIB, max_triangles, per_triangle) != limits =>
             {
                 // The semaphore is FIFO: this waits until every load
                 // queued ahead of it has finished, and loads queued after
@@ -487,6 +507,7 @@ impl ThumbnailService {
             &self.inner.budget,
             weight,
             VIEWER_MAX_TRIANGLES,
+            VIEWER,
             move |limits| build_preview(&path, format, material, target, limits),
         )
         .await
@@ -1110,7 +1131,7 @@ impl Inner {
         let (path, format, material, gpu) =
             (src.path.clone(), src.format, src.material, self.gpu.clone());
         let (size, mtime_ns) = (src.size, src.mtime_ns);
-        match budgeted(&self.budget, weight, u64::MAX, move |limits| {
+        match budgeted(&self.budget, weight, u64::MAX, THUMBNAIL, move |limits| {
             // A file that is not what the scan saw (a copy in progress)
             // is not remembered as broken: the next rescan sees it whole.
             if !matches_scan(&path, size, mtime_ns) {
@@ -1303,17 +1324,34 @@ mod tests {
                 PrintableFormat::Stl,
                 printdex_render::Material::Unknown,
                 printdex_mesh::PREVIEW_TRIANGLES,
-                budget_limits(1, cap),
+                budget_limits(1, cap, VIEWER),
             )
         };
         assert_eq!(build(11).unwrap_err(), ThumbFailure::TooLarge);
         assert_eq!(build(VIEWER_MAX_TRIANGLES).unwrap().triangles, 12);
-        // The permit bounds it too: one MiB holds 21845 triangles.
-        assert_eq!(budget_limits(1, VIEWER_MAX_TRIANGLES).max_triangles, 21845);
+        // The permit bounds it too: one MiB holds 13107 triangles at the
+        // viewer's 80 bytes each (load plus decimation).
         assert_eq!(
-            budget_limits(BUDGET_MIB, VIEWER_MAX_TRIANGLES),
-            printdex_mesh::Limits::for_bytes(u64::from(BUDGET_MIB) << 20)
+            budget_limits(1, VIEWER_MAX_TRIANGLES, VIEWER).max_triangles,
+            13_107
         );
+        assert_eq!(
+            budget_limits(BUDGET_MIB, VIEWER_MAX_TRIANGLES, VIEWER),
+            printdex_mesh::Limits::for_bytes_with(u64::from(BUDGET_MIB) << 20, 80)
+        );
+    }
+
+    #[test]
+    fn each_use_counts_its_own_working_memory() {
+        // A thumbnail holds the mesh and the renderer's vertex buffer:
+        // 100 bytes per triangle, so one MiB allows 10485 triangles.
+        assert_eq!(budget_limits(1, u64::MAX, THUMBNAIL).max_triangles, 10_485);
+        // Its permit grows to match: a file weighed at 48 MiB of mesh
+        // takes 100 MiB for a thumbnail and 80 MiB for the viewer.
+        assert_eq!(permit_for(48, THUMBNAIL), 100);
+        assert_eq!(permit_for(48, VIEWER), 80);
+        assert_eq!(permit_for(BUDGET_MIB, THUMBNAIL), BUDGET_MIB);
+        assert_eq!(permit_for(1, THUMBNAIL), 3);
     }
 
     /// An OBJ grid of `2 * (n - 1)^2` triangles written the way common
@@ -1345,15 +1383,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = obj_grid(dir.path(), 501);
         let size = std::fs::metadata(&path).unwrap().len();
-        let permit = weight(PrintableFormat::Obj, size);
-        let mesh = load_mesh(&path, PrintableFormat::Obj, budget_limits(permit, u64::MAX)).unwrap();
+        let permit = permit_for(weight(PrintableFormat::Obj, size), THUMBNAIL);
+        let limits = budget_limits(permit, u64::MAX, THUMBNAIL);
+        let mesh = load_mesh(&path, PrintableFormat::Obj, limits).unwrap();
         assert_eq!(mesh.triangles(), 500_000);
     }
 
     #[tokio::test]
     async fn underweighted_load_retries_with_the_whole_budget() {
         let budget = Semaphore::new(BUDGET_MIB as usize);
-        let full = budget_limits(BUDGET_MIB, u64::MAX).max_triangles;
+        let full = budget_limits(BUDGET_MIB, u64::MAX, THUMBNAIL).max_triangles;
         // Needs more than one MiB holds: retried once with everything.
         let need = |n: u64| {
             move |l: printdex_mesh::Limits| {
@@ -1365,17 +1404,17 @@ mod tests {
             }
         };
         assert_eq!(
-            budgeted(&budget, 1, u64::MAX, need(100_000)).await,
+            budgeted(&budget, 1, u64::MAX, THUMBNAIL, need(100_000)).await,
             Ok(full)
         );
         // More than the whole budget holds stays too large.
         assert_eq!(
-            budgeted(&budget, 1, u64::MAX, need(full + 1)).await,
+            budgeted(&budget, 1, u64::MAX, THUMBNAIL, need(full + 1)).await,
             Err(ThumbFailure::TooLarge)
         );
         // A cap the first permit already reaches is not retried.
         assert_eq!(
-            budgeted(&budget, 1, 10, need(11)).await,
+            budgeted(&budget, 1, 10, THUMBNAIL, need(11)).await,
             Err(ThumbFailure::TooLarge)
         );
         assert_eq!(budget.available_permits(), BUDGET_MIB as usize);
