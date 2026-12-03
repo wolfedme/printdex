@@ -57,6 +57,10 @@ pub const MAX_ATTEMPTS: usize = 2_000;
 pub const MAX_DURATION_MIN: u32 = 60 * 24 * 30;
 /// How far past "now" a timestamp may be.
 const FUTURE_SLACK_MS: i64 = 24 * 60 * 60 * 1000;
+/// How far past "now" an attempt's print time may be before the attempt
+/// is dropped: a peer's clock can run ahead, and its prints are kept
+/// rather than lost.
+const ATTEMPT_FUTURE_MS: i64 = 365 * 24 * 60 * 60 * 1000;
 
 /// Wait after the last change to a model before its sidecar is written.
 pub const DEBOUNCE: Duration = Duration::from_secs(1);
@@ -323,7 +327,7 @@ pub(crate) fn sanitize_at(mut file: SidecarFile, now: i64) -> SidecarFile {
     let mut attempts = Vec::new();
     let mut derived = BTreeSet::new();
     for mut a in std::mem::take(&mut file.attempts) {
-        let ok = (0..=now.saturating_add(FUTURE_SLACK_MS)).contains(&a.printed_at);
+        let ok = (0..=now.saturating_add(ATTEMPT_FUTURE_MS)).contains(&a.printed_at);
         if !ok {
             continue;
         }
@@ -992,11 +996,21 @@ mod tests {
         assert_eq!(once.attempts.len(), MAX_ATTEMPTS);
         assert_eq!(once.recipe.as_ref().unwrap().from_attempt, Some(good));
         assert_eq!(sanitize_at(once.clone(), now), once);
-        // The boundary timestamp stays; its non-UUID id is replaced.
-        f.attempts = vec![att("junk", now + day), att("late", now + day + 1)];
+        // An attempt from a peer whose clock runs ahead is kept up to a
+        // year past now, its non-UUID id replaced; later, or before 1970,
+        // it is dropped.
+        let year = 365 * day;
+        f.attempts = vec![
+            att("junk", now + day + 1),
+            att("ahead", now + year),
+            att("late", now + year + 1),
+            att("early", -1),
+        ];
         let once = sanitize_at(f, now);
-        assert_eq!(once.attempts.len(), 1);
-        assert!(Uuid::parse_str(&once.attempts[0].id).is_ok());
+        assert_eq!(once.attempts.len(), 2);
+        assert_eq!(once.attempts[0].printed_at, now + day + 1);
+        assert_eq!(once.attempts[1].printed_at, now + year);
+        assert!(once.attempts.iter().all(|a| Uuid::parse_str(&a.id).is_ok()));
         assert_eq!(once.recipe.as_ref().unwrap().from_attempt, None);
         assert_eq!(sanitize_at(once.clone(), now), once);
     }
