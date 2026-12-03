@@ -244,8 +244,20 @@ fn push_from_where(
     text: &Text,
     filter: &SearchFilter,
 ) {
+    push_from_where_with(q, scope, text, filter, false);
+}
+
+/// [`push_from_where`]; `scan` reads `models` without its indexes.
+fn push_from_where_with(
+    q: &mut QueryBuilder<Sqlite>,
+    scope: &Scope,
+    text: &Text,
+    filter: &SearchFilter,
+    scan: bool,
+) {
     match text {
         Text::Fts(_) => q.push(" FROM models_fts f JOIN models m ON m.rowid = f.rowid"),
+        _ if scan => q.push(" FROM models m NOT INDEXED"),
         _ => q.push(" FROM models m"),
     };
     if let Scope::Collection(c) = scope {
@@ -343,6 +355,24 @@ fn push_from_where(
         }
         q.push(")) END");
     }
+}
+
+/// Pushes a count query (`SELECT count(*) FROM … WHERE …`) onto `q`.
+///
+/// A chip over the whole library (or a smart filter) counts by reading
+/// every row: given `missing_since IS NULL`, the planner otherwise walks
+/// the partial name index and looks up each row (a PETG count at 42k
+/// models: 72 ms by the index, 54 ms by the table). A blank count keeps
+/// the index (it covers the count); text, collections, tags and folders
+/// narrow through their own indexes. The search query keeps it too: it
+/// stops at the limit along the name order, which a common material
+/// reaches early (PLA: 22 ms by the index, 75 ms by the table).
+fn push_count(q: &mut QueryBuilder<Sqlite>, scope: &Scope, text: &Text, filter: &SearchFilter) {
+    let scan = matches!(text, Text::All)
+        && !filter.is_empty()
+        && matches!(scope, Scope::All | Scope::Smart(_));
+    q.push("SELECT count(*)");
+    push_from_where_with(q, scope, text, filter, scan);
 }
 
 /// Whether `sort` in `scope` ranks text matches by relevance.
@@ -542,8 +572,8 @@ impl Db {
         filter: &SearchFilter,
     ) -> Result<u64> {
         let text = text_query(input);
-        let mut q = QueryBuilder::<Sqlite>::new("SELECT count(*)");
-        push_from_where(&mut q, scope, &text, filter);
+        let mut q = QueryBuilder::<Sqlite>::new("");
+        push_count(&mut q, scope, &text, filter);
         let n: i64 = q.build_query_scalar().fetch_one(self.reader()).await?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
@@ -1141,6 +1171,33 @@ mod tests {
         assert!(!sql.contains("parts p"), "{sql}");
         assert!(sql.contains("m.formats"), "{sql}");
         assert!(sql.contains("m.part_count"), "{sql}");
+    }
+
+    /// A chip count over the library reads the table, not the partial
+    /// name index; a blank or narrowed count keeps its indexes.
+    #[test]
+    fn chip_counts_read_the_table() {
+        let petg = SearchFilter {
+            materials: vec![Material::Petg],
+            ..SearchFilter::default()
+        };
+        let sql = |scope: &Scope, text: &Text, filter: &SearchFilter| {
+            let mut q = QueryBuilder::new("");
+            push_count(&mut q, scope, text, filter);
+            q.sql().as_str().to_owned()
+        };
+        assert!(sql(&Scope::All, &Text::All, &petg).contains("NOT INDEXED"));
+        assert!(sql(&Scope::Smart(Smart::NeverPrinted), &Text::All, &petg).contains("NOT INDEXED"));
+        assert!(!sql(&Scope::All, &Text::All, &SearchFilter::default()).contains("NOT INDEXED"));
+        assert!(!sql(&Scope::Tag("x".into()), &Text::All, &petg).contains("NOT INDEXED"));
+        assert!(
+            !sql(
+                &Scope::Folder(LibraryId::new(), "a".into()),
+                &Text::All,
+                &petg
+            )
+            .contains("NOT INDEXED")
+        );
     }
 
     #[tokio::test]

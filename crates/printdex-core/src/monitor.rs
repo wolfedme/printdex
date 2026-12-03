@@ -438,10 +438,13 @@ fn relevant(root: &Path, path: &Path) -> Option<String> {
 ///
 /// 1. one follow-up full rescan;
 /// 2. the next full rescan waits `backoff` (retried if it fails);
-/// 3. then the streak stops: lost events from the library's own scans no
-///    longer rescan it, until events are lost outside a scan or a streak
-///    overflow comes over `2 × backoff` after the previous one. Reported
-///    paths, timers, Refresh and the online check work as always.
+/// 3. then, if the watcher reported changed paths since the last full
+///    rescan (someone is editing: a long copy whose overflows land inside
+///    the path rescans), one more full rescan `backoff` later; otherwise
+///    the streak stops: lost events from the library's own scans no longer
+///    rescan it, until events are lost outside a scan or a streak overflow
+///    comes over `2 × backoff` after the previous one. Reported paths,
+///    timers, Refresh and the online check work as always.
 struct Chain {
     /// The last scan the monitor ran.
     last: Option<Window>,
@@ -453,6 +456,8 @@ struct Chain {
     backoff: Duration,
     /// A postponed full rescan.
     retry: Option<Instant>,
+    /// The watcher reported changed paths since the last full rescan.
+    edited: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -472,6 +477,7 @@ impl Chain {
             grace,
             backoff,
             retry: None,
+            edited: false,
         }
     }
 
@@ -523,6 +529,10 @@ impl Chain {
                 );
                 self.retry.get_or_insert(Instant::now() + self.backoff);
             }
+            _ if self.edited => {
+                // Real changes may be among the lost events.
+                self.retry.get_or_insert(Instant::now() + self.backoff);
+            }
             _ => tracing::warn!(
                 "this library's own scans overflow the watcher; \
                  not rescanning it for that again"
@@ -543,6 +553,7 @@ impl Chain {
     fn full_done(&mut self, ok: bool, pending: &Pending) {
         if ok {
             self.retry = None;
+            self.edited = false;
         } else if pending.retry {
             self.retry.get_or_insert(Instant::now() + self.backoff);
         }
@@ -739,6 +750,7 @@ async fn run_library(
                     let rels: Vec<String> =
                         paths.iter().filter_map(|p| relevant(&lib.path, p)).collect();
                     if !rels.is_empty() {
+                        chain.edited = true;
                         pending.add(rels, &config);
                     }
                 }

@@ -496,3 +496,50 @@ async fn genuine_overflow_after_a_chain_rescans_at_once() {
     );
     monitor.stop().await;
 }
+
+/// The next finished scan within 10 s: whether it was partial.
+async fn next_partial(rx: &mut broadcast::Receiver<EngineEvent>) -> bool {
+    next(rx, Duration::from_secs(10), finished)
+        .await
+        .expect("a scan")
+        .partial
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_whose_overflows_land_in_path_rescans_get_a_full_rescan() {
+    let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    let mut rx = f.engine.subscribe();
+    // Every walk overflows (a long copy into the library: its overflows land
+    // inside the path rescans and count as the scans' own). Postponed
+    // rescans wait 15 "minutes" (1.5 s).
+    let monitor = f.engine.start_monitor_with(MonitorConfig {
+        fake_overflow_on_scan: true,
+        minute: Duration::from_millis(100),
+        ..fast()
+    });
+    assert!(!next_partial(&mut rx).await, "catch-up");
+    assert!(
+        !next_partial(&mut rx).await,
+        "follow-up; the next one waits"
+    );
+    touch(&f.root, "Copy1/a.stl");
+    assert!(next_partial(&mut rx).await, "the copied path");
+    assert!(!next_partial(&mut rx).await, "the postponed full rescan");
+    // The streak is past its follow-ups, but the copy goes on: its
+    // overflows still end in a full rescan.
+    touch(&f.root, "Copy2/a.stl");
+    assert!(next_partial(&mut rx).await, "the copied path");
+    let t = Instant::now();
+    let s = next(&mut rx, Duration::from_secs(5), finished)
+        .await
+        .expect("a full rescan for edits whose events were lost");
+    assert!(!s.partial);
+    assert!(t.elapsed() >= Duration::from_millis(1000), "postponed");
+    // Without edits, the library's own overflows stop rescanning it.
+    assert!(
+        next(&mut rx, Duration::from_secs(4), finished)
+            .await
+            .is_none()
+    );
+    monitor.stop().await;
+}
