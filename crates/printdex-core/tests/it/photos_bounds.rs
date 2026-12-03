@@ -148,3 +148,66 @@ async fn photo_display_of_small_photo_is_original() {
     assert_eq!(engine.photo_display(&photo.path).await.unwrap(), photo.path);
     assert!(files_under(&d.path().join("data/photos/display")).is_empty());
 }
+
+#[tokio::test]
+async fn photo_display_waits_for_the_decode_gate() {
+    let (d, engine, a) = fx().await;
+    let src = d.path().join("wide.png");
+    write_png(&src, 2100, 100);
+    let photo = engine.add_photo(a, &src).await.unwrap();
+    let gate = engine.hold_photo_decodes().await.unwrap();
+    let e2 = engine.clone();
+    let path = photo.path.clone();
+    let mut call = tokio::spawn(async move { e2.photo_display(&path).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut call)
+            .await
+            .is_err(),
+        "the decode ran while the gate was held"
+    );
+    assert!(files_under(&d.path().join("data/photos/display")).is_empty());
+    drop(gate);
+    let shown = tokio::time::timeout(std::time::Duration::from_secs(30), call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (w, h) = image::image_dimensions(&shown).unwrap();
+    assert_eq!(w, 2048);
+    assert!((97..=98).contains(&h), "{h}");
+    // A cached copy is returned without the gate.
+    let _gate = engine.hold_photo_decodes().await.unwrap();
+    let again = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.photo_display(&photo.path),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(again, shown);
+}
+
+#[tokio::test]
+async fn photo_display_on_a_full_disk_is_disk_full() {
+    use printdex_core::fsx::faults::{self, Action, Op};
+    let (d, engine, a) = fx().await;
+    let src = d.path().join("wide.png");
+    write_png(&src, 2100, 100);
+    let photo = engine.add_photo(a, &src).await.unwrap();
+    let display = d.path().join("data/photos/display");
+    fs::create_dir_all(&display).unwrap();
+    let g = faults::arm(
+        &display,
+        Op::Write,
+        0,
+        Action::Fail(std::io::ErrorKind::StorageFull),
+    );
+    let r = engine.photo_display(&photo.path).await;
+    assert_eq!(g.fired(), 1);
+    assert!(matches!(r, Err(CoreError::DiskFull(_))), "{r:?}");
+    assert!(files_under(&display).is_empty());
+    drop(g);
+    // Retried later, it works.
+    let shown = engine.photo_display(&photo.path).await.unwrap();
+    assert!(shown.starts_with(&display));
+}

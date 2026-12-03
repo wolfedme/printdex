@@ -67,6 +67,8 @@ pub struct Engine {
     /// one Printdex runs on a data folder.
     pub(crate) instance: Arc<Mutex<Option<std::fs::File>>>,
     data_on_share: bool,
+    /// Display-copy decodes running at once ([`crate::photos::DISPLAY_DECODES`]).
+    pub(crate) photo_decodes: Arc<tokio::sync::Semaphore>,
 }
 
 /// Removes a library from the "scanning" set on every exit path. Holds the
@@ -281,6 +283,9 @@ impl Engine {
             sync: Arc::new(crate::sync::run::SyncState::default()),
             instance: Arc::new(Mutex::new(Some(instance))),
             data_on_share,
+            photo_decodes: Arc::new(tokio::sync::Semaphore::new(
+                crate::photos::DISPLAY_DECODES as usize,
+            )),
         };
         match engine.reconcile_ops().await {
             Ok(names) => *engine.recovered.lock().unwrap_or_else(|p| p.into_inner()) = names,

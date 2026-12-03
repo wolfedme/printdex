@@ -222,6 +222,26 @@ async fn data_snapshot_has_db_photos_settings_not_caches() {
     assert_eq!(runs[0].result, "ok");
 }
 
+#[tokio::test]
+async fn data_snapshot_leaves_out_photo_display_copies() {
+    let fx = Fx::new().await;
+    let m = fx.model().await;
+    let a = fx.engine.log_attempt(m, &attempt()).await.unwrap();
+    let photo = fx.dir.path().join("wide.png");
+    image::RgbImage::from_pixel(2100, 50, image::Rgb([10, 120, 30]))
+        .save(&photo)
+        .unwrap();
+    let stored = fx.engine.add_photo(a, &photo).await.unwrap();
+    let shown = fx.engine.photo_display(&stored.path).await.unwrap();
+    assert!(shown.starts_with(fx.dir.path().join("data/photos/display")));
+
+    fx.engine.backup_now(BackupScope::Data).await.unwrap();
+    let names = files(&fx.restore_latest());
+    let photos: Vec<_> = names.iter().filter(|n| n.starts_with("photos/")).collect();
+    assert_eq!(photos.len(), 1, "{names:?}");
+    assert!(!photos[0].starts_with("photos/display/"), "{names:?}");
+}
+
 impl Fx {
     fn engine_install(&self) -> String {
         self.engine.install_id().to_string()

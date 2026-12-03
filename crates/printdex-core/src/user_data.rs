@@ -309,10 +309,37 @@ impl Engine {
     /// call (on the CPU pool).
     ///
     /// [`DISPLAY_EDGE`]: crate::photos::DISPLAY_EDGE
+    ///
+    /// At most two copies are made at once, engine-wide; a small photo or
+    /// one already copied doesn't wait for them.
     pub async fn photo_display(&self, path: &Path) -> Result<PathBuf> {
         let dir = self.db.photo_dir().join(crate::photos::DISPLAY_DIR);
         let src = path.to_path_buf();
+        let (d, s) = (dir.clone(), src.clone());
+        if let Some(ready) =
+            crate::cpu::run_cpu(move || crate::photos::display_ready(&d, &s)).await?
+        {
+            return Ok(ready);
+        }
+        // The semaphore is never closed.
+        let _permit = self
+            .photo_decodes
+            .acquire()
+            .await
+            .map_err(|_| CoreError::Cancelled)?;
         crate::cpu::run_cpu(move || crate::photos::display_copy(&dir, &src)).await
+    }
+
+    /// Tests: takes every display-copy decode slot until the permit drops,
+    /// so [`Engine::photo_display`] calls that need a decode wait. `None`
+    /// never happens (the gate is never closed).
+    #[doc(hidden)]
+    pub async fn hold_photo_decodes(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.photo_decodes
+            .clone()
+            .acquire_many_owned(crate::photos::DISPLAY_DECODES)
+            .await
+            .ok()
     }
 
     /// Removes a photo.
