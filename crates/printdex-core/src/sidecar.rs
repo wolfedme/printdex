@@ -285,14 +285,22 @@ fn clean_settings(s: &mut PrintSettings) {
 }
 
 /// The id an attempt with the non-UUID id `junk` gets: a UUID (version
-/// 8) hashed from the model, `junk` and the print time, so every install
-/// importing the file before it is rewritten makes the same one. A
-/// counter goes into the hash too, past ids already `taken` in the file.
-fn derived_id(model: &str, junk: &str, printed_at: i64, taken: &BTreeSet<String>) -> Uuid {
+/// 8) hashed from the model's place in its library (`model_key`: the
+/// same in every install sharing the library, different for each model,
+/// so templated sidecars with one junk id don't collide across models),
+/// the file's model id, `junk` and the print time. A counter goes into
+/// the hash too, past ids already `taken` in the file.
+fn derived_id(
+    model_key: &str,
+    model: &str,
+    junk: &str,
+    printed_at: i64,
+    taken: &BTreeSet<String>,
+) -> Uuid {
     let mut n = 0u64;
     loop {
         let mut key = Vec::new();
-        for part in [model.as_bytes(), junk.as_bytes()] {
+        for part in [model_key.as_bytes(), model.as_bytes(), junk.as_bytes()] {
             key.extend_from_slice(&(part.len() as u64).to_le_bytes());
             key.extend_from_slice(part);
         }
@@ -309,8 +317,9 @@ fn derived_id(model: &str, junk: &str, printed_at: i64, taken: &BTreeSet<String>
 
 /// Bounds the values of a parsed sidecar so a hand-edited or damaged file
 /// can't import absurd data. Idempotent: a sanitized file is unchanged by
-/// sanitizing again. `now` is unix ms.
-pub(crate) fn sanitize_at(mut file: SidecarFile, now: i64) -> SidecarFile {
+/// sanitizing again. `model_key` names the model the file is imported
+/// for by its place in its library ([`model_key`]). `now` is unix ms.
+pub(crate) fn sanitize_at(mut file: SidecarFile, model_key: &str, now: i64) -> SidecarFile {
     let stamp = |t: i64| {
         if (0..=now.saturating_add(FUTURE_SLACK_MS)).contains(&t) {
             t
@@ -330,7 +339,7 @@ pub(crate) fn sanitize_at(mut file: SidecarFile, now: i64) -> SidecarFile {
             continue;
         }
         if Uuid::parse_str(&a.id).is_err() {
-            a.id = derived_id(&file.model_id, &a.id, a.printed_at, &derived).to_string();
+            a.id = derived_id(model_key, &file.model_id, &a.id, a.printed_at, &derived).to_string();
             derived.insert(a.id.clone());
         }
         a.updated_at = stamp(a.updated_at);
@@ -373,8 +382,13 @@ pub(crate) fn sanitize_at(mut file: SidecarFile, now: i64) -> SidecarFile {
 }
 
 /// [`sanitize_at`] at the current time.
-pub(crate) fn sanitize(file: SidecarFile) -> SidecarFile {
-    sanitize_at(file, now_ms())
+pub(crate) fn sanitize(file: SidecarFile, model_key: &str) -> SidecarFile {
+    sanitize_at(file, model_key, now_ms())
+}
+
+/// A model's name for [`sanitize`]: its path in its library and kind.
+pub(crate) fn model_key(rel_path: &str, kind: ModelKind) -> String {
+    format!("{}:{rel_path}", kind.as_str())
 }
 
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
@@ -732,7 +746,7 @@ pub async fn import_library(
                 continue;
             }
         };
-        let file = sanitize(parsed.clone());
+        let file = sanitize(parsed.clone(), &model_key(&key.0, key.1));
         // A repaired file is written back, so fresh ids stay stable.
         let repaired = file != parsed;
         let own = file.writer.is_empty()
@@ -988,12 +1002,12 @@ mod tests {
             from_attempt: Some(good.clone()),
             ..SidecarRecipe::default()
         });
-        let once = sanitize_at(f.clone(), now);
+        let once = sanitize_at(f.clone(), "m", now);
         assert_eq!(once.updated_at, 0);
         assert_eq!(once.tags, ["a"]);
         assert_eq!(once.attempts.len(), MAX_ATTEMPTS);
         assert_eq!(once.recipe.as_ref().unwrap().from_attempt, Some(good));
-        assert_eq!(sanitize_at(once.clone(), now), once);
+        assert_eq!(sanitize_at(once.clone(), "m", now), once);
         // An attempt from a peer whose clock runs ahead is kept up to a
         // year past now, its non-UUID id replaced; later, or before 1970,
         // it is dropped.
@@ -1004,13 +1018,13 @@ mod tests {
             att("late", now + year + 1),
             att("early", -1),
         ];
-        let once = sanitize_at(f, now);
+        let once = sanitize_at(f, "m", now);
         assert_eq!(once.attempts.len(), 2);
         assert_eq!(once.attempts[0].printed_at, now + day + 1);
         assert_eq!(once.attempts[1].printed_at, now + year);
         assert!(once.attempts.iter().all(|a| Uuid::parse_str(&a.id).is_ok()));
         assert_eq!(once.recipe.as_ref().unwrap().from_attempt, None);
-        assert_eq!(sanitize_at(once.clone(), now), once);
+        assert_eq!(sanitize_at(once.clone(), "m", now), once);
     }
 
     #[test]
@@ -1027,13 +1041,14 @@ mod tests {
             ],
             ..SidecarFile::default()
         };
-        let ids = |f: SidecarFile| -> Vec<String> {
-            sanitize_at(f, now)
+        let ids_in = |f: SidecarFile, key: &str| -> Vec<String> {
+            sanitize_at(f, key, now)
                 .attempts
                 .into_iter()
                 .map(|a| a.id)
                 .collect()
         };
+        let ids = |f: SidecarFile| ids_in(f, "folder:Bin");
         // Two installs importing the same file make the same ids.
         let a = ids(file("m1"));
         assert_eq!(a, ids(file("m1")));
@@ -1042,6 +1057,12 @@ mod tests {
         assert_eq!(a.iter().collect::<BTreeSet<_>>().len(), 4);
         // Another model's file makes other ids.
         assert!(ids(file("m2")).iter().all(|id| !a.contains(id)));
+        // So does the same file at another model in the library.
+        assert!(
+            ids_in(file("m1"), "folder:Box")
+                .iter()
+                .all(|id| !a.contains(id))
+        );
     }
 
     #[test]
@@ -1211,8 +1232,8 @@ mod tests {
             match SidecarFile::parse(&mutate(&mut rng, &good, i)) {
                 Ok(file) => {
                     parsed += 1;
-                    let once = sanitize_at(file, now);
-                    assert_eq!(sanitize_at(once.clone(), now), once);
+                    let once = sanitize_at(file, "m", now);
+                    assert_eq!(sanitize_at(once.clone(), "m", now), once);
                 }
                 Err(_) => failed += 1,
             }

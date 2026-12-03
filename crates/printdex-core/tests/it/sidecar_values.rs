@@ -266,3 +266,53 @@ result = "success"
     }
     assert_eq!(ids[0], ids[1]);
 }
+
+#[tokio::test]
+async fn templated_sidecars_with_the_same_junk_id_keep_both_attempts() {
+    // Two models whose hand-written sidecars come from one template: no
+    // model_id, the same non-UUID attempt id and print time.
+    let toml = r#"schema = 1
+updated_at = 5000
+
+[[attempts]]
+id = "1"
+printed_at = 1763000000000
+result = "success"
+notes = "templated"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    for m in ["Bin", "Box"] {
+        fs::create_dir_all(root.join(m)).unwrap();
+        fs::write(root.join(m).join("a.stl"), b"a").unwrap();
+    }
+    let engine = Engine::open(&dir.path().join("data")).await.unwrap();
+    let lib = engine.add_library(&root, None).await.unwrap();
+    engine
+        .rescan(lib.id, CancellationToken::new())
+        .await
+        .unwrap();
+    for m in ["Bin", "Box"] {
+        fs::write(root.join(m).join(".printdex.toml"), toml).unwrap();
+    }
+    let s = engine
+        .rescan(lib.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(s.sidecars_imported, 2);
+    engine.flush_sidecars().await;
+    let hits = engine.search("", 10).await.unwrap();
+    let mut ids = Vec::new();
+    for m in ["Bin", "Box"] {
+        let id = hits.iter().find(|h| h.name == m).unwrap().id;
+        let data = engine.model_data(id).await.unwrap().unwrap();
+        assert_eq!(data.attempts.len(), 1, "{m} lost its attempt");
+        assert_eq!(data.attempts[0].notes, "templated");
+        ids.push(data.attempts[0].id);
+        let written =
+            SidecarFile::parse(&fs::read_to_string(root.join(m).join(".printdex.toml")).unwrap())
+                .unwrap();
+        assert_eq!(written.attempts.len(), 1, "{m}'s file lost its attempt");
+    }
+    assert_ne!(ids[0], ids[1]);
+}
