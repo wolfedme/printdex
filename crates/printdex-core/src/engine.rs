@@ -574,6 +574,12 @@ impl Engine {
     /// Takes library `id` for a scan or a file action: no other scan or
     /// file action of it runs, in this process or another, until the
     /// guard drops.
+    /// Libraries this engine is scanning (or holding for a file action)
+    /// right now.
+    pub fn scanning_libraries(&self) -> Vec<LibraryId> {
+        lock(&self.scanning).iter().copied().collect()
+    }
+
     pub(crate) fn claim(&self, id: LibraryId) -> Result<ScanGuard<'_>> {
         if !lock(&self.scanning).insert(id) {
             return Err(CoreError::AlreadyScanning(id));
