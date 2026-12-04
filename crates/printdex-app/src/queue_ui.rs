@@ -872,6 +872,8 @@ pub struct PageData {
     pub items: Vec<QueueItem>,
     pub stock: Vec<MaterialStock>,
     pub done: Vec<QueueItem>,
+    /// Prints counted off the queue in the last seven days.
+    pub printed_week: u64,
 }
 
 /// A row being dragged by its handle.
@@ -892,6 +894,9 @@ pub struct Board {
     pub stock: Vec<MaterialStock>,
     /// Done entries, newest first.
     pub done: Vec<QueueItem>,
+    /// Prints counted off the queue in the last seven days ("3 printed
+    /// from the queue this week"): prints, not finished entries.
+    pub printed_week: u64,
     pub loaded: bool,
     /// The latest read; older answers are dropped.
     pub seq: u64,
@@ -969,14 +974,6 @@ impl Board {
         // Until the table reports its size, build a tall window's worth.
         let height = if height > 0.0 { height } else { 1600.0 };
         crate::grid::visible_range(offset, height, PAGE_ROW_HEIGHT, self.items.len())
-    }
-
-    /// Entries finished in the last seven days.
-    pub fn done_this_week(&self, now_ms: i64) -> usize {
-        self.done
-            .iter()
-            .filter(|d| d.entry.done_at.is_some_and(|t| now_ms - t < WEEK_MS))
-            .count()
     }
 
     /// Shows a move at once (the engine's answer confirms it).
@@ -1367,6 +1364,9 @@ impl App {
                     items: engine.queue().await?,
                     stock: engine.queue_stock().await?,
                     done: engine.queue_done(DONE_LIMIT).await?,
+                    printed_week: engine
+                        .queue_printed_since(crate::format::now_ms() - WEEK_MS)
+                        .await?,
                 })
             },
             move |r| PageMsg::Loaded(seq, r.map_err(Arc::new)).into(),
@@ -1623,6 +1623,7 @@ impl App {
                 b.items = data.items;
                 b.stock = data.stock;
                 b.done = data.done;
+                b.printed_week = data.printed_week;
                 if b.cursor.is_some_and(|c| b.index(c).is_none()) {
                     b.cursor = None;
                 }
@@ -2002,6 +2003,7 @@ mod tests {
             items: vec![],
             stock: vec![],
             done: vec![],
+            printed_week: 0,
         };
         let next = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data.clone()))).into());
         assert!(next.units() > 0, "reads once more");
@@ -2045,6 +2047,7 @@ mod tests {
             items: vec![],
             stock: vec![],
             done: vec![d.clone()],
+            printed_week: 0,
         };
         let _ = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data))).into());
         let _ = a.update(PageMsg::Requeue(id).into());
@@ -2407,6 +2410,7 @@ mod tests {
             items,
             stock: vec![],
             done: vec![],
+            printed_week: 0,
         };
         let _ = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data))).into());
     }

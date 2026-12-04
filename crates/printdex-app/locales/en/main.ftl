@@ -1093,6 +1093,7 @@ queue-move-up = Move up (Alt+↑)
 queue-move-down = Move down (Alt+↓)
 queue-remove = Remove from queue (Del)
 queue-drag-tip = Drag to reorder
+queue-col-place = #
 queue-col-model = Model
 queue-col-material = Material
 queue-col-left = Left

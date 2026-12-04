@@ -4668,6 +4668,7 @@ pub(crate) mod tests {
             items: vec![item],
             stock: vec![],
             done: vec![],
+            printed_week: 0,
         };
         let _ = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data))).into());
         // L logs the cursor's entry.

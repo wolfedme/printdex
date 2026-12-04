@@ -442,7 +442,7 @@ fn table<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
     let header = container(
         row![
             Space::new().width(HANDLE_COLUMN),
-            heading(p, "#".to_owned()).width(PLACE_COLUMN),
+            heading(p, t("queue-col-place")).width(PLACE_COLUMN),
             Space::new().width(THUMB_COLUMN),
             heading(p, t("queue-col-model")).width(Length::Fill),
             heading(p, t("queue-col-material")).width(MATERIAL_COLUMN),
@@ -711,7 +711,7 @@ fn table_row<'a>(
 /// "3 printed from the queue this week · Show done", and the done list.
 fn done_footer<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
     let b = &app.queue.board;
-    let week = b.done_this_week(crate::format::now_ms()) as u64;
+    let week = b.printed_week;
     let mut line = row![].spacing(theme::S3).align_y(Alignment::Center);
     if week > 0 {
         line = line

@@ -1003,3 +1003,25 @@ async fn grams_read_once_until_files_change() {
     e.rescan(lib, CancellationToken::new()).await.unwrap();
     assert_eq!(grams(&e.queue().await.unwrap())[1], (c, Some(120)));
 }
+
+#[tokio::test]
+async fn printed_this_week_counts_counted_prints() {
+    let f = Fx::new().await;
+    let now = printdex_core::time::now_ms();
+    f.queue_n(0, 3).await;
+    f.queue_n(1, 1).await;
+    f.queue_n(2, 1).await;
+    // Two counted prints this week, one last month, one not counted.
+    f.log(0, &print(now - DAY, AttemptResult::Success, &[], true))
+        .await;
+    f.log(0, &print(now - 2 * DAY, AttemptResult::Success, &[], true))
+        .await;
+    f.log(1, &print(now - 30 * DAY, AttemptResult::Success, &[], true))
+        .await;
+    f.log(0, &print(now, AttemptResult::Success, &[], false))
+        .await;
+    // Marked done by hand: no print.
+    f.e.queue_mark_done(f.m[2]).await.unwrap();
+    let week = f.e.queue_printed_since(now - 7 * DAY).await.unwrap();
+    assert_eq!(week, 2);
+}

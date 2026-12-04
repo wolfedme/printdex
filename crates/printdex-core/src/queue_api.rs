@@ -211,6 +211,13 @@ impl Engine {
         Ok(self.db.queue_entries().await?.len() as u64)
     }
 
+    /// Successful prints that took one off the queue, printed at or after
+    /// `since` (unix ms): "3 printed from the queue this week". Entries
+    /// marked done by hand add nothing.
+    pub async fn queue_printed_since(&self, since: i64) -> Result<u64> {
+        self.db.queue_printed_since(since).await
+    }
+
     /// Done entries, newest done first, at most `limit`.
     pub async fn queue_done(&self, limit: u32) -> Result<Vec<QueueItem>> {
         let entries = self.db.queue_done_entries(limit).await?;

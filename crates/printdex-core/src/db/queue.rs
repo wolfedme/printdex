@@ -655,6 +655,20 @@ impl Db {
         Ok(out)
     }
 
+    /// Prints counted off queue entries that were printed at or after
+    /// `since` (unix ms).
+    pub async fn queue_printed_since(&self, since: i64) -> Result<u64> {
+        let n = sqlx::query_scalar!(
+            r#"SELECT count(*) as "n!: i64" FROM queue_counted c
+               JOIN attempts a ON a.id = c.attempt_id
+               WHERE a.printed_at >= ?"#,
+            since
+        )
+        .fetch_one(self.reader())
+        .await?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
     /// Minutes one print of `model` takes: the latest successful attempt
     /// with a duration, else the latest attempt with one.
     pub async fn minutes_per_print(&self, model: ModelId) -> Result<Option<u32>> {
