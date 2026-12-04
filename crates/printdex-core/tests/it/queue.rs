@@ -3,9 +3,11 @@
 use std::fs;
 use std::path::PathBuf;
 
+use printdex_core::sidecar::SidecarFile;
 use printdex_core::{
-    AttemptResult, Engine, EngineEvent, Filament, LibraryId, Material, ModelId, NewAttempt, Place,
-    PrintSettings, QueueOptions, Scope, SearchFilter, Smart, SortOrder,
+    AttemptId, AttemptResult, Engine, EngineEvent, Filament, LibraryId, Material, ModelId,
+    NewAttempt, Place, PrintSettings, QueueLine, QueueOptions, Scope, SearchFilter, Smart,
+    SortOrder,
 };
 use sqlx::{Connection, SqliteConnection};
 use tokio_util::sync::CancellationToken;
@@ -101,6 +103,7 @@ fn success(duration_min: Option<u32>, at: i64, result: AttemptResult) -> NewAtte
         notes: String::new(),
         parts: vec![],
         spools: vec![],
+        queue_count: false,
     }
 }
 
@@ -553,4 +556,264 @@ async fn repeated_after_inserts_keep_order() {
         q.windows(2)
             .all(|w| w[0].entry.position < w[1].entry.position)
     );
+}
+
+// Counting prints down (#228).
+
+/// A print of `parts` at `at`, with "Takes one off the queue" at `count`.
+fn print(at: i64, result: AttemptResult, parts: &[&str], count: bool) -> NewAttempt {
+    NewAttempt {
+        parts: parts.iter().map(|p| p.to_string()).collect(),
+        queue_count: count,
+        ..success(None, at, result)
+    }
+}
+
+impl Fx {
+    async fn queue_n(&self, i: usize, wanted: u32) {
+        let o = QueueOptions {
+            wanted,
+            ..QueueOptions::default()
+        };
+        self.e.queue_add(self.m[i], &o).await.unwrap();
+    }
+
+    async fn log(&self, i: usize, a: &NewAttempt) -> AttemptId {
+        self.e.log_attempt(self.m[i], a).await.unwrap()
+    }
+
+    /// (counted, left, done) of model `i`'s entry, active or done.
+    async fn state(&self, i: usize) -> (u32, u32, bool) {
+        let mut all = self.e.queue().await.unwrap();
+        all.extend(self.e.queue_done(100).await.unwrap());
+        let q = all.iter().find(|q| q.entry.model == self.m[i]).unwrap();
+        (q.counted, q.left, q.entry.done_at.is_some())
+    }
+
+    async fn attempt(&self, i: usize, id: AttemptId) -> printdex_core::Attempt {
+        let data = self.e.model_data(self.m[i]).await.unwrap().unwrap();
+        data.attempts.into_iter().find(|a| a.id == id).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn success_counts_down() {
+    let f = Fx::new().await;
+    f.queue_n(0, 3).await;
+    let a = f
+        .log(0, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    assert_eq!(f.state(0).await, (1, 2, false));
+    assert!(f.attempt(0, a).await.queue_count);
+    // Another model's entry is untouched.
+    f.add(1).await;
+    assert_eq!(f.state(1).await, (0, 1, false));
+}
+
+#[tokio::test]
+async fn partial_and_failed_do_not_count() {
+    let f = Fx::new().await;
+    f.queue_n(0, 3).await;
+    let p = f
+        .log(0, &print(1_000, AttemptResult::Partial, &[], true))
+        .await;
+    let x = f
+        .log(0, &print(2_000, AttemptResult::Failed, &[], true))
+        .await;
+    assert_eq!(f.state(0).await, (0, 3, false));
+    assert!(!f.attempt(0, p).await.queue_count);
+    assert!(!f.attempt(0, x).await.queue_count);
+}
+
+#[tokio::test]
+async fn switch_off_does_not_count() {
+    let f = Fx::new().await;
+    f.queue_n(0, 2).await;
+    let a = f
+        .log(0, &print(1_000, AttemptResult::Success, &[], false))
+        .await;
+    assert_eq!(f.state(0).await, (0, 2, false));
+    assert!(!f.attempt(0, a).await.queue_count);
+    // Not queued: nothing to count, nothing fails.
+    f.log(1, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+}
+
+#[tokio::test]
+async fn last_print_marks_done() {
+    let f = Fx::new().await;
+    f.queue_n(0, 2).await;
+    f.add(1).await;
+    f.log(0, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    f.log(0, &print(2_000, AttemptResult::Success, &[], true))
+        .await;
+    assert_eq!(f.state(0).await, (2, 0, true));
+    assert_eq!(f.order().await, [1]);
+    // A done entry takes no more.
+    let a = f
+        .log(0, &print(3_000, AttemptResult::Success, &[], true))
+        .await;
+    assert_eq!(f.state(0).await, (2, 0, true));
+    assert!(!f.attempt(0, a).await.queue_count);
+}
+
+#[tokio::test]
+async fn delete_counted_attempt_reopens() {
+    let f = Fx::new().await;
+    f.queue_n(0, 1).await;
+    let a = f
+        .log(0, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    assert_eq!(f.state(0).await, (1, 0, true));
+    f.e.delete_attempt(a).await.unwrap();
+    assert_eq!(f.state(0).await, (0, 1, false));
+    assert_eq!(f.order().await, [0]);
+    // Deleting an uncounted attempt of an entry marked done keeps it done.
+    let b = f
+        .log(0, &print(2_000, AttemptResult::Failed, &[], true))
+        .await;
+    f.e.queue_mark_done(f.m[0]).await.unwrap();
+    f.e.delete_attempt(b).await.unwrap();
+    assert_eq!(f.state(0).await, (0, 1, true));
+}
+
+#[tokio::test]
+async fn edit_success_to_failed_unlinks_and_back_needs_switch() {
+    let f = Fx::new().await;
+    f.queue_n(0, 1).await;
+    let id = f
+        .log(0, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    assert_eq!(f.state(0).await, (1, 0, true));
+
+    let mut a = f.attempt(0, id).await;
+    a.result = AttemptResult::Failed;
+    f.e.update_attempt(&a).await.unwrap();
+    assert_eq!(f.state(0).await, (0, 1, false));
+    let mut a = f.attempt(0, id).await;
+    assert!(!a.queue_count);
+
+    // Back to Success with the switch as loaded (off): still not counted.
+    a.result = AttemptResult::Success;
+    f.e.update_attempt(&a).await.unwrap();
+    assert_eq!(f.state(0).await, (0, 1, false));
+
+    // The user turns it on again.
+    let mut a = f.attempt(0, id).await;
+    a.queue_count = true;
+    f.e.update_attempt(&a).await.unwrap();
+    assert_eq!(f.state(0).await, (1, 0, true));
+    assert!(f.attempt(0, id).await.queue_count);
+
+    // Switching it off unlinks and reopens.
+    let mut a = f.attempt(0, id).await;
+    a.queue_count = false;
+    f.e.update_attempt(&a).await.unwrap();
+    assert_eq!(f.state(0).await, (0, 1, false));
+}
+
+#[tokio::test]
+async fn no_double_count_on_edit() {
+    let f = Fx::new().await;
+    f.queue_n(0, 3).await;
+    let id = f
+        .log(0, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    for n in 0..3 {
+        let mut a = f.attempt(0, id).await;
+        assert!(a.queue_count);
+        a.notes = format!("edit {n}");
+        f.e.update_attempt(&a).await.unwrap();
+    }
+    assert_eq!(f.state(0).await, (1, 2, false));
+
+    // The entry done through this attempt keeps its link on edit.
+    f.queue_n(1, 1).await;
+    let id = f
+        .log(1, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    let mut a = f.attempt(1, id).await;
+    a.notes = "still counts".into();
+    f.e.update_attempt(&a).await.unwrap();
+    assert_eq!(f.state(1).await, (1, 0, true));
+    assert!(f.attempt(1, id).await.queue_count);
+
+    // A success logged without the switch can't join a done entry later.
+    let other = f
+        .log(1, &print(2_000, AttemptResult::Success, &[], false))
+        .await;
+    let mut a = f.attempt(1, other).await;
+    a.queue_count = true;
+    f.e.update_attempt(&a).await.unwrap();
+    assert_eq!(f.state(1).await, (1, 0, true));
+    assert!(!f.attempt(1, other).await.queue_count);
+}
+
+#[tokio::test]
+async fn queue_line_default_follows_parts() {
+    let f = Fx::new().await;
+    let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    assert_eq!(f.e.queue_line(f.m[0], &[]).await.unwrap(), None);
+    let o = QueueOptions {
+        wanted: 3,
+        parts: s(&["a.stl", "b.stl"]),
+        ..QueueOptions::default()
+    };
+    f.e.queue_add(f.m[0], &o).await.unwrap();
+    let line = |left, on| {
+        Some(QueueLine {
+            left,
+            wanted: 3,
+            default_on: on,
+        })
+    };
+    assert_eq!(f.e.queue_line(f.m[0], &[]).await.unwrap(), line(3, true));
+    assert_eq!(
+        f.e.queue_line(f.m[0], &s(&["a.stl"])).await.unwrap(),
+        line(3, false)
+    );
+    assert_eq!(
+        f.e.queue_line(f.m[0], &s(&["b.stl", "a.stl", "c.stl"]))
+            .await
+            .unwrap(),
+        line(3, true)
+    );
+    f.log(0, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    assert_eq!(f.e.queue_line(f.m[0], &[]).await.unwrap(), line(2, true));
+    // A done entry has no line.
+    f.e.queue_mark_done(f.m[0]).await.unwrap();
+    assert_eq!(f.e.queue_line(f.m[0], &[]).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn import_attempt_never_counts() {
+    let f = Fx::new().await;
+    f.queue_n(0, 3).await;
+    let counted = f
+        .log(0, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    f.e.flush_sidecars().await;
+    let path = f.root().join("Alpha/.printdex.toml");
+    let mut s = SidecarFile::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(s.attempts.len(), 1);
+    // The sidecar carries nothing about the queue.
+    assert!(!fs::read_to_string(&path).unwrap().contains("queue"));
+    // A hand edit of the counted attempt, and a new successful one.
+    s.attempts[0].notes = "edited".into();
+    s.attempts[0].updated_at += 1000;
+    let mut new = s.attempts[0].clone();
+    new.id = AttemptId::new().to_string();
+    s.attempts.push(new);
+    s.updated_at += 1000;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&path, s.to_toml().unwrap()).unwrap();
+    f.e.rescan(f.lib, CancellationToken::new()).await.unwrap();
+
+    let data = f.e.model_data(f.m[0]).await.unwrap().unwrap();
+    assert_eq!(data.attempts.len(), 2);
+    assert_eq!(f.state(0).await, (1, 2, false));
+    assert!(f.attempt(0, counted).await.queue_count);
+    assert_eq!(f.attempt(0, counted).await.notes, "edited");
 }

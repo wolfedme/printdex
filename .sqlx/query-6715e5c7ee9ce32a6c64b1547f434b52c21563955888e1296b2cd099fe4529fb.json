@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM queue_counted WHERE attempt_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "6715e5c7ee9ce32a6c64b1547f434b52c21563955888e1296b2cd099fe4529fb"
+}

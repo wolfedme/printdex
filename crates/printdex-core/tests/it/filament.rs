@@ -46,6 +46,7 @@ fn print(at: i64, spools: Vec<SpoolUse>) -> NewAttempt {
         notes: String::new(),
         parts: vec![],
         spools,
+        queue_count: false,
     }
 }
 

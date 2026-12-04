@@ -639,6 +639,7 @@ impl LogForm {
             notes: self.notes_text(),
             parts: Vec::new(),
             spools: self.spool_uses()?,
+            queue_count: false,
         })
     }
 
@@ -804,6 +805,7 @@ mod tests {
             number: 2,
             updated_at: 0,
             spools: vec![],
+            queue_count: false,
         };
         let mut f = LogForm::edit(&a);
         assert_eq!(f.duration, "1 h 30 m");

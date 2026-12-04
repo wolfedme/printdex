@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE queue_entries SET done_at = NULL, updated_at = ?\n         WHERE model_id = ? AND done_at IS NOT NULL\n           AND wanted > (SELECT count(*) FROM queue_counted c WHERE c.model_id = ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "4252eb87c340faa923b3d0007dfc03d062d9e43b9b3595ba08e44613945d5ba1"
+}

@@ -72,7 +72,7 @@ pub use model_data::{
 };
 pub use monitor::{Monitor, MonitorConfig, WatchMode};
 pub use queue::{DONE_KEEP_MS, Place, QueueEntry, QueueOptions};
-pub use queue_api::{MaterialStock, QueueItem};
+pub use queue_api::{MaterialStock, QueueItem, QueueLine};
 pub use scan::ScanSummary;
 pub use supervise::TaskName;
 pub use thumbs::{

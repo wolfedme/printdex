@@ -677,6 +677,8 @@ pub async fn import(
             photos: Vec::new(),
             number: 0,
             updated_at: a.updated_at,
+            // Import never counts the queue down.
+            queue_count: false,
         };
         db.import_attempt(id, &attempt).await?;
     }

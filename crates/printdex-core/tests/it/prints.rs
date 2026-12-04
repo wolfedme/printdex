@@ -37,6 +37,7 @@ fn attempt(result: AttemptResult) -> NewAttempt {
         notes: String::new(),
         parts: vec![],
         spools: vec![],
+        queue_count: false,
     }
 }
 

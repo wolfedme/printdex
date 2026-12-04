@@ -7,7 +7,7 @@ use sqlx::SqliteConnection;
 use crate::db::Db;
 use crate::db::organize::{ensure_model, touch, touch_many};
 use crate::error::Result;
-use crate::ids::ModelId;
+use crate::ids::{AttemptId, ModelId};
 use crate::queue::{Place, QueueEntry, QueueOptions, position_for};
 
 /// Fewest and most prints an entry can want.
@@ -165,6 +165,70 @@ async fn settle(conn: &mut SqliteConnection, model: ModelId, now: i64) -> Result
     )
     .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+/// Clears done on `model`'s entry when prints are left again, after it
+/// lost a counted attempt.
+pub(crate) async fn reopen(conn: &mut SqliteConnection, model: ModelId, now: i64) -> Result<()> {
+    sqlx::query!(
+        "UPDATE queue_entries SET done_at = NULL, updated_at = ?
+         WHERE model_id = ? AND done_at IS NOT NULL
+           AND wanted > (SELECT count(*) FROM queue_counted c WHERE c.model_id = ?)",
+        now,
+        model,
+        model
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Whether `attempt` took one off a queue entry.
+pub(crate) async fn is_counted(conn: &mut SqliteConnection, attempt: AttemptId) -> Result<bool> {
+    let n = sqlx::query_scalar!(
+        r#"SELECT count(*) as "n!: i64" FROM queue_counted WHERE attempt_id = ?"#,
+        attempt
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(n > 0)
+}
+
+/// Links or unlinks `attempt` of `model` to its entry, in the attempt's
+/// write. `count` is "successful, with Takes one off the queue on". A new
+/// link needs an active entry (an existing one stays when its entry is
+/// done); the last print marks the entry done and losing a link reopens
+/// it while prints are left.
+pub(crate) async fn set_counted(
+    conn: &mut SqliteConnection,
+    model: ModelId,
+    attempt: AttemptId,
+    count: bool,
+    now: i64,
+) -> Result<()> {
+    let linked = is_counted(conn, attempt).await?;
+    let want = count
+        && match entry_state(conn, model).await? {
+            Some(done) => !done || linked,
+            None => false,
+        };
+    if want && !linked {
+        sqlx::query!(
+            "INSERT INTO queue_counted (model_id, attempt_id) VALUES (?, ?)",
+            model,
+            attempt
+        )
+        .execute(&mut *conn)
+        .await?;
+        settle(conn, model, now).await?;
+    } else if !want && linked {
+        // Safe because the attempt no longer counts (failed, or switched off).
+        sqlx::query!("DELETE FROM queue_counted WHERE attempt_id = ?", attempt)
+            .execute(&mut *conn)
+            .await?;
+        reopen(conn, model, now).await?;
+    }
     Ok(())
 }
 
@@ -382,6 +446,31 @@ impl Db {
     pub async fn queue_done_entries(&self, limit: u32) -> Result<Vec<QueueEntry>> {
         let mut conn = self.reader().acquire().await?;
         load_entries(&mut conn, true, i64::from(limit)).await
+    }
+
+    /// `model`'s active entry and its counted prints; `None` when it isn't
+    /// queued or its entry is done.
+    pub async fn queue_active_entry(&self, model: ModelId) -> Result<Option<(QueueEntry, u32)>> {
+        let mut conn = self.reader().acquire().await?;
+        let row = sqlx::query_as!(
+            EntryRow,
+            r#"SELECT model_id as "model_id!: ModelId", wanted, position, parts, note, added_at,
+                      done_at, updated_at
+               FROM queue_entries WHERE model_id = ? AND done_at IS NULL"#,
+            model
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let n = sqlx::query_scalar!(
+            r#"SELECT count(*) as "n!: i64" FROM queue_counted WHERE model_id = ?"#,
+            model
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(Some((row.into_entry(), u32::try_from(n).unwrap_or(0))))
     }
 
     /// Counted attempts per queued model.

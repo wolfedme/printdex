@@ -160,6 +160,7 @@ fn attempt(notes: &str) -> NewAttempt {
         notes: notes.into(),
         parts: vec![],
         spools: vec![],
+        queue_count: false,
     }
 }
 

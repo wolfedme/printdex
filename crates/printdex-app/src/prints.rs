@@ -903,6 +903,7 @@ mod tests {
             number: 1,
             updated_at: 0,
             spools: vec![],
+            queue_count: false,
         }
     }
 

@@ -153,6 +153,7 @@ fn attempt() -> NewAttempt {
         notes: "Clean".into(),
         parts: vec![],
         spools: vec![],
+        queue_count: false,
     }
 }
 

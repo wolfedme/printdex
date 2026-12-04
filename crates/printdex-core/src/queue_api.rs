@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::events::EngineEvent;
 use crate::ids::{LibraryId, ModelId};
 use crate::model_data::Material;
-use crate::queue::{Place, QueueEntry, QueueOptions, left};
+use crate::queue::{Place, QueueEntry, QueueOptions, covers, left};
 
 /// A queue entry with what the queue page shows about it.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +32,17 @@ pub struct QueueItem {
     /// Filament one print uses, from the sliced 3MFs of its parts; `None`
     /// when unknown (and always for done entries).
     pub grams_per_print: Option<u32>,
+}
+
+/// The queue line of the "Log a print" form: "Takes one off the queue".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueLine {
+    /// Prints still to do.
+    pub left: u32,
+    pub wanted: u32,
+    /// Whether the switch starts on: the attempt's parts cover the
+    /// entry's. The form turns it off for outcomes other than Success.
+    pub default_on: bool,
 }
 
 /// Filament of one material on hand in the drawer.
@@ -123,6 +134,23 @@ impl Engine {
             Ok(n)
         })
         .await
+    }
+
+    /// The queue line for logging a print of `attempt_parts` of `model`;
+    /// `None` when it isn't actively queued.
+    pub async fn queue_line(
+        &self,
+        model: ModelId,
+        attempt_parts: &[String],
+    ) -> Result<Option<QueueLine>> {
+        let Some((entry, counted)) = self.db.queue_active_entry(model).await? else {
+            return Ok(None);
+        };
+        Ok(Some(QueueLine {
+            left: left(entry.wanted, counted),
+            wanted: entry.wanted,
+            default_on: covers(&entry.parts, attempt_parts),
+        }))
     }
 
     /// The active queue, next up first, with per-print time and grams.

@@ -1780,6 +1780,8 @@ impl WantAttempt {
             photos: Vec::new(),
             number: 0,
             updated_at: self.updated_at.max(1),
+            // Applying a synced attempt never counts the queue down.
+            queue_count: false,
         })
     }
 }

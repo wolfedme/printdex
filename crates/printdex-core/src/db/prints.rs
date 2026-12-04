@@ -8,6 +8,7 @@ use sqlx::{QueryBuilder, Row, SqliteConnection};
 use crate::db::Db;
 use crate::db::filament::set_attempt_uses;
 use crate::db::organize::{bulk_changed, ensure_model, existing_models, push_ids, refresh_fts};
+use crate::db::queue::{is_counted, reopen, set_counted};
 use crate::error::{CoreError, Result};
 use crate::filament::SpoolUse;
 use std::collections::HashMap;
@@ -109,6 +110,12 @@ pub(crate) async fn load_attempts(
     )
     .fetch_all(&mut *conn)
     .await?;
+    let counted = sqlx::query_scalar!(
+        r#"SELECT attempt_id as "a!: AttemptId" FROM queue_counted WHERE model_id = ?"#,
+        id
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     let mut out: Vec<Attempt> = rows
         .into_iter()
         .enumerate()
@@ -138,6 +145,7 @@ pub(crate) async fn load_attempts(
                 .collect(),
             number: u32::try_from(i + 1).unwrap_or(u32::MAX),
             updated_at: r.updated_at,
+            queue_count: counted.contains(&r.id),
         })
         .collect();
     out.reverse();
@@ -302,6 +310,8 @@ impl Db {
         )
         .await?;
         set_attempt_uses(&mut tx, attempt, a.printed_at, &a.spools, now).await?;
+        let count = a.result == AttemptResult::Success && a.queue_count;
+        set_counted(&mut tx, id, attempt, count, now).await?;
         tx.commit().await?;
         Ok(attempt)
     }
@@ -328,6 +338,8 @@ impl Db {
         )
         .await?;
         set_attempt_uses(&mut tx, a.id, a.printed_at, &a.spools, now).await?;
+        let count = a.result == AttemptResult::Success && a.queue_count;
+        set_counted(&mut tx, model, a.id, count, now).await?;
         tx.commit().await?;
         Ok(model)
     }
@@ -422,10 +434,14 @@ impl Db {
             path: self.photo_dir().join(id.to_string()).join(p.file_name),
         })
         .collect();
+        let counted = is_counted(&mut tx, id).await?;
         // Safe because the user (here or synced) deleted this attempt.
         sqlx::query!("DELETE FROM attempts WHERE id = ?", id)
             .execute(&mut *tx)
             .await?;
+        if counted {
+            reopen(&mut tx, model, now_ms()).await?;
+        }
         tx.commit().await?;
         Ok((model, photos))
     }
@@ -657,6 +673,7 @@ mod tests {
             notes: String::new(),
             parts: vec![],
             spools: vec![],
+            queue_count: false,
         }
     }
 

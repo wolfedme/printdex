@@ -434,6 +434,7 @@ mod tests {
             photos: vec![],
             number: 1,
             updated_at: 60,
+            queue_count: false,
         }
     }
 
