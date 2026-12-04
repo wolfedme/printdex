@@ -195,6 +195,27 @@ pub fn view<'a>(app: &App, p: Palette, pop: &QueuePopover) -> Element<'a, Messag
     ]
     .spacing(theme::S2)
     .align_y(Alignment::Center);
+    let amount: Element<'a, Message> = match pop.progress() {
+        Some((printed, left)) => column![
+            amount,
+            text(t_args(
+                if left == 0 {
+                    "queue-pop-printed-done"
+                } else {
+                    "queue-pop-printed"
+                },
+                &[
+                    ("printed", Arg::count(u64::from(printed))),
+                    ("left", Arg::count(u64::from(left))),
+                ],
+            ))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_3),
+        ]
+        .spacing(theme::S1)
+        .into(),
+        None => amount.into(),
+    };
 
     // Place: Next up / At the end / After…, and which one it follows.
     let seg = match pop.opts.place {

@@ -247,7 +247,7 @@ impl App {
                 .any(|h| ro.contains(&h.library_id) && self.files.picked.contains(&h.id));
     }
 
-    fn name_of(&self, id: ModelId) -> String {
+    pub(crate) fn name_of(&self, id: ModelId) -> String {
         if let Some(ModelView::Loaded { detail, .. }) = &self.model
             && detail.id == id
         {
@@ -258,6 +258,7 @@ impl App {
             .iter()
             .find(|h| h.id == id)
             .map(|h| h.name.clone())
+            .or_else(|| self.queue.board.item(id).map(|i| i.hit.name.clone()))
             .unwrap_or_default()
     }
 
@@ -510,6 +511,11 @@ impl App {
                 )
             }
             Fx::UndoLast => {
+                // The queue toast on screen is the newest action: Ctrl+Z
+                // takes that back, never an older file change behind it.
+                if self.visible_queue_toast().is_some_and(|t| t.undo.is_some()) {
+                    return self.update(Message::Queue(crate::queue_ui::Qu::Undo));
+                }
                 if let Some((op, _)) = &self.files.toast
                     && op.undoable
                 {

@@ -1022,6 +1022,7 @@ queue-already = { $count ->
 queue-added-and-already = { $added } · { $already }
 queue-saved = Queue entry saved
 queue-removed = Removed from queue
+queue-removed-name = Removed { $name } from the queue
 queue-add-many = { $count ->
     [one] Add 1 to queue
    *[other] Add { $n } to queue
@@ -1031,6 +1032,9 @@ queue-pop-title-edit = In the print queue
 queue-pop-amount = How many
 queue-pop-less = One fewer
 queue-pop-more = One more
+# Under How many once prints have counted off the entry.
+queue-pop-printed = { $printed } printed so far · { $left } left
+queue-pop-printed-done = { $printed } printed so far · done when you save
 queue-pop-save = Save
 queue-pop-remove = Remove from queue
 queue-pop-cancel = Cancel

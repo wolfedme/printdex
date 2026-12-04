@@ -714,22 +714,24 @@ fn done_footer<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
     let week = b.printed_week;
     let mut line = row![].spacing(theme::S3).align_y(Alignment::Center);
     if week > 0 {
-        line = line
-            .push(
-                text(t_args(
-                    "queue-week",
-                    &[
-                        ("count", Arg::count(week)),
-                        ("n", Arg::str(crate::format::group(week))),
-                    ],
-                ))
-                .size(theme::SIZE_CAPTION)
-                .color(p.n.ink_3),
-            )
-            .push(text("·").size(theme::SIZE_CAPTION).color(p.n.ink_3));
+        line = line.push(
+            text(t_args(
+                "queue-week",
+                &[
+                    ("count", Arg::count(week)),
+                    ("n", Arg::str(crate::format::group(week))),
+                ],
+            ))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_3),
+        );
     }
     if b.done.is_empty() {
         return line.into();
+    }
+    // The dot joins the two only when both are there.
+    if week > 0 {
+        line = line.push(text("·").size(theme::SIZE_CAPTION).color(p.n.ink_3));
     }
     line = line.push(
         button(

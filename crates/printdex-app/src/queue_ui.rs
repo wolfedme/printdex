@@ -88,6 +88,8 @@ pub struct QueuePopover {
     pub parts: Option<Vec<String>>,
     /// The "After…" list is open.
     pub after_open: bool,
+    /// Prints already counted off the entry (How many is the total).
+    pub printed: u32,
 }
 
 impl QueuePopover {
@@ -101,6 +103,7 @@ impl QueuePopover {
             queued: None,
             parts: None,
             after_open: false,
+            printed: 0,
         }
     }
 
@@ -118,6 +121,13 @@ impl QueuePopover {
             .iter()
             .find(|(id, _)| *id == m)
             .map(|(_, name)| name.clone())
+    }
+
+    /// "1 printed so far · 3 left" under How many, once a print counted:
+    /// How many is the whole amount, not what is left.
+    pub fn progress(&self) -> Option<(u32, u32)> {
+        (self.existing && self.printed > 0)
+            .then(|| (self.printed, self.opts.wanted.saturating_sub(self.printed)))
     }
 
     /// Parts get checkboxes only when there is more than one.
@@ -197,10 +207,19 @@ impl QueuePopover {
                 }
                 self.existing = true;
                 self.before = Some(opts);
+                self.printed = item.entry.wanted.saturating_sub(item.left);
             } else {
                 others.push((id, item.hit.name.clone()));
             }
             previous = Some(id);
+        }
+        // The last of several reads "At the end", not "After <the one
+        // before>": the same place, in the words the user would pick.
+        let last = items.last().map(|i| i.entry.model);
+        // Undo keeps the exact place (`before`).
+        if items.len() > 1 && last == Some(self.model) && matches!(self.opts.place, Place::After(_))
+        {
+            self.opts.place = Place::End;
         }
         self.queued = Some(others);
     }
@@ -283,7 +302,8 @@ pub enum After {
     /// Saved: this toast and undo.
     Changed(String, QueueUndo),
     /// Removed: the toast's Undo puts it back.
-    Removed,
+    /// The model's name, for the toast (empty: unknown).
+    Removed(String),
     Quiet,
 }
 
@@ -295,8 +315,13 @@ impl After {
                 Queued::Reopened(s) | Queued::Updated(s) => Done::Quick(id, QueueUndo::Restore(s)),
                 Queued::Already => Done::Already(id),
             },
-            (After::Removed, StepOut::Removed(Some(s))) => {
-                Done::Changed(t("queue-removed"), QueueUndo::Restore(s))
+            (After::Removed(name), StepOut::Removed(Some(s))) => {
+                let text = if name.is_empty() {
+                    t("queue-removed")
+                } else {
+                    t_args("queue-removed-name", &[("name", Arg::str(name))])
+                };
+                Done::Changed(text, QueueUndo::Restore(s))
             }
             (After::Changed(text, undo), _) => Done::Changed(text, undo),
             _ => Done::Quiet,
@@ -861,7 +886,8 @@ impl App {
                 }
                 let id = p.model;
                 self.queue.popover = None;
-                return self.run_step(Step::Remove(id), After::Removed);
+                let name = self.name_of(id);
+                return self.run_step(Step::Remove(id), After::Removed(name));
             }
         }
         Task::none()
@@ -1595,6 +1621,7 @@ impl App {
                 let Some(at) = b.index(id) else {
                     return Task::none();
                 };
+                let name = b.items[at].hit.name.clone();
                 b.take(id);
                 // The cursor stays on the row that took its place.
                 if b.cursor == Some(id) {
@@ -1605,7 +1632,7 @@ impl App {
                         .map(|i| i.entry.model);
                 }
                 b.seq += 1;
-                return self.run_step(Step::Remove(id), After::Removed);
+                return self.run_step(Step::Remove(id), After::Removed(name));
             }
             PageMsg::ShowDone(on) => b.show_done = on,
             PageMsg::Requeue(id) => {
@@ -1912,6 +1939,10 @@ mod tests {
         assert_eq!(QueueUndo::Added(id).step(), Step::Remove(id));
         let _ = a.update(Qu::Undo.into());
         assert!(a.queue.toast.is_none(), "the toast goes once undo starts");
+        // Ctrl+Z takes back the queue action on screen, not a file change.
+        a.queue.toast = Some(toast.clone());
+        let _ = a.update(Message::Files(crate::files::Fx::UndoLast));
+        assert!(a.queue.toast.is_none(), "Ctrl+Z undid the queue toast");
 
         // An edit: Undo puts back the amount, note and place it had.
         let second = queued("second", 2);
@@ -1928,7 +1959,19 @@ mod tests {
             parts: vec![],
             note: "spare".into(),
         };
-        assert_eq!(p.opts, before, "starts from the entry as it is");
+        assert_eq!(
+            p.opts,
+            QueueOptions {
+                place: Place::End,
+                ..before.clone()
+            },
+            "starts from the entry as it is (the last reads At the end)"
+        );
+        assert_eq!(
+            p.before.as_ref(),
+            Some(&before),
+            "Undo keeps its exact place"
+        );
         assert_eq!(
             p.queued.as_deref(),
             Some(&[(first.id, "first".to_owned())][..])
@@ -1941,6 +1984,7 @@ mod tests {
                 sid,
                 QueueOptions {
                     wanted: 5,
+                    place: Place::End,
                     ..before.clone()
                 }
             )
@@ -1972,15 +2016,22 @@ mod tests {
         let id = i.entry.model;
         let s = snapshot(&i, 2, None);
         // A remove: Undo puts the entry back with its counted prints.
-        let Done::Changed(text, undo) = After::Removed.done(StepOut::Removed(Some(s.clone())))
+        let Done::Changed(text, undo) =
+            After::Removed(String::new()).done(StepOut::Removed(Some(s.clone())))
         else {
             panic!("a toast");
         };
         assert_eq!(text, "Removed from queue");
+        let Done::Changed(text, _) =
+            After::Removed("Hook".into()).done(StepOut::Removed(Some(s.clone())))
+        else {
+            panic!("a toast");
+        };
+        assert_eq!(text, "Removed Hook from the queue");
         assert_eq!(undo.step(), Step::Restore(s.clone()));
         // Nothing was there: nothing to say.
         assert!(matches!(
-            After::Removed.done(StepOut::Removed(None)),
+            After::Removed(String::new()).done(StepOut::Removed(None)),
             Done::Quiet
         ));
         // Queued: new is taken off, a reopened done entry goes back to done.
@@ -2035,7 +2086,7 @@ mod tests {
         assert_eq!(board.cursor, Some(board.items[1].entry.model));
         // The engine answers with the entry as it was: 2 of 4 left.
         let s = snapshot(&b, 2, None);
-        let done = After::Removed.done(StepOut::Removed(Some(s.clone())));
+        let done = After::Removed(String::new()).done(StepOut::Removed(Some(s.clone())));
         let _ = a.update(Qu::Done(Ok(done)).into());
         let toast = a.visible_queue_toast().expect("toast").clone();
         assert_eq!(toast.undo, Some(QueueUndo::Restore(s.clone())));
@@ -2202,6 +2253,32 @@ mod tests {
         p.pick(PopMsg::Place(Place::After(first.id)));
         assert_eq!(p.opts.place, Place::After(first.id));
         assert!(!p.after_open, "a pick closes the list");
+    }
+
+    #[test]
+    fn popover_says_how_many_are_printed() {
+        let me = queued("me", 1);
+        let mut p = QueuePopover::new(me.id, true, Anchor::Header);
+        let mut it = item(&me, 4, 1);
+        it.left = 3;
+        p.loaded(&[it]);
+        assert_eq!(p.progress(), Some((1, 3)));
+        p.pick(PopMsg::Amount(1));
+        assert_eq!(p.progress(), Some((1, 0)), "saving finishes it");
+        let mut fresh = QueuePopover::new(me.id, true, Anchor::Header);
+        fresh.loaded(&[item(&me, 4, 1)]);
+        assert_eq!(fresh.progress(), None, "nothing printed yet");
+    }
+
+    #[test]
+    fn popover_on_the_last_entry_reads_at_the_end() {
+        let first = queued("first", 1);
+        let me = queued("me", 2);
+        let mut p = QueuePopover::new(me.id, true, Anchor::Header);
+        p.loaded(&[item(&first, 1, 1), item(&me, 1, 2)]);
+        assert_eq!(p.opts.place, Place::End);
+        let (step, _) = p.save_plan();
+        assert!(matches!(step, Step::Update(_, ref o) if o.place == Place::End));
     }
 
     #[test]
