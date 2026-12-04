@@ -135,7 +135,7 @@ fn header<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
         );
     }
     r = r.push(Space::new().width(Length::Fill));
-    if sort == QueueSort::ByMaterial {
+    if sort == QueueSort::ByMaterial && !b.items.is_empty() {
         r = r.push(time_menu(app, p));
     }
     r = r.push(segmented(
