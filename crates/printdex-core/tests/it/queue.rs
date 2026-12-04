@@ -1025,3 +1025,69 @@ async fn printed_this_week_counts_counted_prints() {
     let week = f.e.queue_printed_since(now - 7 * DAY).await.unwrap();
     assert_eq!(week, 2);
 }
+
+#[tokio::test]
+async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
+    let f = Fx::new().await;
+    let old = f
+        .log(0, &success(Some(30), 1_000, AttemptResult::Success))
+        .await;
+    let Fx { dir, e, m, .. } = f;
+    e.close().await;
+    drop(e);
+    // Back to the schema before 0015 (queue and favourites), data kept.
+    {
+        let path = dir.path().join("data/printdex.db");
+        let mut c = SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        for sql in [
+            "DROP VIEW queue_order",
+            "DROP TABLE queue_counted",
+            "DROP TABLE queue_entries",
+            "ALTER TABLE models DROP COLUMN favourite",
+            "DELETE FROM _sqlx_migrations WHERE version >= 15",
+        ] {
+            sqlx::query(sql).execute(&mut c).await.unwrap();
+        }
+        let left: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(left, 14);
+        c.close().await.unwrap();
+    }
+    let e = Engine::open(&dir.path().join("data")).await.unwrap();
+    // Nothing queued or starred; the print is still there.
+    assert!(e.queue().await.unwrap().is_empty());
+    let hits = e
+        .search_in(
+            &Scope::All,
+            "",
+            &SearchFilter::default(),
+            SortOrder::Name,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), NAMES.len());
+    assert!(hits.iter().all(|h| !h.favourite && h.queue_place.is_none()));
+    let data = e.model_data(m[0]).await.unwrap().unwrap();
+    assert_eq!(data.attempts.len(), 1);
+    assert_eq!(data.attempts[0].id, old);
+    assert!(!data.attempts[0].queue_count);
+    // The queue and stars work on the upgraded data.
+    e.set_favourite(m[0], true).await.unwrap();
+    let o = QueueOptions {
+        wanted: 2,
+        ..QueueOptions::default()
+    };
+    e.queue_add(m[0], &o).await.unwrap();
+    e.log_attempt(m[0], &print(2_000, AttemptResult::Success, &[], true))
+        .await
+        .unwrap();
+    let q = e.queue().await.unwrap();
+    assert_eq!((q.len(), q[0].counted, q[0].left), (1, 1, 1));
+    assert!(q[0].hit.favourite);
+    assert_eq!(e.model_data(m[0]).await.unwrap().unwrap().attempts.len(), 2);
+}
