@@ -408,10 +408,11 @@ fn push_select(q: &mut QueryBuilder<Sqlite>) {
                 (SELECT p.file_material FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
                    ORDER BY p.rel_path LIMIT 1) as cover_material,
                 m.favourite,
-                (SELECT (SELECT count(*) FROM queue_entries q2 WHERE q2.done_at IS NULL
+                (SELECT (SELECT count(*) FROM queue_order q2 WHERE q2.done_at IS NULL
                            AND (q2.position < q.position
-                                OR (q2.position = q.position AND q2.model_id <= q.model_id)))
-                   FROM queue_entries q WHERE q.model_id = m.id AND q.done_at IS NULL) as queue_place",
+                                OR (q2.position = q.position AND (q2.tie < q.tie
+                                    OR (q2.tie = q.tie AND q2.model_id <= q.model_id)))))
+                   FROM queue_order q WHERE q.model_id = m.id AND q.done_at IS NULL) as queue_place",
         latest("result"),
         latest("printed_at"),
         material_sql()

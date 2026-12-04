@@ -91,14 +91,26 @@ struct OwnCopies {
 
 impl OwnCopies {
     async fn new(passphrase: &str) -> OwnCopies {
+        OwnCopies::staggered(passphrase, [None, None]).await
+    }
+
+    /// Like [`OwnCopies::new`], with one file per install (`late`: A's,
+    /// B's) added by a second scan, so its model gets a later local id.
+    async fn staggered(passphrase: &str, late: [Option<&str>; 2]) -> OwnCopies {
         let dir = tempfile::tempdir().unwrap();
-        for who in ["a", "b"] {
-            for f in FILES {
+        for (who, late) in ["a", "b"].into_iter().zip(late) {
+            for f in FILES.iter().filter(|f| Some(**f) != late) {
                 touch(&dir.path().join(who).join("lib"), f);
             }
         }
         let a = Install::open(&dir.path().join("a/data"), &dir.path().join("a/lib")).await;
         let b = Install::open(&dir.path().join("b/data"), &dir.path().join("b/lib")).await;
+        for ((who, late), i) in ["a", "b"].into_iter().zip(late).zip([&a, &b]) {
+            if let Some(f) = late {
+                touch(&dir.path().join(who).join("lib"), f);
+                i.rescan().await;
+            }
+        }
         let fx = OwnCopies { dir, a, b };
         let target = fx.target();
         let sa =
@@ -906,7 +918,12 @@ async fn queue_syncs_between_installs() {
 
 #[tokio::test]
 async fn reorder_on_both_converges() {
-    let fx = OwnCopies::new("").await;
+    // A scans the castle last, B the boat: their local ids order the two
+    // the opposite way.
+    let fx = OwnCopies::staggered("", [Some("castle/keep.stl"), Some("boat.stl")]).await;
+    let (ba, ca) = (fx.a.model("boat").await, fx.a.model("castle").await);
+    let (bb, cb) = (fx.b.model("boat").await, fx.b.model("castle").await);
+    assert_ne!(ba < ca, bb < cb, "local ids disagree");
     for name in ["dragon", "castle", "boat"] {
         let id = fx.a.model(name).await;
         fx.a.engine.queue_add(id, &opts(1, "", &[])).await.unwrap();
@@ -916,9 +933,8 @@ async fn reorder_on_both_converges() {
         queue_names(&fx.b.engine).await,
         ["dragon", "castle", "boat"]
     );
-    // Both move a different entry to the top while apart.
-    let ba = fx.a.model("boat").await;
-    let cb = fx.b.model("castle").await;
+    // Both move a different entry to the top while apart: the same
+    // position, a tie.
     fx.a.engine.queue_move(ba, Place::Next).await.unwrap();
     fx.b.engine.queue_move(cb, Place::Next).await.unwrap();
     fx.round().await;
@@ -928,6 +944,26 @@ async fn reorder_on_both_converges() {
     assert_eq!(a, b);
     assert_eq!(a.len(), 3);
     assert_eq!(a[2], "dragon", "both moves kept: {a:?}");
+    let pos = |q: Vec<printdex_core::QueueItem>| -> Vec<f64> {
+        q.iter().map(|i| i.entry.position).collect()
+    };
+    let pa = pos(fx.a.engine.queue().await.unwrap());
+    assert_eq!(pa[0], pa[1], "a tie: {pa:?}");
+    assert_eq!(pa, pos(fx.b.engine.queue().await.unwrap()));
+    // Place numbers on the grid agree with the page.
+    for (i, names) in [(&fx.a, &a), (&fx.b, &b)] {
+        for (n, name) in names.iter().enumerate() {
+            let hit = i
+                .engine
+                .search(name, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|h| &h.name == name)
+                .unwrap();
+            assert_eq!(hit.queue_place, Some(n as u32 + 1), "{name}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -965,6 +1001,15 @@ async fn offline_prints_on_two_installs_both_count() {
         let d = queue_item(e, "dragon").await.unwrap();
         assert_eq!((d.counted, d.left), (1, 1));
         assert_eq!(d.entry.done_at, None);
+    }
+    // Deleting A's counted print uncounts it everywhere.
+    let mine = fx.a.engine.model_data(da).await.unwrap().unwrap();
+    let counted = mine.attempts.iter().find(|a| a.queue_count).unwrap().id;
+    fx.a.engine.delete_attempt(counted).await.unwrap();
+    fx.round().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        let d = queue_item(e, "dragon").await.unwrap();
+        assert_eq!((d.counted, d.left), (0, 2));
     }
 }
 

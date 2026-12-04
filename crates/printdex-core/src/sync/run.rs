@@ -612,7 +612,17 @@ impl Engine {
             out.uploads.extend(uploads);
             let queued = self.db.queue_entry(id).await?;
             if let Some((e, links)) = &queued {
-                let local: HashSet<Uuid> = data.attempts.iter().map(|a| a.id.0).collect();
+                // Attempts this install has, or has deleted (their links
+                // went with them).
+                let mut known: HashSet<Uuid> = data.attempts.iter().map(|a| a.id.0).collect();
+                known.extend(published.iter().filter_map(|r| match Key::parse(&r.key) {
+                    Some(Key::Attempt {
+                        attempt,
+                        field: AttemptField::Deleted,
+                        ..
+                    }) if r.value == json!(true) => Some(attempt),
+                    _ => None,
+                }));
                 let mut counted: Vec<(Uuid, i64)> = links
                     .iter()
                     .map(|l| {
@@ -629,7 +639,7 @@ impl Engine {
                 for r in &published {
                     if let Some(Key::QueueCount { attempt, .. }) = Key::parse(&r.key)
                         && r.value == json!(true)
-                        && !local.contains(&attempt)
+                        && !known.contains(&attempt)
                     {
                         counted.push((attempt, r.stamp.wall_ms));
                     }

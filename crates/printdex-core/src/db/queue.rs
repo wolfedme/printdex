@@ -46,11 +46,12 @@ impl EntryRow {
     }
 }
 
-/// The active entries, next up first (ties by model id).
+/// The active entries, next up first (ties by the `queue_order` tie key,
+/// the same on every install).
 async fn active_order(conn: &mut SqliteConnection) -> Result<Vec<(ModelId, f64)>> {
     let rows = sqlx::query!(
-        r#"SELECT model_id as "model_id!: ModelId", position FROM queue_entries
-           WHERE done_at IS NULL ORDER BY position, model_id"#
+        r#"SELECT model_id as "model_id!: ModelId", position FROM queue_order
+           WHERE done_at IS NULL ORDER BY position, tie, model_id"#
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -352,8 +353,8 @@ async fn load_entries(
             EntryRow,
             r#"SELECT model_id as "model_id!: ModelId", wanted, position, parts, note, added_at,
                       done_at, updated_at
-               FROM queue_entries WHERE done_at IS NULL
-               ORDER BY position, model_id"#
+               FROM queue_order WHERE done_at IS NULL
+               ORDER BY position, tie, model_id"#
         )
         .fetch_all(&mut *conn)
         .await?

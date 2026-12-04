@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT model_id as \"model_id!: ModelId\", position FROM queue_entries\n           WHERE done_at IS NULL ORDER BY position, model_id",
+  "query": "SELECT model_id as \"model_id!: ModelId\", position FROM queue_order\n           WHERE done_at IS NULL ORDER BY position, tie, model_id",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       false
     ]
   },
-  "hash": "fba693c6889a12c30dd0eb037b6b55b5c0139c2cbd7c2f454f2f3112ad4dacd4"
+  "hash": "8d2c707c44fa6d34126099b1d911fed73dd1c008bbd6a4d1d7a03878d1e53da7"
 }
