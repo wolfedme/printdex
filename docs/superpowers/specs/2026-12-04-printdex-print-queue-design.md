@@ -15,7 +15,7 @@ Max wants a backlog that answers **"what's to be printed next?"**: models he has
 - **Amount is optional, default one** (2026-12-04).
 - **The queue is its own page** in the sidebar, with the In order / By material switch (board 3A/3B, Max: "very good").
 - **Model page "Add to queue" with options** (board 2) approved as mocked.
-- Max called the side-drawer layout (board 3C) "also super nice"; see §12.
+- Max called the side-drawer layout (board 3C) "also super nice", and chose (2026-12-04) to build it **after the queue page ships**; see §12.
 
 ## 3. Goals, non-goals, anti-goals
 
@@ -131,7 +131,7 @@ Likely two PRs into `dev`, as earlier features: engine (+ CLI, sync) then app. I
 
 ## 12. Follow-ups (not in this build)
 
-- Side drawer on the library (board 3C), which Max liked; to be confirmed whether it comes now or later.
+- Side drawer on the library (board 3C): Max chose to build it after the page ships (issue #224).
 - Drag a card from the grid into the queue.
 
 ## 13. Left to the builder
