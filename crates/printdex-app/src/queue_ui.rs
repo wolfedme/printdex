@@ -895,6 +895,10 @@ pub struct Board {
     pub loaded: bool,
     /// The latest read; older answers are dropped.
     pub seq: u64,
+    /// A read is running: another change waits for it (`read_again`)
+    /// instead of starting a second full read alongside.
+    pub reading: bool,
+    pub read_again: bool,
     pub show_done: bool,
     /// "Time I have" in minutes; `None` is Any.
     pub time: Option<u32>,
@@ -1345,11 +1349,18 @@ impl App {
     /// Reads the queue with grams, the drawer and done entries. Costly
     /// (folder checks and 3MF reads): on show and on queue changes only.
     pub(crate) fn load_board(&mut self) -> Task<Message> {
-        self.queue.board.seq += 1;
-        let seq = self.queue.board.seq;
+        let b = &mut self.queue.board;
         let Some(engine) = self.engine.clone() else {
+            b.seq += 1;
             return Task::none();
         };
+        if b.reading {
+            b.read_again = true;
+            return Task::none();
+        }
+        b.reading = true;
+        b.seq += 1;
+        let seq = b.seq;
         Task::perform(
             async move {
                 Ok::<_, CoreError>(PageData {
@@ -1428,8 +1439,22 @@ impl App {
     fn on_board(&mut self, msg: PageMsg) -> Task<Message> {
         let b = &mut self.queue.board;
         match msg {
-            PageMsg::Loaded(seq, _) if seq != b.seq => {}
-            PageMsg::Loaded(_, r) => return self.board_loaded(r),
+            PageMsg::Loaded(seq, r) => {
+                b.reading = false;
+                let again = std::mem::take(&mut b.read_again);
+                let shown = if seq == b.seq {
+                    self.board_loaded(r)
+                } else {
+                    Task::none()
+                };
+                // A change came while it read: once more, now.
+                let reread = if again {
+                    self.load_board()
+                } else {
+                    Task::none()
+                };
+                return Task::batch([shown, reread]);
+            }
             PageMsg::Sort(sort) => {
                 b.drag = None;
                 b.time_menu = false;
@@ -1958,6 +1983,33 @@ mod tests {
         assert_eq!(s.counted.len(), 2, "Undo keeps the prints done");
         let _ = a.update(Qu::Undo.into());
         assert!(a.queue.toast.is_none());
+    }
+
+    #[tokio::test]
+    async fn queue_changes_during_a_read_wait_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = printdex_core::Engine::open(dir.path()).await.unwrap();
+        let mut a = app();
+        a.engine = Some(engine);
+        let _ = a.update(Message::OpenQueue);
+        assert!(a.queue.board.reading);
+        let seq = a.queue.board.seq;
+        // Two changes while it reads: no second read alongside, one after.
+        assert_eq!(a.load_board().units(), 0);
+        assert_eq!(a.load_board().units(), 0);
+        assert!(a.queue.board.read_again);
+        let data = PageData {
+            items: vec![],
+            stock: vec![],
+            done: vec![],
+        };
+        let next = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data.clone()))).into());
+        assert!(next.units() > 0, "reads once more");
+        assert!(a.queue.board.reading && !a.queue.board.read_again);
+        assert!(a.queue.board.loaded, "the answer still shows");
+        let seq = a.queue.board.seq;
+        let _ = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data))).into());
+        assert!(!a.queue.board.reading);
     }
 
     #[test]

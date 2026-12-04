@@ -20,6 +20,15 @@ pub fn clamp_wanted(wanted: u32) -> u32 {
     wanted.clamp(WANTED_MIN, WANTED_MAX)
 }
 
+/// A sliced 3MF of a model as the last scan saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ThreeMfStamp {
+    pub rel_path: String,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub fp: Option<i64>,
+}
+
 struct EntryRow {
     model_id: ModelId,
     wanted: i64,
@@ -615,6 +624,35 @@ impl Db {
             .into_iter()
             .map(|r| (r.model_id, u32::try_from(r.n).unwrap_or(0)))
             .collect())
+    }
+
+    /// The present sliced 3MFs of each of `ids`, by path, with what the
+    /// last scan saw of them (size, mtime, fingerprint): enough to tell
+    /// when a grams reading is stale without opening the files.
+    pub(crate) async fn threemf_stamps(
+        &self,
+        ids: &[ModelId],
+    ) -> Result<HashMap<ModelId, Vec<ThreeMfStamp>>> {
+        let mut out: HashMap<ModelId, Vec<ThreeMfStamp>> = HashMap::new();
+        for chunk in ids.chunks(500) {
+            let mut q = sqlx::QueryBuilder::new(
+                "SELECT model_id, rel_path, size, mtime_ns, fp_hash FROM parts
+                 WHERE format = '3mf' AND missing_since IS NULL AND model_id IN (",
+            );
+            crate::db::organize::push_ids(&mut q, chunk);
+            q.push(") ORDER BY rel_path");
+            let rows: Vec<(ModelId, String, i64, i64, Option<i64>)> =
+                q.build_query_as().fetch_all(self.reader()).await?;
+            for (model, rel_path, size, mtime_ns, fp) in rows {
+                out.entry(model).or_default().push(ThreeMfStamp {
+                    rel_path,
+                    size,
+                    mtime_ns,
+                    fp,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Minutes one print of `model` takes: the latest successful attempt

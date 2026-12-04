@@ -216,7 +216,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         Command::Queue(QueueCommand::List) => {
-            for q in engine.queue().await? {
+            // No grams or time printed: the cheap read, no 3MF opened.
+            for q in engine.queue_order().await? {
                 println!(
                     "{}  {}  {} of {} left",
                     q.place, q.hit.name, q.left, q.entry.wanted

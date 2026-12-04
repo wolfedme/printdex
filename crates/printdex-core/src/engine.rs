@@ -69,6 +69,9 @@ pub struct Engine {
     data_on_share: bool,
     /// Display-copy decodes running at once ([`crate::photos::DISPLAY_DECODES`]).
     pub(crate) photo_decodes: Arc<tokio::sync::Semaphore>,
+    /// Grams per print of queued models, read from their 3MFs, until the
+    /// entry's parts or the files change.
+    pub(crate) grams_cache: Arc<Mutex<crate::queue_api::GramsCache>>,
 }
 
 /// Removes a library from the "scanning" set on every exit path. Holds the
@@ -286,6 +289,7 @@ impl Engine {
             photo_decodes: Arc::new(tokio::sync::Semaphore::new(
                 crate::photos::DISPLAY_DECODES as usize,
             )),
+            grams_cache: Arc::default(),
         };
         match engine.reconcile_ops().await {
             Ok(names) => *engine.recovered.lock().unwrap_or_else(|p| p.into_inner()) = names,

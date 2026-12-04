@@ -5,9 +5,11 @@
 use std::collections::HashMap;
 
 use crate::db::ModelHit;
+use crate::db::queue::ThreeMfStamp;
 use crate::engine::{Engine, LibraryStatus, folder_status};
 use crate::error::Result;
 use crate::events::EngineEvent;
+use crate::filament_api::{part_chosen, round_grams};
 use crate::ids::{LibraryId, ModelId};
 use crate::model_data::Material;
 use crate::queue::{Place, QueueEntry, QueueOptions, QueueSnapshot, Queued, covers, left};
@@ -33,6 +35,13 @@ pub struct QueueItem {
     /// when unknown (and always for done entries).
     pub grams_per_print: Option<u32>,
 }
+
+/// What a grams reading was read from: the entry's parts and its 3MFs as
+/// the last scan saw them.
+type GramsKey = (Vec<String>, Vec<ThreeMfStamp>);
+
+/// Grams per print by model, with what each was read from.
+pub(crate) type GramsCache = HashMap<ModelId, (GramsKey, Option<u32>)>;
 
 /// The queue line of the "Log a print" form: "Takes one off the queue".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +257,19 @@ impl Engine {
         let offline = self
             .offline_libraries(hits.values().map(|h| h.library_id))
             .await?;
+        // Grams only for entries whose files are in reach.
+        let weigh: Vec<(&QueueEntry, LibraryId)> = if grams {
+            entries
+                .iter()
+                .filter_map(|e| {
+                    let h = hits.get(&e.model)?;
+                    (!h.missing && !offline.contains(&h.library_id)).then_some((e, h.library_id))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let grams_of = self.grams_per_print(&weigh).await?;
         let mut out = Vec::with_capacity(entries.len());
         let mut place = 0_u32;
         for entry in entries {
@@ -261,18 +283,13 @@ impl Engine {
             }
             let counted = counts.get(&entry.model).copied().unwrap_or(0);
             let offline = offline.contains(&hit.library_id);
-            let grams_per_print = if grams && !offline && !hit.missing {
-                self.grams_per_print(entry.model, &entry.parts).await?
-            } else {
-                None
-            };
             out.push(QueueItem {
                 place: if active { place } else { 0 },
                 left: left(entry.wanted, counted),
                 counted,
                 offline,
                 minutes_per_print: self.db.minutes_per_print(entry.model).await?,
-                grams_per_print,
+                grams_per_print: grams_of.get(&entry.model).copied().flatten(),
                 hit,
                 entry,
             });
@@ -302,12 +319,69 @@ impl Engine {
         Ok(out)
     }
 
-    /// Grams one print of `parts` of `model` uses, from its sliced 3MFs.
-    async fn grams_per_print(&self, model: ModelId, parts: &[String]) -> Result<Option<u32>> {
-        let rows = self.usage_prefill(model, parts).await?;
-        let g = rows
-            .iter()
-            .fold(0_u32, |sum, r| sum.saturating_add(r.grams));
-        Ok((g > 0).then_some(g))
+    /// Grams one print of each entry's parts uses, from its sliced 3MFs
+    /// (`None`: no 3MF says). A reading is kept until the entry's parts or
+    /// its 3MFs (as the last scan saw them) change, so reordering the
+    /// queue opens no file.
+    async fn grams_per_print(
+        &self,
+        entries: &[(&QueueEntry, LibraryId)],
+    ) -> Result<HashMap<ModelId, Option<u32>>> {
+        let mut out = HashMap::new();
+        if entries.is_empty() {
+            return Ok(out);
+        }
+        let ids: Vec<ModelId> = entries.iter().map(|(e, _)| e.model).collect();
+        // Models no longer queued (or out of reach) are forgotten.
+        self.grams_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|m, _| ids.contains(m));
+        let mut stamps = self.db.threemf_stamps(&ids).await?;
+        let mut roots: HashMap<LibraryId, std::path::PathBuf> = HashMap::new();
+        for &(entry, lib) in entries {
+            let files: Vec<ThreeMfStamp> = stamps
+                .remove(&entry.model)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| part_chosen(&f.rel_path, &entry.parts))
+                .collect();
+            let key: GramsKey = (entry.parts.clone(), files);
+            let cached = self
+                .grams_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&entry.model)
+                .filter(|(k, _)| *k == key)
+                .map(|(_, g)| *g);
+            let g = match cached {
+                Some(g) => g,
+                None if key.1.is_empty() => None,
+                None => {
+                    let root = match roots.get(&lib) {
+                        Some(r) => r.clone(),
+                        None => {
+                            let r = self.db.library(lib).await?.path;
+                            roots.insert(lib, r.clone());
+                            r
+                        }
+                    };
+                    let paths = key.1.iter().map(|f| root.join(&f.rel_path)).collect();
+                    let total = self
+                        .threemf_usage(paths)
+                        .await
+                        .iter()
+                        .fold(0_u32, |sum, u| sum.saturating_add(round_grams(u.grams)));
+                    let g = (total > 0).then_some(total);
+                    self.grams_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(entry.model, (key, g));
+                    g
+                }
+            };
+            out.insert(entry.model, g);
+        }
+        Ok(out)
     }
 }

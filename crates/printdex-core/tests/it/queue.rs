@@ -951,3 +951,55 @@ async fn quick_add_leaves_active_entry_alone() {
     );
     assert_eq!(f.order().await, [0, 1, 2]);
 }
+
+fn slice(grams: &str) -> String {
+    format!(
+        r##"<config><plate><filament id="1" type="PETG" color="#2C2A31" used_g="{grams}"/></plate></config>"##
+    )
+}
+
+#[tokio::test]
+async fn grams_read_once_until_files_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    for name in ["Clip", "Hook"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let clip = root.join("Clip/clip.3mf");
+    super::filament::sliced_3mf(&clip, &slice("84.4"));
+    fs::write(root.join("Hook/hook.stl"), b"hook").unwrap();
+    let e = Engine::open(&dir.path().join("data")).await.unwrap();
+    let lib = e.add_library(&root, None).await.unwrap().id;
+    e.rescan(lib, CancellationToken::new()).await.unwrap();
+    let id = |name: &str| {
+        let e = e.clone();
+        let name = name.to_owned();
+        async move { e.search(&name, 5).await.unwrap()[0].id }
+    };
+    let (c, h) = (id("clip").await, id("hook").await);
+    e.queue_add(c, &QueueOptions::default()).await.unwrap();
+    e.queue_add(h, &QueueOptions::default()).await.unwrap();
+    let grams = |q: &[printdex_core::QueueItem]| {
+        q.iter()
+            .map(|i| (i.entry.model, i.grams_per_print))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(grams(&e.queue().await.unwrap()), [(c, Some(84)), (h, None)]);
+    // The file goes unreadable without a scan: a reorder reads no file,
+    // so the grams stay.
+    fs::write(&clip, b"not a zip").unwrap();
+    e.queue_move(h, Place::Next).await.unwrap();
+    assert_eq!(grams(&e.queue().await.unwrap()), [(h, None), (c, Some(84))]);
+    // Other parts picked: read again.
+    let only = QueueOptions {
+        parts: vec!["other.3mf".into()],
+        ..QueueOptions::default()
+    };
+    e.queue_update(c, &only).await.unwrap();
+    assert_eq!(grams(&e.queue().await.unwrap())[1], (c, None));
+    e.queue_update(c, &QueueOptions::default()).await.unwrap();
+    // The file changed and a scan saw it: read again.
+    super::filament::sliced_3mf(&clip, &slice("120.0"));
+    e.rescan(lib, CancellationToken::new()).await.unwrap();
+    assert_eq!(grams(&e.queue().await.unwrap())[1], (c, Some(120)));
+}

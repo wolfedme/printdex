@@ -334,7 +334,7 @@ async fn recipe_filament_roundtrip() {
     assert_eq!(got.filament, Some(f));
 }
 
-fn sliced_3mf(path: &std::path::Path, slice: &str) {
+pub(crate) fn sliced_3mf(path: &std::path::Path, slice: &str) {
     use std::io::Write;
     let f = fs::File::create(path).unwrap();
     let mut w = zip::ZipWriter::new(f);
