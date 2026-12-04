@@ -330,6 +330,7 @@ kind-removable = Removable drive
 change-now-watch = { $kind }, watched for changes
 change-now-every = { $kind }, checked every { $minutes } minutes
 change-now-manual = { $kind }, checked only when you refresh
+change-now-too-many = { $kind }, checking every { $minutes } minutes (too many folders to watch)
 notice-sidecar-foreign = { $library } has notes and tags from another Printdex install. They were added to this one.
 error-source-invalid = That link can’t be used. Use a web address starting with http:// or https://.
 error-collection-exists = A collection with that name already exists.

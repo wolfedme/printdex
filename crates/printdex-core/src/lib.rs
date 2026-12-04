@@ -68,7 +68,7 @@ pub use model_data::{
     Adhesion, Attempt, AttemptResult, CollectionInfo, LastPrint, Material, ModelData, NewAttempt,
     PartOverride, PhotoRef, PrintSettings, Recipe, RecipeNote, Supports, TagCount,
 };
-pub use monitor::{Monitor, MonitorConfig};
+pub use monitor::{Monitor, MonitorConfig, WatchMode};
 pub use scan::ScanSummary;
 pub use supervise::TaskName;
 pub use thumbs::{

@@ -48,7 +48,7 @@ impl Db {
         &self,
         targets: &[(i64, String, String, bool)],
     ) -> Result<Vec<TargetRow>> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let keep: Vec<i64> = targets.iter().map(|t| t.0).filter(|id| *id != 0).collect();
         let existing = sqlx::query_scalar!(r#"SELECT id as "id!" FROM backup_targets"#)
             .fetch_all(&mut *tx)
@@ -115,7 +115,7 @@ impl Db {
 
     /// Sets the model-backup choices. Libraries not listed keep theirs.
     pub async fn set_backup_libraries(&self, libs: &[(LibraryId, bool)]) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         for (id, on) in libs {
             sqlx::query!(
                 "INSERT INTO backup_libraries (library_id, models_on) VALUES (?, ?)

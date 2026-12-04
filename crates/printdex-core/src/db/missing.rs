@@ -24,7 +24,7 @@ impl Db {
     /// a scan that reached the library folder.
     pub async fn purge_missing(&self, lib: LibraryId, now: i64) -> Result<Purged> {
         let cutoff = now - MISSING_GRACE_MS;
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let models = sqlx::query!(
             // Safe because only rows without user data, missing for 30 days after a walk that reached the folder.
             "DELETE FROM models
@@ -75,7 +75,7 @@ impl Db {
     /// Forgets a missing model and everything recorded about it. Present
     /// models cannot be forgotten.
     pub async fn forget_model(&self, id: ModelId) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let n = sqlx::query!(
             // Safe because the user asked to forget this missing model.
             "DELETE FROM models WHERE id = ? AND missing_since IS NOT NULL",
@@ -120,6 +120,7 @@ mod tests {
             sidecar_enabled: true,
             last_full_scan_at: None,
             read_only: false,
+            folder_count: None,
         };
         db.insert_library(&lib).await.unwrap();
         Fx {

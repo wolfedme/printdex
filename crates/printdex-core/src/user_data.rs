@@ -17,6 +17,9 @@ use crate::model_data::{
     TagCount,
 };
 
+/// Most models a bulk edit writes in one transaction.
+pub(crate) const BULK_CHUNK: usize = 1_000;
+
 impl Engine {
     fn changed(&self, id: ModelId) {
         self.sidecars.queue(id);
@@ -88,6 +91,95 @@ impl Engine {
             Ok(())
         })
         .await
+    }
+
+    /// Tags every model in `ids` with `name` ("Add tag" on a selection),
+    /// a thousand models per transaction. Ids of models that don't
+    /// exist are skipped. Returns how many models gained the tag.
+    pub async fn add_tag_many(&self, ids: &[ModelId], name: &str) -> Result<usize> {
+        self.user_write(async {
+            let n = self
+                .bulk(ids, |chunk| self.db.add_tag_many(chunk, name))
+                .await?;
+            if n > 0 {
+                self.lists_changed();
+            }
+            Ok(n)
+        })
+        .await
+    }
+
+    /// Removes tag `name` from every model in `ids`, a thousand models
+    /// per transaction. Returns how many models lost the tag.
+    pub async fn remove_tag_many(&self, ids: &[ModelId], name: &str) -> Result<usize> {
+        self.user_write(async {
+            let n = self
+                .bulk(ids, |chunk| self.db.remove_tag_many(chunk, name))
+                .await?;
+            if n > 0 {
+                self.lists_changed();
+            }
+            Ok(n)
+        })
+        .await
+    }
+
+    /// Runs `write` on `ids` a thousand at a time, one transaction each,
+    /// and notes every model a chunk changed once it is committed. The
+    /// writer is free between chunks, so a scan can get in. Returns how
+    /// many models changed; an error stops at its chunk, earlier chunks
+    /// stay written.
+    async fn bulk<'a, F, Fut>(&self, ids: &'a [ModelId], write: F) -> Result<usize>
+    where
+        F: Fn(&'a [ModelId]) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<ModelId>>>,
+    {
+        let mut n = 0;
+        for (i, chunk) in ids.chunks(BULK_CHUNK).enumerate() {
+            if i > 0 {
+                tokio::task::yield_now().await;
+            }
+            let changed = write(chunk).await?;
+            for &id in &changed {
+                // The chunk's transaction already marked them for sync.
+                self.sidecars.queue(id);
+                self.sync.mark(id);
+                let _ = self.events.send(EngineEvent::ModelDataChanged(id));
+            }
+            n += changed.len();
+        }
+        Ok(n)
+    }
+
+    /// Write transactions begun on the database so far (tests).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_transactions(&self) -> u64 {
+        self.db.write_transactions()
+    }
+
+    /// Statements the scan's write path ran so far (tests); see
+    /// [`crate::db::Db::write_statements`] for what is counted.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_statements(&self) -> u64 {
+        self.db.write_statements()
+    }
+
+    /// Rows scans loaded so far (tests); see
+    /// [`crate::db::Db::rows_loaded`] for what is counted.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn rows_loaded(&self) -> u64 {
+        self.db.rows_loaded()
+    }
+
+    /// Times a scan regrouped and wrote rows (entered `apply_scan`) so far
+    /// (tests).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scan_applies(&self) -> u64 {
+        self.db.scan_applies()
     }
 
     /// Tags in use, most used first.
@@ -172,24 +264,14 @@ impl Engine {
     }
 
     /// Sets (or clears) the recipe material of every model in `ids`,
-    /// keeping the rest of each recipe ("Set material" on a selection).
-    /// A recipe left with nothing in it is removed. Returns how many
-    /// models changed.
+    /// keeping the rest of each recipe ("Set material" on a selection),
+    /// a thousand models per transaction. A recipe left with nothing in
+    /// it is removed; ids of models that don't exist are skipped. Returns
+    /// how many models changed.
     pub async fn set_material(&self, ids: &[ModelId], material: Option<Material>) -> Result<usize> {
-        self.user_write(async {
-            let mut changed = 0;
-            for &id in ids {
-                let old = self.db.model_data(id).await?.and_then(|d| d.recipe);
-                let mut recipe = old.clone().unwrap_or_default();
-                recipe.settings.material = material.clone();
-                let new = (!recipe.is_empty()).then_some(recipe);
-                if new != old {
-                    self.set_recipe(id, new.as_ref()).await?;
-                    changed += 1;
-                }
-            }
-            Ok(changed)
-        })
+        self.user_write(self.bulk(ids, |chunk| {
+            self.db.set_material_many(chunk, material.as_ref())
+        }))
         .await
     }
 

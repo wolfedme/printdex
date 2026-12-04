@@ -195,6 +195,7 @@ async fn full_restore_round_trip() {
     fresh.close().await;
     let engine = open(&data, &fx.store).await;
 
+    crate::part_columns::assert_part_columns(&data.join("printdex.db")).await;
     let bin2 = Fx::model(&engine, "Bin").await;
     assert_eq!(bin2, bin);
     let after = engine.model(bin2).await.unwrap().unwrap();
@@ -423,6 +424,7 @@ async fn model_restore_trashes_changed_files_only() {
         "only the changed file went to the trash"
     );
     assert_eq!(fs::read_to_string(trash.join("0")).unwrap(), broken);
+    crate::part_columns::assert_part_columns(&fx.dir.path().join("data/printdex.db")).await;
     assert_eq!(
         fs::read_to_string(fx.root().join("Bin/a.stl")).unwrap(),
         "solid a\nendsolid a\n"
@@ -680,6 +682,9 @@ async fn deleted_model_restores_from_backup() {
     assert!(fx.root().join("hook.stl").is_file());
     let m = fx.engine.model(hook).await.unwrap().unwrap();
     assert_eq!(m.missing_since, None);
+    let db = fx.dir.path().join("data/printdex.db");
+    let rows = crate::part_columns::assert_part_columns(&db).await;
+    assert!(rows.contains(&("hook.stl".to_owned(), 1, 1)), "{rows:?}");
     assert_eq!(
         fx.engine.model_data(hook).await.unwrap().unwrap().tags,
         ["hanger"]

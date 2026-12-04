@@ -100,6 +100,8 @@ pub struct Library {
     pub last_full_scan_at: Option<i64>,
     /// The last full scan found the folder not writable.
     pub read_only: bool,
+    /// Folders the last full scan walked (none before the first one).
+    pub folder_count: Option<u64>,
 }
 
 struct LibraryRow {
@@ -111,6 +113,7 @@ struct LibraryRow {
     sidecar_enabled: bool,
     last_full_scan_at: Option<i64>,
     read_only: bool,
+    folder_count: Option<i64>,
 }
 
 impl From<LibraryRow> for Library {
@@ -124,6 +127,7 @@ impl From<LibraryRow> for Library {
             sidecar_enabled: r.sidecar_enabled,
             last_full_scan_at: r.last_full_scan_at,
             read_only: r.read_only,
+            folder_count: r.folder_count.and_then(|n| u64::try_from(n).ok()),
         }
     }
 }
@@ -163,7 +167,7 @@ impl Db {
             LibraryRow,
             r#"SELECT id as "id!: LibraryId", path, display_name, kind, change_mode,
                       sidecar_enabled as "sidecar_enabled: bool", last_full_scan_at,
-                      read_only as "read_only: bool"
+                      read_only as "read_only: bool", folder_count
                FROM libraries ORDER BY id"#
         )
         .fetch_all(self.reader())
@@ -177,7 +181,7 @@ impl Db {
             LibraryRow,
             r#"SELECT id as "id!: LibraryId", path, display_name, kind, change_mode,
                       sidecar_enabled as "sidecar_enabled: bool", last_full_scan_at,
-                      read_only as "read_only: bool"
+                      read_only as "read_only: bool", folder_count
                FROM libraries WHERE id = ?"#,
             id
         )
@@ -260,12 +264,15 @@ impl Db {
         Ok(())
     }
 
-    /// Records when a full scan of `id` finished.
-    pub async fn set_last_full_scan(&self, id: LibraryId, at_ms: i64) -> Result<()> {
+    /// Records when a full scan of `id` finished and how many folders it
+    /// walked.
+    pub async fn set_last_full_scan(&self, id: LibraryId, at_ms: i64, folders: u64) -> Result<()> {
         let now = now_ms();
+        let folders = i64::try_from(folders).unwrap_or(i64::MAX);
         sqlx::query!(
-            "UPDATE libraries SET last_full_scan_at = ?, updated_at = ? WHERE id = ?",
+            "UPDATE libraries SET last_full_scan_at = ?, folder_count = ?, updated_at = ? WHERE id = ?",
             at_ms,
+            folders,
             now,
             id
         )
@@ -295,6 +302,7 @@ mod tests {
             sidecar_enabled: true,
             last_full_scan_at: Some(42),
             read_only: false,
+            folder_count: None,
         }
     }
 
@@ -328,8 +336,9 @@ mod tests {
         db.insert_library(&l).await.unwrap();
         assert_eq!(db.libraries().await.unwrap(), vec![l.clone()]);
         assert_eq!(db.library(l.id).await.unwrap(), l);
-        db.set_last_full_scan(l.id, 99).await.unwrap();
+        db.set_last_full_scan(l.id, 99, 7).await.unwrap();
         assert_eq!(db.library(l.id).await.unwrap().last_full_scan_at, Some(99));
+        assert_eq!(db.library(l.id).await.unwrap().folder_count, Some(7));
     }
 
     #[tokio::test]

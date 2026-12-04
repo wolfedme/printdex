@@ -938,3 +938,46 @@ async fn stall_does_not_block_ui_queries() {
     assert!(!scan.is_finished(), "the stall was over too soon to tell");
     scan.await.unwrap().unwrap();
 }
+
+/// A share answers each call slowly but takes many at once: a Network
+/// library's walk keeps its pool's threads waiting on calls together, and
+/// lists exactly what a local walk lists.
+#[test]
+fn network_walk_runs_many_calls_in_flight() {
+    use printdex_core::db::LibraryKind;
+    use printdex_core::walk::{NETWORK_WALK_THREADS, walk_from};
+    let dir = tempfile::tempdir().unwrap();
+    // Many folders, not only many files: Windows lists each file's size
+    // and mtime with its name, so a walk there stats nothing and its only
+    // calls are listings, one per folder. 64 folders keep every thread busy.
+    for i in 0..256 {
+        touch(dir.path(), &format!("M{}/p{i}.stl", i % 64));
+    }
+    let cancel = CancellationToken::new();
+    let all = [String::new()];
+    let local = walk_from(
+        &printdex_core::fs::RealFs,
+        dir.path(),
+        &all,
+        LibraryKind::Local,
+        &cancel,
+    )
+    .unwrap();
+    let fs = ChaosFs::new().with_latency(Duration::from_millis(50));
+    let net = walk_from(&fs, dir.path(), &all, LibraryKind::Network, &cancel).unwrap();
+    // The in-flight count is the measure, not the clock (sleeps overshoot
+    // on a busy runner). The pool caps it; at least three quarters of the
+    // pool waiting at once shows the calls overlap. A thread spends
+    // microseconds between 50 ms calls, so a runner with few cores still
+    // gets there; a walk that ran calls one at a time, or on the local
+    // pool of a small machine, does not.
+    let peak = usize::try_from(fs.peak_in_flight()).unwrap();
+    assert!(
+        (NETWORK_WALK_THREADS * 3 / 4..=NETWORK_WALK_THREADS).contains(&peak),
+        "{peak} in flight on a pool of {NETWORK_WALK_THREADS} ({} calls)",
+        fs.calls()
+    );
+    assert_eq!(net.files, local.files);
+    assert_eq!(net.dirs, local.dirs);
+    assert!(net.skipped.is_empty());
+}

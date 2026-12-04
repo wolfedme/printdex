@@ -40,22 +40,21 @@ pub fn parse_number_query(input: &str) -> Option<NumberQuery> {
 }
 
 impl Db {
-    /// Gives every present model of `lib` without a number the next ones,
-    /// oldest first. Returns how many were numbered. Numbers come from the
-    /// library's `next_number` counter and never from the clock, so a clock
-    /// change can't reuse one (test `catalogue_numbers_are_never_reused` in
-    /// tests/it/sidecars.rs).
+    /// Gives every model of `lib` without a number the next ones, oldest
+    /// first, one statement per run of free numbers. Returns how many were
+    /// numbered. Numbers come from the library's `next_number` counter and
+    /// never from the clock, so a clock change can't reuse one (test
+    /// `catalogue_numbers_are_never_reused` in tests/it/sidecars.rs).
     pub async fn assign_numbers(&self, lib: LibraryId) -> Result<u64> {
-        let mut tx = self.writer().begin().await?;
-        let ids = sqlx::query_scalar!(
-            r#"SELECT id as "id!: ModelId" FROM models
-               WHERE library_id = ? AND number IS NULL
-               ORDER BY created_at, rel_path"#,
+        let mut tx = self.begin_write().await?;
+        let total = sqlx::query_scalar!(
+            r#"SELECT count(*) as "n!: i64" FROM models WHERE library_id = ? AND number IS NULL"#,
             lib
         )
-        .fetch_all(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-        if ids.is_empty() {
+        self.note_statements(1);
+        if total == 0 {
             return Ok(0);
         }
         let mut next = sqlx::query_scalar!(
@@ -64,25 +63,40 @@ impl Db {
         )
         .fetch_one(&mut *tx)
         .await?;
-        for id in &ids {
-            // Skip numbers a sidecar claimed ahead of the counter.
-            loop {
-                let taken = sqlx::query_scalar!(
-                    r#"SELECT 1 as "x!: i64" FROM models WHERE library_id = ? AND number = ?"#,
-                    lib,
-                    next
-                )
-                .fetch_optional(&mut *tx)
-                .await?;
-                if taken.is_none() {
-                    break;
-                }
+        // Numbers a sidecar claimed ahead of the counter are skipped.
+        let taken = sqlx::query_scalar!(
+            r#"SELECT number as "n!: i64" FROM models
+               WHERE library_id = ? AND number >= ? ORDER BY number"#,
+            lib,
+            next
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        self.note_statements(2);
+        let mut taken = taken.into_iter().peekable();
+        let mut left = total;
+        while left > 0 {
+            while taken.next_if(|t| *t <= next).is_some() {
                 next += 1;
             }
-            sqlx::query!("UPDATE models SET number = ? WHERE id = ?", next, id)
-                .execute(&mut *tx)
-                .await?;
-            next += 1;
+            // The next run of free numbers goes to the oldest models left.
+            // Each run ranks every model still unnumbered; there is one run
+            // unless the counter fell behind claimed numbers (a restore).
+            let run = taken.peek().map_or(left, |t| (t - next).min(left));
+            sqlx::query!(
+                "UPDATE models SET number = ?1 + ranked.rn - 1
+                 FROM (SELECT id, row_number() OVER (ORDER BY created_at, rel_path) AS rn
+                       FROM models WHERE library_id = ?2 AND number IS NULL) AS ranked
+                 WHERE models.id = ranked.id AND ranked.rn <= ?3",
+                next,
+                lib,
+                run
+            )
+            .execute(&mut *tx)
+            .await?;
+            self.note_statements(1);
+            next += run;
+            left -= run;
         }
         sqlx::query!(
             "UPDATE libraries SET next_number = ? WHERE id = ?",
@@ -91,8 +105,9 @@ impl Db {
         )
         .execute(&mut *tx)
         .await?;
+        self.note_statements(1);
         tx.commit().await?;
-        Ok(ids.len() as u64)
+        Ok(total.cast_unsigned())
     }
 
     /// Gives model `id` number `n` from its sidecar, when the model has no
@@ -100,7 +115,7 @@ impl Db {
     /// whether it was taken.
     pub async fn claim_number(&self, id: ModelId, n: u32) -> Result<bool> {
         let n = i64::from(n);
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let done = sqlx::query!(
             "UPDATE models SET number = ?1 WHERE id = ?2 AND number IS NULL
                AND NOT EXISTS (SELECT 1 FROM models o

@@ -131,6 +131,30 @@ pub enum ModelView {
     Missing(ModelId),
 }
 
+/// How long model changes gather before the grid, lists and previews are
+/// refreshed once for all of them (a bulk edit sends one event per model).
+pub const CHANGE_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Model changes waiting for [`CHANGE_WINDOW`] to close.
+#[derive(Debug, Default)]
+pub struct PendingChanges {
+    /// A refresh is scheduled.
+    pub armed: bool,
+    pub ids: std::collections::HashSet<ModelId>,
+    /// Engine events were lost (the app fell behind): refresh everything.
+    pub everything: bool,
+}
+
+/// One refresh [`App::refresh_changes`] did (tests).
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeRefresh {
+    pub models: usize,
+    /// The open model whose data was reloaded.
+    pub reloaded: Option<ModelId>,
+    pub everything: bool,
+}
+
 impl ModelView {
     pub fn id(&self) -> ModelId {
         match self {
@@ -305,6 +329,14 @@ pub struct App {
     pub error: Option<String>,
     pub screen: Screen,
     pub model: Option<ModelView>,
+    /// Model changes not yet shown (see [`CHANGE_WINDOW`]).
+    pub changes: PendingChanges,
+    /// Refreshes done for model changes (tests).
+    #[cfg(test)]
+    pub change_refreshes: Vec<ChangeRefresh>,
+    /// The text of each search run (tests).
+    #[cfg(test)]
+    pub search_runs: Vec<String>,
     /// Active filter chips, in the order they were added.
     pub chips: Vec<Chip>,
     pub filter_menu: bool,
@@ -525,7 +557,16 @@ pub enum Message {
     Restore(crate::restore_ui::Rx),
     Libraries(Result<LibrarySnapshot, Arc<CoreError>>),
     Engine(EngineEvent),
+    /// The app fell behind the engine and this many events were lost.
+    EventsLagged(u64),
+    /// [`CHANGE_WINDOW`] closed: show the model changes gathered in it.
+    ChangesSettled,
     SearchChanged(String),
+    /// [`crate::search::SEARCH_DEBOUNCE`] passed after the keystroke that
+    /// started this query run.
+    SearchSettled(u64),
+    /// Escape or "Clear search": clears the text and searches at once.
+    ClearSearch,
     Results(Ticket, Result<(Vec<ModelHit>, u64), Arc<CoreError>>),
     SelectScope(Scope),
     /// A sort picked inside a collection (not saved).
@@ -653,6 +694,11 @@ impl App {
             error: None,
             screen: Screen::Library,
             model: None,
+            changes: PendingChanges::default(),
+            #[cfg(test)]
+            change_refreshes: Vec::new(),
+            #[cfg(test)]
+            search_runs: Vec::new(),
             motion: {
                 let mut m = Motion::new(std::time::Instant::now());
                 m.reduce = settings.reduce_motion;
@@ -986,6 +1032,7 @@ impl App {
                     .collect();
                 let checks: Vec<_> = checks.into_iter().chain(skips).collect();
                 self.libraries = libraries;
+                self.sync_picked();
                 self.counts = counts;
                 self.offline
                     .retain(|id, _| self.libraries.iter().any(|l| l.id == *id));
@@ -996,12 +1043,20 @@ impl App {
                 }
                 Task::batch(checks)
             }
+            // A newer query started: drop these before any other work.
+            Message::Results(ticket, _) if !self.search.is_current(&ticket) => Task::none(),
             Message::Libraries(Err(e)) | Message::Results(_, Err(e)) => {
                 self.show_error(&e);
                 self.search.loading = false;
                 Task::none()
             }
             Message::Engine(event) => self.on_engine_event(event),
+            Message::EventsLagged(n) => {
+                tracing::debug!(n, "UI lagged behind engine events; refreshing everything");
+                self.changes.everything = true;
+                self.arm_changes()
+            }
+            Message::ChangesSettled => self.refresh_changes(),
             Message::QuerySort(sort) => match self.search.update(|q| q.sort = sort) {
                 Some(ticket) => self.run_search(ticket),
                 None => Task::none(),
@@ -1018,6 +1073,15 @@ impl App {
                 }
             }
             Message::SearchChanged(text) => match self.search.update(|q| q.text = text) {
+                Some(ticket) => self.debounce_search(ticket),
+                None => Task::none(),
+            },
+            // A deliberate clear: no typing to wait out.
+            Message::ClearSearch => match self.search.update(|q| q.text.clear()) {
+                Some(ticket) => self.run_search(ticket),
+                None => Task::none(),
+            },
+            Message::SearchSettled(generation) => match self.search.settle(generation) {
                 Some(ticket) => self.run_search(ticket),
                 None => Task::none(),
             },
@@ -1029,8 +1093,11 @@ impl App {
                         "library browsable"
                     );
                 }
-                if self.search.accept(&ticket, hits, total) && self.selected_index().is_none() {
-                    self.selected = None;
+                if self.search.accept(&ticket, hits, total) {
+                    if self.selected_index().is_none() {
+                        self.selected = None;
+                    }
+                    self.sync_picked();
                 }
                 Task::none()
             }
@@ -1066,6 +1133,7 @@ impl App {
                 let id = lib.id;
                 if self.library(id).is_none() {
                     self.libraries.push(lib);
+                    self.sync_picked();
                 }
                 self.scans.insert(id, scan_starting());
                 self.first_scans.insert(id);
@@ -1206,7 +1274,7 @@ impl App {
                     self.set_selected(None);
                     Task::none()
                 } else {
-                    self.update(Message::SearchChanged(String::new()))
+                    self.update(Message::ClearSearch)
                 }
             }
             Message::SystemMode(mode) => {
@@ -1611,6 +1679,63 @@ impl App {
         }
     }
 
+    /// Schedules the refresh for gathered model changes, unless one is
+    /// already scheduled.
+    fn arm_changes(&mut self) -> Task<Message> {
+        if self.changes.armed {
+            return Task::none();
+        }
+        self.changes.armed = true;
+        // The timer starts when the task first runs (it needs the runtime).
+        Task::perform(async { tokio::time::sleep(CHANGE_WINDOW).await }, |()| {
+            Message::ChangesSettled
+        })
+    }
+
+    /// Shows the model changes gathered in [`CHANGE_WINDOW`] at once: one
+    /// search (tags and recipes change what cards show and what matches),
+    /// one list load (tag counts, smart filters), previews asked again
+    /// (material), and the open model's data reloaded if it changed. After
+    /// lost events, everything is refreshed.
+    fn refresh_changes(&mut self) -> Task<Message> {
+        let PendingChanges {
+            ids, everything, ..
+        } = std::mem::take(&mut self.changes);
+        if ids.is_empty() && !everything {
+            return Task::none();
+        }
+        let ticket = self.search.refresh();
+        let mut targets: Vec<ThumbTarget> = ids.iter().map(|&id| ThumbTarget::Model(id)).collect();
+        if everything {
+            targets.extend(self.search.hits.iter().map(|h| ThumbTarget::Model(h.id)));
+        }
+        let mut tasks = vec![self.run_search(ticket), self.load_lists()];
+        let open = self.model.as_ref().map(ModelView::id);
+        let reloaded = open.filter(|id| everything || ids.contains(id));
+        if let Some(id) = reloaded {
+            // The preview material may have changed.
+            targets.push(ThumbTarget::Model(id));
+            if let Some(ModelView::Loaded { detail, .. }) = &self.model {
+                targets.extend(detail.parts.iter().map(|p| ThumbTarget::Part(p.id)));
+            }
+            tasks.push(self.load_data(id));
+            if everything {
+                tasks.push(self.load_model(id));
+            }
+        }
+        if everything {
+            tasks.push(self.load_libraries());
+        }
+        self.thumbs.refresh(targets);
+        #[cfg(test)]
+        self.change_refreshes.push(ChangeRefresh {
+            models: ids.len(),
+            reloaded,
+            everything,
+        });
+        Task::batch(tasks)
+    }
+
     pub(crate) fn load_model(&self, id: ModelId) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
@@ -1676,11 +1801,13 @@ impl App {
                 if let Some(l) = self.libraries.iter_mut().find(|l| l.id == lib.id) {
                     *l = lib;
                 }
+                self.sync_picked();
                 let ticket = self.search.refresh();
                 Task::batch([self.load_libraries(), self.run_search(ticket)])
             }
             EngineEvent::LibraryRemoved(id) => {
                 self.libraries.retain(|l| l.id != id);
+                self.sync_picked();
                 self.counts.remove(&id);
                 self.skips.remove(&id);
                 if self.skips_open == Some(id) {
@@ -1727,26 +1854,9 @@ impl App {
                 ])
             }
             EngineEvent::ModelDataChanged(id) => {
-                // Tags and recipes change what cards show and what matches.
-                let ticket = self.search.refresh();
-                let open = self.model.as_ref().map(ModelView::id) == Some(id);
-                if open {
-                    // The preview material may have changed.
-                    let mut targets = vec![ThumbTarget::Model(id)];
-                    if let Some(ModelView::Loaded { detail, .. }) = &self.model {
-                        targets.extend(detail.parts.iter().map(|p| ThumbTarget::Part(p.id)));
-                    }
-                    self.thumbs.refresh(targets);
-                } else {
-                    self.thumbs.refresh([ThumbTarget::Model(id)]);
-                }
-                let data = if open {
-                    self.load_data(id)
-                } else {
-                    Task::none()
-                };
-                // Smart filter counts follow the print log.
-                Task::batch([self.run_search(ticket), data, self.load_lists()])
+                // A bulk edit sends one per model: gather them.
+                self.changes.ids.insert(id);
+                self.arm_changes()
             }
             EngineEvent::FileOpDone(op) => {
                 let toast = self.file_op_done(op);
@@ -1808,6 +1918,7 @@ impl App {
                 if let Some(l) = self.libraries.iter_mut().find(|l| l.id == lib.id) {
                     *l = lib;
                 }
+                self.sync_picked();
                 Task::none()
             }
             EngineEvent::ThumbnailReady {
@@ -2055,7 +2166,21 @@ impl App {
         )
     }
 
-    fn run_search(&self, ticket: Ticket) -> Task<Message> {
+    /// Runs typed text once typing rests for
+    /// [`crate::search::SEARCH_DEBOUNCE`]; a later keystroke supersedes it.
+    fn debounce_search(&mut self, ticket: Ticket) -> Task<Message> {
+        let generation = ticket.generation;
+        self.search.debounce(ticket);
+        // The timer starts when the task first runs (it needs the runtime).
+        Task::perform(
+            async { tokio::time::sleep(crate::search::SEARCH_DEBOUNCE).await },
+            move |()| Message::SearchSettled(generation),
+        )
+    }
+
+    fn run_search(&mut self, ticket: Ticket) -> Task<Message> {
+        #[cfg(test)]
+        self.search_runs.push(ticket.query.text.clone());
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
@@ -2351,16 +2476,19 @@ impl Hash for EngineSub {
 }
 
 fn engine_events(sub: &EngineSub) -> impl Stream<Item = Message> + use<> {
-    let rx = sub.0.subscribe();
+    event_stream(sub.0.subscribe())
+}
+
+/// Engine events as messages. Events lost because the app fell behind
+/// become [`Message::EventsLagged`], so the app refreshes everything once.
+fn event_stream(rx: tokio::sync::broadcast::Receiver<EngineEvent>) -> impl Stream<Item = Message> {
     stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(event) => return Some((Message::Engine(event), rx)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::debug!(n, "UI lagged behind engine events");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+        match rx.recv().await {
+            Ok(event) => Some((Message::Engine(event), rx)),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                Some((Message::EventsLagged(n), rx))
             }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
         }
     })
 }
@@ -2584,6 +2712,11 @@ mod tests {
         ids
     }
 
+    /// The multi-selection, in click order.
+    fn picked(a: &App) -> Vec<ModelId> {
+        a.files.picked.iter().copied().collect()
+    }
+
     fn with_mods(a: &mut App, m: keyboard::Modifiers) {
         let _ = a.update(Message::Files(crate::files::Fx::Modifiers(m)));
     }
@@ -2596,9 +2729,9 @@ mod tests {
         assert!(a.files.picked.is_empty(), "a plain click picks one");
         with_mods(&mut a, keyboard::Modifiers::COMMAND);
         let _ = a.update(Message::Select(ids[2]));
-        assert_eq!(a.files.picked, [ids[0], ids[2]]);
+        assert_eq!(picked(&a), [ids[0], ids[2]]);
         let _ = a.update(Message::Select(ids[0]));
-        assert_eq!(a.files.picked, [ids[2]]);
+        assert_eq!(picked(&a), [ids[2]]);
         with_mods(&mut a, keyboard::Modifiers::empty());
         let _ = a.update(Message::Select(ids[3]));
         assert!(a.files.picked.is_empty());
@@ -2612,17 +2745,17 @@ mod tests {
         let _ = a.update(Message::Select(ids[1]));
         with_mods(&mut a, keyboard::Modifiers::SHIFT);
         let _ = a.update(Message::Select(ids[3]));
-        assert_eq!(a.files.picked, &ids[1..=3]);
+        assert_eq!(picked(&a), &ids[1..=3]);
         // Back past the anchor.
         let _ = a.update(Message::Select(ids[0]));
-        assert_eq!(a.files.picked, &ids[0..=1]);
+        assert_eq!(picked(&a), &ids[0..=1]);
         // Enter does not open a multi-selection; Esc clears it.
         let _ = a.update(Message::OpenSelected);
         assert_eq!(a.screen, Screen::Library);
         let _ = a.update(Message::Escape);
         assert!(a.files.picked.is_empty());
         let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
-        assert_eq!(a.files.picked, ids);
+        assert_eq!(picked(&a), ids);
     }
 
     #[test]
@@ -2898,6 +3031,89 @@ mod tests {
     }
 
     #[test]
+    fn typing_debounces_search() {
+        let mut a = app();
+        let mut gens = Vec::new();
+        for text in ["d", "dr", "dra"] {
+            let _ = a.update(Message::SearchChanged(text.into()));
+            gens.push(a.search.generation());
+        }
+        // Nothing runs while typing.
+        assert!(a.search_runs.is_empty());
+        assert!(a.search.loading);
+        // The timers of the earlier keystrokes find their ticket superseded.
+        for &g in &gens[..2] {
+            let _ = a.update(Message::SearchSettled(g));
+        }
+        assert!(a.search_runs.is_empty());
+        let _ = a.update(Message::SearchSettled(gens[2]));
+        assert_eq!(a.search_runs, ["dra"]);
+        // A late duplicate timer runs nothing more.
+        let _ = a.update(Message::SearchSettled(gens[2]));
+        assert_eq!(a.search_runs, ["dra"]);
+    }
+
+    #[test]
+    fn debounced_search_yields_to_a_refresh() {
+        let mut a = app();
+        let _ = a.update(Message::SearchChanged("orc".into()));
+        let typed = a.search.generation();
+        // A refresh in the window runs the typed text at once ...
+        let _ = a.update(Message::SelectScope(Scope::Smart(
+            printdex_core::Smart::NeverPrinted,
+        )));
+        assert_eq!(a.search_runs, ["orc"]);
+        // ... so the keystroke's timer has nothing left to run.
+        let _ = a.update(Message::SearchSettled(typed));
+        assert_eq!(a.search_runs, ["orc"]);
+    }
+
+    #[test]
+    fn clearing_search_runs_at_once() {
+        let mut a = app();
+        let _ = a.update(Message::SearchChanged("orc".into()));
+        let _ = a.update(Message::SearchSettled(a.search.generation()));
+        deliver(&mut a, vec![]);
+        let typed = a.search.generation();
+        // Escape (and the empty state's "Clear search") don't wait.
+        let _ = a.update(Message::Escape);
+        assert_eq!(a.search.query.text, "");
+        assert_eq!(a.search_runs, ["orc", ""]);
+        let _ = a.update(Message::SearchChanged("x".into()));
+        let _ = a.update(Message::ClearSearch);
+        assert_eq!(a.search_runs, ["orc", "", ""]);
+        // Typing's timers find nothing left to run.
+        let _ = a.update(Message::SearchSettled(typed + 1));
+        let _ = a.update(Message::SearchSettled(a.search.generation()));
+        assert_eq!(a.search_runs, ["orc", "", ""]);
+    }
+
+    #[test]
+    fn superseded_search_results_are_dropped() {
+        let mut a = app();
+        let _ = a.update(Message::SearchChanged("d".into()));
+        let old = Ticket {
+            generation: a.search.generation(),
+            query: a.search.query.clone(),
+        };
+        let _ = a.update(Message::SearchSettled(old.generation));
+        let _ = a.update(Message::SearchChanged("dr".into()));
+        let _ = a.update(Message::Results(
+            old.clone(),
+            Ok((vec![hit("Dog"), hit("Dragon")], 2)),
+        ));
+        assert!(a.search.hits.is_empty());
+        assert!(a.search.loading);
+        // A stale failure neither shows nor stops the newer query.
+        let _ = a.update(Message::Results(
+            old,
+            Err(Arc::new(CoreError::ModelNotFound)),
+        ));
+        assert!(a.error.is_none());
+        assert!(a.search.loading);
+    }
+
+    #[test]
     fn scan_progress_updates_sidebar() {
         let mut a = app();
         let lib = LibraryId::new();
@@ -3167,10 +3383,112 @@ mod tests {
             printdex_core::ThumbKind::Render,
         );
         let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(id)));
+        let _ = a.update(Message::ChangesSettled);
         // Cards rerun (tags match) and the preview is asked again (material).
         assert!(a.search.loading);
         assert!(a.thumbs.pending(ThumbTarget::Model(id)));
         assert!(a.thumbs.get(ThumbTarget::Model(id)).is_some());
+    }
+
+    #[test]
+    fn burst_of_model_changes_refreshes_once() {
+        let mut a = app();
+        deliver(&mut a, vec![]);
+        let ids: Vec<ModelId> = (0..1_000).map(|_| ModelId::new()).collect();
+        for &id in &ids {
+            let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(id)));
+        }
+        // Nothing runs until the window closes.
+        assert!(!a.search.loading);
+        assert!(a.change_refreshes.is_empty());
+        assert!(a.changes.armed);
+        assert_eq!(a.changes.ids.len(), 1_000);
+        let _ = a.update(Message::ChangesSettled);
+        assert!(a.search.loading);
+        assert_eq!(
+            a.change_refreshes,
+            [ChangeRefresh {
+                models: 1_000,
+                reloaded: None,
+                everything: false,
+            }]
+        );
+        assert!(
+            ids.iter()
+                .all(|&id| a.thumbs.pending(ThumbTarget::Model(id)))
+        );
+        // The window is spent: a late timer does nothing, a new change
+        // arms a new one.
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(a.change_refreshes.len(), 1);
+        assert!(!a.changes.armed);
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(ids[0])));
+        assert!(a.changes.armed);
+    }
+
+    #[test]
+    fn open_model_change_in_burst_reloads_detail() {
+        let mut a = app();
+        let open = open_with_data(&mut a, ModelData::default());
+        for _ in 0..500 {
+            let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(
+                ModelId::new(),
+            )));
+        }
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(open)));
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(open)));
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(a.change_refreshes.len(), 1);
+        assert_eq!(a.change_refreshes[0].models, 501);
+        assert_eq!(a.change_refreshes[0].reloaded, Some(open));
+        assert!(a.thumbs.pending(ThumbTarget::Model(open)));
+
+        // A burst without the open model leaves its data alone.
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(
+            ModelId::new(),
+        )));
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(a.change_refreshes[1].reloaded, None);
+    }
+
+    #[test]
+    fn lost_events_refresh_everything_once() {
+        let mut a = app();
+        let open = open_with_data(&mut a, ModelData::default());
+        let _ = a.update(Message::EventsLagged(40));
+        let _ = a.update(Message::EventsLagged(7));
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(
+            ModelId::new(),
+        )));
+        assert!(a.change_refreshes.is_empty());
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(
+            a.change_refreshes,
+            [ChangeRefresh {
+                models: 1,
+                reloaded: Some(open),
+                everything: true,
+            }]
+        );
+        assert!(a.search.loading);
+    }
+
+    #[tokio::test]
+    async fn lagged_subscription_becomes_a_message() {
+        use iced::futures::StreamExt;
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        for _ in 0..5 {
+            tx.send(EngineEvent::OrganizeChanged).unwrap();
+        }
+        drop(tx);
+        let got: Vec<Message> = event_stream(rx).collect().await;
+        assert!(matches!(got[0], Message::EventsLagged(3)), "{got:?}");
+        assert_eq!(got.len(), 3);
+        assert!(
+            got[1..]
+                .iter()
+                .all(|m| matches!(m, Message::Engine(EngineEvent::OrganizeChanged)))
+        );
     }
 
     #[test]
@@ -3322,7 +3640,73 @@ mod tests {
             sidecar_enabled: false,
             last_full_scan_at: None,
             read_only: false,
+            folder_count: None,
         }
+    }
+
+    #[test]
+    fn selection_view_is_linear() {
+        let mut a = app();
+        let hits: Vec<ModelHit> = (0..5_000).map(|i| hit(&format!("m{i:04}"))).collect();
+        deliver(&mut a, hits.clone());
+        let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
+        assert_eq!(a.files.picked.len(), 5_000);
+        // What the grid and the selection bar ask on each frame. With a
+        // linear `picked` this was 20 x 12.5M comparisons.
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            assert!(!a.targets_read_only());
+            assert!(hits.iter().all(|h| a.picked(h.id)));
+        }
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_millis(250), "{took:?}");
+    }
+
+    #[test]
+    fn selection_read_only_is_stored_and_follows_changes() {
+        let mut a = app();
+        let (mut ro, rw) = (library("Locked"), library("Open"));
+        ro.read_only = true;
+        let ro_id = ro.id;
+        let _ = a.update(Message::Libraries(Ok((
+            vec![ro.clone(), rw.clone()],
+            Default::default(),
+        ))));
+        let mut hits: Vec<ModelHit> = ["a", "b", "c"].into_iter().map(hit).collect();
+        for h in &mut hits {
+            h.library_id = rw.id;
+        }
+        hits[2].library_id = ro.id;
+        deliver(&mut a, hits.clone());
+        let _ = a.update(Message::Select(hits[0].id));
+        with_mods(&mut a, keyboard::Modifiers::COMMAND);
+        let _ = a.update(Message::Select(hits[1].id));
+        assert!(!a.files.picked_read_only);
+        // A read-only library's model joins the selection ...
+        let _ = a.update(Message::Select(hits[2].id));
+        assert!(a.files.picked_read_only);
+        assert!(a.targets_read_only());
+        // ... and leaves it.
+        let _ = a.update(Message::Select(hits[2].id));
+        assert!(!a.files.picked_read_only);
+        // The library's state changes under the selection.
+        let mut locked = rw.clone();
+        locked.read_only = true;
+        let _ = a.update(Message::Engine(EngineEvent::LibraryChanged(locked)));
+        assert!(a.files.picked_read_only);
+        let _ = a.update(Message::Engine(EngineEvent::LibraryChanged(rw.clone())));
+        assert!(!a.files.picked_read_only);
+        // New results move a picked model into the read-only library.
+        let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
+        assert!(a.files.picked_read_only);
+        hits[2].library_id = rw.id;
+        deliver(&mut a, hits.clone());
+        assert!(!a.files.picked_read_only);
+        hits[0].library_id = ro_id;
+        deliver(&mut a, hits);
+        assert!(a.files.picked_read_only);
+        let _ = a.update(Message::Files(crate::files::Fx::ClearSelection));
+        assert!(!a.files.picked_read_only);
     }
 
     #[test]
@@ -3340,12 +3724,12 @@ mod tests {
         a.selected = Some(in_ro.id);
         assert!(a.targets_read_only());
         // One model in a read-only library is enough.
-        a.files.picked = vec![in_rw.id, in_ro.id];
+        a.set_picked([in_rw.id, in_ro.id]);
         assert!(a.targets_read_only());
-        a.files.picked = vec![in_rw.id];
+        a.set_picked([in_rw.id]);
         assert!(!a.targets_read_only());
         // And the actions do nothing there.
-        a.files.picked = vec![in_ro.id];
+        a.set_picked([in_ro.id]);
         let _ = a.update(Message::Files(crate::files::Fx::AskTrash));
         assert!(a.files.dialog.is_none());
     }
@@ -3825,6 +4209,16 @@ mod tests {
         assert_eq!(
             crate::view::settings::change_summary(&shares),
             "Network share, checked every 15 minutes"
+        );
+        assert_eq!(
+            crate::view::settings::summary_for(
+                &a.libraries[1],
+                printdex_core::WatchMode::TooManyFolders {
+                    folders: 900,
+                    limit: 1000
+                }
+            ),
+            "Local folder, checking every 15 minutes (too many folders to watch)"
         );
         assert_eq!(crate::view::settings::mode_choices().len(), 6);
     }

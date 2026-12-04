@@ -1,13 +1,18 @@
 //! Timing harness: initial scan, unchanged rescan, subtree rescan, start
 //! to usable, search latency, idle CPU and memory.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use printdex_core::Engine;
+use printdex_core::events::EngineEvent;
 use printdex_core::fs::{ChaosFs, Fs, RealFs};
+use printdex_core::{
+    ChangeMode, Engine, Material, PrintableFormat, Scope, SearchFilter, SortOrder,
+};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
 use super::r#gen::{VOCABULARY, pick};
@@ -34,6 +39,31 @@ pub struct BenchReport {
     pub idle_cpu_pct: f64,
     /// Resident memory of the bench process at the end, in MB.
     pub rss_mb: u64,
+    /// Resident memory right after the initial scan, in MB.
+    #[serde(default)]
+    pub rss_scan_mb: u64,
+    /// Peak resident memory during the initial scan, in MB (Linux; 0
+    /// elsewhere).
+    #[serde(default)]
+    pub rss_scan_peak_mb: u64,
+    /// Peak resident memory during the unchanged rescan, in MB (Linux; 0
+    /// elsewhere).
+    #[serde(default)]
+    pub rss_rescan_peak_mb: u64,
+    /// 95th percentile of one-letter searches (the broadest), in µs.
+    #[serde(default)]
+    pub search_broad_p95_us: u64,
+    /// 95th percentile of a whole word plus the start of another, in µs.
+    #[serde(default)]
+    pub search_specific_p95_us: u64,
+    /// Slowest filter chip on a blank search, as the app runs it: a page
+    /// of [`CHIP_LIMIT`] results plus the count, in ms.
+    #[serde(default)]
+    pub chip_ms: u64,
+    /// From starting the monitor to the end of its start-up scans, in ms
+    /// (0 when the idle phase was skipped).
+    #[serde(default)]
+    pub settle_ms: u64,
 }
 
 /// How to run the bench.
@@ -50,6 +80,9 @@ pub struct BenchOptions {
 /// Results per search, like a UI result page.
 const SEARCH_LIMIT: u32 = 100;
 
+/// Results per filter chip search: the app's first load.
+const CHIP_LIMIT: u32 = 5_000;
+
 /// Scans `library` twice into a fresh temporary database, rescans one
 /// model folder, reopens the engine, runs `queries` prefix searches (2–5
 /// characters of vocabulary words), then idles with the monitor running.
@@ -63,14 +96,27 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
     let cache = data.path().join("cache");
     let engine = Engine::open_with_fs(data.path(), &cache, fs.clone()).await?;
     let lib = engine.add_library(library, None).await?;
+    if !opts.chaos_latency.is_zero() {
+        // A slow share: walked like one (the monitor is not running yet
+        // to detect the kind again).
+        printdex_core::db::Db::open(&data.path().join("printdex.db"))
+            .await?
+            .set_library_kind(lib.id, printdex_core::LibraryKind::Network)
+            .await?;
+    }
 
+    reset_peak_rss();
     let t = Instant::now();
     engine.rescan(lib.id, CancellationToken::new()).await?;
     let initial_scan_ms = ms(t);
+    let rss_scan_mb = rss_mb();
+    let rss_scan_peak_mb = peak_rss_mb();
 
+    reset_peak_rss();
     let t = Instant::now();
     let rescan = engine.rescan(lib.id, CancellationToken::new()).await?;
     let rescan_ms = ms(t);
+    let rss_rescan_peak_mb = peak_rss_mb();
 
     let models = engine.stats().await?.models;
     let folder = engine
@@ -110,8 +156,45 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
     times.sort_unstable();
     let pct = |p: f64| percentile(&times, p);
 
-    let idle_cpu_pct = if opts.idle.is_zero() {
-        0.0
+    // A quarter as many broad and specific searches as prefix ones.
+    let mut broad = Vec::new();
+    let mut specific = Vec::new();
+    for _ in 0..opts.queries.div_ceil(4) {
+        let first: String = pick(&mut rng, &vocab).chars().take(1).collect();
+        broad.push(timed_search(&engine, &first).await?);
+        let word = pick(&mut rng, &vocab);
+        let next: String = pick(&mut rng, &vocab).chars().take(2).collect();
+        specific.push(timed_search(&engine, &format!("{word} {next}")).await?);
+    }
+    broad.sort_unstable();
+    specific.sort_unstable();
+
+    let chips = [
+        SearchFilter {
+            formats: vec![PrintableFormat::ThreeMf],
+            ..SearchFilter::default()
+        },
+        SearchFilter {
+            multi_part: Some(true),
+            ..SearchFilter::default()
+        },
+        SearchFilter {
+            materials: vec![Material::Petg],
+            ..SearchFilter::default()
+        },
+    ];
+    let mut chip_ms = 0;
+    for filter in &chips {
+        let t = Instant::now();
+        engine
+            .search_in(&Scope::All, "", filter, SortOrder::Name, CHIP_LIMIT)
+            .await?;
+        engine.count(&Scope::All, "", filter).await?;
+        chip_ms = chip_ms.max(ms(t));
+    }
+
+    let (idle_cpu_pct, settle_ms) = if opts.idle.is_zero() {
+        (0.0, 0)
     } else {
         idle_cpu(&engine, opts.idle).await?
     };
@@ -128,13 +211,56 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
         search_max_us: times.last().copied().unwrap_or(0),
         queries: opts.queries,
         idle_cpu_pct,
-        rss_mb: process_stats().map(|(_, rss)| rss / 1_048_576).unwrap_or(0),
+        rss_mb: rss_mb(),
+        rss_scan_mb,
+        rss_scan_peak_mb,
+        rss_rescan_peak_mb,
+        search_broad_p95_us: percentile(&broad, 0.95),
+        search_specific_p95_us: percentile(&specific, 0.95),
+        chip_ms,
+        settle_ms,
     })
 }
 
+/// One search of a result page, in µs.
+async fn timed_search(engine: &Engine, query: &str) -> anyhow::Result<u64> {
+    let t = Instant::now();
+    engine.search(query, SEARCH_LIMIT).await?;
+    Ok(u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX))
+}
+
+/// Starts a new peak for [`peak_rss_mb`] (Linux; does nothing elsewhere).
+fn reset_peak_rss() {
+    // "5" resets the process's peak resident set size (VmHWM).
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+}
+
+/// Peak resident memory of this process since the last
+/// [`reset_peak_rss`], in MB (Linux; 0 elsewhere).
+fn peak_rss_mb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        })
+        .map_or(0, |kb| kb / 1024)
+}
+
+/// Longest wait for the monitor's start-up work before measuring idle CPU.
+const SETTLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Resident memory of this process in MB (0 when unknown).
+fn rss_mb() -> u64 {
+    process_stats().map(|(_, rss)| rss / 1_048_576).unwrap_or(0)
+}
+
 /// Adds two small extra libraries, starts the monitor and measures the
-/// CPU the process uses over `idle`, after a settling second.
-async fn idle_cpu(engine: &Engine, idle: Duration) -> anyhow::Result<f64> {
+/// CPU the process uses over `idle`, once the monitor's start-up work is
+/// done (plus a settling second). Also returns how long that start-up
+/// work took, in ms.
+async fn idle_cpu(engine: &Engine, idle: Duration) -> anyhow::Result<(f64, u64)> {
     let extra = tempfile::tempdir()?;
     for name in ["a", "b"] {
         let dir = extra.path().join(name);
@@ -143,7 +269,33 @@ async fn idle_cpu(engine: &Engine, idle: Duration) -> anyhow::Result<f64> {
         let lib = engine.add_library(&dir, None).await?;
         engine.rescan(lib.id, CancellationToken::new()).await?;
     }
+    // The monitor runs one catch-up rescan per library at start (once its
+    // watcher is armed, or right away on a timer). Measure only after that
+    // work: every library not in manual mode has finished one scan, or
+    // `SETTLE_LIMIT` (a safety cap), whichever comes first.
+    let mut pending: HashSet<_> = engine
+        .libraries()
+        .await?
+        .into_iter()
+        .filter(|l| l.change_mode.resolve(l.kind) != ChangeMode::Manual)
+        .map(|l| l.id)
+        .collect();
+    let mut events = engine.subscribe();
+    let started = Instant::now();
     let monitor = engine.start_monitor();
+    let settle = async {
+        while !pending.is_empty() {
+            match events.recv().await {
+                Ok(EngineEvent::ScanFinished { library, .. }) => {
+                    pending.remove(&library);
+                }
+                Err(RecvError::Closed) => break,
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+            }
+        }
+    };
+    let _ = tokio::time::timeout(SETTLE_LIMIT, settle).await;
+    let settle_ms = ms(started);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let before = process_stats().map(|(cpu, _)| cpu);
     let t = Instant::now();
@@ -151,10 +303,11 @@ async fn idle_cpu(engine: &Engine, idle: Duration) -> anyhow::Result<f64> {
     let after = process_stats().map(|(cpu, _)| cpu);
     let wall = t.elapsed().as_secs_f64() * 1000.0;
     drop(monitor);
-    Ok(match (before, after) {
+    let cpu = match (before, after) {
         (Some(b), Some(a)) if wall > 0.0 => (a.saturating_sub(b) as f64 / wall) * 100.0,
         _ => 0.0,
-    })
+    };
+    Ok((cpu, settle_ms))
 }
 
 /// This process's accumulated CPU time (ms) and resident memory (bytes).

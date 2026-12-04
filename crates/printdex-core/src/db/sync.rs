@@ -14,6 +14,23 @@ use crate::error::Result;
 use crate::ids::{CollectionId, LibraryId, ModelId};
 use crate::sync::Stamp;
 
+/// Notes that `ids` changed and wait for the next sync, on `conn` (inside
+/// the caller's transaction), a thousand ids per statement.
+pub(crate) async fn mark_sync_dirty_in(
+    conn: &mut sqlx::SqliteConnection,
+    ids: &[ModelId],
+) -> Result<()> {
+    for chunk in ids.chunks(1_000) {
+        let mut q =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("INSERT OR IGNORE INTO sync_dirty (model_id) ");
+        q.push_values(chunk, |mut row, &id| {
+            row.push_bind(id);
+        });
+        q.build().execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
 /// What kind of place a space is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpaceKind {
@@ -550,7 +567,7 @@ impl Db {
     }
 
     pub(crate) async fn put_fields(&self, space: i64, rows: &[FieldRow]) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         for r in rows {
             sqlx::query(
                 "INSERT INTO sync_fields (space, key, model, stamp, seq, hash, value)
@@ -573,7 +590,7 @@ impl Db {
     }
 
     pub(crate) async fn delete_fields(&self, space: i64, keys: &[String]) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         for k in keys {
             // Safe because the merged rows under the winning id are written right after.
             sqlx::query("DELETE FROM sync_fields WHERE space = ? AND key = ?")
@@ -589,13 +606,8 @@ impl Db {
     // ---- dirty set ----
 
     pub(crate) async fn mark_sync_dirty(&self, ids: &[ModelId]) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
-        for id in ids {
-            sqlx::query("INSERT OR IGNORE INTO sync_dirty (model_id) VALUES (?)")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        }
+        let mut tx = self.begin_write().await?;
+        mark_sync_dirty_in(&mut tx, ids).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -607,7 +619,7 @@ impl Db {
     }
 
     pub(crate) async fn clear_sync_dirty(&self, ids: &[ModelId]) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         for id in ids {
             // Safe because these models were just published to every space.
             sqlx::query("DELETE FROM sync_dirty WHERE model_id = ?")
@@ -875,7 +887,7 @@ impl Db {
     /// Gives model `id` number `n` (free in its library) and keeps the
     /// library's counter past it.
     pub(crate) async fn force_number(&self, id: ModelId, n: u32) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query("UPDATE models SET number = ? WHERE id = ?")
             .bind(i64::from(n))
             .bind(id)
@@ -895,7 +907,7 @@ impl Db {
 
     /// Gives model `id` the next free number of its library.
     pub(crate) async fn renumber(&self, id: ModelId) -> Result<u32> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let n: i64 = sqlx::query_scalar(
             "SELECT next_number FROM libraries WHERE id = (SELECT library_id FROM models WHERE id = ?)",
         )

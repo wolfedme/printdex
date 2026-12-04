@@ -9,12 +9,26 @@
 //!   they touch, and rescanned as a subtree scan. Too many paths, or a
 //!   watcher that dropped events, rescans the whole library. A watcher that
 //!   cannot start (inotify limit, unsupported filesystem) falls back to a
-//!   timer.
-//! - **Every N minutes**: a full (incremental) rescan on a timer.
+//!   timer, and so does a library with more folders than the OS lets
+//!   Printdex watch (see [`watch_mode`]). Once the watcher is armed, one
+//!   catch-up rescan of the whole library picks up what changed while
+//!   Printdex was closed; events the watcher lost while it was being set
+//!   up are covered by it, events lost later rescan the whole library.
+//!   notify's inotify watches also report opens, so a scan's own walk can
+//!   overflow the kernel queue: events lost during a scan cause one
+//!   follow-up rescan, a second such loss postpones the next full rescan
+//!   by [`ChangeMode::SHARE_MINUTES`] minutes, and after that the
+//!   library's own overflows stop rescanning it, so scans never chain
+//!   (see [`Chain`]).
+//! - **Every N minutes**: a full (incremental) rescan on a timer, and one
+//!   catch-up rescan right after start.
 //! - **Manual**: only the online checks.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc};
@@ -51,6 +65,17 @@ pub struct MonitorConfig {
     /// Tests: pretend the watcher cannot start.
     #[doc(hidden)]
     pub fail_watch: bool,
+    /// Tests: the watcher reports lost events while it is being set up,
+    /// and once more right after (where a real one reads its overflow).
+    #[doc(hidden)]
+    pub fake_overflow: bool,
+    /// Tests: the watcher reports lost events this long after arming.
+    #[doc(hidden)]
+    pub fake_lost_after: Option<Duration>,
+    /// Tests: the watcher reports lost events whenever a scan of its
+    /// library starts (as a walk overflowing the kernel queue would).
+    #[doc(hidden)]
+    pub fake_overflow_on_scan: bool,
 }
 
 impl Default for MonitorConfig {
@@ -64,6 +89,9 @@ impl Default for MonitorConfig {
             busy_retry: Duration::from_secs(5),
             redetect: true,
             fail_watch: false,
+            fake_overflow: false,
+            fake_lost_after: None,
+            fake_overflow_on_scan: false,
         }
     }
 }
@@ -232,30 +260,162 @@ async fn supervise(
     }
 }
 
-/// What the watcher thread tells the library worker.
-enum WatchMsg {
-    Paths(Vec<PathBuf>),
-    /// Events were lost or the watcher failed: rescan everything.
-    Lost(String),
+/// Whether a library is watched, or checked on a timer because watching
+/// it would take too much of the OS's watch limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchMode {
+    Watch,
+    /// `folders` (from the last full scan) is over 80 % of `limit`.
+    TooManyFolders {
+        folders: u64,
+        limit: u64,
+    },
 }
 
+impl std::fmt::Display for WatchMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WatchMode::Watch => f.write_str("watching"),
+            WatchMode::TooManyFolders { folders, limit } => write!(
+                f,
+                "{folders} folders would take over 80 % of the {limit} watches the system allows"
+            ),
+        }
+    }
+}
+
+/// Whether a library of `dirs` folders can be watched when the system
+/// allows `max_watches` watches (one per folder; `None`: no known limit).
+/// Above 80 % of the limit the library is checked on a timer instead, so
+/// `watch()` neither fails half-way nor starves other programs.
+pub fn watch_mode(dirs: u64, max_watches: Option<u64>) -> WatchMode {
+    match max_watches {
+        Some(limit) if dirs.saturating_mul(5) > limit.saturating_mul(4) => {
+            WatchMode::TooManyFolders {
+                folders: dirs,
+                limit,
+            }
+        }
+        _ => WatchMode::Watch,
+    }
+}
+
+/// The system's limit on watches: Linux's
+/// `/proc/sys/fs/inotify/max_user_watches`, read once per process. `None`
+/// elsewhere (no such limit) or when it cannot be read.
+pub fn max_watches() -> Option<u64> {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if cfg!(target_os = "linux") {
+            std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        } else {
+            None
+        }
+    })
+}
+
+/// How the monitor treats `lib` when its change mode resolves to watching:
+/// [`watch_mode`] over the folders its last full scan walked. (Unknown
+/// before the first full scan: watched.)
+pub fn library_watch_mode(lib: &Library) -> WatchMode {
+    match lib.folder_count {
+        Some(dirs) => watch_mode(dirs, max_watches()),
+        None => WatchMode::Watch,
+    }
+}
+
+/// What the watcher thread tells the library worker.
+enum WatchMsg {
+    /// Changed paths, with the event's kind (logged at debug).
+    Paths(Vec<PathBuf>, notify::EventKind),
+    /// Events were lost or the watcher failed: rescan everything. With
+    /// when the watcher reported it.
+    Lost(String, Instant),
+}
+
+/// Starts watching `root`. Lost events reported before `watch()` returns
+/// are dropped: the catch-up rescan that follows arming covers them. (On
+/// Linux, adding one watch per folder makes the kernel queue overflow on a
+/// large library. notify reads that overflow only after `watch()` returns,
+/// so it is usually the catch-up's debounce that absorbs it.)
 fn start_watcher(
     root: &Path,
     tx: mpsc::UnboundedSender<WatchMsg>,
+    config: &MonitorConfig,
+    fake_scans: Option<(LibraryId, broadcast::Receiver<EngineEvent>)>,
 ) -> notify::Result<notify::RecommendedWatcher> {
     use notify::{EventKind, RecursiveMode, Watcher};
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        let msg = match res {
-            Ok(ev) if ev.need_rescan() => WatchMsg::Lost("watcher asked for a rescan".into()),
-            // Reading files (our own scans, a slicer) changes nothing.
-            Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => return,
-            Ok(ev) => WatchMsg::Paths(ev.paths),
-            Err(e) => WatchMsg::Lost(e.to_string()),
-        };
-        let _ = tx.send(msg);
-    })?;
+    let armed = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let armed = armed.clone();
+        move |res: notify::Result<notify::Event>| {
+            let msg = match res {
+                Ok(ev) if ev.need_rescan() => {
+                    WatchMsg::Lost("watcher asked for a rescan".into(), Instant::now())
+                }
+                // Reading files (our own scans, a slicer) changes nothing.
+                Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => return,
+                // Windows reports a folder as modified when an entry in it
+                // changes; that entry's own event already says what changed.
+                Ok(ev) if is_folder_touch(&ev) => return,
+                Ok(ev) => WatchMsg::Paths(ev.paths, ev.kind),
+                Err(e) => WatchMsg::Lost(e.to_string(), Instant::now()),
+            };
+            if matches!(msg, WatchMsg::Lost(..)) && !armed.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = tx.send(msg);
+        }
+    };
+    let overflow = || Ok(notify::Event::default().set_flag(notify::event::Flag::Rescan));
+    let mut watcher = notify::recommended_watcher(handle.clone())?;
+    if config.fake_overflow {
+        handle(overflow());
+    }
     watcher.watch(root, RecursiveMode::Recursive)?;
+    armed.store(true, Ordering::Release);
+    if config.fake_overflow {
+        handle(overflow());
+    }
+    if let Some(after) = config.fake_lost_after {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            handle(overflow());
+        });
+    }
+    if let Some((id, mut scans)) = fake_scans {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            loop {
+                match scans.blocking_recv() {
+                    Ok(EngineEvent::ScanStarted { library }) if library == id => {
+                        handle(overflow());
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+        });
+    }
     Ok(watcher)
+}
+
+/// Whether `ev` only says that existing folders' contents were modified,
+/// which never needs a rescan of its own: creates, removes and renames
+/// inside them arrive as events of their own. Metadata changes still count
+/// (a folder that becomes readable must be rescanned).
+fn is_folder_touch(ev: &notify::Event) -> bool {
+    use notify::event::{EventKind, ModifyKind};
+    matches!(
+        ev.kind,
+        EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_))
+    ) && !ev.paths.is_empty()
+        && ev.paths.iter().all(|p| p.is_dir())
 }
 
 /// `path` relative to `root`, `/`-joined: `Some("")` for the root itself,
@@ -284,6 +444,143 @@ fn relevant(root: &Path, path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// Keeps a scan's own walk from causing an endless chain of full rescans.
+///
+/// notify's inotify watches report opens, and a scan opens every folder it
+/// walks, so a scan can overflow the kernel queue; the overflow cannot be
+/// told apart from one caused by real changes. Events lost outside any
+/// scan rescan the whole library at once and start afresh. Events lost
+/// during one of the monitor's scans (or within `grace` after it) form a
+/// streak, counted once per scan, full or path rescan alike:
+///
+/// 1. one follow-up full rescan;
+/// 2. the next full rescan waits `backoff` (retried if it fails);
+/// 3. then, if the watcher reported changed paths since the last full
+///    rescan (someone is editing: a long copy whose overflows land inside
+///    the path rescans), one more full rescan `backoff` later; otherwise
+///    the streak stops: lost events from the library's own scans no longer
+///    rescan it, until events are lost outside a scan or a streak overflow
+///    comes over `2 × backoff` after the previous one. Reported paths,
+///    timers, Refresh and the online check work as always.
+struct Chain {
+    /// The last scan the monitor ran.
+    last: Option<Window>,
+    /// Scans in the current streak that lost events.
+    level: u32,
+    /// When the streak last counted an overflow.
+    streak_at: Option<Instant>,
+    grace: Duration,
+    backoff: Duration,
+    /// A postponed full rescan.
+    retry: Option<Instant>,
+    /// The watcher reported changed paths since the last full rescan.
+    edited: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    start: Instant,
+    end: Instant,
+    /// Lost events in it were counted already.
+    counted: bool,
+}
+
+impl Chain {
+    fn new(grace: Duration, backoff: Duration) -> Chain {
+        Chain {
+            last: None,
+            level: 0,
+            streak_at: None,
+            grace,
+            backoff,
+            retry: None,
+            edited: false,
+        }
+    }
+
+    /// A scan ran from `start` to now.
+    fn scanned(&mut self, start: Instant) {
+        self.last = Some(Window {
+            start,
+            end: Instant::now(),
+            counted: false,
+        });
+    }
+
+    /// Events reported lost at `at`: queue the full rescan they need.
+    fn lost(&mut self, at: Instant, pending: &mut Pending, config: &MonitorConfig) {
+        let grace = self.grace;
+        let during = self
+            .last
+            .as_mut()
+            .filter(|w| at >= w.start && at <= w.end + grace);
+        let Some(window) = during else {
+            // Not caused by a scan of ours: real changes were lost.
+            self.level = 0;
+            self.streak_at = None;
+            pending.full = true;
+            pending.debounce(config);
+            return;
+        };
+        if window.counted {
+            return;
+        }
+        window.counted = true;
+        if self
+            .streak_at
+            .is_some_and(|t| at.saturating_duration_since(t) > self.backoff * 2)
+        {
+            self.level = 0;
+        }
+        self.level += 1;
+        self.streak_at = Some(at);
+        match self.level {
+            1 => {
+                pending.full = true;
+                pending.debounce(config);
+            }
+            2 => {
+                tracing::info!(
+                    minutes = self.backoff.as_secs() / 60,
+                    "events lost again during a rescan; rescanning later"
+                );
+                self.retry.get_or_insert(Instant::now() + self.backoff);
+            }
+            _ if self.edited => {
+                // Real changes may be among the lost events.
+                self.retry.get_or_insert(Instant::now() + self.backoff);
+            }
+            _ => tracing::warn!(
+                "this library's own scans overflow the watcher; \
+                 not rescanning it for that again"
+            ),
+        }
+    }
+
+    /// The postponed rescan is due: it becomes the pending one.
+    fn retry_now(&mut self, pending: &mut Pending) {
+        if self.retry.take().is_some() {
+            pending.retry = true;
+            pending.now_full();
+        }
+    }
+
+    /// A full rescan finished: `ok`, or it failed and a postponed rescan
+    /// it stood for is put back.
+    fn full_done(&mut self, ok: bool, pending: &Pending) {
+        if ok {
+            self.retry = None;
+            self.edited = false;
+        } else if pending.retry {
+            self.retry.get_or_insert(Instant::now() + self.backoff);
+        }
+    }
+
+    fn retry_due(&self) -> Option<Instant> {
+        self.retry
+    }
+}
+
 /// Drops paths inside another pending path (`a/b` when `a` is pending).
 fn outermost(paths: &BTreeSet<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -307,6 +604,8 @@ struct Pending {
     full: bool,
     first: Option<Instant>,
     due: Option<Instant>,
+    /// It stands for a postponed rescan (see [`Chain`]).
+    retry: bool,
 }
 
 impl Pending {
@@ -367,14 +666,25 @@ async fn run_library(
     let mut mode = lib.change_mode.resolve(lib.kind);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut _watcher = None;
+    let mut pending = Pending::default();
+    if mode == ChangeMode::Watch
+        && let reason @ WatchMode::TooManyFolders { .. } = library_watch_mode(&lib)
+    {
+        tracing::info!(library = %lib.display_name, %reason,
+            "not watching library; checking it every {} minutes instead", ChangeMode::SHARE_MINUTES);
+        mode = ChangeMode::Every(ChangeMode::SHARE_MINUTES);
+    }
     if mode == ChangeMode::Watch {
         let root = lib.path.clone();
-        let fail = config.fail_watch;
+        let watch_config = config.clone();
+        let fake_scans = config
+            .fake_overflow_on_scan
+            .then(|| (id, engine.events.subscribe()));
         let started = tokio::task::spawn_blocking(move || {
-            if fail {
+            if watch_config.fail_watch {
                 return Err(notify::Error::generic("watching disabled (test)"));
             }
-            start_watcher(&root, tx)
+            start_watcher(&root, tx, &watch_config, fake_scans)
         })
         .await;
         match started {
@@ -390,6 +700,17 @@ async fn run_library(
             }
         }
     }
+    if mode != ChangeMode::Manual {
+        // Watching (armed) or on a timer: one full rescan catches up with
+        // what changed while nothing looked. Debounced, so lost events the
+        // watcher reads just after arming merge into it.
+        pending.full = true;
+        pending.debounce(&config);
+    }
+    let mut chain = Chain::new(
+        config.debounce,
+        config.minute * u32::from(ChangeMode::SHARE_MINUTES),
+    );
     let mut timer = match mode {
         ChangeMode::Every(m) => {
             let period = config.minute * u32::from(m.max(1));
@@ -402,7 +723,6 @@ async fn run_library(
     let mut probe = tokio::time::interval(config.probe_every);
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut online: Option<bool> = None;
-    let mut pending = Pending::default();
 
     loop {
         crate::fsx::faults::checkpoint_at(TaskName::Monitor, "library");
@@ -430,23 +750,44 @@ async fn run_library(
                     online = Some(now_online);
                 }
             }
+            () = sleep_until(chain.retry_due()) => {
+                if online != Some(false) {
+                    chain.retry_now(&mut pending);
+                } else {
+                    chain.retry = None;
+                }
+            }
             () = tick(&mut timer) => {
                 if online != Some(false) {
                     pending.now_full();
                 }
             }
             msg = rx.recv(), if _watcher.is_some() => match msg {
-                Some(WatchMsg::Paths(paths)) => {
+                Some(WatchMsg::Paths(paths, kind)) => {
                     let rels: Vec<String> =
                         paths.iter().filter_map(|p| relevant(&lib.path, p)).collect();
+                    tracing::debug!(library = %id, ?kind, ?paths, ?rels, "watcher event");
                     if !rels.is_empty() {
+                        chain.edited = true;
                         pending.add(rels, &config);
                     }
                 }
-                Some(WatchMsg::Lost(why)) => {
+                Some(WatchMsg::Lost(why, at)) => {
                     tracing::warn!(library = %lib.display_name, %why, "watcher lost events; rescanning the library");
-                    pending.full = true;
-                    pending.debounce(&config);
+                    chain.lost(at, &mut pending, &config);
+                    let now = Instant::now();
+                    tracing::debug!(
+                        library = %id,
+                        level = chain.level,
+                        lost_ago = ?now.saturating_duration_since(at),
+                        last_scan_ago = ?chain.last.map(|w| (
+                            now.saturating_duration_since(w.start),
+                            now.saturating_duration_since(w.end),
+                        )),
+                        retry_in = ?chain.retry.map(|t| t.saturating_duration_since(now)),
+                        full = pending.full,
+                        "lost events counted"
+                    );
                 }
                 None => _watcher = None,
             },
@@ -456,6 +797,9 @@ async fn run_library(
                     pending.clear();
                     continue;
                 }
+                let started = Instant::now();
+                tracing::debug!(library = %id, full = pending.full, paths = ?pending.paths,
+                    retry = pending.retry, edited = chain.edited, "monitor rescan");
                 let result = if pending.full {
                     engine.rescan(id, cancel.child_token()).await
                 } else {
@@ -463,6 +807,13 @@ async fn run_library(
                         .rescan_paths(id, outermost(&pending.paths), cancel.child_token())
                         .await
                 };
+                if !matches!(result, Err(CoreError::AlreadyScanning(_))) {
+                    chain.scanned(started);
+                    if pending.full {
+                        // A successful full rescan covers a postponed one.
+                        chain.full_done(result.is_ok(), &pending);
+                    }
+                }
                 match result {
                     Err(CoreError::AlreadyScanning(_)) => {
                         pending.due = Some(Instant::now() + config.busy_retry);

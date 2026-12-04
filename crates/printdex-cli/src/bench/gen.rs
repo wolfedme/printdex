@@ -1,11 +1,24 @@
 //! Deterministic synthetic model library, shaped like real collections:
 //! category folders, model folders with part subfolders, cover images,
 //! loose files, mixed formats and casing, non-ASCII names.
+//!
+//! The engine splits any folder model that holds a 3MF into single-file
+//! models (see `printdex_core::grouping`), so 3MFs are only written where
+//! that is the intended shape: a project folder `<name>/<name>.3mf` (with an
+//! optional `<name>.stl` of the same stem, which merges into the same
+//! model) or a loose `.3mf` in a category folder. Folders of STL/OBJ parts
+//! never get a 3MF. The reported model count is the engine's own grouping
+//! of the generated files.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+
+use printdex_core::fs::RealFs;
+use printdex_core::grouping::group_models;
+use printdex_core::walk::walk_library;
+use tokio_util::sync::CancellationToken;
 
 /// What to generate.
 #[derive(Clone, Debug)]
@@ -17,7 +30,11 @@ pub struct GenSpec {
 /// What was generated.
 #[derive(Clone, Debug, Default)]
 pub struct GenReport {
+    /// Models the engine finds in the generated library
+    /// ([`printdex_core::grouping::group_models`]).
     pub models: u64,
+    /// Model folders and project folders written (not loose files).
+    pub model_dirs: u64,
     pub parts: u64,
     pub assets: u64,
     pub bytes: u64,
@@ -93,15 +110,15 @@ pub fn generate(root: &Path, spec: &GenSpec) -> std::io::Result<GenReport> {
         let words: Vec<&str> = (0..n_words).map(|_| pick(&mut rng, &vocab)).collect();
         words_used.extend(words.iter().map(|w| w.to_string()));
 
-        // About 5 % of parts are loose files directly in a category folder.
+        // A quarter of the models are loose files directly in a category
+        // folder (about 5 % of parts, as folders hold several each).
         if rng.f32() < 0.25 {
             loose += 1;
             let name = format!("{} {loose}", words.join("_"));
-            let ext = extension(&mut rng);
+            let ext = extension(&mut rng, true);
             let rel = format!("{category}/{name}.{ext}");
             report.bytes += write_part(root, &rel, &ext, &mut rng)?;
             report.parts += 1;
-            report.models += 1;
             left -= 1;
             continue;
         }
@@ -114,10 +131,29 @@ pub fn generate(root: &Path, spec: &GenSpec) -> std::io::Result<GenReport> {
             name = format!("{} {n}", words.join(" "));
         }
         let model_dir = format!("{category}/{name}");
+        report.model_dirs += 1;
+
+        // A project folder: one 3MF and maybe an STL of the same stem.
+        if rng.f32() < PROJECT_SHARE {
+            let ext3 = cased("3mf", &mut rng);
+            let rel = format!("{model_dir}/{name}.{ext3}");
+            report.bytes += write_part(root, &rel, &ext3, &mut rng)?;
+            let mut parts = 1;
+            if left > 1 && rng.bool() {
+                let ext = cased("stl", &mut rng);
+                let rel = format!("{model_dir}/{name}.{ext}");
+                report.bytes += write_part(root, &rel, &ext, &mut rng)?;
+                parts = 2;
+            }
+            report.parts += parts;
+            left -= parts;
+            continue;
+        }
+
         let parts = rng.u64(1..=12).min(left);
         let part_folder = (rng.f32() < 0.4).then(|| pick(&mut rng, PART_FOLDERS));
         for k in 0..parts {
-            let ext = extension(&mut rng);
+            let ext = extension(&mut rng, false);
             let rel = match part_folder {
                 Some(f) => format!("{model_dir}/{f}/part_{k}.{ext}"),
                 None => format!("{model_dir}/part_{k}.{ext}"),
@@ -131,25 +167,37 @@ pub fn generate(root: &Path, spec: &GenSpec) -> std::io::Result<GenReport> {
             report.bytes += write(root, &format!("{model_dir}/README.md"), readme.as_bytes())?;
             report.assets += 2;
         }
-        report.models += 1;
         report.parts += parts;
         left -= parts;
     }
 
+    let walked = walk_library(&RealFs, root, &CancellationToken::new())
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    report.models = group_models(&walked.files).len() as u64;
     report.words = words_used.into_iter().collect();
     Ok(report)
 }
 
-/// 85 % STL, 10 % 3MF, 5 % OBJ; one in ten upper-case.
-fn extension(rng: &mut fastrand::Rng) -> String {
+/// Share of model folders that are project folders (a 3MF), tuned so 3MFs
+/// are about 10 % of all parts.
+const PROJECT_SHARE: f32 = 0.42;
+
+/// For loose files: 85 % STL, 10 % 3MF, 5 % OBJ. For parts in a model
+/// folder (no 3MF allowed): 94 % STL, 6 % OBJ. One in ten upper-case.
+fn extension(rng: &mut fastrand::Rng, allow_3mf: bool) -> String {
     let r = rng.f32();
-    let ext = if r < 0.85 {
-        "stl"
-    } else if r < 0.95 {
+    let ext = if allow_3mf && r < 0.10 {
         "3mf"
+    } else if r < 0.94 {
+        "stl"
     } else {
         "obj"
     };
+    cased(ext, rng)
+}
+
+/// `ext`, upper-cased one time in ten.
+fn cased(ext: &str, rng: &mut fastrand::Rng) -> String {
     if rng.f32() < 0.1 {
         ext.to_ascii_uppercase()
     } else {
@@ -191,4 +239,38 @@ fn write(root: &Path, rel: &str, bytes: &[u8]) -> std::io::Result<u64> {
     }
     fs::File::create(&path)?.write_all(bytes)?;
     Ok(bytes.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_model_count_matches_grouping() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = GenSpec {
+            parts: 2000,
+            seed: 7,
+        };
+        let report = generate(dir.path(), &spec).unwrap();
+        assert_eq!(report.parts, 2000);
+
+        let walked = walk_library(&RealFs, dir.path(), &CancellationToken::new()).unwrap();
+        let grouped = group_models(&walked.files).len() as u64;
+        assert_eq!(report.models, grouped);
+        // 3MFs no longer split model folders into single files.
+        assert!(
+            grouped as f64 >= 0.9 * report.model_dirs as f64,
+            "{grouped} models from {} folders",
+            report.model_dirs
+        );
+
+        let threemf = walked
+            .files
+            .iter()
+            .filter(|f| f.rel_path.to_ascii_lowercase().ends_with(".3mf"))
+            .count() as f64;
+        let share = threemf / report.parts as f64;
+        assert!((0.06..0.14).contains(&share), "3MF share {share}");
+    }
 }

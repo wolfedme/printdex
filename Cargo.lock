@@ -4825,6 +4825,7 @@ dependencies = [
  "fluent-bundle",
  "iced",
  "image",
+ "indexmap 2.14.2",
  "jiff 1.0.0",
  "minisign-verify",
  "opener",

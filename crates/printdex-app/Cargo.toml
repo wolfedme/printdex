@@ -22,6 +22,8 @@ clap.workspace = true
 directories.workspace = true
 fluent-bundle.workspace = true
 iced.workspace = true
+# The multi-selection: click order with O(1) membership.
+indexmap.workspace = true
 minisign-verify.workspace = true
 serde_json.workspace = true
 velopack.workspace = true

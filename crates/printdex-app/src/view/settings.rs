@@ -6,7 +6,7 @@ use iced::widget::{
     Space, column, container, pick_list, row, scrollable, text, text_input, tooltip,
 };
 use iced::{Alignment, Element, Length};
-use printdex_core::{ChangeMode, Library, LibraryKind, ScanPhase};
+use printdex_core::{ChangeMode, Library, LibraryKind, ScanPhase, WatchMode};
 
 use super::widgets::{self, icon_button, segmented};
 use crate::app::{App, Message, SettingsSection, rename_id};
@@ -273,6 +273,11 @@ pub fn mode_choices() -> Vec<ModeChoice> {
 /// What Printdex does for `lib` right now ("Network share, checked every
 /// 15 minutes").
 pub fn change_summary(lib: &Library) -> String {
+    summary_for(lib, printdex_core::monitor::library_watch_mode(lib))
+}
+
+/// [`change_summary`] when the monitor's preflight for `lib` says `watch`.
+pub(crate) fn summary_for(lib: &Library, watch: WatchMode) -> String {
     let kind = match lib.kind {
         LibraryKind::Local => t("kind-local"),
         LibraryKind::Network => t("kind-network"),
@@ -287,6 +292,13 @@ pub fn change_summary(lib: &Library) -> String {
             ],
         ),
         ChangeMode::Manual => t_args("change-now-manual", &[("kind", Arg::str(kind))]),
+        _ if watch != WatchMode::Watch => t_args(
+            "change-now-too-many",
+            &[
+                ("kind", Arg::str(kind)),
+                ("minutes", Arg::count(u64::from(ChangeMode::SHARE_MINUTES))),
+            ],
+        ),
         _ => t_args("change-now-watch", &[("kind", Arg::str(kind))]),
     }
 }
