@@ -351,10 +351,8 @@ pub(crate) fn sanitize_at(mut file: SidecarFile, model_key: &str, now: i64) -> S
         clip(&mut a.notes);
         clean_settings(&mut a.settings);
         attempts.push(a);
-        if attempts.len() == MAX_ATTEMPTS {
-            break;
-        }
     }
+    keep_newest_attempts(&mut attempts);
     if let Some(r) = &mut file.recipe {
         r.updated_at = stamp(r.updated_at);
         clean_settings(&mut r.settings);
@@ -387,8 +385,10 @@ pub(crate) fn sanitize(file: SidecarFile, model_key: &str) -> SidecarFile {
 }
 
 /// A model's name for [`sanitize`]: its path in its library and kind.
+/// The path is NFC, so a library seen as NFD on one system and NFC on
+/// another gives its attempts the same ids (#208).
 pub(crate) fn model_key(rel_path: &str, kind: ModelKind) -> String {
-    format!("{}:{rel_path}", kind.as_str())
+    format!("{}:{}", kind.as_str(), crate::paths::path_key(rel_path))
 }
 
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
@@ -427,12 +427,45 @@ pub fn model_for(rel: &str) -> Option<(String, ModelKind)> {
     Some((path, ModelKind::SingleFile))
 }
 
+/// Keeps the newest [`MAX_ATTEMPTS`] attempts (by print time), in their
+/// order.
+fn keep_newest_attempts(attempts: &mut Vec<SidecarAttempt>) {
+    if attempts.len() <= MAX_ATTEMPTS {
+        return;
+    }
+    let mut times: Vec<i64> = attempts.iter().map(|a| a.printed_at).collect();
+    times.sort_unstable_by(|a, b| b.cmp(a));
+    let cut = times.get(MAX_ATTEMPTS - 1).copied().unwrap_or(i64::MIN);
+    // Ties at the cut are taken from the end of the list until the cap.
+    let mut at_cut = MAX_ATTEMPTS - times.iter().take_while(|t| **t > cut).count();
+    let mut keep: Vec<bool> = attempts
+        .iter()
+        .rev()
+        .map(|a| {
+            if a.printed_at > cut {
+                true
+            } else if a.printed_at == cut && at_cut > 0 {
+                at_cut -= 1;
+                true
+            } else {
+                false
+            }
+        })
+        .collect();
+    keep.reverse();
+    let mut k = keep.into_iter();
+    attempts.retain(|_| k.next().unwrap_or(false));
+}
+
 /// The current data of model `id` as a sidecar file.
 pub async fn snapshot(db: &Db, id: ModelId, install: Uuid) -> Result<Option<SidecarFile>> {
     let (Some(org), Some(data)) = (db.organize(id).await?, db.model_data(id).await?) else {
         return Ok(None);
     };
     let mut file = SidecarFile::from_data(install, id, &org, &data);
+    // Capped like an import, so a model with more prints than that doesn't
+    // read back as different and get rewritten on every scan (#208).
+    keep_newest_attempts(&mut file.attempts);
     file.number = db.model_number(id).await?;
     Ok(Some(file))
 }
@@ -1025,6 +1058,33 @@ mod tests {
         assert!(once.attempts.iter().all(|a| Uuid::parse_str(&a.id).is_ok()));
         assert_eq!(once.recipe.as_ref().unwrap().from_attempt, None);
         assert_eq!(sanitize_at(once.clone(), "m", now), once);
+    }
+
+    #[test]
+    fn model_key_ignores_unicode_spelling() {
+        assert_eq!(
+            model_key("Bu\u{0308}cher/a.stl", ModelKind::SingleFile),
+            model_key("B\u{00fc}cher/a.stl", ModelKind::SingleFile)
+        );
+    }
+
+    #[test]
+    fn the_newest_attempts_are_kept_in_order() {
+        // Oldest first, then one very old print at the end; ties at the cut.
+        let mut a: Vec<SidecarAttempt> = (0..MAX_ATTEMPTS as i64 + 3)
+            .map(|i| att(&i.to_string(), 10 + i))
+            .collect();
+        a.push(att("old", 1));
+        keep_newest_attempts(&mut a);
+        assert_eq!(a.len(), MAX_ATTEMPTS);
+        assert_eq!(a.first().unwrap().printed_at, 13, "the three oldest went");
+        assert!(a.iter().all(|x| x.id != "old"));
+        assert!(a.windows(2).all(|w| w[0].printed_at < w[1].printed_at));
+        let mut tied: Vec<SidecarAttempt> = (0..MAX_ATTEMPTS + 2)
+            .map(|i| att(&i.to_string(), 7))
+            .collect();
+        keep_newest_attempts(&mut tied);
+        assert_eq!(tied.len(), MAX_ATTEMPTS);
     }
 
     #[test]

@@ -14,6 +14,10 @@ pub struct Baseline {
     /// A slower result than `baseline` by more than this share fails
     /// (0.2 = 20 %).
     pub tolerance: f64,
+    /// The first scan's own tolerance: a cold walk of a fresh tree varies
+    /// far more on CI runners (1067–1989 ms for the same commit, #198).
+    #[serde(default = "first_scan_tolerance")]
+    pub initial_scan_tolerance: f64,
     /// Differences under these never count, so tiny numbers don't flap.
     pub slack_ms: u64,
     pub slack_us: u64,
@@ -22,6 +26,10 @@ pub struct Baseline {
     /// When false, regressions against `baseline` are reported but don't
     /// fail (budgets always fail).
     pub enforce_regressions: bool,
+}
+
+fn first_scan_tolerance() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,6 +135,13 @@ pub fn compare(report: &BenchReport, b: &Baseline) -> Vec<Finding> {
     let Some(base) = &b.baseline else {
         return out;
     };
+    let tolerance = |metric: &str| {
+        if metric == "initial_scan_ms" {
+            b.tolerance.max(b.initial_scan_tolerance)
+        } else {
+            b.tolerance
+        }
+    };
     let timings: [(&'static str, u64, u64, u64); 8] = [
         (
             "initial_scan_ms",
@@ -168,7 +183,7 @@ pub fn compare(report: &BenchReport, b: &Baseline) -> Vec<Finding> {
         ("chip_ms", report.chip_ms, base.chip_ms, b.slack_ms),
     ];
     for (metric, now, was, slack) in timings {
-        let limit = (was as f64 * (1.0 + b.tolerance)).max((was + slack) as f64);
+        let limit = (was as f64 * (1.0 + tolerance(metric))).max((was + slack) as f64);
         if now as f64 > limit {
             out.push(Finding {
                 metric,
@@ -204,6 +219,7 @@ mod tests {
                 settle_ms: None,
             },
             tolerance: 0.2,
+            initial_scan_tolerance: 1.0,
             slack_ms: 10,
             slack_us: 2000,
             baseline: base,
@@ -268,6 +284,17 @@ mod tests {
         let f = compare(&r, &baseline(Some(report()), false));
         assert_eq!(f.len(), 1);
         assert!(!f[0].fails);
+    }
+
+    #[test]
+    fn first_scan_has_its_own_wider_tolerance() {
+        let mut r = report();
+        r.initial_scan_ms = 1900; // +90 %: CI runner noise on a cold walk
+        assert!(compare(&r, &baseline(Some(report()), true)).is_empty());
+        r.initial_scan_ms = 2100; // +110 %
+        let f = compare(&r, &baseline(Some(report()), true));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].metric, "initial_scan_ms");
     }
 
     #[test]

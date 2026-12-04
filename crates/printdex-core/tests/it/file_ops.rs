@@ -462,6 +462,26 @@ async fn cross_drive_move_full_target_cleans_up() {
     assert_eq!(f.engine.model(id).await.unwrap().unwrap().rel_path, "Hook");
 }
 
+/// A rolled-back move takes away the folders it made for its targets
+/// (#154 F1), and keeps folders that were already there.
+#[tokio::test]
+async fn rolled_back_move_removes_the_folders_it_made() {
+    let f = Fx::new(&["Hook/hook.stl", "Vase/vase.stl", "Storage/Bin/bin.stl"]).await;
+    let hook = f.find("Hook").await;
+    let vase = f.find("Vase").await;
+    // Vase's move fails; Hook is put back.
+    let _a = faults::arm(f.root(), Op::Rename, 1, Action::Fail(ErrorKind::Other));
+    let r = f
+        .engine
+        .move_models(&[hook, vase], f.lib.id, "Storage/New/Deep")
+        .await;
+    assert!(r.is_err());
+    assert!(f.root().join("Hook/hook.stl").exists());
+    assert!(f.root().join("Vase/vase.stl").exists());
+    assert!(!f.root().join("Storage/New").exists());
+    assert!(f.root().join("Storage/Bin/bin.stl").exists());
+}
+
 #[tokio::test]
 async fn rollback_that_fails_leaves_db_matching_disk() {
     let f = Fx::new(&["Hook/hook.stl", "Vase/vase.stl", "Storage/Bin/bin.stl"]).await;
@@ -882,6 +902,69 @@ async fn partly_failed_trash_keeps_the_model() {
     let d = f.engine.model(hook).await.unwrap().unwrap();
     assert!(d.missing_since.is_none());
     assert_eq!(last_op_state(&f).await, OpState::Failed);
+}
+
+/// A trash that took the sidecar but not the model writes the sidecar
+/// again from the database (#154 F2).
+#[tokio::test]
+async fn partly_failed_trash_writes_the_sidecar_again() {
+    let f = Fx::new(&["Misc/hook.stl", "Misc/Sub/x.stl"]).await;
+    let hook = f.find("hook").await;
+    f.engine.set_notes(hook, "keep me").await.unwrap();
+    f.engine.flush_sidecars().await;
+    let side = f.root().join("Misc/.hook.stl.printdex.toml");
+    assert!(side.exists());
+    let bin = f.dir.path().join(".test-trash");
+    let _to_bin = {
+        let bin = bin.clone();
+        faults::arm(
+            f.root(),
+            Op::Trash,
+            0,
+            Action::Instead(Box::new(move |p| {
+                fs::create_dir_all(&bin)?;
+                fs::rename(p, bin.join("0"))
+            })),
+        )
+    };
+    let _fail = faults::arm(f.root(), Op::Trash, 1, Action::Fail(ErrorKind::Other));
+    assert!(f.engine.trash_models(&[hook]).await.is_err());
+    f.engine.flush_sidecars().await;
+    assert!(fs::read_to_string(&side).unwrap().contains("keep me"));
+}
+
+/// A trashed model that can't come back from the trash when a later one
+/// fails is rescanned, so the database doesn't still show it (#154 F3).
+#[tokio::test]
+async fn stuck_trash_rollback_rescans_the_model() {
+    let f = Fx::new(&["Hook/hook.stl", "Vase/vase.stl"]).await;
+    let hook = f.find("Hook").await;
+    let vase = f.find("Vase").await;
+    f.engine.set_notes(hook, "keep").await.unwrap();
+    let bin = f.dir.path().join(".test-trash");
+    // Hook goes to the test trash, where the real restore can't find it.
+    let _to_bin = {
+        let bin = bin.clone();
+        faults::arm(
+            f.root(),
+            Op::Trash,
+            0,
+            Action::Instead(Box::new(move |p| {
+                fs::create_dir_all(&bin)?;
+                fs::rename(p, bin.join("0"))
+            })),
+        )
+    };
+    let _fail = faults::arm(f.root(), Op::Trash, 1, Action::Fail(ErrorKind::Other));
+    assert!(f.engine.trash_models(&[hook, vase]).await.is_err());
+    assert!(!f.root().join("Hook").exists());
+    let d = f.engine.model(hook).await.unwrap().unwrap();
+    assert!(
+        d.missing_since.is_some(),
+        "Hook is in the trash, so it's missing"
+    );
+    let v = f.engine.model(vase).await.unwrap().unwrap();
+    assert!(v.missing_since.is_none());
 }
 
 /// Sends what the fixture's actions trash to a `.test-trash` folder
