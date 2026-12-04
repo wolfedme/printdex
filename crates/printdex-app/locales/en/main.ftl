@@ -1032,9 +1032,35 @@ queue-pop-less = One fewer
 queue-pop-more = One more
 queue-pop-save = Save
 queue-pop-remove = Remove from queue
-queue-pop-close = Close
+queue-pop-cancel = Cancel
+queue-pop-add = { $count ->
+    [one] Add to queue
+   *[other] Add { $n } prints to queue
+}
+queue-pop-place = Place in queue
+queue-place-next = Next up
+queue-place-end = At the end
+queue-place-after = After…
+queue-pop-after-tip = Choose the model it follows
+queue-pop-parts = Parts
+queue-pop-note = Note
+queue-pop-note-placeholder = Optional
 queue-pop-loading = Reading the queue…
 files-favourite = Favourite
 files-unfavourite = Unfavourite
 status-key-queue = Queue
 status-key-favourite = Favourite
+
+## Print queue: model page and Log a print
+queue-header-add = Add to queue
+queue-header-in = In queue · #{ $place }
+queue-header-options = Queue options
+queue-pane-title = In the queue
+queue-pane-place = Place
+queue-pane-left = { $left } of { $wanted } left
+queue-pane-parts = Parts
+queue-pane-whole = Whole model
+queue-pane-note = Note
+queue-pane-edit = Edit
+log-queue-line = Takes one off the queue ({ $left } of { $wanted } left)
+log-queue-only-success = Only a successful print counts.

@@ -26,6 +26,7 @@ mod whats_new;
 mod widgets;
 
 pub use anim::Indicator;
+pub(crate) use model::part_groups;
 pub use organize::notes_editor_id;
 
 use focus::button;

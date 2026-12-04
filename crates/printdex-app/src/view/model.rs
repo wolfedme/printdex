@@ -256,6 +256,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     .align_y(Alignment::Center);
     let current = d.parts.get(part);
     let gone = d.missing_since.is_some();
+    let favourite = app.org.data_for(d.id).is_some_and(|data| data.favourite);
     let compact = app.compact();
     let reveal = app
         .model_path(&d.rel_path)
@@ -282,6 +283,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                             .font(theme::FONT_DATA)
                             .color(p.n.ink_3)
                             .wrapping(text::Wrapping::None),
+                        super::queue_popover::header_star(p, d.id, favourite),
                     ]
                     .spacing(theme::S4)
                     .align_y(Alignment::Center),
@@ -302,6 +304,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                 file_actions(p, gone, app.targets_read_only()),
                 restore_button(app, p, d.id),
                 open_button(app, p, open),
+                super::queue_popover::header_button(app, p, d.id, compact),
                 log_button(p, app.prints.form.is_none()),
             ]
             .spacing(theme::S4)
@@ -490,12 +493,17 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         (Some(f), _) => side
             .push(prints::form(app, p, f))
             .push(Space::new().height(FOOT_ROOM)),
-        (None, Some(data)) => side
-            // The core loop first: how to print it, how it went.
-            .push(prints::recipe_card(p, data))
-            .push(prints::print_log(app, p, data))
-            .push(organize)
-            .push(details),
+        (None, Some(data)) => {
+            // What is planned, then the core loop: how to print it, how
+            // it went.
+            if let Some(item) = app.page_entry() {
+                side = side.push(super::queue_popover::side_pane(p, item, SIDE_WIDTH));
+            }
+            side.push(prints::recipe_card(p, data))
+                .push(prints::print_log(app, p, data))
+                .push(organize)
+                .push(details)
+        }
         (None, None) => side.push(organize).push(details),
     };
     // As the log form leaves, the column it covered fades back (170ms,
@@ -519,6 +527,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         hint(p, "T", t("status-key-tag")),
         hint(p, "N", t("status-key-notes")),
         hint(p, "L", t("status-key-log")),
+        hint(p, "Q", t("status-key-queue")),
     ]
     .spacing(theme::S6)
     .align_y(Alignment::Center);

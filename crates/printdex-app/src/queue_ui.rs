@@ -1,14 +1,14 @@
-//! Queueing and starring from the library (print queue design §7.1): the
-//! card buttons, Q / Shift+Q / F, the selection bar's bulk actions, the
-//! toast with Undo, and the entry popover's state (its view is in
-//! `view/queue_popover.rs`).
+//! Queueing and starring (print queue design §7.1-§7.3): the card buttons,
+//! the model page's header and "In the queue" pane, Q / Shift+Q / F, the
+//! selection bar's bulk actions, the toast with Undo, and the entry
+//! popover's state (its view is in `view/queue_popover.rs`).
 
 use std::sync::Arc;
 
 use iced::Task;
 use printdex_core::{AttemptResult, CoreError, ModelId, Place, QueueItem, QueueOptions};
 
-use crate::app::{App, Message, Screen};
+use crate::app::{App, Message, ModelView, Screen};
 use crate::i18n::{Arg, t, t_args};
 use crate::prints::Pr;
 
@@ -23,6 +23,23 @@ pub struct QueueUi {
     /// A quick add finished: its toast waits for results that show the
     /// model's new place ("Added to queue · #6").
     pending: Option<ModelId>,
+    /// The open model's entry, for its header button and side pane.
+    pub page: Option<PageEntry>,
+}
+
+impl QueueUi {
+    /// The results a quick add's toast waited for failed: no toast.
+    pub fn forget_pending(&mut self) {
+        self.pending = None;
+    }
+}
+
+/// The open model's place in the queue, as last read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageEntry {
+    pub model: ModelId,
+    /// `None` when it isn't queued.
+    pub item: Option<QueueItem>,
 }
 
 /// "Added to queue · #6" with Undo, in the undo toast's place.
@@ -39,6 +56,8 @@ pub struct QueueToast {
 pub enum Anchor {
     /// The Queue button of a card or list row.
     Card,
+    /// The model page's "Add to queue" split button.
+    Header,
 }
 
 /// The "Add to print queue" / entry popover.
@@ -55,6 +74,11 @@ pub struct QueuePopover {
     /// The other active entries, next up first, with their names (for
     /// "After…"); `None` until the queue has been read.
     pub queued: Option<Vec<(ModelId, String)>>,
+    /// The model's parts by file name (one per part, whatever its
+    /// formats); `None` until read.
+    pub parts: Option<Vec<String>>,
+    /// The "After…" list is open.
+    pub after_open: bool,
 }
 
 impl QueuePopover {
@@ -66,7 +90,80 @@ impl QueuePopover {
             anchor,
             before: None,
             queued: None,
+            parts: None,
+            after_open: false,
         }
+    }
+
+    /// The entries "After…" offers: every other active one.
+    pub fn after_choices(&self) -> &[(ModelId, String)] {
+        self.queued.as_deref().unwrap_or_default()
+    }
+
+    /// The name of the entry it goes after, when "After…" is picked.
+    pub fn after_name(&self) -> Option<String> {
+        let Place::After(m) = self.opts.place else {
+            return None;
+        };
+        self.after_choices()
+            .iter()
+            .find(|(id, _)| *id == m)
+            .map(|(_, name)| name.clone())
+    }
+
+    /// Parts get checkboxes only when there is more than one.
+    pub fn shows_parts(&self) -> bool {
+        self.parts.as_ref().is_some_and(|p| p.len() > 1)
+    }
+
+    /// Whether `part` is to be printed (no parts listed: all of them).
+    pub fn part_on(&self, part: &str) -> bool {
+        self.opts.parts.is_empty() || self.opts.parts.iter().any(|p| p == part)
+    }
+
+    /// Applies a change to the options. Save, Remove and Close are the
+    /// app's.
+    pub fn pick(&mut self, msg: PopMsg) {
+        match msg {
+            PopMsg::Amount(n) => self.opts.wanted = n.clamp(1, MAX_AMOUNT),
+            PopMsg::Place(place) => {
+                self.opts.place = place;
+                self.after_open = false;
+            }
+            PopMsg::AfterList(open) => {
+                // Picking "After…" starts at the end: after the last one.
+                if open
+                    && !matches!(self.opts.place, Place::After(_))
+                    && let Some((last, _)) = self.after_choices().last()
+                {
+                    self.opts.place = Place::After(*last);
+                }
+                self.after_open = open && !self.after_choices().is_empty();
+            }
+            PopMsg::Part(name, on) => self.set_part(&name, on),
+            PopMsg::Note(note) => self.opts.note = note,
+            PopMsg::Save | PopMsg::Remove | PopMsg::Close => {}
+        }
+    }
+
+    fn set_part(&mut self, name: &str, on: bool) {
+        let Some(all) = &self.parts else {
+            return;
+        };
+        let mut chosen: Vec<String> = all
+            .iter()
+            .filter(|p| if *p == name { on } else { self.part_on(p) })
+            .cloned()
+            .collect();
+        // At least one part stays on.
+        if chosen.is_empty() {
+            return;
+        }
+        // All of them is the whole model.
+        if chosen.len() == all.len() {
+            chosen.clear();
+        }
+        self.opts.parts = chosen;
     }
 
     /// Fills in the entry's current options and the queue order from the
@@ -77,17 +174,20 @@ impl QueuePopover {
         for item in items {
             let id = item.entry.model;
             if id == self.model {
-                if self.existing {
-                    let opts = QueueOptions {
-                        wanted: item.entry.wanted.clamp(1, MAX_AMOUNT),
-                        // Its current place, so saving doesn't move it.
-                        place: previous.map_or(Place::Next, Place::After),
-                        parts: item.entry.parts.clone(),
-                        note: item.entry.note.clone(),
-                    };
-                    self.before = Some(opts.clone());
-                    self.opts = opts;
+                let opts = QueueOptions {
+                    wanted: item.entry.wanted.clamp(1, MAX_AMOUNT),
+                    // Its current place, so saving doesn't move it.
+                    place: previous.map_or(Place::Next, Place::After),
+                    parts: item.entry.parts.clone(),
+                    note: item.entry.note.clone(),
+                };
+                // Queued after all (what the screen showed was older): it
+                // edits the entry, from the entry unless already changed.
+                if self.existing || self.opts == QueueOptions::default() {
+                    self.opts = opts.clone();
                 }
+                self.existing = true;
+                self.before = Some(opts);
             } else {
                 others.push((id, item.hit.name.clone()));
             }
@@ -162,6 +262,8 @@ pub enum QKey {
 pub enum PopMsg {
     Amount(u32),
     Place(Place),
+    /// Open or close the "After…" list.
+    AfterList(bool),
     Part(String, bool),
     Note(String),
     Save,
@@ -199,6 +301,12 @@ pub enum Qu {
     Key(QKey),
     /// The active queue, read for the popover of this model.
     Loaded(ModelId, Result<Vec<QueueItem>, Arc<CoreError>>),
+    /// The model's part names, read for its popover.
+    Parts(ModelId, Vec<String>),
+    /// The active queue, read for the model page of this model.
+    PageLoaded(ModelId, Result<Vec<QueueItem>, Arc<CoreError>>),
+    /// A star didn't save: these models go back to `was`.
+    FavouriteFailed(Vec<ModelId>, bool, Arc<CoreError>),
     Done(Result<Done, Arc<CoreError>>),
     HideToast(u64),
 }
@@ -207,6 +315,28 @@ impl From<Qu> for Message {
     fn from(q: Qu) -> Message {
         Message::Queue(q)
     }
+}
+
+/// The popover's confirm button for a new entry: "Add to queue", "Add 3
+/// prints to queue" (prints of this one model).
+pub fn add_label(n: u32) -> String {
+    t_args(
+        "queue-pop-add",
+        &[
+            ("count", Arg::count(u64::from(n))),
+            ("n", Arg::str(crate::format::group(u64::from(n)))),
+        ],
+    )
+}
+
+/// Part names of a model, one per part: the file name of each group's
+/// first format (as the model page's part tiles group them).
+pub fn part_names(detail: &printdex_core::ModelDetail) -> Vec<String> {
+    crate::view::part_groups(&detail.parts)
+        .iter()
+        .filter_map(|g| g.first().and_then(|&i| detail.parts.get(i)))
+        .map(|pt| crate::format::file_name(&pt.rel_path).to_owned())
+        .collect()
 }
 
 /// "Added 3 to queue", "2 were already queued", or both.
@@ -259,8 +389,34 @@ impl App {
         !picked.is_empty() && starred == picked.len()
     }
 
-    /// `id`'s place in the queue, from the results.
+    /// The open model's entry, once read; `None` when it isn't queued.
+    pub fn page_entry(&self) -> Option<&QueueItem> {
+        let page = self.queue.page.as_ref()?;
+        match self.screen {
+            Screen::Model(id) if id == page.model => page.item.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Reads the open model's entry.
+    pub(crate) fn load_page_entry(&self, id: ModelId) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { engine.queue_order().await.map_err(Arc::new) },
+            move |r| Message::Queue(Qu::PageLoaded(id, r)),
+        )
+    }
+
+    /// `id`'s place in the queue: the model page's read, else the results.
     fn queue_place(&self, id: ModelId) -> Option<u32> {
+        if let Some(page) = &self.queue.page
+            && page.model == id
+            && self.screen == Screen::Model(id)
+        {
+            return page.item.as_ref().map(|i| i.place);
+        }
         self.search
             .hits
             .iter()
@@ -293,7 +449,16 @@ impl App {
                 .action_targets()
                 .first()
                 .map(|&id| Qu::ToggleFavourite(id).into()),
-            // Cards only: the model page has its own queue button.
+            // The model page: its header's split button.
+            QKey::Queue | QKey::Options if matches!(self.model, Some(ModelView::Loaded { .. })) => {
+                let Screen::Model(id) = self.screen else {
+                    return None;
+                };
+                Some(match key {
+                    QKey::Queue => Qu::Quick(id).into(),
+                    _ => Qu::Options(id).into(),
+                })
+            }
             _ if self.screen != Screen::Library => None,
             QKey::Queue if several => Some(Qu::AddPicked.into()),
             QKey::Queue => self.selected.map(|id| Qu::Quick(id).into()),
@@ -327,11 +492,22 @@ impl App {
     }
 
     /// New results arrived: a quick add waiting for its place gets its
-    /// toast. Only results asked for after the add finished get here.
+    /// toast. Only results asked for after the add finished get here. On
+    /// the model page the page's own read says it instead.
     pub(crate) fn queue_results(&mut self) -> Task<Message> {
-        let Some(id) = self.queue.pending.take() else {
+        let Some(id) = self
+            .queue
+            .pending
+            .filter(|id| self.screen != Screen::Model(*id))
+        else {
             return Task::none();
         };
+        self.queue.pending = None;
+        self.added_toast(id)
+    }
+
+    /// "Added to queue · #6" with Undo.
+    fn added_toast(&mut self, id: ModelId) -> Task<Message> {
         let text = match self.queue_place(id) {
             Some(place) => t_args("queue-added", &[("place", Arg::str(place.to_string()))]),
             None => t("queue-added-plain"),
@@ -341,15 +517,44 @@ impl App {
 
     fn open_popover(&mut self, id: ModelId) -> Task<Message> {
         let existing = self.queue_place(id).is_some();
-        self.queue.popover = Some(QueuePopover::new(id, existing, Anchor::Card));
+        let anchor = if self.screen == Screen::Model(id) {
+            Anchor::Header
+        } else {
+            Anchor::Card
+        };
+        let mut pop = QueuePopover::new(id, existing, anchor);
+        let detail = match &self.model {
+            Some(ModelView::Loaded { detail, .. }) if detail.id == id => Some(detail),
+            _ => None,
+        };
+        pop.parts = detail.map(part_names);
+        let read_parts = pop.parts.is_none();
+        self.queue.popover = Some(pop);
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
-        // Read once, when it opens: the queue reads files for its grams.
-        Task::perform(
-            async move { engine.queue().await.map_err(Arc::new) },
-            move |r| Message::Queue(Qu::Loaded(id, r)),
-        )
+        // Read once, when it opens, so the place it shows stays put.
+        let queue = {
+            let engine = engine.clone();
+            Task::perform(
+                async move { engine.queue_order().await.map_err(Arc::new) },
+                move |r| Message::Queue(Qu::Loaded(id, r)),
+            )
+        };
+        let parts = if read_parts {
+            Task::perform(
+                async move {
+                    match engine.model(id).await {
+                        Ok(Some(d)) => part_names(&d),
+                        _ => Vec::new(),
+                    }
+                },
+                move |names| Message::Queue(Qu::Parts(id, names)),
+            )
+        } else {
+            Task::none()
+        };
+        Task::batch([queue, parts])
     }
 
     fn run_step(&self, step: Step, done: Done) -> Task<Message> {
@@ -377,14 +582,17 @@ impl App {
         };
         Task::perform(
             async move {
-                match ids.as_slice() {
+                let r = match ids.as_slice() {
                     [one] => engine.set_favourite(*one, on).await,
                     _ => engine.set_favourites(&ids, on).await.map(|_| ()),
-                }
-                .map(|()| Done::Quiet)
-                .map_err(Arc::new)
+                };
+                (ids, r)
             },
-            |r| Message::Queue(Qu::Done(r)),
+            move |(ids, r)| match r {
+                Ok(()) => Message::Queue(Qu::Done(Ok(Done::Quiet))),
+                // Nothing was written: the stars go back.
+                Err(e) => Message::Queue(Qu::FavouriteFailed(ids, !on, Arc::new(e))),
+            },
         )
     }
 
@@ -414,8 +622,46 @@ impl App {
                 }
                 Task::none()
             }
-            Qu::Loaded(_, Err(e)) => {
-                self.queue.popover = None;
+            Qu::Loaded(id, Err(e)) => {
+                if self.queue.popover.as_ref().is_some_and(|p| p.model == id) {
+                    self.queue.popover = None;
+                }
+                self.show_error(&e);
+                Task::none()
+            }
+            Qu::Parts(id, names) => {
+                if let Some(p) = &mut self.queue.popover
+                    && p.model == id
+                {
+                    p.parts = Some(names);
+                }
+                Task::none()
+            }
+            Qu::PageLoaded(id, result) => {
+                if self.screen != Screen::Model(id) {
+                    return Task::none();
+                }
+                let waiting = self.queue.pending == Some(id);
+                match result {
+                    Ok(items) => {
+                        let item = items.into_iter().find(|i| i.entry.model == id);
+                        self.queue.page = Some(PageEntry { model: id, item });
+                        if waiting {
+                            self.queue.pending = None;
+                            return self.added_toast(id);
+                        }
+                    }
+                    Err(e) => {
+                        if waiting {
+                            self.queue.pending = None;
+                        }
+                        self.show_error(&e);
+                    }
+                }
+                Task::none()
+            }
+            Qu::FavouriteFailed(ids, was, e) => {
+                self.show_favourite(&ids, was);
                 self.show_error(&e);
                 Task::none()
             }
@@ -462,6 +708,9 @@ impl App {
                 Done::Quick(id) => {
                     // Ask again so the toast can say where it went.
                     self.queue.pending = Some(id);
+                    if self.screen == Screen::Model(id) {
+                        return self.load_page_entry(id);
+                    }
                     let ticket = self.search.refresh();
                     self.run_search(ticket)
                 }
@@ -482,15 +731,11 @@ impl App {
             return Task::none();
         };
         match msg {
-            PopMsg::Amount(n) => p.opts.wanted = n.clamp(1, MAX_AMOUNT),
-            PopMsg::Place(place) => p.opts.place = place,
-            PopMsg::Part(name, on) => {
-                p.opts.parts.retain(|n| *n != name);
-                if on {
-                    p.opts.parts.push(name);
-                }
-            }
-            PopMsg::Note(note) => p.opts.note = note,
+            PopMsg::Amount(_)
+            | PopMsg::Place(_)
+            | PopMsg::AfterList(_)
+            | PopMsg::Part(..)
+            | PopMsg::Note(_) => p.pick(msg),
             PopMsg::Close => self.queue.popover = None,
             PopMsg::Save => {
                 if !p.ready() {
@@ -753,5 +998,136 @@ mod tests {
         assert_eq!(many_text(3, 3), "Added 3 to queue");
         assert_eq!(many_text(0, 2), "2 were already queued");
         assert_eq!(many_text(3, 5), "Added 3 to queue · 2 were already queued");
+    }
+
+    #[test]
+    fn popover_after_lists_other_entries_only() {
+        let first = queued("first", 1);
+        let me = queued("me", 2);
+        let last = queued("last", 3);
+        let items = [item(&first, 1, 1), item(&me, 1, 2), item(&last, 1, 3)];
+        let mut p = QueuePopover::new(me.id, true, Anchor::Header);
+        p.loaded(&items);
+        let names: Vec<&str> = p.after_choices().iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, ["first", "last"], "never after itself");
+        assert_eq!(p.opts.place, Place::After(first.id));
+        assert_eq!(p.after_name().as_deref(), Some("first"));
+        // Picking After… starts at the end and opens the list.
+        let mut p = QueuePopover::new(ModelId::new(), false, Anchor::Header);
+        assert!(p.after_choices().is_empty(), "nothing to go after yet");
+        p.loaded(&items);
+        assert_eq!(p.after_choices().len(), 3, "a new entry can go after any");
+        p.pick(PopMsg::AfterList(true));
+        assert_eq!(p.opts.place, Place::After(last.id));
+        assert!(p.after_open);
+        p.pick(PopMsg::Place(Place::After(first.id)));
+        assert_eq!(p.opts.place, Place::After(first.id));
+        assert!(!p.after_open, "a pick closes the list");
+    }
+
+    #[test]
+    fn popover_finds_an_entry_the_screen_did_not_know() {
+        let me = queued("me", 1);
+        let mut p = QueuePopover::new(me.id, false, Anchor::Header);
+        p.loaded(&[item(&me, 3, 1)]);
+        assert!(p.existing, "Save edits it, Remove shows");
+        assert_eq!(p.opts.wanted, 3);
+        assert_eq!(p.opts.place, Place::Next, "and it stays where it is");
+        assert!(matches!(p.save_plan().0, Step::Update(..)));
+    }
+
+    #[test]
+    fn popover_hides_parts_for_single_part() {
+        let mut p = QueuePopover::new(ModelId::new(), false, Anchor::Header);
+        assert!(!p.shows_parts(), "unknown until read");
+        p.parts = Some(vec!["body.stl".into()]);
+        assert!(!p.shows_parts());
+        p.parts = Some(vec!["body.stl".into(), "ring.stl".into()]);
+        assert!(p.shows_parts());
+        // All on by default (empty: the whole model).
+        assert!(p.part_on("body.stl") && p.part_on("ring.stl"));
+        p.pick(PopMsg::Part("ring.stl".into(), false));
+        assert_eq!(p.opts.parts, ["body.stl"]);
+        assert!(!p.part_on("ring.stl"));
+        // The last part stays on.
+        p.pick(PopMsg::Part("body.stl".into(), false));
+        assert_eq!(p.opts.parts, ["body.stl"]);
+        // All on again is the whole model.
+        p.pick(PopMsg::Part("ring.stl".into(), true));
+        assert!(p.opts.parts.is_empty());
+    }
+
+    #[test]
+    fn q_keys_work_on_the_model_page() {
+        let mut a = app();
+        let id = model_open(&mut a);
+        assert!(matches!(
+            a.route_key(QKey::Queue),
+            Some(Message::Queue(Qu::Quick(m))) if m == id
+        ));
+        assert!(matches!(
+            a.route_key(QKey::Options),
+            Some(Message::Queue(Qu::Options(m))) if m == id
+        ));
+        let _ = a.update(Qu::Options(id).into());
+        let p = a.queue.popover.as_ref().expect("popover open");
+        assert_eq!(p.anchor, Anchor::Header);
+        assert_eq!(p.parts.as_deref(), Some(&["a.stl".to_owned()][..]));
+        // The page knows it is queued: Q opens its entry.
+        let _ = a.update(Qu::Pop(PopMsg::Close).into());
+        let h = queued("open", 4);
+        let h = printdex_core::ModelHit { id, ..h };
+        let _ = a.update(Qu::PageLoaded(id, Ok(vec![item(&h, 2, 4)])).into());
+        assert_eq!(a.page_entry().map(|i| i.place), Some(4));
+        let _ = a.update(Qu::Quick(id).into());
+        let p = a.queue.popover.as_ref().expect("opens the entry");
+        assert!(p.existing);
+    }
+
+    #[test]
+    fn failed_favourite_puts_the_star_back() {
+        let mut a = app();
+        let h = hit("a");
+        let id = h.id;
+        deliver(&mut a, vec![h]);
+        let _ = a.update(Qu::ToggleFavourite(id).into());
+        assert!(a.search.hits[0].favourite);
+        let e = Arc::new(CoreError::TextTooLong);
+        let _ = a.update(Qu::FavouriteFailed(vec![id], false, e).into());
+        assert!(!a.search.hits[0].favourite, "the star goes back");
+    }
+
+    #[test]
+    fn failed_read_closes_only_its_popover() {
+        let mut a = app();
+        let h = hit("a");
+        let id = h.id;
+        deliver(&mut a, vec![h]);
+        let _ = a.update(Qu::Options(id).into());
+        let e = Arc::new(CoreError::TextTooLong);
+        let _ = a.update(Qu::Loaded(ModelId::new(), Err(e.clone())).into());
+        assert!(a.queue.popover.is_some(), "another model's read");
+        let _ = a.update(Qu::Loaded(id, Err(e)).into());
+        assert!(a.queue.popover.is_none());
+    }
+
+    #[test]
+    fn failed_search_drops_the_waiting_toast() {
+        let mut a = app();
+        let h = hit("a");
+        let id = h.id;
+        deliver(&mut a, vec![h.clone()]);
+        let _ = a.update(Qu::Done(Ok(Done::Quick(id))).into());
+        let ticket = a.search.refresh();
+        let e = Arc::new(CoreError::TextTooLong);
+        let _ = a.update(Message::Results(ticket, Err(e)));
+        deliver(&mut a, vec![h]);
+        assert!(a.visible_queue_toast().is_none());
+    }
+
+    #[test]
+    fn save_label_counts_prints() {
+        assert_eq!(add_label(1), "Add to queue");
+        assert_eq!(add_label(3), "Add 3 prints to queue");
     }
 }

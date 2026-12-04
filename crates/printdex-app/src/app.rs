@@ -1057,6 +1057,8 @@ impl App {
             // A newer query started: drop these before any other work.
             Message::Results(ticket, _) if !self.search.is_current(&ticket) => Task::none(),
             Message::Libraries(Err(e)) | Message::Results(_, Err(e)) => {
+                // A quick add's toast waited for these results.
+                self.queue.forget_pending();
                 self.show_error(&e);
                 self.search.loading = false;
                 Task::none()
@@ -1238,7 +1240,11 @@ impl App {
                 operation::select_all(search_id()),
             ]),
             Message::Escape if self.queue.popover.is_some() => {
-                self.queue.popover = None;
+                // The "After…" list first, then the popover.
+                match &mut self.queue.popover {
+                    Some(p) if p.after_open => p.after_open = false,
+                    _ => self.queue.popover = None,
+                }
                 Task::none()
             }
             Message::Escape if self.whats_new.is_some() => {
@@ -1494,7 +1500,11 @@ impl App {
                 if self.restore.model.model != Some(id) {
                     self.restore.model = crate::restore_ui::ModelRestore::default();
                 }
-                Task::batch([self.load_model(id), self.load_data(id)])
+                Task::batch([
+                    self.load_model(id),
+                    self.load_data(id),
+                    self.load_page_entry(id),
+                ])
             }
             Message::ModelLoaded(id, result) => {
                 // A load for a model that is no longer on screen is stale.
@@ -1591,11 +1601,9 @@ impl App {
                 _ => Task::none(),
             },
             Message::Back => {
-                self.screen = Screen::Library;
-                self.model = None;
-                self.org.cancel_edits();
-                self.prints.reset();
-                Task::none()
+                // A log started from the queue goes back to it.
+                let to = self.prints.return_to.take().unwrap_or(Screen::Library);
+                self.leave_model(to)
             }
             Message::SettingsChanged(settings) => {
                 let mut old = self.settings;
@@ -1751,6 +1759,16 @@ impl App {
             everything,
         });
         Task::batch(tasks)
+    }
+
+    /// Leaves the model view for `to`.
+    pub(crate) fn leave_model(&mut self, to: Screen) -> Task<Message> {
+        self.screen = to;
+        self.model = None;
+        self.org.cancel_edits();
+        self.prints.reset();
+        self.queue.popover = None;
+        Task::none()
     }
 
     pub(crate) fn load_model(&self, id: ModelId) -> Task<Message> {
@@ -1923,7 +1941,16 @@ impl App {
             // Badges, stars and the Favourites count follow the queue.
             EngineEvent::QueueChanged => {
                 let ticket = self.search.refresh();
-                Task::batch([self.run_search(ticket), self.load_lists()])
+                let page = match self.screen {
+                    Screen::Model(id) => self.load_page_entry(id),
+                    _ => Task::none(),
+                };
+                Task::batch([
+                    self.run_search(ticket),
+                    self.load_lists(),
+                    page,
+                    self.reload_queue_line(),
+                ])
             }
             EngineEvent::SidecarForeign { library } => {
                 let name = self
@@ -4512,6 +4539,37 @@ pub(crate) mod tests {
         assert!(a.prints.form.is_none());
         assert_eq!(a.prints.fresh, Some(attempt));
         assert_eq!(a.prints.toast.as_deref(), Some("Attempt 4 saved"));
+    }
+
+    #[tokio::test]
+    async fn log_from_another_screen_returns_there_after_save() {
+        let mut a = app();
+        let id = ModelId::new();
+        let _ = a.update(Message::Prints(Pr::LogFrom(id, Screen::Filament)));
+        assert_eq!(a.screen, Screen::Model(id));
+        assert!(a.prints.form.is_none(), "waits for the model's data");
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));
+        let _ = a.update(Message::Org(crate::org::Org::DataLoaded(
+            id,
+            Ok(Some(Box::new(petg_data()))),
+        )));
+        let f = a.prints.form.as_ref().expect("the log opens");
+        assert_eq!(f.material, "PETG", "prefilled from the recipe");
+        let attempt = printdex_core::AttemptId::new();
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            attempt,
+            "Attempt 1 saved".into(),
+        ))))));
+        assert_eq!(a.screen, Screen::Filament, "back where it started");
+        // Logged from the model page itself: it stays.
+        let mut a = app();
+        model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            attempt,
+            "Attempt 1 saved".into(),
+        ))))));
+        assert!(matches!(a.screen, Screen::Model(_)));
     }
 
     #[test]

@@ -286,8 +286,11 @@ where
         shell: &mut Shell<'_, Message>,
     ) {
         let bounds = layout.bounds();
+        // An unavailable cursor is over a menu opened from this one (the
+        // popover's "After…" list): not a click outside.
         if let Event::Mouse(mouse::Event::ButtonPressed(_)) = event
             && let Some(msg) = &self.on_dismiss
+            && cursor.position().is_some()
             && !cursor.is_over(bounds)
             && !cursor.is_over(self.button)
         {
@@ -296,6 +299,18 @@ where
         self.menu.as_widget_mut().update(
             self.tree, event, layout, cursor, renderer, clipboard, shell, &bounds,
         );
+    }
+
+    /// A dropdown inside the menu opens over it.
+    fn overlay<'c>(
+        &'c mut self,
+        layout: Layout<'c>,
+        renderer: &Renderer,
+    ) -> Option<overlay::Element<'c, Message, Theme, Renderer>> {
+        let bounds = layout.bounds();
+        self.menu
+            .as_widget_mut()
+            .overlay(self.tree, layout, renderer, &bounds, Vector::ZERO)
     }
 
     fn mouse_interaction(

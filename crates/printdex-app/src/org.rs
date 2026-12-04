@@ -296,6 +296,7 @@ impl App {
                         return Task::batch([
                             self.viewer.set_material(material).map(Message::Viewer),
                             self.load_model_sync(id),
+                            self.data_arrived(id, true),
                         ]);
                     }
                     Ok(None) => {
@@ -305,7 +306,7 @@ impl App {
                     }
                     Err(e) => self.show_error(&e),
                 }
-                Task::none()
+                self.data_arrived(id, false)
             }
             Org::StartTag => {
                 if self.open_model().is_none() {

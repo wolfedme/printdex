@@ -817,3 +817,19 @@ async fn import_attempt_never_counts() {
     assert!(f.attempt(0, counted).await.queue_count);
     assert_eq!(f.attempt(0, counted).await.notes, "edited");
 }
+
+#[tokio::test]
+async fn queue_order_matches_queue_without_grams() {
+    let f = Fx::new().await;
+    f.add(1).await;
+    f.add_at(0, Place::Next).await;
+    let full = f.e.queue().await.unwrap();
+    let light = f.e.queue_order().await.unwrap();
+    let ids = |q: &[printdex_core::QueueItem]| {
+        q.iter()
+            .map(|i| (i.entry.model, i.place, i.left))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&light), ids(&full));
+    assert!(light.iter().all(|i| i.grams_per_print.is_none()));
+}

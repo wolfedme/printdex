@@ -127,14 +127,14 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
             .style(move |_| p.chip()),
         );
     }
-    if hit.queue_place.is_some() || hit.part_count > 1 {
-        well = well.push(
-            container(tags)
-                .padding(theme::S3)
-                .height(Length::Fill)
-                .align_y(Alignment::End),
-        );
-    }
+    // Every overlay layer is always there (empty or faded out), so the
+    // buttons keep their place in the stack and their widget state.
+    well = well.push(
+        container(tags)
+            .padding(theme::S3)
+            .height(Length::Fill)
+            .align_y(Alignment::End),
+    );
     // Top right: a favourite's star at rest; the star and Queue buttons
     // fade in over it while hovered or under the cursor. The card keeps
     // its size either way.
@@ -145,12 +145,14 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
             .width(Length::Fill)
             .align_x(Alignment::End)
     };
-    if hit.favourite && shown < 1.0 {
-        well = well.push(top_right(super::queue_popover::rest_star(
-            p.faded(1.0 - shown),
+    well = well.push(if hit.favourite {
+        top_right(super::queue_popover::rest_star(
+            p.faded((1.0 - shown).max(0.0)),
             theme::ICON,
-        )));
-    }
+        ))
+    } else {
+        top_right(Space::new().into())
+    });
     if shown > 0.0 {
         well = well.push(top_right(super::queue_popover::actions(
             app,

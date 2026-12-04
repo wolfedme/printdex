@@ -796,6 +796,9 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
             ]
             .spacing(theme::S1),
         );
+        if let Some(line) = f.queue {
+            body = body.push(queue_line(p, f, line));
+        }
         if f.prefilled && !f.settings_folded() {
             body = body.push(
                 row![
@@ -1430,4 +1433,43 @@ fn folded_settings<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
     .style(move |_, status| p.button_secondary(status))
     .on_press(pr(Pr::ShowSettings))
     .into()
+}
+
+/// "Takes one off the queue (2 of 4 left)" with its switch: on for a
+/// success that covers the entry, off for the other outcomes (only a
+/// success counts, so the switch only moves then).
+fn queue_line<'a>(p: Palette, f: &LogForm, line: printdex_core::QueueLine) -> Element<'a, Message> {
+    let switchable = f.queue_switchable();
+    let label = t_args(
+        "log-queue-line",
+        &[
+            ("left", Arg::str(line.left.to_string())),
+            ("wanted", Arg::str(line.wanted.to_string())),
+        ],
+    );
+    let switch = super::focus::toggler(f.queue_on)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle_maybe(switchable.then_some(|on| pr(Pr::QueueOn(on))));
+    let mut col = column![
+        row![
+            icons::icon(Icon::List, theme::ICON_DENSE, p.n.ink_2),
+            text(label)
+                .size(theme::SIZE_CAPTION)
+                .color(if switchable { p.n.ink } else { p.n.ink_2 })
+                .width(Length::Fill),
+            switch,
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(theme::S1);
+    if f.outcome.is_some() && !switchable {
+        col = col.push(
+            text(t("log-queue-only-success"))
+                .size(theme::SIZE_DATA)
+                .color(p.n.ink_3),
+        );
+    }
+    col.into()
 }

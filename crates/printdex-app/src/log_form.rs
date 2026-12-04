@@ -8,7 +8,8 @@ use iced::widget::text_editor;
 use printdex_core::model_data::{self, Range};
 use printdex_core::{
     Adhesion, Attempt, AttemptId, AttemptResult, CoreError, FilamentId, Material, NewAttempt,
-    PartOverride, PrefillRow, PrintSettings, Recipe, RecipeNote, SpoolId, SpoolUse, Supports,
+    PartOverride, PrefillRow, PrintSettings, QueueLine, Recipe, RecipeNote, SpoolId, SpoolUse,
+    Supports,
 };
 
 use crate::i18n::{Arg, t, t_args};
@@ -120,6 +121,15 @@ pub struct LogForm {
     pub spools_touched: bool,
     /// Recipe editor: the filament it is printed with.
     pub recipe_filament: Option<FilamentId>,
+    /// Log and edit: the model's active queue entry, for "Takes one off
+    /// the queue (2 of 4 left)"; `None` when it isn't queued.
+    pub queue: Option<QueueLine>,
+    /// The switch on that line: on only for a success, and then as the
+    /// user left it, else as the entry's parts suggest.
+    pub queue_on: bool,
+    /// The user's own setting of the switch (made while Success was
+    /// picked); it outlasts a detour through another outcome.
+    queue_choice: Option<bool>,
 }
 
 /// `0.2` → `"0.20"` for layer heights, `"0.4"` for nozzles: short and exact.
@@ -325,7 +335,45 @@ impl LogForm {
             spools: Vec::new(),
             spools_touched: false,
             recipe_filament: None,
+            queue: None,
+            queue_on: false,
+            queue_choice: None,
         }
+    }
+
+    /// Sets the queue line (read when the form opens).
+    pub fn set_queue(&mut self, line: Option<QueueLine>) {
+        self.queue = line;
+        self.sync_queue();
+    }
+
+    /// Picks how the print went; the queue switch follows.
+    pub fn set_outcome(&mut self, outcome: AttemptResult) {
+        self.outcome = Some(outcome);
+        self.sync_queue();
+    }
+
+    /// The user flips "Takes one off the queue". Only a success counts,
+    /// so the switch only moves while Success is picked.
+    pub fn toggle_queue(&mut self, on: bool) {
+        if self.queue.is_some() && self.outcome == Some(AttemptResult::Success) {
+            self.queue_choice = Some(on);
+            self.sync_queue();
+        }
+    }
+
+    /// Whether the switch can be flipped now.
+    pub fn queue_switchable(&self) -> bool {
+        self.queue.is_some() && self.outcome == Some(AttemptResult::Success)
+    }
+
+    fn sync_queue(&mut self) {
+        self.queue_on = match self.queue {
+            Some(line) if self.outcome == Some(AttemptResult::Success) => {
+                self.queue_choice.unwrap_or(line.default_on)
+            }
+            _ => false,
+        };
     }
 
     fn fill(&mut self, s: &PrintSettings) {
@@ -382,6 +430,9 @@ impl LogForm {
         f.date = date_text(a.printed_at);
         f.duration = a.duration_min.map(format_duration).unwrap_or_default();
         f.notes = text_editor::Content::with_text(&a.notes);
+        // Whether it counted is the user's earlier choice: a failed print
+        // edited to Success counts only once the switch is turned on.
+        f.queue_choice = Some(a.queue_count);
         f.spools = a
             .spools
             .iter()
@@ -639,7 +690,7 @@ impl LogForm {
             notes: self.notes_text(),
             parts: Vec::new(),
             spools: self.spool_uses()?,
-            queue_count: false,
+            queue_count: self.queue_on,
         })
     }
 
@@ -658,6 +709,13 @@ impl LogForm {
             duration_min: self.duration_min()?,
             notes: self.notes_text(),
             spools: self.spool_uses()?,
+            // Without a line (not queued, or its entry is done) the link
+            // stays as it was; the engine drops it if it is no success.
+            queue_count: if self.queue.is_some() {
+                self.queue_on
+            } else {
+                a.queue_count
+            },
             ..a.clone()
         })
     }
@@ -951,5 +1009,106 @@ mod tests {
         let mut r = LogForm::recipe(None, &[]);
         r.apply_prefill(&rows);
         assert!(r.spools.is_empty());
+    }
+
+    fn line(default_on: bool) -> QueueLine {
+        QueueLine {
+            left: 2,
+            wanted: 4,
+            default_on,
+        }
+    }
+
+    #[test]
+    fn log_form_queue_switch_defaults() {
+        // Success, and the print covers the entry: on, and it counts.
+        let mut f = LogForm::log(None, None);
+        f.set_queue(Some(line(true)));
+        assert!(!f.queue_on, "nothing picked yet");
+        f.set_outcome(AttemptResult::Success);
+        assert!(f.queue_on);
+        assert!(f.new_attempt().unwrap().queue_count);
+        // Partial: off, and it doesn't count.
+        f.set_outcome(AttemptResult::Partial);
+        assert!(!f.queue_on);
+        assert!(!f.new_attempt().unwrap().queue_count);
+        f.set_outcome(AttemptResult::Failed);
+        assert!(!f.queue_on);
+        // Only some of the entry's parts: off, even for Success.
+        let mut f = LogForm::log(None, None);
+        f.set_outcome(AttemptResult::Success);
+        f.set_queue(Some(line(false)));
+        assert!(!f.queue_on);
+        assert!(!f.new_attempt().unwrap().queue_count);
+        // Not queued: no line, never counts.
+        let mut f = LogForm::log(None, None);
+        f.set_outcome(AttemptResult::Success);
+        assert!(f.queue.is_none());
+        assert!(!f.new_attempt().unwrap().queue_count);
+    }
+
+    #[test]
+    fn switch_survives_outcome_toggle_back_to_success_only_if_user_set() {
+        // Left alone, it follows the outcome back to on.
+        let mut f = LogForm::log(None, None);
+        f.set_queue(Some(line(true)));
+        f.set_outcome(AttemptResult::Success);
+        f.set_outcome(AttemptResult::Partial);
+        f.set_outcome(AttemptResult::Success);
+        assert!(f.queue_on);
+        // Turned off for a spare: it stays off after a detour.
+        f.toggle_queue(false);
+        f.set_outcome(AttemptResult::Failed);
+        assert!(!f.queue_on);
+        f.set_outcome(AttemptResult::Success);
+        assert!(!f.queue_on, "the user's choice survives");
+        // Turned on for some of the parts: on again after a detour.
+        let mut f = LogForm::log(None, None);
+        f.set_queue(Some(line(false)));
+        f.set_outcome(AttemptResult::Success);
+        f.toggle_queue(true);
+        assert!(f.queue_on);
+        f.set_outcome(AttemptResult::Partial);
+        assert!(!f.queue_on);
+        f.toggle_queue(true);
+        assert!(!f.queue_on, "only a success can count");
+        f.set_outcome(AttemptResult::Success);
+        assert!(f.queue_on);
+        // A failed attempt edited to Success doesn't count until the user
+        // turns the switch on.
+        let a = Attempt {
+            id: AttemptId::new(),
+            printed_at: 1_700_000_000_123,
+            result: AttemptResult::Failed,
+            settings: PrintSettings::default(),
+            duration_min: None,
+            notes: String::new(),
+            parts: vec![],
+            photos: vec![],
+            number: 1,
+            updated_at: 0,
+            spools: vec![],
+            queue_count: false,
+        };
+        let mut f = LogForm::edit(&a);
+        f.set_queue(Some(line(true)));
+        f.set_outcome(AttemptResult::Success);
+        assert!(!f.queue_on);
+        assert!(!f.updated(&a).unwrap().queue_count);
+        f.toggle_queue(true);
+        assert!(f.updated(&a).unwrap().queue_count);
+        // A counted success edited to Failed and back keeps counting.
+        let counted = Attempt {
+            result: AttemptResult::Success,
+            queue_count: true,
+            ..a.clone()
+        };
+        let mut f = LogForm::edit(&counted);
+        f.set_queue(Some(line(true)));
+        assert!(f.queue_on);
+        f.set_outcome(AttemptResult::Failed);
+        assert!(!f.updated(&counted).unwrap().queue_count);
+        f.set_outcome(AttemptResult::Success);
+        assert!(f.updated(&counted).unwrap().queue_count);
     }
 }

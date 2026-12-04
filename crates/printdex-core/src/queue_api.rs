@@ -163,6 +163,13 @@ impl Engine {
         self.queue_items(entries, true).await
     }
 
+    /// The active queue as [`Engine::queue`] gives it, but without grams,
+    /// so no model file is read: for the model page and the entry popover.
+    pub async fn queue_order(&self) -> Result<Vec<QueueItem>> {
+        let entries = self.db.queue_entries().await?;
+        self.queue_items(entries, false).await
+    }
+
     /// Done entries, newest done first, at most `limit`.
     pub async fn queue_done(&self, limit: u32) -> Result<Vec<QueueItem>> {
         let entries = self.db.queue_done_entries(limit).await?;
