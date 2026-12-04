@@ -1629,10 +1629,12 @@ impl App {
                 }
             }
             PageMsg::Remove(id) => {
-                let Some(at) = b.index(id) else {
+                let Some((at, name)) = b
+                    .index(id)
+                    .and_then(|at| Some((at, b.items.get(at)?.hit.name.clone())))
+                else {
                     return Task::none();
                 };
-                let name = b.items[at].hit.name.clone();
                 b.take(id);
                 // The cursor stays on the row that took its place.
                 if b.cursor == Some(id) {
