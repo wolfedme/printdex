@@ -1222,3 +1222,29 @@ async fn unstar_after_star_syncs() {
     assert!(!starred(&fx.a.engine, "dragon").await);
     assert!(!starred(&fx.b.engine, "dragon").await);
 }
+
+#[tokio::test]
+async fn undo_of_remove_syncs() {
+    let fx = OwnCopies::new("").await;
+    let da = fx.a.model("dragon").await;
+    fx.a.engine
+        .queue_add(da, &opts(4, "red", &[]))
+        .await
+        .unwrap();
+    let print = NewAttempt {
+        queue_count: true,
+        ..attempt("")
+    };
+    fx.a.engine.log_attempt(da, &print).await.unwrap();
+    fx.a.engine.log_attempt(da, &print).await.unwrap();
+    fx.round().await;
+    let snap = fx.a.engine.queue_remove(da).await.unwrap().unwrap();
+    fx.round().await;
+    assert!(queue_item(&fx.b.engine, "dragon").await.is_none());
+    fx.a.engine.queue_restore(&snap).await.unwrap();
+    fx.round().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        let d = queue_item(e, "dragon").await.unwrap();
+        assert_eq!((d.counted, d.left, d.entry.note.as_str()), (2, 2, "red"));
+    }
+}

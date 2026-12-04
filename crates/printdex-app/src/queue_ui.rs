@@ -9,7 +9,7 @@ use std::sync::Arc;
 use iced::Task;
 use printdex_core::{
     AttemptResult, CoreError, Material, MaterialStock, ModelHit, ModelId, Place, PrintableFormat,
-    QueueItem, QueueOptions,
+    QueueItem, QueueOptions, QueueSnapshot, Queued,
 };
 
 use crate::app::{App, Message, ModelView, Screen};
@@ -27,9 +27,9 @@ pub const MAX_AMOUNT: u32 = 99;
 pub struct QueueUi {
     pub popover: Option<QueuePopover>,
     pub toast: Option<QueueToast>,
-    /// A quick add finished: its toast waits for results that show the
-    /// model's new place ("Added to queue · #6").
-    pending: Option<ModelId>,
+    /// A model was queued: its toast (with this undo) waits for results
+    /// that show the model's new place ("Added to queue · #6").
+    pending: Option<(ModelId, QueueUndo)>,
     /// The open model's entry, for its header button and side pane.
     pub page: Option<PageEntry>,
     /// The queue page.
@@ -227,14 +227,16 @@ impl QueuePopover {
 }
 
 /// How to take back a queue change.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum QueueUndo {
     /// A model that wasn't queued was added: take it off.
     Added(ModelId),
     /// An entry was edited: put these options (and its place) back.
     Edited(ModelId, QueueOptions),
-    /// An entry was removed: queue it again as it was.
-    Removed(ModelId, QueueOptions),
+    /// An entry was removed, or a done one reopened or an active one
+    /// changed by an add: put it back exactly as it was, counted prints
+    /// and done included.
+    Restore(QueueSnapshot),
 }
 
 impl QueueUndo {
@@ -243,19 +245,63 @@ impl QueueUndo {
         match self {
             QueueUndo::Added(m) => Step::Remove(*m),
             QueueUndo::Edited(m, opts) => Step::Update(*m, opts.clone()),
-            QueueUndo::Removed(m, opts) => Step::Add(*m, opts.clone()),
+            QueueUndo::Restore(s) => Step::Restore(s.clone()),
         }
     }
 }
 
 /// One engine queue write.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Add(ModelId, QueueOptions),
+    /// One at the end, unless it is already queued (Q, the card button).
+    Quick(ModelId),
     Update(ModelId, QueueOptions),
     Remove(ModelId),
+    /// Puts an entry back as it was.
+    Restore(QueueSnapshot),
     Move(ModelId, Place),
     Skip(ModelId),
+}
+
+/// What an engine write answered.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StepOut {
+    Nothing,
+    /// What queueing did.
+    Queued(Queued),
+    /// The entry a remove took off, if there was one.
+    Removed(Option<QueueSnapshot>),
+}
+
+/// What to say once a write is done; the undo comes from what the engine
+/// answered, so it puts back what was really there.
+#[derive(Clone, Debug)]
+pub enum After {
+    /// A model was queued: the toast waits for its place.
+    Queued(ModelId),
+    /// Saved: this toast and undo.
+    Changed(String, QueueUndo),
+    /// Removed: the toast's Undo puts it back.
+    Removed,
+    Quiet,
+}
+
+impl After {
+    pub fn done(self, out: StepOut) -> Done {
+        match (self, out) {
+            (After::Queued(id), StepOut::Queued(q)) => match q {
+                Queued::New => Done::Quick(id, QueueUndo::Added(id)),
+                Queued::Reopened(s) | Queued::Updated(s) => Done::Quick(id, QueueUndo::Restore(s)),
+                Queued::Already => Done::Already(id),
+            },
+            (After::Removed, StepOut::Removed(Some(s))) => {
+                Done::Changed(t("queue-removed"), QueueUndo::Restore(s))
+            }
+            (After::Changed(text, undo), _) => Done::Changed(text, undo),
+            _ => Done::Quiet,
+        }
+    }
 }
 
 /// A key the queue handles.
@@ -289,8 +335,10 @@ pub enum PopMsg {
 /// A finished queue write.
 #[derive(Clone, Debug)]
 pub enum Done {
-    /// One model added from its card: the toast waits for its place.
-    Quick(ModelId),
+    /// A model was queued: the toast, with this undo, waits for its place.
+    Quick(ModelId, QueueUndo),
+    /// A quick add found it already queued: nothing changed.
+    Already(ModelId),
     /// Saved or removed from the popover; the toast's text and its undo.
     Changed(String, QueueUndo),
     /// "Add N to queue": how many were added of how many asked.
@@ -522,24 +570,32 @@ impl App {
     /// toast. Only results asked for after the add finished get here. On
     /// the model page the page's own read says it instead.
     pub(crate) fn queue_results(&mut self) -> Task<Message> {
-        let Some(id) = self
+        let Some((id, undo)) = self
             .queue
             .pending
-            .filter(|id| self.screen != Screen::Model(*id))
+            .take_if(|(id, _)| self.screen != Screen::Model(*id))
         else {
             return Task::none();
         };
-        self.queue.pending = None;
-        self.added_toast(id)
+        self.added_toast(id, undo)
     }
 
     /// "Added to queue · #6" with Undo.
-    fn added_toast(&mut self, id: ModelId) -> Task<Message> {
+    fn added_toast(&mut self, id: ModelId, undo: QueueUndo) -> Task<Message> {
         let text = match self.queue_place(id) {
             Some(place) => t_args("queue-added", &[("place", Arg::str(place.to_string()))]),
             None => t("queue-added-plain"),
         };
-        self.queue_toast(text, Some(QueueUndo::Added(id)))
+        self.queue_toast(text, Some(undo))
+    }
+
+    /// Reads `id`'s place again: the model page's entry, else the results.
+    fn reread_place(&mut self, id: ModelId) -> Task<Message> {
+        if self.screen == Screen::Model(id) {
+            return self.load_page_entry(id);
+        }
+        let ticket = self.search.refresh();
+        self.run_search(ticket)
     }
 
     fn open_popover(&mut self, id: ModelId) -> Task<Message> {
@@ -584,23 +640,25 @@ impl App {
         Task::batch([queue, parts])
     }
 
-    fn run_step(&self, step: Step, done: Done) -> Task<Message> {
+    fn run_step(&self, step: Step, after: After) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
         Task::perform(
             async move {
+                let nothing = |()| StepOut::Nothing;
                 match step {
-                    Step::Add(m, opts) => engine.queue_add(m, &opts).await,
-                    Step::Update(m, opts) => engine.queue_update(m, &opts).await,
-                    Step::Remove(m) => engine.queue_remove(m).await,
-                    Step::Move(m, place) => engine.queue_move(m, place).await,
-                    Step::Skip(m) => engine.queue_skip(m).await,
+                    Step::Add(m, opts) => engine.queue_add(m, &opts).await.map(StepOut::Queued),
+                    Step::Quick(m) => engine.queue_add_if_absent(m).await.map(StepOut::Queued),
+                    Step::Update(m, opts) => engine.queue_update(m, &opts).await.map(nothing),
+                    Step::Remove(m) => engine.queue_remove(m).await.map(StepOut::Removed),
+                    Step::Restore(s) => engine.queue_restore(&s).await.map(nothing),
+                    Step::Move(m, place) => engine.queue_move(m, place).await.map(nothing),
+                    Step::Skip(m) => engine.queue_skip(m).await.map(nothing),
                 }
-                .map(|()| done)
                 .map_err(Arc::new)
             },
-            |r| Message::Queue(Qu::Done(r)),
+            move |r| Message::Queue(Qu::Done(r.map(|out| after.done(out)))),
         )
     }
 
@@ -640,7 +698,9 @@ impl App {
                 if self.queue_place(id).is_some() {
                     return self.open_popover(id);
                 }
-                self.run_step(Step::Add(id, QueueOptions::default()), Done::Quick(id))
+                // The screen may be behind: the engine adds only when it
+                // isn't queued, and says so otherwise.
+                self.run_step(Step::Quick(id), After::Queued(id))
             }
             Qu::Options(id) => self.open_popover(id),
             Qu::Loaded(id, Ok(items)) => {
@@ -670,22 +730,16 @@ impl App {
                 if self.screen != Screen::Model(id) {
                     return Task::none();
                 }
-                let waiting = self.queue.pending == Some(id);
+                let waiting = self.queue.pending.take_if(|(m, _)| *m == id);
                 match result {
                     Ok(items) => {
                         let item = items.into_iter().find(|i| i.entry.model == id);
                         self.queue.page = Some(PageEntry { model: id, item });
-                        if waiting {
-                            self.queue.pending = None;
-                            return self.added_toast(id);
+                        if let Some((_, undo)) = waiting {
+                            return self.added_toast(id, undo);
                         }
                     }
-                    Err(e) => {
-                        if waiting {
-                            self.queue.pending = None;
-                        }
-                        self.show_error(&e);
-                    }
+                    Err(e) => self.show_error(&e),
                 }
                 Task::none()
             }
@@ -725,7 +779,7 @@ impl App {
                 let Some(undo) = self.queue.toast.take().and_then(|t| t.undo) else {
                     return Task::none();
                 };
-                self.run_step(undo.step(), Done::Quiet)
+                self.run_step(undo.step(), After::Quiet)
             }
             Qu::HideToast(seq) => {
                 if self.queue.toast.as_ref().is_some_and(|t| t.seq == seq) {
@@ -734,14 +788,16 @@ impl App {
                 Task::none()
             }
             Qu::Done(Ok(done)) => match done {
-                Done::Quick(id) => {
+                Done::Quick(id, undo) => {
                     // Ask again so the toast can say where it went.
-                    self.queue.pending = Some(id);
-                    if self.screen == Screen::Model(id) {
-                        return self.load_page_entry(id);
-                    }
-                    let ticket = self.search.refresh();
-                    self.run_search(ticket)
+                    self.queue.pending = Some((id, undo));
+                    self.reread_place(id)
+                }
+                Done::Already(id) => {
+                    // The screen was behind: say so, and catch up. Nothing
+                    // changed, so there is nothing to undo.
+                    let toast = self.queue_toast(t("queue-already-in"), None);
+                    Task::batch([toast, self.reread_place(id)])
                 }
                 Done::Changed(text, undo) => self.queue_toast(text, Some(undo)),
                 Done::Many { added, asked } => self.queue_toast(many_text(added, asked), None),
@@ -776,24 +832,22 @@ impl App {
                     return Task::none();
                 }
                 let (step, undo) = p.save_plan();
-                let done = match undo {
-                    // A new entry's toast says where it went.
-                    QueueUndo::Added(id) => Done::Quick(id),
-                    undo => Done::Changed(t("queue-saved"), undo),
+                let after = match undo {
+                    // A new entry's toast says where it went; its undo is
+                    // what the engine says was there.
+                    QueueUndo::Added(id) => After::Queued(id),
+                    undo => After::Changed(t("queue-saved"), undo),
                 };
                 self.queue.popover = None;
-                return self.run_step(step, done);
+                return self.run_step(step, after);
             }
             PopMsg::Remove => {
-                let Some(before) = p.before.clone().filter(|_| p.existing) else {
+                if !p.existing {
                     return Task::none();
-                };
+                }
                 let id = p.model;
                 self.queue.popover = None;
-                return self.run_step(
-                    Step::Remove(id),
-                    Done::Changed(t("queue-removed"), QueueUndo::Removed(id, before)),
-                );
+                return self.run_step(Step::Remove(id), After::Removed);
             }
         }
         Task::none()
@@ -1236,20 +1290,6 @@ pub fn alt_move(order: &[ModelId], index: usize, up: bool) -> Option<Place> {
     }
 }
 
-/// The options that queue `item` again as it is (Undo of a remove).
-fn options_of(board: &Board, item: &QueueItem) -> QueueOptions {
-    let at = board.index(item.entry.model).unwrap_or(0);
-    QueueOptions {
-        wanted: item.entry.wanted.clamp(1, MAX_AMOUNT),
-        place: at
-            .checked_sub(1)
-            .and_then(|prev| board.items.get(prev))
-            .map_or(Place::Next, |prev| Place::After(prev.entry.model)),
-        parts: item.entry.parts.clone(),
-        note: item.entry.note.clone(),
-    }
-}
-
 #[derive(Clone, Debug)]
 pub enum PageMsg {
     Loaded(u64, Result<PageData, Arc<CoreError>>),
@@ -1356,7 +1396,7 @@ impl App {
         b.apply_move(id, &place);
         // An answer already on its way is older than this.
         b.seq += 1;
-        self.run_step(Step::Move(id, place), Done::Quiet)
+        self.run_step(Step::Move(id, place), After::Quiet)
     }
 
     /// The table's Up/Down/Home/End.
@@ -1389,23 +1429,7 @@ impl App {
         let b = &mut self.queue.board;
         match msg {
             PageMsg::Loaded(seq, _) if seq != b.seq => {}
-            PageMsg::Loaded(_, Ok(data)) => {
-                b.items = data.items;
-                b.stock = data.stock;
-                b.done = data.done;
-                b.loaded = true;
-                if b.cursor.is_some_and(|c| b.index(c).is_none()) {
-                    b.cursor = None;
-                }
-                if b.drag.is_some_and(|d| b.index(d.model).is_none()) {
-                    b.drag = None;
-                }
-                return self.load_up_next_files();
-            }
-            PageMsg::Loaded(_, Err(e)) => {
-                b.loaded = true;
-                self.show_error(&e);
-            }
+            PageMsg::Loaded(_, r) => return self.board_loaded(r),
             PageMsg::Sort(sort) => {
                 b.drag = None;
                 b.time_menu = false;
@@ -1462,7 +1486,7 @@ impl App {
                 {
                     b.apply_move(id, &Place::After(second));
                     b.seq += 1;
-                    return self.run_step(Step::Skip(id), Done::Quiet);
+                    return self.run_step(Step::Skip(id), After::Quiet);
                 }
             }
             PageMsg::Move(id, place) => {
@@ -1497,11 +1521,9 @@ impl App {
                 }
             }
             PageMsg::Remove(id) => {
-                let Some(item) = b.item(id).cloned() else {
+                let Some(at) = b.index(id) else {
                     return Task::none();
                 };
-                let before = options_of(b, &item);
-                let at = b.index(id).unwrap_or(0);
                 b.take(id);
                 // The cursor stays on the row that took its place.
                 if b.cursor == Some(id) {
@@ -1512,10 +1534,7 @@ impl App {
                         .map(|i| i.entry.model);
                 }
                 b.seq += 1;
-                return self.run_step(
-                    Step::Remove(id),
-                    Done::Changed(t("queue-removed"), QueueUndo::Removed(id, before)),
-                );
+                return self.run_step(Step::Remove(id), After::Removed);
             }
             PageMsg::ShowDone(on) => b.show_done = on,
             PageMsg::Requeue(id) => {
@@ -1528,7 +1547,8 @@ impl App {
                     parts: d.entry.parts.clone(),
                     note: d.entry.note.clone(),
                 };
-                return self.run_step(Step::Add(id, opts), Done::Quick(id));
+                // Undo puts it back to done, as it was.
+                return self.run_step(Step::Add(id, opts), After::Queued(id));
             }
             PageMsg::DragStart(id) => {
                 if self.settings.queue_sort == QueueSort::InOrder && b.index(id).is_some() {
@@ -1568,6 +1588,29 @@ impl App {
             PageMsg::Scrolled(offset, height) => b.scroll = (offset, height),
         }
         Task::none()
+    }
+
+    fn board_loaded(&mut self, r: Result<PageData, Arc<CoreError>>) -> Task<Message> {
+        let b = &mut self.queue.board;
+        b.loaded = true;
+        match r {
+            Ok(data) => {
+                b.items = data.items;
+                b.stock = data.stock;
+                b.done = data.done;
+                if b.cursor.is_some_and(|c| b.index(c).is_none()) {
+                    b.cursor = None;
+                }
+                if b.drag.is_some_and(|d| b.index(d.model).is_none()) {
+                    b.drag = None;
+                }
+                self.load_up_next_files()
+            }
+            Err(e) => {
+                self.show_error(&e);
+                Task::none()
+            }
+        }
     }
 
     /// Up next's files, when read and still Up next with its files in
@@ -1766,7 +1809,7 @@ mod tests {
         let h = hit("new");
         let id = h.id;
         deliver(&mut a, vec![first.clone(), h.clone()]);
-        let _ = a.update(Qu::Done(Ok(Done::Quick(id))).into());
+        let _ = a.update(Qu::Done(Ok(Done::Quick(id, QueueUndo::Added(id)))).into());
         assert!(a.queue.toast.is_none(), "waits for the new place");
         deliver(
             &mut a,
@@ -1824,11 +1867,142 @@ mod tests {
         assert!(a.queue.popover.is_none());
         let _ = a.update(Qu::Done(Ok(Done::Changed(t("queue-saved"), undo.clone()))).into());
         assert_eq!(a.visible_queue_toast().unwrap().undo, Some(undo));
-        // A removal is undone by queueing it again as it was.
-        assert_eq!(
-            QueueUndo::Removed(sid, before.clone()).step(),
-            Step::Add(sid, before)
-        );
+    }
+
+    fn snapshot(i: &QueueItem, counted: usize, done_at: Option<i64>) -> QueueSnapshot {
+        QueueSnapshot {
+            entry: printdex_core::QueueEntry {
+                done_at,
+                ..i.entry.clone()
+            },
+            counted: (0..counted)
+                .map(|_| printdex_core::AttemptId::new())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn undo_comes_from_what_the_engine_answered() {
+        let i = page_item("a", 1, 2, None);
+        let id = i.entry.model;
+        let s = snapshot(&i, 2, None);
+        // A remove: Undo puts the entry back with its counted prints.
+        let Done::Changed(text, undo) = After::Removed.done(StepOut::Removed(Some(s.clone())))
+        else {
+            panic!("a toast");
+        };
+        assert_eq!(text, "Removed from queue");
+        assert_eq!(undo.step(), Step::Restore(s.clone()));
+        // Nothing was there: nothing to say.
+        assert!(matches!(
+            After::Removed.done(StepOut::Removed(None)),
+            Done::Quiet
+        ));
+        // Queued: new is taken off, a reopened done entry goes back to done.
+        assert!(matches!(
+            After::Queued(id).done(StepOut::Queued(Queued::New)),
+            Done::Quick(m, QueueUndo::Added(n)) if m == id && n == id
+        ));
+        let done = snapshot(&i, 1, Some(5));
+        let Done::Quick(_, undo) =
+            After::Queued(id).done(StepOut::Queued(Queued::Reopened(done.clone())))
+        else {
+            panic!("queued");
+        };
+        assert_eq!(undo.step(), Step::Restore(done));
+        // Already queued: nothing changed, nothing to undo.
+        assert!(matches!(
+            After::Queued(id).done(StepOut::Queued(Queued::Already)),
+            Done::Already(m) if m == id
+        ));
+    }
+
+    #[test]
+    fn already_queued_quick_add_says_so_without_undo() {
+        let mut a = app();
+        let h = hit("a");
+        let id = h.id;
+        deliver(&mut a, vec![h]);
+        let _ = a.update(Qu::Done(Ok(Done::Already(id))).into());
+        let toast = a.visible_queue_toast().expect("toast").clone();
+        assert_eq!(toast.text, "Already in the queue");
+        assert_eq!(toast.undo, None, "Undo must not take it off");
+    }
+
+    #[test]
+    fn page_remove_then_undo() {
+        let mut a = app();
+        let mut b = page_item("b", 2, 2, None);
+        b.entry.wanted = 4;
+        b.counted = 2;
+        let id = b.entry.model;
+        let items = vec![
+            page_item("a", 1, 1, None),
+            b.clone(),
+            page_item("c", 3, 1, None),
+        ];
+        open_page(&mut a, items);
+        a.queue.board.cursor = Some(id);
+        let _ = a.update(PageMsg::Remove(id).into());
+        let board = &a.queue.board;
+        assert!(board.index(id).is_none(), "gone at once");
+        assert_eq!(board.items[1].place, 2, "renumbered");
+        assert_eq!(board.cursor, Some(board.items[1].entry.model));
+        // The engine answers with the entry as it was: 2 of 4 left.
+        let s = snapshot(&b, 2, None);
+        let done = After::Removed.done(StepOut::Removed(Some(s.clone())));
+        let _ = a.update(Qu::Done(Ok(done)).into());
+        let toast = a.visible_queue_toast().expect("toast").clone();
+        assert_eq!(toast.undo, Some(QueueUndo::Restore(s.clone())));
+        assert_eq!(s.entry.wanted, 4);
+        assert_eq!(s.counted.len(), 2, "Undo keeps the prints done");
+        let _ = a.update(Qu::Undo.into());
+        assert!(a.queue.toast.is_none());
+    }
+
+    #[test]
+    fn page_skip_moves_up_next_to_second() {
+        let mut a = app();
+        let items = vec![
+            page_item("a", 1, 1, None),
+            page_item("b", 2, 1, None),
+            page_item("c", 3, 1, None),
+        ];
+        let ids: Vec<ModelId> = items.iter().map(|i| i.entry.model).collect();
+        open_page(&mut a, items);
+        let seq = a.queue.board.seq;
+        let _ = a.update(PageMsg::Skip(ids[0]).into());
+        assert_eq!(a.queue.board.order(), [ids[1], ids[0], ids[2]]);
+        assert_eq!(a.queue.board.items[1].place, 2);
+        assert!(a.queue.board.seq > seq, "a read already running is older");
+        // Only Up next skips.
+        let _ = a.update(PageMsg::Skip(ids[2]).into());
+        assert_eq!(a.queue.board.order(), [ids[1], ids[0], ids[2]]);
+    }
+
+    #[test]
+    fn page_requeue_undo_returns_to_done() {
+        let mut a = app();
+        let mut d = page_item("d", 0, 0, None);
+        d.entry.done_at = Some(1_000);
+        d.counted = 1;
+        let id = d.entry.model;
+        let _ = a.update(Message::OpenQueue);
+        let seq = a.queue.board.seq;
+        let data = PageData {
+            items: vec![],
+            stock: vec![],
+            done: vec![d.clone()],
+        };
+        let _ = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data))).into());
+        let _ = a.update(PageMsg::Requeue(id).into());
+        // The engine reopened it and said how it was.
+        let s = snapshot(&d, 1, Some(1_000));
+        let done = After::Queued(id).done(StepOut::Queued(Queued::Reopened(s.clone())));
+        let _ = a.update(Qu::Done(Ok(done)).into());
+        deliver(&mut a, vec![]);
+        let toast = a.visible_queue_toast().expect("toast").clone();
+        assert_eq!(toast.undo, Some(QueueUndo::Restore(s)));
     }
 
     #[test]
@@ -1965,7 +2139,7 @@ mod tests {
         let h = hit("a");
         let id = h.id;
         deliver(&mut a, vec![h.clone()]);
-        let _ = a.update(Qu::Done(Ok(Done::Quick(id))).into());
+        let _ = a.update(Qu::Done(Ok(Done::Quick(id, QueueUndo::Added(id)))).into());
         let ticket = a.search.refresh();
         let e = Arc::new(CoreError::TextTooLong);
         let _ = a.update(Message::Results(ticket, Err(e)));

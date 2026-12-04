@@ -3,7 +3,7 @@
 //! One entry per model. Positions are a global `REAL` sort key so a move
 //! rewrites one row.
 
-use crate::ids::ModelId;
+use crate::ids::{AttemptId, ModelId};
 
 /// How long a finished entry stays before it is deleted, in ms.
 pub const DONE_KEEP_MS: i64 = 90 * 24 * 60 * 60 * 1000;
@@ -23,6 +23,27 @@ pub struct QueueEntry {
     /// Set when nothing is left to print.
     pub done_at: Option<i64>,
     pub updated_at: i64,
+}
+
+/// An entry as it was, with the attempts counted on it: what Undo puts
+/// back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueueSnapshot {
+    pub entry: QueueEntry,
+    pub counted: Vec<AttemptId>,
+}
+
+/// What queueing a model did.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Queued {
+    /// It wasn't queued: a new entry.
+    New,
+    /// Its done entry reopened; this is how it was.
+    Reopened(QueueSnapshot),
+    /// Its active entry took the new options; this is how it was.
+    Updated(QueueSnapshot),
+    /// Already queued and left as it was (add-if-absent).
+    Already,
 }
 
 /// Where a model goes in the queue.

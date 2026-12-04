@@ -839,3 +839,115 @@ async fn queue_order_matches_queue_without_grams() {
     assert_eq!(ids(&light), ids(&full));
     assert!(light.iter().all(|i| i.grams_per_print.is_none()));
 }
+
+// Undo puts back exactly what was there.
+
+#[tokio::test]
+async fn remove_then_restore_puts_it_back() {
+    let f = Fx::new().await;
+    f.add(0).await;
+    let o = QueueOptions {
+        wanted: 4,
+        place: Place::End,
+        parts: vec!["part.stl".into()],
+        note: "in grey".into(),
+    };
+    f.e.queue_add(f.m[1], &o).await.unwrap();
+    f.add(2).await;
+    f.log(1, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    f.log(1, &print(2_000, AttemptResult::Success, &[], true))
+        .await;
+    assert_eq!(f.state(1).await, (2, 2, false));
+    let before = f.e.queue().await.unwrap()[1].entry.clone();
+    let snap = f.e.queue_remove(f.m[1]).await.unwrap().unwrap();
+    assert_eq!(f.order().await, [0, 2]);
+    // Nothing to take off: nothing to put back.
+    assert_eq!(f.e.queue_remove(f.m[1]).await.unwrap(), None);
+    f.e.queue_restore(&snap).await.unwrap();
+    assert_eq!(f.order().await, [0, 1, 2]);
+    assert_eq!(f.state(1).await, (2, 2, false), "2 of 4 left, not 4");
+    let after = f.e.queue().await.unwrap()[1].entry.clone();
+    assert_eq!(
+        (
+            after.wanted,
+            after.position,
+            &after.parts,
+            &after.note,
+            after.added_at
+        ),
+        (
+            before.wanted,
+            before.position,
+            &before.parts,
+            &before.note,
+            before.added_at
+        )
+    );
+}
+
+#[tokio::test]
+async fn undo_requeue_returns_to_done() {
+    let f = Fx::new().await;
+    f.queue_n(0, 1).await;
+    f.log(0, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    assert_eq!(f.state(0).await, (1, 0, true));
+    let done_at = f.e.queue_done(10).await.unwrap()[0].entry.done_at;
+    let got =
+        f.e.queue_add(f.m[0], &QueueOptions::default())
+            .await
+            .unwrap();
+    let printdex_core::Queued::Reopened(snap) = got else {
+        panic!("reopened, got {got:?}");
+    };
+    assert_eq!(f.state(0).await, (0, 1, false));
+    f.e.queue_restore(&snap).await.unwrap();
+    assert_eq!(f.state(0).await, (1, 0, true));
+    assert!(f.order().await.is_empty());
+    assert_eq!(f.e.queue_done(10).await.unwrap()[0].entry.done_at, done_at);
+}
+
+#[tokio::test]
+async fn add_reports_what_it_did() {
+    let f = Fx::new().await;
+    let o = QueueOptions::default();
+    assert_eq!(
+        f.e.queue_add(f.m[0], &o).await.unwrap(),
+        printdex_core::Queued::New
+    );
+    let was = f.e.queue().await.unwrap()[0].entry.clone();
+    let o2 = QueueOptions {
+        wanted: 3,
+        ..QueueOptions::default()
+    };
+    match f.e.queue_add(f.m[0], &o2).await.unwrap() {
+        printdex_core::Queued::Updated(s) => assert_eq!(s.entry, was),
+        other => panic!("updated, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn quick_add_leaves_active_entry_alone() {
+    let f = Fx::new().await;
+    let o = QueueOptions {
+        wanted: 4,
+        place: Place::End,
+        parts: vec![],
+        note: "keep".into(),
+    };
+    f.e.queue_add(f.m[0], &o).await.unwrap();
+    f.add(1).await;
+    let before = f.e.queue().await.unwrap();
+    assert_eq!(
+        f.e.queue_add_if_absent(f.m[0]).await.unwrap(),
+        printdex_core::Queued::Already
+    );
+    assert_eq!(f.e.queue().await.unwrap(), before);
+    // Not queued: added at the end with one print.
+    assert_eq!(
+        f.e.queue_add_if_absent(f.m[2]).await.unwrap(),
+        printdex_core::Queued::New
+    );
+    assert_eq!(f.order().await, [0, 1, 2]);
+}

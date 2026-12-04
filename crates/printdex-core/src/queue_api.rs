@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::events::EngineEvent;
 use crate::ids::{LibraryId, ModelId};
 use crate::model_data::Material;
-use crate::queue::{Place, QueueEntry, QueueOptions, covers, left};
+use crate::queue::{Place, QueueEntry, QueueOptions, QueueSnapshot, Queued, covers, left};
 
 /// A queue entry with what the queue page shows about it.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,10 +65,36 @@ impl Engine {
 
     /// Queues `model` with `opts`. An active entry gets the new amount,
     /// parts and note and moves to the place; a done one reopens with its
-    /// counted prints cleared. Amounts are kept to 1–99.
-    pub async fn queue_add(&self, model: ModelId, opts: &QueueOptions) -> Result<()> {
+    /// counted prints cleared. Amounts are kept to 1–99. Says which it was,
+    /// with the entry as it was for Undo.
+    pub async fn queue_add(&self, model: ModelId, opts: &QueueOptions) -> Result<Queued> {
         self.user_write(async {
-            self.db.queue_add(model, opts).await?;
+            let q = self.db.queue_add(model, opts).await?;
+            self.queue_changed();
+            Ok(q)
+        })
+        .await
+    }
+
+    /// Quick add: one print of `model` at the end, unless it is already
+    /// actively queued ([`Queued::Already`], nothing changes). A done
+    /// entry reopens.
+    pub async fn queue_add_if_absent(&self, model: ModelId) -> Result<Queued> {
+        self.user_write(async {
+            let q = self.db.queue_add_if_absent(model).await?;
+            if q != Queued::Already {
+                self.queue_changed();
+            }
+            Ok(q)
+        })
+        .await
+    }
+
+    /// Puts an entry back exactly as `s` holds it (Undo of a remove or of
+    /// a reopen), counted prints included.
+    pub async fn queue_restore(&self, s: &QueueSnapshot) -> Result<()> {
+        self.user_write(async {
+            self.db.queue_restore(s).await?;
             self.queue_changed();
             Ok(())
         })
@@ -108,12 +134,13 @@ impl Engine {
         .await
     }
 
-    /// Takes `model` off the queue.
-    pub async fn queue_remove(&self, model: ModelId) -> Result<()> {
+    /// Takes `model` off the queue. Returns the entry as it was (for
+    /// [`Engine::queue_restore`]), `None` when it wasn't queued.
+    pub async fn queue_remove(&self, model: ModelId) -> Result<Option<QueueSnapshot>> {
         self.user_write(async {
-            self.db.queue_remove(model).await?;
+            let was = self.db.queue_remove(model).await?;
             self.queue_changed();
-            Ok(())
+            Ok(was)
         })
         .await
     }

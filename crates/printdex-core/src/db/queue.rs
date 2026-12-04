@@ -9,7 +9,7 @@ use crate::db::organize::{ensure_model, touch, touch_many};
 use crate::db::sync::mark_sync_dirty_in;
 use crate::error::Result;
 use crate::ids::{AttemptId, ModelId};
-use crate::queue::{Place, QueueEntry, QueueOptions, position_for};
+use crate::queue::{Place, QueueEntry, QueueOptions, QueueSnapshot, Queued, position_for};
 
 /// Fewest and most prints an entry can want.
 pub const WANTED_MIN: u32 = 1;
@@ -332,6 +332,42 @@ async fn update(
     settle(conn, model, now).await
 }
 
+/// `model`'s entry, done or not, and the attempts counted on it.
+async fn snapshot(conn: &mut SqliteConnection, model: ModelId) -> Result<Option<QueueSnapshot>> {
+    let row = sqlx::query_as!(
+        EntryRow,
+        r#"SELECT model_id as "model_id!: ModelId", wanted, position, parts, note, added_at,
+                  done_at, updated_at
+           FROM queue_entries WHERE model_id = ?"#,
+        model
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let counted = sqlx::query_scalar!(
+        r#"SELECT attempt_id as "a!: AttemptId" FROM queue_counted
+           WHERE model_id = ? ORDER BY attempt_id"#,
+        model
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Some(QueueSnapshot {
+        entry: row.into_entry(),
+        counted,
+    }))
+}
+
+/// What [`add`] is about to do to `model`, with the entry as it was.
+async fn add_outcome(conn: &mut SqliteConnection, model: ModelId) -> Result<Queued> {
+    Ok(match snapshot(conn, model).await? {
+        None => Queued::New,
+        Some(s) if s.entry.done_at.is_some() => Queued::Reopened(s),
+        Some(s) => Queued::Updated(s),
+    })
+}
+
 async fn load_entries(
     conn: &mut SqliteConnection,
     done: bool,
@@ -364,11 +400,76 @@ async fn load_entries(
 
 impl Db {
     /// Queues `model`; see [`crate::Engine::queue_add`].
-    pub async fn queue_add(&self, model: ModelId, opts: &QueueOptions) -> Result<()> {
+    pub async fn queue_add(&self, model: ModelId, opts: &QueueOptions) -> Result<Queued> {
         let now = crate::time::now_ms();
         let mut tx = self.begin_write().await?;
         ensure_model(&mut tx, model).await?;
+        let outcome = add_outcome(&mut tx, model).await?;
         add(&mut tx, model, opts, now).await?;
+        mark_sync_dirty_in(&mut tx, &[model]).await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    /// Queues one print of `model` at the end unless it is actively
+    /// queued (then it is left as it is); a done entry reopens.
+    pub async fn queue_add_if_absent(&self, model: ModelId) -> Result<Queued> {
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        ensure_model(&mut tx, model).await?;
+        let outcome = add_outcome(&mut tx, model).await?;
+        if matches!(outcome, Queued::Updated(_)) {
+            return Ok(Queued::Already);
+        }
+        add(&mut tx, model, &QueueOptions::default(), now).await?;
+        mark_sync_dirty_in(&mut tx, &[model]).await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    /// Puts `s`'s entry back as it was (Undo): its place, amount, parts,
+    /// note, added and done times, and the counted attempts this install
+    /// still has. Replaces whatever entry the model has now.
+    pub async fn queue_restore(&self, s: &QueueSnapshot) -> Result<()> {
+        let now = crate::time::now_ms();
+        let model = s.entry.model;
+        let wanted = i64::from(clamp_wanted(s.entry.wanted));
+        let parts = serde_json::to_string(&s.entry.parts).unwrap_or_else(|_| "[]".into());
+        let mut tx = self.begin_write().await?;
+        ensure_model(&mut tx, model).await?;
+        sqlx::query!("DELETE FROM queue_entries WHERE model_id = ?", model)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query!(
+            "INSERT INTO queue_entries (model_id, wanted, position, parts, note, added_at,
+               done_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            model,
+            wanted,
+            s.entry.position,
+            parts,
+            s.entry.note,
+            s.entry.added_at,
+            s.entry.done_at,
+            now
+        )
+        .execute(&mut *tx)
+        .await?;
+        for &attempt in &s.counted {
+            // Only an attempt of this model that still exists.
+            sqlx::query!(
+                "INSERT OR IGNORE INTO queue_counted (model_id, attempt_id)
+                 SELECT ?, id FROM attempts WHERE id = ? AND model_id = ?",
+                model,
+                attempt,
+                model
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        if s.entry.done_at.is_none() {
+            settle(&mut tx, model, now).await?;
+        }
         mark_sync_dirty_in(&mut tx, &[model]).await?;
         tx.commit().await?;
         Ok(())
@@ -411,14 +512,16 @@ impl Db {
     }
 
     /// Takes `model` off the queue (done or not).
-    pub async fn queue_remove(&self, model: ModelId) -> Result<()> {
+    /// Returns the entry as it was, or `None` when it wasn't queued.
+    pub async fn queue_remove(&self, model: ModelId) -> Result<Option<QueueSnapshot>> {
         let mut tx = self.begin_write().await?;
+        let was = snapshot(&mut tx, model).await?;
         sqlx::query!("DELETE FROM queue_entries WHERE model_id = ?", model)
             .execute(&mut *tx)
             .await?;
         mark_sync_dirty_in(&mut tx, &[model]).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(was)
     }
 
     /// Marks active `model` done now.
@@ -534,26 +637,9 @@ impl Db {
         model: ModelId,
     ) -> Result<Option<(QueueEntry, Vec<AttemptId>)>> {
         let mut conn = self.reader().acquire().await?;
-        let row = sqlx::query_as!(
-            EntryRow,
-            r#"SELECT model_id as "model_id!: ModelId", wanted, position, parts, note, added_at,
-                      done_at, updated_at
-               FROM queue_entries WHERE model_id = ?"#,
-            model
-        )
-        .fetch_optional(&mut *conn)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let counted = sqlx::query_scalar!(
-            r#"SELECT attempt_id as "a!: AttemptId" FROM queue_counted
-               WHERE model_id = ? ORDER BY attempt_id"#,
-            model
-        )
-        .fetch_all(&mut *conn)
-        .await?;
-        Ok(Some((row.into_entry(), counted)))
+        Ok(snapshot(&mut conn, model)
+            .await?
+            .map(|s| (s.entry, s.counted)))
     }
 
     /// Brings `model`'s entry to what sync says: `None` takes it off the

@@ -1010,6 +1010,7 @@ favourite-add = Favourite
 favourite-remove = Remove from favourites
 queue-added = Added to queue · #{ $place }
 queue-added-plain = Added to queue
+queue-already-in = Already in the queue
 queue-added-many = { $count ->
     [one] Added 1 to queue
    *[other] Added { $n } to queue
