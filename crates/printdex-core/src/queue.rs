@@ -46,6 +46,21 @@ pub enum Queued {
     Already,
 }
 
+/// What a bulk add did, for its Undo: models newly queued and done
+/// entries it reopened (as they were).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueueBatch {
+    pub added: Vec<ModelId>,
+    pub reopened: Vec<QueueSnapshot>,
+}
+
+impl QueueBatch {
+    /// How many models it queued.
+    pub fn count(&self) -> u32 {
+        u32::try_from(self.added.len() + self.reopened.len()).unwrap_or(u32::MAX)
+    }
+}
+
 /// Where a model goes in the queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {

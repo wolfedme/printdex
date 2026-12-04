@@ -9,7 +9,7 @@ use std::sync::Arc;
 use iced::Task;
 use printdex_core::{
     AttemptResult, CoreError, Material, MaterialStock, ModelHit, ModelId, Place, PrintableFormat,
-    QueueItem, QueueOptions, QueueSnapshot, Queued,
+    QueueBatch, QueueItem, QueueOptions, QueueSnapshot, Queued,
 };
 
 use crate::app::{App, Message, ModelView, Screen};
@@ -256,6 +256,8 @@ pub enum QueueUndo {
     /// changed by an add: put it back exactly as it was, counted prints
     /// and done included.
     Restore(QueueSnapshot),
+    /// A bulk add: take off what it queued, put reopened ones back.
+    Batch(QueueBatch),
 }
 
 impl QueueUndo {
@@ -265,6 +267,7 @@ impl QueueUndo {
             QueueUndo::Added(m) => Step::Remove(*m),
             QueueUndo::Edited(m, opts) => Step::Update(*m, opts.clone()),
             QueueUndo::Restore(s) => Step::Restore(s.clone()),
+            QueueUndo::Batch(b) => Step::TakeBack(b.clone()),
         }
     }
 }
@@ -281,6 +284,8 @@ pub enum Step {
     Restore(QueueSnapshot),
     Move(ModelId, Place),
     Skip(ModelId),
+    /// Undoes a bulk add.
+    TakeBack(QueueBatch),
 }
 
 /// What an engine write answered.
@@ -367,7 +372,7 @@ pub enum Done {
     /// Saved or removed from the popover; the toast's text and its undo.
     Changed(String, QueueUndo),
     /// "Add N to queue": how many were added of how many asked.
-    Many { added: u32, asked: u32 },
+    Many { batch: QueueBatch, asked: u32 },
     /// An undo or a favourite: nothing to say.
     Quiet,
 }
@@ -681,6 +686,7 @@ impl App {
                     Step::Restore(s) => engine.queue_restore(&s).await.map(nothing),
                     Step::Move(m, place) => engine.queue_move(m, place).await.map(nothing),
                     Step::Skip(m) => engine.queue_skip(m).await.map(nothing),
+                    Step::TakeBack(b) => engine.queue_take_back(&b).await.map(nothing),
                 }
                 .map_err(Arc::new)
             },
@@ -808,7 +814,7 @@ impl App {
                         engine
                             .queue_add_many(&ids)
                             .await
-                            .map(|added| Done::Many { added, asked })
+                            .map(|batch| Done::Many { batch, asked })
                             .map_err(Arc::new)
                     },
                     |r| Message::Queue(Qu::Done(r)),
@@ -839,7 +845,12 @@ impl App {
                     Task::batch([toast, self.reread_place(id)])
                 }
                 Done::Changed(text, undo) => self.queue_toast(text, Some(undo)),
-                Done::Many { added, asked } => self.queue_toast(many_text(added, asked), None),
+                Done::Many { batch, asked } => {
+                    let text = many_text(batch.count(), asked);
+                    // Nothing new: nothing to take back.
+                    let undo = (batch.count() > 0).then_some(QueueUndo::Batch(batch));
+                    self.queue_toast(text, undo)
+                }
                 Done::Quiet => Task::none(),
             },
             Qu::Done(Err(e)) => {
@@ -2221,6 +2232,41 @@ mod tests {
         assert_eq!(p.opts.place, Place::Next);
         assert_eq!(p.opts.wanted, 3);
         assert_eq!(p.queued.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn bulk_add_can_be_undone() {
+        let mut a = app();
+        let id = ModelId::new();
+        let batch = QueueBatch {
+            added: vec![id],
+            reopened: vec![],
+        };
+        let _ = a.update(
+            Qu::Done(Ok(Done::Many {
+                batch: batch.clone(),
+                asked: 2,
+            }))
+            .into(),
+        );
+        let toast = a.visible_queue_toast().expect("toast shows");
+        assert_eq!(toast.undo, Some(QueueUndo::Batch(batch.clone())));
+        assert_eq!(
+            QueueUndo::Batch(batch).step(),
+            Step::TakeBack(QueueBatch {
+                added: vec![id],
+                reopened: vec![],
+            })
+        );
+        // All already queued: nothing to undo.
+        let _ = a.update(
+            Qu::Done(Ok(Done::Many {
+                batch: QueueBatch::default(),
+                asked: 2,
+            }))
+            .into(),
+        );
+        assert_eq!(a.visible_queue_toast().unwrap().undo, None);
     }
 
     #[test]

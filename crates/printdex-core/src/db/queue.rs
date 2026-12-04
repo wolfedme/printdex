@@ -9,7 +9,9 @@ use crate::db::organize::{ensure_model, touch, touch_many};
 use crate::db::sync::mark_sync_dirty_in;
 use crate::error::Result;
 use crate::ids::{AttemptId, ModelId};
-use crate::queue::{Place, QueueEntry, QueueOptions, QueueSnapshot, Queued, position_for};
+use crate::queue::{
+    Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued, position_for,
+};
 
 /// Fewest and most prints an entry can want.
 pub const WANTED_MIN: u32 = 1;
@@ -342,6 +344,49 @@ async fn update(
 }
 
 /// `model`'s entry, done or not, and the attempts counted on it.
+/// Puts `s` back as it was (see `Db::queue_restore`).
+async fn restore(conn: &mut SqliteConnection, s: &QueueSnapshot, now: i64) -> Result<()> {
+    let model = s.entry.model;
+    let wanted = i64::from(clamp_wanted(s.entry.wanted));
+    let parts = serde_json::to_string(&s.entry.parts).unwrap_or_else(|_| "[]".into());
+    ensure_model(&mut *conn, model).await?;
+    sqlx::query!("DELETE FROM queue_entries WHERE model_id = ?", model)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query!(
+        "INSERT INTO queue_entries (model_id, wanted, position, parts, note, added_at,
+           done_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        model,
+        wanted,
+        s.entry.position,
+        parts,
+        s.entry.note,
+        s.entry.added_at,
+        s.entry.done_at,
+        now
+    )
+    .execute(&mut *conn)
+    .await?;
+    for &attempt in &s.counted {
+        // Only an attempt of this model that still exists.
+        sqlx::query!(
+            "INSERT OR IGNORE INTO queue_counted (model_id, attempt_id)
+             SELECT ?, id FROM attempts WHERE id = ? AND model_id = ?",
+            model,
+            attempt,
+            model
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    if s.entry.done_at.is_none() {
+        settle(&mut *conn, model, now).await?;
+    }
+    mark_sync_dirty_in(&mut *conn, &[model]).await?;
+    Ok(())
+}
+
 async fn snapshot(conn: &mut SqliteConnection, model: ModelId) -> Result<Option<QueueSnapshot>> {
     let row = sqlx::query_as!(
         EntryRow,
@@ -441,45 +486,26 @@ impl Db {
     /// still has. Replaces whatever entry the model has now.
     pub async fn queue_restore(&self, s: &QueueSnapshot) -> Result<()> {
         let now = crate::time::now_ms();
-        let model = s.entry.model;
-        let wanted = i64::from(clamp_wanted(s.entry.wanted));
-        let parts = serde_json::to_string(&s.entry.parts).unwrap_or_else(|_| "[]".into());
         let mut tx = self.begin_write().await?;
-        ensure_model(&mut tx, model).await?;
-        sqlx::query!("DELETE FROM queue_entries WHERE model_id = ?", model)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query!(
-            "INSERT INTO queue_entries (model_id, wanted, position, parts, note, added_at,
-               done_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            model,
-            wanted,
-            s.entry.position,
-            parts,
-            s.entry.note,
-            s.entry.added_at,
-            s.entry.done_at,
-            now
-        )
-        .execute(&mut *tx)
-        .await?;
-        for &attempt in &s.counted {
-            // Only an attempt of this model that still exists.
-            sqlx::query!(
-                "INSERT OR IGNORE INTO queue_counted (model_id, attempt_id)
-                 SELECT ?, id FROM attempts WHERE id = ? AND model_id = ?",
-                model,
-                attempt,
-                model
-            )
-            .execute(&mut *tx)
-            .await?;
+        restore(&mut tx, s, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Undoes a bulk add in one go: takes the newly queued models off and
+    /// puts reopened entries back as they were.
+    pub async fn queue_take_back(&self, batch: &QueueBatch) -> Result<()> {
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        for &model in &batch.added {
+            sqlx::query!("DELETE FROM queue_entries WHERE model_id = ?", model)
+                .execute(&mut *tx)
+                .await?;
         }
-        if s.entry.done_at.is_none() {
-            settle(&mut tx, model, now).await?;
+        mark_sync_dirty_in(&mut tx, &batch.added).await?;
+        for s in &batch.reopened {
+            restore(&mut tx, s, now).await?;
         }
-        mark_sync_dirty_in(&mut tx, &[model]).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -553,26 +579,30 @@ impl Db {
 
     /// Adds one print of each of `ids` at the end, in order, skipping
     /// models already queued and ids of no model. Done entries reopen.
-    /// Returns how many were added.
-    pub async fn queue_add_many(&self, ids: &[ModelId]) -> Result<u32> {
+    /// Returns what it queued, for Undo.
+    pub async fn queue_add_many(&self, ids: &[ModelId]) -> Result<QueueBatch> {
         let now = crate::time::now_ms();
         let mut tx = self.begin_write().await?;
-        let mut n = 0_u32;
+        let mut batch = QueueBatch::default();
         for &id in ids {
             let exists =
                 sqlx::query_scalar!(r#"SELECT 1 as "x!: i64" FROM models WHERE id = ?"#, id)
                     .fetch_optional(&mut *tx)
                     .await?
                     .is_some();
-            if !exists || entry_state(&mut tx, id).await? == Some(false) {
+            let state = entry_state(&mut tx, id).await?;
+            if !exists || state == Some(false) {
                 continue;
+            }
+            match state {
+                Some(_) => batch.reopened.extend(snapshot(&mut tx, id).await?),
+                None => batch.added.push(id),
             }
             add(&mut tx, id, &QueueOptions::default(), now).await?;
             mark_sync_dirty_in(&mut tx, &[id]).await?;
-            n += 1;
         }
         tx.commit().await?;
-        Ok(n)
+        Ok(batch)
     }
 
     /// Active entries, next up first.

@@ -182,25 +182,12 @@ fn list_row<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message
         .into()
 }
 
-/// The name, after the queue badge (list icon and place) when queued,
-/// and before the star and Queue buttons while hovered or under the
-/// cursor (a favourite's star at rest).
+/// The name, then at rest the queue badge (list icon and place) and a
+/// favourite's star; while hovered or under the cursor the star and
+/// Queue buttons take their place. The badge sits after the name so names
+/// line up whether queued or not.
 fn name_cell<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
-    let mut r = row![].spacing(theme::S3).align_y(Alignment::Center);
-    if let Some(place) = hit.queue_place {
-        r = r.push(
-            row![
-                icons::icon(Icon::List, theme::ICON_DENSE, p.n.ink_2),
-                text(super::queue_popover::place_text(place))
-                    .size(theme::SIZE_DATA)
-                    .font(theme::FONT_DATA)
-                    .color(p.n.ink_2),
-            ]
-            .spacing(theme::S2)
-            .align_y(Alignment::Center),
-        );
-    }
-    r = r.push(
+    let mut r = row![
         container(
             text(hit.name.clone())
                 .size(theme::SIZE_BODY)
@@ -208,12 +195,31 @@ fn name_cell<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Messag
                 .wrapping(text::Wrapping::None),
         )
         .clip(true)
-        .width(Length::Fill),
-    );
+        .width(Length::Fill)
+    ]
+    .spacing(theme::S3)
+    .align_y(Alignment::Center);
     let shown = super::queue_popover::actions_shown(app, hit.id);
     if shown > 0.0 {
-        r = r.push(super::queue_popover::actions(app, p.faded(shown), hit));
-    } else if hit.favourite {
+        return container(r.push(super::queue_popover::actions(app, p.faded(shown), hit)))
+            .width(Length::FillPortion(3))
+            .into();
+    }
+    if let Some(place) = hit.queue_place {
+        r = r.push(
+            row![
+                icons::icon(Icon::List, theme::ICON_DENSE, p.n.ink_2),
+                text(super::queue_popover::place_text(place))
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink_2)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(theme::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+    if hit.favourite {
         r = r.push(super::queue_popover::rest_star(p, theme::ICON_DENSE));
     }
     container(r).width(Length::FillPortion(3)).into()

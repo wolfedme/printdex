@@ -323,15 +323,23 @@ async fn add_many_skips_queued() {
     f.e.queue_add(f.m[0], &o).await.unwrap();
     f.add(3).await;
     f.e.queue_mark_done(f.m[3]).await.unwrap();
-    let n =
+    let batch =
         f.e.queue_add_many(&[f.m[0], f.m[1], f.m[2], f.m[3], ModelId::new()])
             .await
             .unwrap();
-    assert_eq!(n, 3);
+    assert_eq!(batch.count(), 3);
+    assert_eq!(batch.added, [f.m[1], f.m[2]]);
+    assert_eq!(batch.reopened.len(), 1, "the done one reopened");
     assert_eq!(f.order().await, [0, 1, 2, 3]);
     let q = f.e.queue().await.unwrap();
     assert_eq!(q[0].entry.wanted, 3);
     assert_eq!(q[1].entry.wanted, 1);
+
+    // Undo: the new ones come off, the reopened one goes back to done.
+    f.e.queue_take_back(&batch).await.unwrap();
+    assert_eq!(f.order().await, [0]);
+    let done = f.e.queue_done(10).await.unwrap();
+    assert!(done.iter().any(|d| d.entry.model == f.m[3]), "done again");
 }
 
 #[tokio::test]

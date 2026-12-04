@@ -12,7 +12,9 @@ use crate::events::EngineEvent;
 use crate::filament_api::{part_chosen, round_grams};
 use crate::ids::{LibraryId, ModelId};
 use crate::model_data::Material;
-use crate::queue::{Place, QueueEntry, QueueOptions, QueueSnapshot, Queued, covers, left};
+use crate::queue::{
+    Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued, covers, left,
+};
 
 /// A queue entry with what the queue page shows about it.
 #[derive(Clone, Debug, PartialEq)]
@@ -165,12 +167,23 @@ impl Engine {
     }
 
     /// Adds one print of each of `ids` at the end. Models already queued
-    /// are left as they are. Returns how many were added.
-    pub async fn queue_add_many(&self, ids: &[ModelId]) -> Result<u32> {
+    /// are left as they are. Returns what it queued, for Undo.
+    pub async fn queue_add_many(&self, ids: &[ModelId]) -> Result<QueueBatch> {
         self.user_write(async {
-            let n = self.db.queue_add_many(ids).await?;
+            let batch = self.db.queue_add_many(ids).await?;
             self.queue_changed();
-            Ok(n)
+            Ok(batch)
+        })
+        .await
+    }
+
+    /// Undoes a bulk add: the models it queued come off, the done entries
+    /// it reopened go back to done, counted prints included.
+    pub async fn queue_take_back(&self, batch: &QueueBatch) -> Result<()> {
+        self.user_write(async {
+            self.db.queue_take_back(batch).await?;
+            self.queue_changed();
+            Ok(())
         })
         .await
     }
