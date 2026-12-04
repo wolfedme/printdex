@@ -2333,6 +2333,14 @@ impl App {
         if self.motion.animating(std::time::Instant::now()) {
             subs.push(window::frames().map(Message::Frame));
         }
+        // A row drag ends however the button goes up, even off the page.
+        if let Some(d) = self.queue.board.drag {
+            subs.push(
+                event::listen_with(crate::queue_ui::drag_event)
+                    .with(d.token)
+                    .map(|(token, p)| crate::queue_ui::PageMsg::DragPointer(token, p).into()),
+            );
+        }
         if let Some(engine) = &self.engine {
             subs.push(Subscription::run_with(
                 EngineSub(engine.clone()),

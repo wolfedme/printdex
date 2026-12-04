@@ -883,6 +883,34 @@ pub struct Drag {
     /// The gap under the pointer (0 is above the first row); `None` while
     /// the pointer is off the table.
     pub slot: Option<usize>,
+    /// Which drag this is: a window-level button event names it, so it
+    /// never ends a newer one.
+    pub token: u64,
+}
+
+/// A mouse button the window saw while a row was dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragPointer {
+    /// The left button went up, anywhere in the window.
+    Up,
+    /// A button went down: the drag's release happened where the window
+    /// didn't see it (outside it), so the drag is over.
+    Down,
+}
+
+/// The window's mouse buttons while a row is dragged (see
+/// [`App::subscription`]).
+pub fn drag_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<DragPointer> {
+    use iced::mouse::{Button, Event as M};
+    match event {
+        iced::Event::Mouse(M::ButtonReleased(Button::Left)) => Some(DragPointer::Up),
+        iced::Event::Mouse(M::ButtonPressed(_)) => Some(DragPointer::Down),
+        _ => None,
+    }
 }
 
 /// The queue page's state. The In order / By material switch is a
@@ -911,6 +939,8 @@ pub struct Board {
     /// The keyboard cursor's entry.
     pub cursor: Option<ModelId>,
     pub drag: Option<Drag>,
+    /// Counts drags, for [`Drag::token`].
+    pub drag_tokens: u64,
     /// The table's scroll offset and height, for its visible rows;
     /// height 0 until the table reports it.
     pub scroll: (f32, f32),
@@ -1323,6 +1353,8 @@ pub enum PageMsg {
     DragLeave,
     /// The mouse button went up somewhere on the page.
     Release,
+    /// The window saw a mouse button during drag `token`.
+    DragPointer(u64, DragPointer),
     Scrolled(f32, f32),
 }
 
@@ -1578,9 +1610,11 @@ impl App {
             PageMsg::DragStart(id) => {
                 if self.settings.queue_sort == QueueSort::InOrder && b.index(id).is_some() {
                     b.cursor = Some(id);
+                    b.drag_tokens += 1;
                     b.drag = Some(Drag {
                         model: id,
                         slot: None,
+                        token: b.drag_tokens,
                     });
                 }
             }
@@ -1599,6 +1633,7 @@ impl App {
                 let Some(Drag {
                     model,
                     slot: Some(slot),
+                    ..
                 }) = b.drag.take()
                 else {
                     return Task::none();
@@ -1608,6 +1643,16 @@ impl App {
                 };
                 if let Some(place) = drop_index_to_place(&b.order(), from, slot) {
                     return self.board_move(model, place);
+                }
+            }
+            PageMsg::DragPointer(token, pointer) => {
+                if b.drag.is_some_and(|d| d.token == token) {
+                    match pointer {
+                        // Released off the page (the page's own release
+                        // didn't see it): drop where the pointer was.
+                        DragPointer::Up => return self.on_board(PageMsg::Release),
+                        DragPointer::Down => b.drag = None,
+                    }
                 }
             }
             PageMsg::Scrolled(offset, height) => b.scroll = (offset, height),
@@ -2012,6 +2057,49 @@ mod tests {
         let seq = a.queue.board.seq;
         let _ = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data))).into());
         assert!(!a.queue.board.reading);
+    }
+
+    #[test]
+    fn drag_released_outside_the_window_does_not_linger() {
+        let mut a = app();
+        let items = vec![
+            page_item("a", 1, 1, None),
+            page_item("b", 2, 1, None),
+            page_item("c", 3, 1, None),
+        ];
+        let ids: Vec<ModelId> = items.iter().map(|i| i.entry.model).collect();
+        open_page(&mut a, items);
+        let _ = a.update(PageMsg::DragStart(ids[0]).into());
+        let _ = a.update(PageMsg::DragOver(PAGE_ROW_HEIGHT * 2.2).into());
+        let token = a.queue.board.drag.unwrap().token;
+        // Let go outside: the page saw nothing, the next press ends it
+        // without a drop.
+        let _ = a.update(PageMsg::DragPointer(token, DragPointer::Down).into());
+        assert_eq!(a.queue.board.drag, None);
+        let _ = a.update(PageMsg::Release.into());
+        assert_eq!(a.queue.board.order(), ids, "nothing moved");
+        // A window-level release drops where the pointer was.
+        let _ = a.update(PageMsg::DragStart(ids[0]).into());
+        let _ = a.update(PageMsg::DragOver(PAGE_ROW_HEIGHT * 2.2).into());
+        let token = a.queue.board.drag.unwrap().token;
+        let _ = a.update(PageMsg::DragPointer(token, DragPointer::Up).into());
+        assert_eq!(a.queue.board.drag, None);
+        assert_eq!(a.queue.board.order(), [ids[1], ids[0], ids[2]]);
+        // An older drag's button never ends a newer one.
+        let _ = a.update(PageMsg::DragStart(ids[2]).into());
+        let _ = a.update(PageMsg::DragPointer(token, DragPointer::Down).into());
+        assert!(a.queue.board.drag.is_some());
+        // While dragging, the window listens for the button.
+        let window = iced::window::Id::unique();
+        let status = iced::event::Status::Ignored;
+        let up = iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        ));
+        assert_eq!(drag_event(up, status, window), Some(DragPointer::Up));
+        let down = iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+            iced::mouse::Button::Right,
+        ));
+        assert_eq!(drag_event(down, status, window), Some(DragPointer::Down));
     }
 
     #[test]
