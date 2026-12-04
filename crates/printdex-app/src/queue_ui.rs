@@ -368,8 +368,9 @@ pub enum Qu {
     Parts(ModelId, Vec<String>),
     /// The active queue, read for the model page of this model.
     PageLoaded(ModelId, Result<Vec<QueueItem>, Arc<CoreError>>),
-    /// A star didn't save: these models go back to `was`.
-    FavouriteFailed(Vec<ModelId>, bool, Arc<CoreError>),
+    /// A star didn't save: one model goes back to `Some(was)`; several
+    /// (`None`, they may have differed) are read again.
+    FavouriteFailed(Vec<ModelId>, Option<bool>, Arc<CoreError>),
     Done(Result<Done, Arc<CoreError>>),
     HideToast(u64),
     /// The queue page.
@@ -678,7 +679,12 @@ impl App {
             move |(ids, r)| match r {
                 Ok(()) => Message::Queue(Qu::Done(Ok(Done::Quiet))),
                 // Nothing was written: the stars go back.
-                Err(e) => Message::Queue(Qu::FavouriteFailed(ids, !on, Arc::new(e))),
+                Err(e) => {
+                    // One model was the other way; several may have been
+                    // mixed, so they are read again rather than guessed.
+                    let was = (ids.len() == 1).then_some(!on);
+                    Message::Queue(Qu::FavouriteFailed(ids, was, Arc::new(e)))
+                }
             },
         )
     }
@@ -744,9 +750,17 @@ impl App {
                 Task::none()
             }
             Qu::FavouriteFailed(ids, was, e) => {
-                self.show_favourite(&ids, was);
                 self.show_error(&e);
-                Task::none()
+                if let Some(was) = was {
+                    self.show_favourite(&ids, was);
+                    return Task::none();
+                }
+                let ticket = self.search.refresh();
+                let open = match self.open_model() {
+                    Some(m) if ids.contains(&m) => self.load_data(m),
+                    _ => Task::none(),
+                };
+                Task::batch([self.run_search(ticket), open])
             }
             Qu::ToggleFavourite(id) => {
                 let on = !self.is_favourite(id);
@@ -2258,8 +2272,31 @@ mod tests {
         let _ = a.update(Qu::ToggleFavourite(id).into());
         assert!(a.search.hits[0].favourite);
         let e = Arc::new(CoreError::TextTooLong);
-        let _ = a.update(Qu::FavouriteFailed(vec![id], false, e).into());
+        let _ = a.update(Qu::FavouriteFailed(vec![id], Some(false), e).into());
         assert!(!a.search.hits[0].favourite, "the star goes back");
+    }
+
+    #[test]
+    fn failed_bulk_favourite_reads_the_stars_again() {
+        let mut a = app();
+        let starred = printdex_core::ModelHit {
+            favourite: true,
+            ..hit("a")
+        };
+        let plain = hit("b");
+        let ids = vec![starred.id, plain.id];
+        deliver(&mut a, vec![starred.clone(), plain.clone()]);
+        let _ = a.update(Message::Select(ids[0]));
+        let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
+        let _ = a.update(Qu::FavouritePicked.into());
+        assert!(a.search.hits.iter().all(|h| h.favourite), "shown at once");
+        let e = Arc::new(CoreError::TextTooLong);
+        let _ = a.update(Qu::FavouriteFailed(ids, None, e).into());
+        // Not forced off: the results are read again and say what's true.
+        assert!(a.search.hits[0].favourite, "not guessed");
+        deliver(&mut a, vec![starred, plain]);
+        let stars: Vec<bool> = a.search.hits.iter().map(|h| h.favourite).collect();
+        assert_eq!(stars, [true, false]);
     }
 
     #[test]
