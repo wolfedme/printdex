@@ -40,10 +40,12 @@ pub fn pill<'a>(p: Palette, place: u32) -> Element<'a, Message> {
             icons::icon(Icon::List, theme::ICON_CHIP, p.n.ink_2),
             text(t("queue-pill"))
                 .size(theme::SIZE_DATA)
-                .font(theme::FONT_MEDIUM),
+                .font(theme::FONT_MEDIUM)
+                .wrapping(text::Wrapping::None),
             text(place_text(place))
                 .size(theme::SIZE_DATA)
-                .font(theme::FONT_DATA),
+                .font(theme::FONT_DATA)
+                .wrapping(text::Wrapping::None),
         ]
         .spacing(theme::S2)
         .align_y(Alignment::Center),

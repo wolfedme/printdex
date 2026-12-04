@@ -118,7 +118,8 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
                         &[("count", Arg::count(n)), ("n", Arg::str(group(n)))],
                     ))
                     .size(theme::SIZE_DATA)
-                    .font(theme::FONT_MEDIUM),
+                    .font(theme::FONT_MEDIUM)
+                    .wrapping(text::Wrapping::None),
                 ]
                 .spacing(theme::S2)
                 .align_y(Alignment::Center),

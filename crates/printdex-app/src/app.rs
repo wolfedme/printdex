@@ -2330,7 +2330,10 @@ impl App {
                     .map(|_| Message::Updates(crate::updates::Ux::Tick)),
             );
         }
-        if self.motion.animating(std::time::Instant::now()) {
+        // Judged at the last frame drawn, not the wall clock: on a slow
+        // renderer the clock can pass a cue's end before a frame shows it,
+        // and the screen would stay part-faded until the next event.
+        if self.motion.animating(self.motion.now) {
             subs.push(window::frames().map(Message::Frame));
         }
         // A row drag ends however the button goes up, even off the page.
