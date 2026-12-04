@@ -552,6 +552,8 @@ settings-broken = Settings file was unreadable and was set aside
 apps-broken = Apps file was unreadable and was set aside
 settings-broken-kept = Settings file is unreadable and could not be set aside, so changes won't be saved this time
 apps-broken-kept = Apps file is unreadable and could not be set aside, so changes won't be saved this time
+settings-unreadable = Settings file can't be opened, so changes won't be saved this time
+apps-unreadable = Apps file can't be opened, so changes won't be saved this time
 
 ## Backup (Settings › Backup and the sidebar line)
 settings-backup = Backup
@@ -993,6 +995,7 @@ files-tagged = { $count ->
     [one] Tagged 1 model “{ $tag }”
    *[other] Tagged { $count } models “{ $tag }”
 }
+files-tagged-none = Every model already had “{ $tag }”
 files-collected = { $count ->
     [one] Added 1 model to { $collection }
    *[other] Added { $count } models to { $collection }

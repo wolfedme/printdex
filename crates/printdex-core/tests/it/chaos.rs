@@ -46,6 +46,32 @@ async fn scan_lock_file_blocks_second_process() {
     a.rescan(lib.id, CancellationToken::new()).await.unwrap();
 }
 
+/// A lock held only for a moment (a child process between fork and exec,
+/// #160) is waited out instead of failing as `AlreadyScanning`.
+#[tokio::test(flavor = "multi_thread")]
+async fn scan_lock_held_briefly_is_waited_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    many(&root, 8);
+    let data = dir.path().join("data");
+    let a = Engine::open(&data).await.unwrap();
+    let lib = a.add_library(&root, None).await.unwrap();
+    let lock_path = data.join("locks").join(format!("scan-{}.lock", lib.id));
+    let other = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    other.try_lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        drop(other);
+    });
+    a.rescan(lib.id, CancellationToken::new()).await.unwrap();
+    release.join().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_rescan_future_stops_walk() {
     let dir = tempfile::tempdir().unwrap();

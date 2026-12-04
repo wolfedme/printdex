@@ -134,8 +134,7 @@ fn translucency_key(t: Translucency) -> &'static str {
 /// What loading a config file found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ConfigStatus {
-    /// Missing, fine, or unreadable for a reason other than its content
-    /// (the file is left alone).
+    /// Missing or fine.
     #[default]
     Ok,
     /// Unusable content (bad TOML, not UTF-8); renamed to this path.
@@ -143,6 +142,17 @@ pub enum ConfigStatus {
     /// Unusable content, and the rename failed. The file is still there and
     /// must not be saved over.
     BrokenKept,
+    /// There, but it can't be read (say, permission denied). Its content
+    /// may be fine, so it must not be saved over either.
+    Unreadable,
+}
+
+impl ConfigStatus {
+    /// Whether the file is still in place with content this run didn't
+    /// load, so saving would overwrite it.
+    pub fn keeps_file(&self) -> bool {
+        matches!(self, ConfigStatus::BrokenKept | ConfigStatus::Unreadable)
+    }
 }
 
 /// Reads a config file as text. `None` for the text means use defaults;
@@ -163,8 +173,8 @@ pub(crate) fn read_config(
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, ConfigStatus::Ok),
         Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "could not read config file; using defaults");
-            (None, ConfigStatus::Ok)
+            tracing::warn!(error = %e, path = %path.display(), "could not read config file; using defaults and not saving over it");
+            (None, ConfigStatus::Unreadable)
         }
     }
 }
@@ -456,7 +466,9 @@ mod tests {
         std::fs::create_dir(dir.path().join(FILE_NAME)).unwrap();
         let (s, status) = Settings::load_with_status(dir.path());
         assert_eq!(s, Settings::default());
-        assert_eq!(status, ConfigStatus::Ok);
+        // Not saved over either (#154).
+        assert_eq!(status, ConfigStatus::Unreadable);
+        assert!(status.keeps_file());
         assert!(dir.path().join(FILE_NAME).is_dir());
     }
 

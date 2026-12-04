@@ -339,9 +339,22 @@ impl Engine {
     async fn backup_models(&self, library: LibraryId) -> Result<RunSummary> {
         let lib = self.db.library(library).await?;
         let kind = BackupKind::Models(library);
-        if crate::engine::folder_status(self.fs.clone(), lib.path.clone()).await
-            == crate::engine::LibraryStatus::Offline
+        // An unmounted share often leaves an empty mount-point folder: a
+        // library with models that now shows nothing at all is offline,
+        // as the scan treats it, not backed up as empty (#154 F4).
+        let Some(empty) = crate::engine::folder_is_empty(self.fs.clone(), lib.path.clone()).await
+        else {
+            return self.job_skipped(kind).await;
+        };
+        if empty
+            && self
+                .db
+                .library_model_counts()
+                .await?
+                .get(&library)
+                .is_some_and(|n| *n > 0)
         {
+            tracing::info!(path = %lib.path.display(), "library folder is empty; treating it as offline");
             return self.job_skipped(kind).await;
         }
         let (root, host, tag) = (

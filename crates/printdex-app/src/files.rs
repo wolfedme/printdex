@@ -574,14 +574,10 @@ impl App {
                 };
                 Task::perform(
                     async move {
-                        engine.add_tag_many(&ids, &tag).await?;
-                        Ok(t_args(
-                            "files-tagged",
-                            &[
-                                ("count", Arg::count(ids.len() as u64)),
-                                ("tag", Arg::str(tag)),
-                            ],
-                        ))
+                        // Counts the models that gained the tag, not the
+                        // selection (#222).
+                        let n = engine.add_tag_many(&ids, &tag).await?;
+                        Ok(tagged_message(n, tag))
                     },
                     |r: Result<String, CoreError>| {
                         Message::Files(Fx::Organized(r.map_err(Arc::new)))
@@ -784,9 +780,39 @@ impl App {
     }
 }
 
+/// The toast after tagging: how many models gained `tag`.
+fn tagged_message(changed: usize, tag: String) -> String {
+    if changed == 0 {
+        t_args("files-tagged-none", &[("tag", Arg::str(tag))])
+    } else {
+        t_args(
+            "files-tagged",
+            &[
+                ("count", Arg::count(changed as u64)),
+                ("tag", Arg::str(tag)),
+            ],
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tagged_toast_counts_models_that_changed() {
+        assert_eq!(
+            tagged_message(2, "pla".into()),
+            crate::i18n::t_args(
+                "files-tagged",
+                &[
+                    ("count", crate::i18n::Arg::count(2)),
+                    ("tag", crate::i18n::Arg::str("pla"))
+                ]
+            )
+        );
+        assert!(tagged_message(0, "pla".into()).contains("already"));
+    }
 
     #[test]
     fn missing_trash_names_the_library() {
