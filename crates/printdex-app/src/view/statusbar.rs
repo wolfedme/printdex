@@ -49,6 +49,8 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                 hint(p, "/", t("status-key-search")),
                 hint(p, "↑↓←→", t("status-key-move")),
                 hint(p, "Enter", t("status-key-open-model")),
+                hint(p, "Q", t("status-key-queue")),
+                hint(p, "F", t("status-key-favourite")),
                 hint(p, "Esc", t("status-key-clear")),
             ]
             .spacing(theme::S6)

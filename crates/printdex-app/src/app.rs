@@ -388,6 +388,8 @@ pub struct App {
     pub org: OrgState,
     /// Recipe editor, print log and the "Log a print" form.
     pub prints: PrintsUi,
+    /// The queue popover and toast.
+    pub queue: crate::queue_ui::QueueUi,
     cancel: CancellationToken,
     started: std::time::Instant,
 }
@@ -401,7 +403,7 @@ struct Seen {
     screen: Screen,
     section: SettingsSection,
     dialog: bool,
-    menu: (bool, bool, bool),
+    menu: (bool, bool, bool, bool),
     toast: (Option<u64>, bool, bool),
     saved_toast: bool,
     notes: usize,
@@ -426,9 +428,14 @@ impl Seen {
                 app.files.open_menu,
                 app.files.material_menu,
                 app.sync.popover,
+                app.queue.popover.is_some(),
             ),
             toast: (
-                app.files.toast.as_ref().map(|(_, seq)| *seq),
+                app.files
+                    .toast
+                    .as_ref()
+                    .map(|(_, seq)| *seq)
+                    .or(app.visible_queue_toast().map(|q| q.seq)),
                 app.files.note.is_some(),
                 app.files.info.is_some(),
             ),
@@ -466,6 +473,7 @@ impl Seen {
         if opened(self.menu.0, before.menu.0)
             || opened(self.menu.1, before.menu.1)
             || opened(self.menu.2, before.menu.2)
+            || opened(self.menu.3, before.menu.3)
         {
             motion.cue(Cue::Menu, now);
         }
@@ -573,6 +581,8 @@ pub enum Message {
     QuerySort(SortOrder),
     Org(Org),
     Prints(Pr),
+    /// Queue and favourite from cards, keys and the selection bar.
+    Queue(crate::queue_ui::Qu),
     /// Ctrl+Enter: saves whatever is being edited.
     SaveShortcut,
     PickLibrary,
@@ -730,6 +740,7 @@ impl App {
             clearing_cache: false,
             org: OrgState::default(),
             prints: PrintsUi::default(),
+            queue: crate::queue_ui::QueueUi::default(),
             cancel: CancellationToken::new(),
             started: std::time::Instant::now(),
         }
@@ -1063,6 +1074,7 @@ impl App {
             },
             Message::Org(msg) => self.handle_org(msg),
             Message::Prints(msg) => self.handle_prints(msg),
+            Message::Queue(msg) => self.on_queue(msg),
             Message::SaveShortcut => {
                 if self.prints.form.is_some() {
                     self.update(Message::Prints(Pr::Save))
@@ -1098,6 +1110,7 @@ impl App {
                         self.selected = None;
                     }
                     self.sync_picked();
+                    return self.queue_results();
                 }
                 Task::none()
             }
@@ -1224,6 +1237,10 @@ impl App {
                 operation::focus(search_id()),
                 operation::select_all(search_id()),
             ]),
+            Message::Escape if self.queue.popover.is_some() => {
+                self.queue.popover = None;
+                Task::none()
+            }
             Message::Escape if self.whats_new.is_some() => {
                 self.update(Message::WhatsNew(crate::whats_new::Wx::Close))
             }
@@ -1903,8 +1920,11 @@ impl App {
                 Task::batch([self.load_lists(), self.run_search(ticket)])
             }
             EngineEvent::FilamentChanged => self.load_filament(),
-            // The queue page and card badges come later (print queue design §7).
-            EngineEvent::QueueChanged => Task::none(),
+            // Badges, stars and the Favourites count follow the queue.
+            EngineEvent::QueueChanged => {
+                let ticket = self.search.refresh();
+                Task::batch([self.run_search(ticket), self.load_lists()])
+            }
             EngineEvent::SidecarForeign { library } => {
                 let name = self
                     .library(library)
@@ -2180,7 +2200,7 @@ impl App {
         )
     }
 
-    fn run_search(&mut self, ticket: Ticket) -> Task<Message> {
+    pub(crate) fn run_search(&mut self, ticket: Ticket) -> Task<Message> {
         #[cfg(test)]
         self.search_runs.push(ticket.query.text.clone());
         let Some(engine) = self.engine.clone() else {
@@ -2442,15 +2462,27 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
                 keyboard::Key::Character("/") if free => Some(Message::FocusSearch),
                 // Log a print: the outcome by its first letter (ignored
                 // when no form is open).
-                keyboard::Key::Character(c @ ("s" | "p" | "f"))
+                keyboard::Key::Character(c @ ("s" | "p"))
                     if free && !modifiers.command() && !modifiers.alt() =>
                 {
                     let o = match c {
                         "s" => AttemptResult::Success,
-                        "p" => AttemptResult::Partial,
-                        _ => AttemptResult::Failed,
+                        _ => AttemptResult::Partial,
                     };
                     Some(Message::Prints(Pr::Outcome(o)))
+                }
+                // F is Failed while the form is open, else favourite
+                // (`App::route_key` decides); Q queues, Shift+Q asks how.
+                keyboard::Key::Character(c @ ("f" | "q"))
+                    if free && !modifiers.command() && !modifiers.alt() =>
+                {
+                    use crate::queue_ui::{QKey, Qu};
+                    let k = match c {
+                        "f" => QKey::Favourite,
+                        _ if modifiers.shift() => QKey::Options,
+                        _ => QKey::Queue,
+                    };
+                    Some(Message::Queue(Qu::Key(k)))
                 }
                 keyboard::Key::Named(named) if free => match named {
                     key::Named::ArrowLeft => Some(Message::Nav(Move::Left)),
@@ -2496,7 +2528,7 @@ fn event_stream(rx: tokio::sync::broadcast::Receiver<EngineEvent>) -> impl Strea
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn summary(added: u64, moved: u64, missing: u64, ms: u64) -> ScanSummary {
@@ -2678,11 +2710,11 @@ mod tests {
         );
     }
 
-    fn app() -> App {
+    pub(crate) fn app() -> App {
         App::new(Options::in_memory(PathBuf::from("/nonexistent")))
     }
 
-    fn hit(name: &str) -> ModelHit {
+    pub(crate) fn hit(name: &str) -> ModelHit {
         ModelHit {
             id: ModelId::new(),
             library_id: LibraryId::new(),
@@ -2703,7 +2735,7 @@ mod tests {
     }
 
     /// Delivers `hits` as the results of a fresh run of the current query.
-    fn deliver(app: &mut App, hits: Vec<ModelHit>) {
+    pub(crate) fn deliver(app: &mut App, hits: Vec<ModelHit>) {
         let ticket = app.search.refresh();
         let total = hits.len() as u64;
         let _ = app.update(Message::Results(ticket, Ok((hits, total))));
@@ -4344,7 +4376,7 @@ mod tests {
         assert_eq!(app().surface(), Surface::Solid);
     }
 
-    fn key(c: &str, modifiers: keyboard::Modifiers) -> Option<Message> {
+    pub(crate) fn key(c: &str, modifiers: keyboard::Modifiers) -> Option<Message> {
         let event = Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Character(c.into()),
             modified_key: keyboard::Key::Character(c.into()),
@@ -4374,7 +4406,7 @@ mod tests {
     }
 
     /// An app showing a model whose recipe is PETG at 0.20 mm.
-    fn model_open(a: &mut App) -> ModelId {
+    pub(crate) fn model_open(a: &mut App) -> ModelId {
         let id = ModelId::new();
         let _ = a.update(Message::OpenModel(id));
         let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));

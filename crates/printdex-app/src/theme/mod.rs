@@ -37,6 +37,8 @@ pub const RADIUS_CHIP: f32 = 999.0;
 pub const SIDEBAR_WIDTH: f32 = 232.0;
 pub const STATUSBAR_HEIGHT: f32 = 30.0;
 pub const CONTROL_HEIGHT: f32 = 32.0;
+/// The small button variant (DESIGN.md "Buttons").
+pub const CONTROL_SMALL: f32 = 26.0;
 pub const RAIL_ITEM_HEIGHT: f32 = 28.0;
 pub const ICON: f32 = 16.0;
 #[allow(dead_code)] // DESIGN.md token; first used by the model view (part B).

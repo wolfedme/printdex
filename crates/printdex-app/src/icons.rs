@@ -75,6 +75,9 @@ icon_files! {
     Minimize => "minus.svg",
     Maximize => "square.svg",
     Restore => "copy.svg",
+    Star => "star.svg",
+    StarFilled => "star-filled.svg",
+    ListPlus => "list-plus.svg",
 }
 
 /// `icon` at `size` px, tinted `color`.

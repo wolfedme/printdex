@@ -76,7 +76,7 @@ fn heading<'a>(p: Palette, label: String) -> iced::widget::Text<'a> {
         .color(p.n.ink_3)
 }
 
-fn list_row<'a>(app: &App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
+fn list_row<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
     // Same split as the grid: wash and check for picked rows, the ring
     // alone for the keyboard cursor while several are picked.
     let picking = !app.files.picked.is_empty();
@@ -119,11 +119,7 @@ fn list_row<'a>(app: &App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
     let thumb = container(thumb).width(THUMB_COLUMN - theme::S5);
     let content = row![
         thumb,
-        text(hit.name.clone())
-            .size(theme::SIZE_BODY)
-            .font(theme::FONT_STRONG)
-            .wrapping(text::Wrapping::None)
-            .width(Length::FillPortion(3)),
+        name_cell(app, p, hit),
         text(hit.number.map(format_number).unwrap_or_default())
             .size(theme::SIZE_DATA)
             .font(theme::FONT_DATA)
@@ -184,4 +180,41 @@ fn list_row<'a>(app: &App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
         .on_enter(Message::Hover(Some(id)))
         .on_exit(Message::Hover(None))
         .into()
+}
+
+/// The name, after the queue badge (list icon and place) when queued,
+/// and before the star and Queue buttons while hovered or under the
+/// cursor (a favourite's star at rest).
+fn name_cell<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
+    let mut r = row![].spacing(theme::S3).align_y(Alignment::Center);
+    if let Some(place) = hit.queue_place {
+        r = r.push(
+            row![
+                icons::icon(Icon::List, theme::ICON_DENSE, p.n.ink_2),
+                text(super::queue_popover::place_text(place))
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink_2),
+            ]
+            .spacing(theme::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+    r = r.push(
+        container(
+            text(hit.name.clone())
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_STRONG)
+                .wrapping(text::Wrapping::None),
+        )
+        .clip(true)
+        .width(Length::Fill),
+    );
+    let shown = super::queue_popover::actions_shown(app, hit.id);
+    if shown > 0.0 {
+        r = r.push(super::queue_popover::actions(app, p.faded(shown), hit));
+    } else if hit.favourite {
+        r = r.push(super::queue_popover::rest_star(p, theme::ICON_DENSE));
+    }
+    container(r).width(Length::FillPortion(3)).into()
 }

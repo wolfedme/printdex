@@ -1000,3 +1000,41 @@ files-collected = { $count ->
     [one] Added 1 model to { $collection }
    *[other] Added { $count } models to { $collection }
 }
+
+## Print queue: cards, keys and bulk
+queue-button = Queue
+queue-in-queue = In queue
+queue-place = #{ $place }
+queue-pill = In queue ·
+favourite-add = Favourite
+favourite-remove = Remove from favourites
+queue-added = Added to queue · #{ $place }
+queue-added-plain = Added to queue
+queue-added-many = { $count ->
+    [one] Added 1 to queue
+   *[other] Added { $n } to queue
+}
+queue-already = { $count ->
+    [one] 1 was already queued
+   *[other] { $n } were already queued
+}
+queue-added-and-already = { $added } · { $already }
+queue-saved = Queue entry saved
+queue-removed = Removed from queue
+queue-add-many = { $count ->
+    [one] Add 1 to queue
+   *[other] Add { $n } to queue
+}
+queue-pop-title-add = Add to print queue
+queue-pop-title-edit = In the print queue
+queue-pop-amount = How many
+queue-pop-less = One fewer
+queue-pop-more = One more
+queue-pop-save = Save
+queue-pop-remove = Remove from queue
+queue-pop-close = Close
+queue-pop-loading = Reading the queue…
+files-favourite = Favourite
+files-unfavourite = Unfavourite
+status-key-queue = Queue
+status-key-favourite = Favourite

@@ -64,7 +64,7 @@ pub fn empty_scope<'a>(p: Palette, scope: &Scope) -> Element<'a, Message> {
         Scope::Smart(Smart::NeverPrinted) => (Icon::Success, p.status.ok, "empty-never-printed"),
         Scope::Smart(Smart::Missing) => (Icon::Success, p.status.ok, "empty-missing"),
         Scope::Smart(Smart::AddedThisWeek) => (Icon::Recent, p.n.ink_3, "empty-added-week"),
-        Scope::Smart(Smart::Favourites) => (Icon::Sparkle, p.n.ink_3, "empty-favourites"),
+        Scope::Smart(Smart::Favourites) => (Icon::Star, p.n.ink_3, "empty-favourites"),
         Scope::Collection(_) => (Icon::Collection, p.n.ink_3, "empty-collection"),
         Scope::Tag(_) => (Icon::Tag, p.n.ink_3, "empty-tag"),
         Scope::Library(_) | Scope::Folder(..) | Scope::All => {

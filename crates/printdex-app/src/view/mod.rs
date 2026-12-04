@@ -13,6 +13,7 @@ mod model;
 mod organize;
 mod preview;
 mod prints;
+mod queue_popover;
 mod restore;
 pub mod settings;
 mod sidebar;
