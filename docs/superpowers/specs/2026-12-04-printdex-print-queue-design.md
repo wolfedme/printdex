@@ -108,7 +108,7 @@ Sidebar row **Print queue** above Filament, list icon, count of active entries. 
 - New migration: `queue_entries` (id UUID v7, model_id → models ON DELETE CASCADE, position for ordering, amount, parts JSON, note, added_at, done_at, timestamps) and a link of counted attempts (entry, attempt → attempts ON DELETE CASCADE). `models.favourite` (or a favourites table) for the star.
 - Forgetting a model removes its entry; a missing model keeps it.
 - **Sync**: queue entries and favourites sync with the existing field-level last-writer-wins sync. *(Claude's calls:)*
-  - An active entry is keyed by its model (one active entry per model), so two installs queueing the same model offline end up with one entry; amount, place, parts and note merge field by field, last writer wins. Done entries get their own id when they are closed.
+  - An entry is keyed by its model (one entry per model; done is a state of that entry, and queueing a done model again reopens it with its counted prints cleared), so two installs queueing the same model offline end up with one entry; amount, place, parts and note merge field by field, last writer wins.
   - Counted attempts are a set (add/remove per attempt), so prints left stays right after offline prints on two machines.
   - An entry is written to every sync space that holds its model's library (unlike the drawer, it names a model, and a space can only name models of its libraries). Position is a global sort key, so each space's subset keeps the same relative order; ties resolve by id. No sync format change beyond the new entity kinds.
 - **Backup**: covered by the existing data backup.
