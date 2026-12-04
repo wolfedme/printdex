@@ -848,8 +848,47 @@ pub struct Board {
     /// The keyboard cursor's entry.
     pub cursor: Option<ModelId>,
     pub drag: Option<Drag>,
-    /// The table's scroll offset and height, for its visible rows.
+    /// The table's scroll offset and height, for its visible rows;
+    /// height 0 until the table reports it.
     pub scroll: (f32, f32),
+    /// Up next's files for Open in slicer, once read.
+    pub up_next_files: Option<(ModelId, EntryFiles)>,
+}
+
+/// The files Open in slicer opens: one per part, and the first one's
+/// format (whose chosen app opens them all).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryFiles {
+    pub paths: Vec<std::path::PathBuf>,
+    pub format: PrintableFormat,
+}
+
+/// The files of `detail` an entry printing `wanted` (file names; empty
+/// is the whole model) opens: each part's first format (3MF first), under
+/// the library folder `root`. `None` when there is nothing to open.
+pub fn entry_files(
+    detail: &printdex_core::ModelDetail,
+    root: &std::path::Path,
+    wanted: &[String],
+) -> Option<EntryFiles> {
+    let parts: Vec<&printdex_core::PartInfo> = crate::view::part_groups(&detail.parts)
+        .iter()
+        .filter_map(|g| g.first().and_then(|&i| detail.parts.get(i)))
+        .filter(|pt| {
+            let name = crate::format::file_name(&pt.rel_path);
+            wanted.is_empty() || wanted.iter().any(|w| w == name)
+        })
+        .collect();
+    let format = parts.first()?.format;
+    let paths = parts
+        .iter()
+        .map(|pt| {
+            pt.rel_path
+                .split('/')
+                .fold(root.to_path_buf(), |p, seg| p.join(seg))
+        })
+        .collect();
+    Some(EntryFiles { paths, format })
 }
 
 impl Board {
@@ -1225,8 +1264,10 @@ pub enum PageMsg {
     Log(ModelId),
     /// Open the entry's parts in the chosen app (Open in slicer).
     OpenFiles(ModelId),
-    /// The files to open were read.
-    Launch(Option<(Vec<std::path::PathBuf>, PrintableFormat)>),
+    /// "Open with default app": each part in the system's app.
+    OpenDefault(ModelId),
+    /// Up next's files were read.
+    Files(ModelId, Option<EntryFiles>),
     Skip(ModelId),
     Move(ModelId, Place),
     /// Alt+↑ (true) or Alt+↓ on the cursor's entry.
@@ -1255,6 +1296,9 @@ impl App {
     pub fn open_queue(&mut self) -> Task<Message> {
         self.screen = Screen::Queue;
         self.queue.popover = None;
+        self.files.open_menu = false;
+        // A new table starts at the top.
+        self.queue.board.scroll = (0.0, 0.0);
         self.load_board()
     }
 
@@ -1328,6 +1372,10 @@ impl App {
 
     fn scroll_board_to(&self, row: usize) -> Task<Message> {
         let (offset, height) = self.queue.board.scroll;
+        // Not laid out yet: nothing is known to be out of view.
+        if height <= 0.0 {
+            return Task::none();
+        }
         match crate::grid::scroll_target(row, offset, height, PAGE_ROW_HEIGHT, PAGE_ROW_HEIGHT) {
             Some(y) => iced::widget::operation::scroll_to(
                 board_id(),
@@ -1352,6 +1400,7 @@ impl App {
                 if b.drag.is_some_and(|d| b.index(d.model).is_none()) {
                     b.drag = None;
                 }
+                return self.load_up_next_files();
             }
             PageMsg::Loaded(_, Err(e)) => {
                 b.loaded = true;
@@ -1360,6 +1409,8 @@ impl App {
             PageMsg::Sort(sort) => {
                 b.drag = None;
                 b.time_menu = false;
+                // The other layout starts at the top.
+                b.scroll = (0.0, 0.0);
                 let settings = Settings {
                     queue_sort: sort,
                     ..self.settings
@@ -1375,8 +1426,8 @@ impl App {
             PageMsg::Open(id) => {
                 b.cursor = Some(id);
                 let open = self.update(Message::OpenModel(id));
-                // Back (and Esc) come back here.
-                self.prints.return_to = Some(Screen::Queue);
+                // Back (and Esc) come back here; a log saved there stays.
+                self.prints.back_to = Some(Screen::Queue);
                 return open;
             }
             PageMsg::Log(id) => {
@@ -1385,31 +1436,24 @@ impl App {
                     return self.update(Message::Prints(Pr::LogFrom(id, Screen::Queue)));
                 }
             }
-            PageMsg::OpenFiles(id) => return self.open_entry_files(id),
-            PageMsg::Launch(None) => {}
-            PageMsg::Launch(Some((paths, format))) => {
-                let Some(first) = paths.first().cloned() else {
+            PageMsg::OpenFiles(id) | PageMsg::OpenDefault(id) => {
+                let default = matches!(msg, PageMsg::OpenDefault(_));
+                self.files.open_menu = false;
+                let Some(files) = self.up_next_files(id).cloned() else {
                     return Task::none();
                 };
-                let Some(app) = self
-                    .files
-                    .apps
-                    .get(format)
-                    .map(std::path::Path::to_path_buf)
-                else {
-                    return self.update(Message::OpenFile(first));
+                let app = if default {
+                    None
+                } else {
+                    self.files
+                        .apps
+                        .get(files.format)
+                        .map(std::path::Path::to_path_buf)
                 };
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            crate::apps::open_command(&app, &paths).spawn().map(|_| ())
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-                        .map_err(Arc::new)
-                    },
-                    Message::Launched,
-                );
+                return crate::files::open_files(app, files.paths);
+            }
+            PageMsg::Files(id, files) => {
+                b.up_next_files = files.map(|f| (id, f));
             }
             PageMsg::Skip(id) => {
                 let order = b.order();
@@ -1526,41 +1570,41 @@ impl App {
         Task::none()
     }
 
-    /// Open in slicer: the entry's parts (all of them for the whole
-    /// model), one file per part, in the app chosen for the first one's
-    /// format, else the system's.
-    fn open_entry_files(&mut self, id: ModelId) -> Task<Message> {
-        let Some(item) = self.queue.board.item(id).filter(|i| files_ok(i)) else {
+    /// Up next's files, when read and still Up next with its files in
+    /// reach.
+    pub fn up_next_files(&self, id: ModelId) -> Option<&EntryFiles> {
+        let b = &self.queue.board;
+        let first = b
+            .items
+            .first()
+            .filter(|i| i.entry.model == id && files_ok(i))?;
+        b.up_next_files
+            .as_ref()
+            .filter(|(m, _)| *m == first.entry.model)
+            .map(|(_, f)| f)
+    }
+
+    /// Reads Up next's parts for Open in slicer (a database read).
+    fn load_up_next_files(&mut self) -> Task<Message> {
+        let b = &self.queue.board;
+        let Some(item) = b.items.first().filter(|i| files_ok(i)) else {
+            self.queue.board.up_next_files = None;
             return Task::none();
         };
-        let Some(root) = self.library(item.hit.library_id).map(|l| l.path.clone()) else {
+        let (Some(root), Some(engine)) = (
+            self.library(item.hit.library_id).map(|l| l.path.clone()),
+            self.engine.clone(),
+        ) else {
             return Task::none();
         };
-        let Some(engine) = self.engine.clone() else {
-            return Task::none();
-        };
+        let id = item.entry.model;
         let wanted = item.entry.parts.clone();
         Task::perform(
             async move {
                 let detail = engine.model(id).await.ok().flatten()?;
-                let mut files = Vec::new();
-                for group in crate::view::part_groups(&detail.parts) {
-                    let Some(pt) = group.first().and_then(|&i| detail.parts.get(i)) else {
-                        continue;
-                    };
-                    let name = crate::format::file_name(&pt.rel_path);
-                    if wanted.is_empty() || wanted.iter().any(|w| w == name) {
-                        files.push(pt);
-                    }
-                }
-                let format = files.first()?.format;
-                let paths = files
-                    .iter()
-                    .map(|pt| pt.rel_path.split('/').fold(root.clone(), |p, s| p.join(s)))
-                    .collect();
-                Some((paths, format))
+                entry_files(&detail, &root, &wanted)
             },
-            |r| PageMsg::Launch(r).into(),
+            move |files| PageMsg::Files(id, files).into(),
         )
     }
 }
@@ -2160,5 +2204,97 @@ mod tests {
         assert_eq!(a.screen, Screen::Queue, "stays on the queue");
         // It still renders without its files.
         let _ = crate::view::view(&a);
+    }
+
+    #[test]
+    fn first_down_after_open_does_not_scroll() {
+        let mut a = app();
+        let items: Vec<QueueItem> = (0..30)
+            .map(|i| page_item(&format!("m{i}"), i + 1, 1, None))
+            .collect();
+        let first = items[0].entry.model;
+        open_page(&mut a, items);
+        // Not laid out yet: ↓ picks the first row and scrolls nowhere.
+        let task = a.update(Message::Nav(Move::Down));
+        assert_eq!(a.queue.board.cursor, Some(first));
+        assert_eq!(task.units(), 0, "no scroll before the size is known");
+        let task = a.update(Qu::Key(QKey::MoveDown).into());
+        assert_eq!(a.queue.board.items[1].entry.model, first);
+        // Only the write runs (no engine here: nothing), no scroll.
+        assert_eq!(task.units(), 0);
+        // Laid out: a row below the view scrolls into it.
+        let _ = a.update(PageMsg::Scrolled(0.0, 3.0 * PAGE_ROW_HEIGHT).into());
+        let _ = a.update(Message::Nav(Move::End));
+        assert!(a.update(Message::Nav(Move::End)).units() > 0);
+    }
+
+    #[test]
+    fn scroll_resets_on_open_return_and_sort() {
+        let mut a = app();
+        let items = vec![page_item("a", 1, 1, None), page_item("b", 2, 1, None)];
+        let id = items[0].entry.model;
+        open_page(&mut a, items.clone());
+        let deep = (40.0 * PAGE_ROW_HEIGHT, 400.0);
+        a.queue.board.scroll = deep;
+        let _ = a.update(Message::OpenQueue);
+        assert_eq!(a.queue.board.scroll, (0.0, 0.0), "opened again");
+        a.queue.board.scroll = deep;
+        let _ = a.update(PageMsg::Open(id).into());
+        let _ = a.update(Message::Back);
+        assert_eq!(a.screen, Screen::Queue, "Back returns to the queue");
+        assert_eq!(a.queue.board.scroll, (0.0, 0.0), "came back");
+        a.queue.board.scroll = deep;
+        let _ = a.update(PageMsg::Sort(QueueSort::ByMaterial).into());
+        assert_eq!(a.queue.board.scroll, (0.0, 0.0), "sort switched");
+    }
+
+    #[test]
+    fn entry_files_subset_or_whole() {
+        let id = ModelId::new();
+        let mut d = crate::app::tests::detail(id, &["a.stl", "b.stl", "c.stl"]);
+        // A part saved twice: the 3MF leads its group.
+        d.parts.push(printdex_core::PartInfo {
+            id: printdex_core::PartId::new(),
+            rel_path: "bins/bin/a.3mf".into(),
+            format: PrintableFormat::ThreeMf,
+            size: 10,
+            dims: None,
+            triangles: None,
+            material: None,
+        });
+        let root = std::path::Path::new("/srv/lib");
+        let whole = entry_files(&d, root, &[]).expect("files");
+        assert_eq!(whole.paths.len(), 3, "one file per part");
+        assert_eq!(whole.format, PrintableFormat::ThreeMf);
+        assert_eq!(
+            whole.paths[0],
+            std::path::PathBuf::from("/srv/lib/bins/bin/a.3mf")
+        );
+        let some = entry_files(&d, root, &["c.stl".to_owned()]).expect("files");
+        assert_eq!(
+            some.paths,
+            vec![std::path::PathBuf::from("/srv/lib/bins/bin/c.stl")]
+        );
+        assert_eq!(some.format, PrintableFormat::Stl);
+        assert_eq!(entry_files(&d, root, &["gone.stl".to_owned()]), None);
+    }
+
+    #[test]
+    fn open_in_slicer_needs_up_next_files_in_reach() {
+        let mut a = app();
+        let first = page_item("a", 1, 1, None);
+        let id = first.entry.model;
+        let second = page_item("b", 2, 1, None).entry.model;
+        open_page(&mut a, vec![first, page_item("b", 2, 1, None)]);
+        assert!(a.up_next_files(id).is_none(), "not read yet");
+        let files = EntryFiles {
+            paths: vec!["/srv/a.stl".into()],
+            format: PrintableFormat::Stl,
+        };
+        let _ = a.update(PageMsg::Files(id, Some(files.clone())).into());
+        assert_eq!(a.up_next_files(id), Some(&files));
+        assert!(a.up_next_files(second).is_none(), "only Up next's");
+        a.queue.board.items[0].offline = true;
+        assert!(a.up_next_files(id).is_none(), "offline: Open is off");
     }
 }

@@ -827,20 +827,50 @@ fn tip<'a>(p: Palette, icon: Icon, label: String, msg: Option<Message>) -> Eleme
 /// Open (in the chosen app: "Open in PrusaSlicer"), with a menu for the
 /// default app and choosing one.
 fn open_button<'a>(app: &'a App, p: Palette, open: Option<Message>) -> Element<'a, Message> {
-    let label = match app.open_with() {
+    let chosen = app.open_with();
+    let label = match chosen {
         Some(a) => t_args(
             "model-open-in",
             &[("app", Arg::str(crate::apps::app_name(a)))],
         ),
         None => t("model-open"),
     };
-    let enabled = open.is_some();
+    open_split(
+        app,
+        p,
+        OpenSplit {
+            label,
+            chosen: chosen.is_some(),
+            format: app.current_part().map(|pt| pt.format),
+            open,
+            open_default: Message::Files(Fx::OpenDefault),
+        },
+    )
+}
+
+/// What the Open split button opens and how.
+pub(super) struct OpenSplit {
+    pub label: String,
+    /// An app is chosen for the format: the menu offers the default app.
+    pub chosen: bool,
+    /// The format "Choose app for …" sets the app of.
+    pub format: Option<PrintableFormat>,
+    /// The main button; `None` disables both halves.
+    pub open: Option<Message>,
+    /// "Open with default app".
+    pub open_default: Message,
+}
+
+/// The Open split button: the main action, and a menu with the default
+/// app (when another is chosen) and choosing an app for the format.
+pub(super) fn open_split<'a>(app: &'a App, p: Palette, o: OpenSplit) -> Element<'a, Message> {
+    let enabled = o.open.is_some();
     let main = icon_button(
         p,
         Icon::ExternalLink,
-        label,
+        o.label,
         Palette::button_secondary,
-        open,
+        o.open,
     );
     let chevron = button(icons::icon(
         Icon::ChevronDown,
@@ -852,19 +882,18 @@ fn open_button<'a>(app: &'a App, p: Palette, open: Option<Message>) -> Element<'
     .style(move |_, status| p.button_secondary(status))
     .on_press_maybe(enabled.then_some(Message::Files(Fx::ToggleOpenMenu)));
     let r = row![main, chevron].spacing(1);
-    let menu = app.files.open_menu.then(|| {
+    let menu = (app.files.open_menu && enabled).then(|| {
         let p = p.faded(app.motion.appear(Cue::Menu));
-        let format = app.current_part().map(|pt| pt.format);
         let mut menu = column![].spacing(theme::S1);
-        if app.open_with().is_some() {
+        if o.chosen {
             menu = menu.push(menu_item(
                 p,
                 Icon::ExternalLink,
                 t("model-open-default"),
-                Message::Files(Fx::OpenDefault),
+                o.open_default,
             ));
         }
-        if let Some(f) = format {
+        if let Some(f) = o.format {
             menu = menu.push(menu_item(
                 p,
                 Icon::App,

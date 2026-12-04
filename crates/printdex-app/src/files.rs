@@ -767,21 +767,34 @@ impl App {
         let Some(path) = self.current_part_path() else {
             return Task::none();
         };
-        let Some(app) = self.open_with().map(std::path::Path::to_path_buf) else {
-            return self.update(Message::OpenFile(path));
-        };
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    apps::open_command(&app, &[path]).spawn().map(|_| ())
-                })
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-                .map_err(Arc::new)
-            },
-            Message::Launched,
-        )
+        let app = self.open_with().map(std::path::Path::to_path_buf);
+        open_files(app, vec![path])
     }
+}
+
+/// Opens `paths`: all of them in one run of `app` when one is chosen,
+/// else each in the system's default app for it.
+pub(crate) fn open_files(
+    app: Option<std::path::PathBuf>,
+    paths: Vec<std::path::PathBuf>,
+) -> Task<Message> {
+    if paths.is_empty() {
+        return Task::none();
+    }
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || match app {
+                Some(app) => apps::open_command(&app, &paths).spawn().map(|_| ()),
+                None => paths
+                    .iter()
+                    .try_for_each(|p| opener::open(p).map_err(std::io::Error::other)),
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            .map_err(Arc::new)
+        },
+        Message::Launched,
+    )
 }
 
 #[cfg(test)]

@@ -119,6 +119,9 @@ pub struct PrintsUi {
     photo_view: Option<(Option<ModelId>, bool)>,
     /// Where Save (or Back) goes after a log started on another screen.
     pub return_to: Option<Screen>,
+    /// Where Back goes from a model opened from another screen (the
+    /// queue page). Unlike `return_to`, Save stays on the model.
+    pub back_to: Option<Screen>,
     /// The log form opens once this model's data is read.
     log_pending: Option<ModelId>,
 }
@@ -169,6 +172,7 @@ impl PrintsUi {
     pub fn reset(&mut self) {
         self.close_form();
         self.return_to = None;
+        self.back_to = None;
         self.log_pending = None;
         self.confirm_delete = None;
         self.note_for = None;

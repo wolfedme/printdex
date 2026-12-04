@@ -1637,7 +1637,12 @@ impl App {
             },
             Message::Back => {
                 // A log started from the queue goes back to it.
-                let to = self.prints.return_to.take().unwrap_or(Screen::Library);
+                let to = self
+                    .prints
+                    .return_to
+                    .take()
+                    .or(self.prints.back_to.take())
+                    .unwrap_or(Screen::Library);
                 self.leave_model(to)
             }
             Message::SettingsChanged(settings) => {
@@ -1803,8 +1808,10 @@ impl App {
         self.org.cancel_edits();
         self.prints.reset();
         self.queue.popover = None;
-        // The queue page reads itself again when it comes back.
+        // The queue page reads itself again when it comes back, with its
+        // table rebuilt at the top.
         if to == Screen::Queue {
+            self.queue.board.scroll = (0.0, 0.0);
             return self.load_board();
         }
         Task::none()
@@ -3725,7 +3732,7 @@ pub(crate) mod tests {
         assert_eq!(a.org.collection_edit, None);
     }
 
-    fn detail(id: ModelId, parts: &[&str]) -> ModelDetail {
+    pub(crate) fn detail(id: ModelId, parts: &[&str]) -> ModelDetail {
         ModelDetail {
             id,
             library_id: LibraryId::new(),
@@ -4474,7 +4481,7 @@ pub(crate) mod tests {
         on_event(event, event::Status::Ignored, window::Id::unique())
     }
 
-    fn petg_data() -> printdex_core::ModelData {
+    pub(crate) fn petg_data() -> printdex_core::ModelData {
         use printdex_core::{Material, PrintSettings, Recipe};
         printdex_core::ModelData {
             recipe: Some(Recipe {
@@ -4682,6 +4689,29 @@ pub(crate) mod tests {
         assert_eq!(a.screen, Screen::Queue, "back on the queue");
         assert_eq!(a.prints.toast.as_deref(), Some("Attempt 1 saved"));
         let _ = crate::view::view(&a);
+    }
+
+    #[tokio::test]
+    async fn opened_from_queue_back_returns_but_a_save_stays() {
+        let mut a = app();
+        let id = ModelId::new();
+        let _ = a.update(Message::OpenQueue);
+        let _ = a.update(crate::queue_ui::PageMsg::Open(id).into());
+        assert_eq!(a.screen, Screen::Model(id));
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));
+        let _ = a.update(Message::Org(crate::org::Org::DataLoaded(
+            id,
+            Ok(Some(Box::new(petg_data()))),
+        )));
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        assert!(a.prints.form.is_some());
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            printdex_core::AttemptId::new(),
+            "Attempt 1 saved".into(),
+        ))))));
+        assert_eq!(a.screen, Screen::Model(id), "a log saved here stays here");
+        let _ = a.update(Message::Back);
+        assert_eq!(a.screen, Screen::Queue, "Back still returns to the queue");
     }
 
     #[test]

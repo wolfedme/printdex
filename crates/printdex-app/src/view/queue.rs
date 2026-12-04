@@ -364,13 +364,21 @@ fn up_next<'a>(app: &'a App, p: Palette, item: &'a QueueItem, more: bool) -> Ele
     info = info.push(meta_row);
 
     let mut actions = row![
-        widgets::icon_button(
-            p,
-            Icon::ExternalLink,
-            t("queue-open-slicer"),
-            Palette::button_secondary,
-            ok.then_some(pm(PageMsg::OpenFiles(id))),
-        ),
+        {
+            // The model page's Open / Open with, for the entry's parts.
+            let files = app.up_next_files(id);
+            super::model::open_split(
+                app,
+                p,
+                super::model::OpenSplit {
+                    label: t("queue-open-slicer"),
+                    chosen: files.is_some_and(|f| app.files.apps.get(f.format).is_some()),
+                    format: files.map(|f| f.format),
+                    open: files.map(|_| pm(PageMsg::OpenFiles(id))),
+                    open_default: pm(PageMsg::OpenDefault(id)),
+                },
+            )
+        },
         button(
             row![
                 icons::icon(
