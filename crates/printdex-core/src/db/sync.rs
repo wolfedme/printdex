@@ -843,7 +843,8 @@ impl Db {
         Ok(sqlx::query_scalar(
             "SELECT id FROM models WHERE library_id = ?1 AND (data_updated_at > ?2
                OR id IN (SELECT model_id FROM recipes WHERE updated_at > ?2)
-               OR id IN (SELECT model_id FROM attempts WHERE updated_at > ?2))",
+               OR id IN (SELECT model_id FROM attempts WHERE updated_at > ?2)
+               OR id IN (SELECT model_id FROM queue_entries WHERE updated_at > ?2))",
         )
         .bind(lib)
         .bind(since)

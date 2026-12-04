@@ -489,6 +489,8 @@ pub struct ModelData {
     pub tags: Vec<String>,
     /// Collections the model is in, by name.
     pub collections: Vec<CollectionInfo>,
+    /// Starred.
+    pub favourite: bool,
     pub recipe: Option<Recipe>,
     /// Newest first.
     pub attempts: Vec<Attempt>,

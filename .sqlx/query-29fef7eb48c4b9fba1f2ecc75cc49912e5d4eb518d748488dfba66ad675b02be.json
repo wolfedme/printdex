@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT attempt_id as \"a!: AttemptId\" FROM queue_counted\n               WHERE model_id = ? ORDER BY attempt_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "a!: AttemptId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "queue_counted",
+            "name": "attempt_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "29fef7eb48c4b9fba1f2ecc75cc49912e5d4eb518d748488dfba66ad675b02be"
+}

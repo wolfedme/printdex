@@ -678,3 +678,62 @@ async fn moved_file_keeps_its_unimported_sidecar_edit() {
     assert_eq!(on_disk, ["edited", "first"]);
     assert!(!f.root().join("Misc/.hook.stl.printdex.toml").exists());
 }
+
+async fn starred(e: &Engine, name: &str) -> bool {
+    e.search(name, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.name == name)
+        .unwrap()
+        .favourite
+}
+
+#[tokio::test]
+async fn favourite_round_trips_through_sidecar() {
+    let f = Fx::new(&["Bin/a.stl", "Box/b.stl"]).await;
+    let bin = f.model("Bin").await;
+    f.engine.set_favourite(bin, true).await.unwrap();
+    f.engine.flush_sidecars().await;
+    // A star alone is worth a file.
+    let text = fs::read_to_string(f.root().join("Bin/.printdex.toml")).unwrap();
+    assert!(text.contains("favourite = true"), "{text}");
+    assert!(f.read("Bin/.printdex.toml").favourite);
+
+    // Lose the database, keep the library.
+    let root = f.root();
+    let fresh = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&fresh.path().join("data")).await.unwrap();
+    let lib = engine.add_library(&root, None).await.unwrap();
+    engine
+        .rescan(lib.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(starred(&engine, "Bin").await);
+    assert!(!starred(&engine, "Box").await);
+}
+
+#[tokio::test]
+async fn false_favourite_not_written() {
+    let f = Fx::new(&["Bin/a.stl"]).await;
+    let bin = f.model("Bin").await;
+    f.engine.add_tag(bin, "x").await.unwrap();
+    f.engine.flush_sidecars().await;
+    let text = fs::read_to_string(f.root().join("Bin/.printdex.toml")).unwrap();
+    assert!(!text.contains("favourite"), "{text}");
+    f.engine.set_favourite(bin, true).await.unwrap();
+    f.engine.set_favourite(bin, false).await.unwrap();
+    f.engine.flush_sidecars().await;
+    let text = fs::read_to_string(f.root().join("Bin/.printdex.toml")).unwrap();
+    assert!(!text.contains("favourite"), "{text}");
+    // A hand edit that unstars wins when newer.
+    f.engine.set_favourite(bin, true).await.unwrap();
+    f.engine.flush_sidecars().await;
+    let mut s = f.read("Bin/.printdex.toml");
+    s.favourite = false;
+    s.updated_at += 1000;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(f.root().join("Bin/.printdex.toml"), s.to_toml().unwrap()).unwrap();
+    f.rescan().await;
+    assert!(!starred(&f.engine, "Bin").await);
+}

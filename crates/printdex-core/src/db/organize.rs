@@ -216,6 +216,8 @@ pub struct Organize {
     pub source: Option<String>,
     pub tags: Vec<String>,
     pub collections: Vec<String>,
+    /// Starred.
+    pub favourite: bool,
     pub updated_at: i64,
 }
 
@@ -577,7 +579,8 @@ impl Db {
     /// The organizing data of model `id`, as a sidecar mirrors it.
     pub async fn organize(&self, id: ModelId) -> Result<Option<Organize>> {
         let Some(m) = sqlx::query!(
-            r#"SELECT notes, source_url, data_updated_at FROM models WHERE id = ?"#,
+            r#"SELECT notes, source_url, favourite as "favourite: bool", data_updated_at
+               FROM models WHERE id = ?"#,
             id
         )
         .fetch_optional(self.writer())
@@ -604,6 +607,7 @@ impl Db {
             source: m.source_url,
             tags,
             collections,
+            favourite: m.favourite,
             updated_at: m.data_updated_at.unwrap_or(0),
         }))
     }
@@ -622,9 +626,11 @@ impl Db {
         let mut tx = self.begin_write().await?;
         ensure_model(&mut tx, id).await?;
         sqlx::query!(
-            "UPDATE models SET notes = ?, source_url = ?, data_updated_at = ? WHERE id = ?",
+            "UPDATE models SET notes = ?, source_url = ?, favourite = ?, data_updated_at = ?
+             WHERE id = ?",
             data.notes,
             source,
+            data.favourite,
             data.updated_at,
             id
         )
@@ -662,9 +668,12 @@ impl Db {
     /// Everything the user wrote about model `id`; `None` when there is no
     /// such model.
     pub async fn model_data(&self, id: ModelId) -> Result<Option<ModelData>> {
-        let Some(m) = sqlx::query!(r#"SELECT notes, source_url FROM models WHERE id = ?"#, id)
-            .fetch_optional(self.reader())
-            .await?
+        let Some(m) = sqlx::query!(
+            r#"SELECT notes, source_url, favourite as "favourite: bool" FROM models WHERE id = ?"#,
+            id
+        )
+        .fetch_optional(self.reader())
+        .await?
         else {
             return Ok(None);
         };
@@ -700,6 +709,7 @@ impl Db {
             source: m.source_url,
             tags,
             collections,
+            favourite: m.favourite,
             recipe,
             attempts,
         }))
@@ -920,6 +930,7 @@ mod tests {
             source: Some("javascript:alert(1)".into()),
             tags: vec!["new".into(), "".into()],
             collections: vec!["Gifts".into()],
+            favourite: true,
             updated_at: 1234,
         };
         f.db.import_organize(a, &data).await.unwrap();
@@ -928,6 +939,7 @@ mod tests {
         assert_eq!(back.collections, ["Gifts"]);
         assert_eq!(back.source, None);
         assert_eq!(back.updated_at, 1234);
+        assert!(back.favourite);
         assert_eq!(f.db.tags().await.unwrap().len(), 1);
     }
 

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT notes, source_url FROM models WHERE id = ?",
+  "query": "SELECT notes, source_url, favourite as \"favourite: bool\" FROM models WHERE id = ?",
   "describe": {
     "columns": [
       {
@@ -24,6 +24,17 @@
             "name": "source_url"
           }
         }
+      },
+      {
+        "name": "favourite: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "models",
+            "name": "favourite"
+          }
+        }
       }
     ],
     "parameters": {
@@ -31,8 +42,9 @@
     },
     "nullable": [
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "b6c973711f8275b1948e131282bf78ffc333ed3b05905eeaf733a9c07e7d2247"
+  "hash": "5466b5073a6911d88b244f13b08346fc02f2f7da20aee373274077fdf0157d30"
 }

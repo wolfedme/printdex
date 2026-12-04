@@ -84,6 +84,8 @@ pub enum ModelField {
     Notes,
     Source,
     Number,
+    /// Starred: `true` or `false`.
+    Favourite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -116,6 +118,22 @@ pub enum AttemptField {
     DurationMin,
     Notes,
     Parts,
+    Deleted,
+}
+
+/// Fields of a model's print queue entry (one per model).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueField {
+    Wanted,
+    /// The global sort key; ties by model.
+    Position,
+    Parts,
+    Note,
+    AddedAt,
+    /// `null` while active.
+    DoneAt,
+    /// `true` when the model isn't queued.
     Deleted,
 }
 
@@ -214,6 +232,19 @@ pub enum Key {
         attempt: Uuid,
         photo: Uuid,
     },
+    /// The model's print queue entry.
+    Queue {
+        lib: Uuid,
+        model: Uuid,
+        field: QueueField,
+    },
+    /// An attempt that took one off the model's entry. Value: `true`, or
+    /// `null` once it no longer counts.
+    QueueCount {
+        lib: Uuid,
+        model: Uuid,
+        attempt: Uuid,
+    },
     /// The filament drawer (install-wide, in every space).
     Filament {
         id: Uuid,
@@ -252,7 +283,9 @@ impl Key {
             | Key::Member { lib, model, .. }
             | Key::Recipe { lib, model, .. }
             | Key::Attempt { lib, model, .. }
-            | Key::Photo { lib, model, .. } => Some((lib, model)),
+            | Key::Photo { lib, model, .. }
+            | Key::Queue { lib, model, .. }
+            | Key::QueueCount { lib, model, .. } => Some((lib, model)),
             Key::Collection { .. }
             | Key::Filament { .. }
             | Key::Spool { .. }
@@ -270,7 +303,9 @@ impl Key {
             | Key::Member { model, .. }
             | Key::Recipe { model, .. }
             | Key::Attempt { model, .. }
-            | Key::Photo { model, .. } => *model = to,
+            | Key::Photo { model, .. }
+            | Key::Queue { model, .. }
+            | Key::QueueCount { model, .. } => *model = to,
             Key::Collection { .. }
             | Key::Filament { .. }
             | Key::Spool { .. }
@@ -657,5 +692,24 @@ mod tests {
             k.with_model(Uuid::from_u128(9)).model().unwrap().1,
             Uuid::from_u128(9)
         );
+        for k in [
+            Key::Queue {
+                lib: Uuid::from_u128(1),
+                model: Uuid::from_u128(2),
+                field: QueueField::Position,
+            },
+            Key::QueueCount {
+                lib: Uuid::from_u128(1),
+                model: Uuid::from_u128(2),
+                attempt: Uuid::from_u128(3),
+            },
+        ] {
+            assert_eq!(Key::parse(&k.text()), Some(k.clone()));
+            assert!(!k.is_text());
+            assert_eq!(
+                k.with_model(Uuid::from_u128(9)).model(),
+                Some((Uuid::from_u128(1), Uuid::from_u128(9)))
+            );
+        }
     }
 }

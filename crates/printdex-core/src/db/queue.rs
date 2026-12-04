@@ -1,11 +1,12 @@
 //! The print queue's tables (print queue design §8) and the favourite flag.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use sqlx::SqliteConnection;
 
 use crate::db::Db;
 use crate::db::organize::{ensure_model, touch, touch_many};
+use crate::db::sync::mark_sync_dirty_in;
 use crate::error::Result;
 use crate::ids::{AttemptId, ModelId};
 use crate::queue::{Place, QueueEntry, QueueOptions, position_for};
@@ -57,9 +58,12 @@ async fn active_order(conn: &mut SqliteConnection) -> Result<Vec<(ModelId, f64)>
 }
 
 /// Spreads the active entries out to 1.0, 2.0, … in their order, for when
-/// a midpoint has run out of precision.
+/// a midpoint has run out of precision. Every one of them syncs.
 async fn renumber(conn: &mut SqliteConnection, now: i64) -> Result<()> {
-    for (i, (id, _)) in active_order(conn).await?.into_iter().enumerate() {
+    let order = active_order(conn).await?;
+    let ids: Vec<ModelId> = order.iter().map(|(id, _)| *id).collect();
+    mark_sync_dirty_in(conn, &ids).await?;
+    for (i, (id, _)) in order.into_iter().enumerate() {
         let p = f64::from(u32::try_from(i + 1).unwrap_or(u32::MAX));
         sqlx::query!(
             "UPDATE queue_entries SET position = ?, updated_at = ? WHERE model_id = ?",
@@ -152,8 +156,19 @@ async fn entry_state(conn: &mut SqliteConnection, model: ModelId) -> Result<Opti
     Ok(done)
 }
 
+/// When `model`'s entry was done (`None` while active or not queued).
+async fn done_at(conn: &mut SqliteConnection, model: ModelId) -> Result<Option<i64>> {
+    let d = sqlx::query_scalar!(
+        r#"SELECT done_at as "d: i64" FROM queue_entries WHERE model_id = ?"#,
+        model
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(d.flatten())
+}
+
 /// Marks `model`'s entry done when its counted prints reach what it wants.
-async fn settle(conn: &mut SqliteConnection, model: ModelId, now: i64) -> Result<()> {
+pub(crate) async fn settle(conn: &mut SqliteConnection, model: ModelId, now: i64) -> Result<()> {
     sqlx::query!(
         "UPDATE queue_entries SET done_at = ?, updated_at = ?
          WHERE model_id = ? AND done_at IS NULL
@@ -353,6 +368,7 @@ impl Db {
         let mut tx = self.begin_write().await?;
         ensure_model(&mut tx, model).await?;
         add(&mut tx, model, opts, now).await?;
+        mark_sync_dirty_in(&mut tx, &[model]).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -362,6 +378,7 @@ impl Db {
         let now = crate::time::now_ms();
         let mut tx = self.begin_write().await?;
         update(&mut tx, model, opts, now).await?;
+        mark_sync_dirty_in(&mut tx, &[model]).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -372,6 +389,7 @@ impl Db {
         let now = crate::time::now_ms();
         let mut tx = self.begin_write().await?;
         move_to(&mut tx, model, place, now).await?;
+        mark_sync_dirty_in(&mut tx, &[model]).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -385,6 +403,7 @@ impl Db {
             && let Some(&(first, _)) = order.iter().find(|(id, _)| *id != model)
         {
             move_to(&mut tx, model, &Place::After(first), now).await?;
+            mark_sync_dirty_in(&mut tx, &[model]).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -392,15 +411,19 @@ impl Db {
 
     /// Takes `model` off the queue (done or not).
     pub async fn queue_remove(&self, model: ModelId) -> Result<()> {
+        let mut tx = self.begin_write().await?;
         sqlx::query!("DELETE FROM queue_entries WHERE model_id = ?", model)
-            .execute(self.writer())
+            .execute(&mut *tx)
             .await?;
+        mark_sync_dirty_in(&mut tx, &[model]).await?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// Marks active `model` done now.
     pub async fn queue_mark_done(&self, model: ModelId) -> Result<()> {
         let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
         sqlx::query!(
             "UPDATE queue_entries SET done_at = ?, updated_at = ?
              WHERE model_id = ? AND done_at IS NULL",
@@ -408,8 +431,10 @@ impl Db {
             now,
             model
         )
-        .execute(self.writer())
+        .execute(&mut *tx)
         .await?;
+        mark_sync_dirty_in(&mut tx, &[model]).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -430,6 +455,7 @@ impl Db {
                 continue;
             }
             add(&mut tx, id, &QueueOptions::default(), now).await?;
+            mark_sync_dirty_in(&mut tx, &[id]).await?;
             n += 1;
         }
         tx.commit().await?;
@@ -501,7 +527,154 @@ impl Db {
         Ok(m.and_then(|d| u32::try_from(d).ok()))
     }
 
+    /// `model`'s entry, done or not, and the attempts counted on it.
+    pub(crate) async fn queue_entry(
+        &self,
+        model: ModelId,
+    ) -> Result<Option<(QueueEntry, Vec<AttemptId>)>> {
+        let mut conn = self.reader().acquire().await?;
+        let row = sqlx::query_as!(
+            EntryRow,
+            r#"SELECT model_id as "model_id!: ModelId", wanted, position, parts, note, added_at,
+                      done_at, updated_at
+               FROM queue_entries WHERE model_id = ?"#,
+            model
+        )
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let counted = sqlx::query_scalar!(
+            r#"SELECT attempt_id as "a!: AttemptId" FROM queue_counted
+               WHERE model_id = ? ORDER BY attempt_id"#,
+            model
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(Some((row.into_entry(), counted)))
+    }
+
+    /// Brings `model`'s entry to what sync says: `None` takes it off the
+    /// queue; otherwise the entry gets `entry`'s fields and `counted`
+    /// links attempts (`true`, when this install has the attempt) or
+    /// unlinks them (`false`). Done is then settled against the links, as
+    /// a local print would. Returns whether anything changed, and whether
+    /// settling changed done (a change of this install's to publish).
+    pub(crate) async fn apply_synced_queue(
+        &self,
+        model: ModelId,
+        entry: Option<&QueueEntry>,
+        counted: &BTreeMap<AttemptId, bool>,
+    ) -> Result<(bool, bool)> {
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        let Some(e) = entry else {
+            let n = sqlx::query!("DELETE FROM queue_entries WHERE model_id = ?", model)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            tx.commit().await?;
+            return Ok((n > 0, false));
+        };
+        let wanted = i64::from(clamp_wanted(e.wanted));
+        let parts = serde_json::to_string(&e.parts).unwrap_or_else(|_| "[]".into());
+        let cur = sqlx::query_as!(
+            EntryRow,
+            r#"SELECT model_id as "model_id!: ModelId", wanted, position, parts, note, added_at,
+                      done_at, updated_at
+               FROM queue_entries WHERE model_id = ?"#,
+            model
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut changed = false;
+        match cur {
+            None => {
+                sqlx::query!(
+                    "INSERT INTO queue_entries (model_id, wanted, position, parts, note, added_at,
+                       done_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    model,
+                    wanted,
+                    e.position,
+                    parts,
+                    e.note,
+                    e.added_at,
+                    e.done_at,
+                    now
+                )
+                .execute(&mut *tx)
+                .await?;
+                changed = true;
+            }
+            Some(c)
+                if c.wanted != wanted
+                    || c.position.to_bits() != e.position.to_bits()
+                    || c.parts != parts
+                    || c.note != e.note
+                    || c.added_at != e.added_at
+                    || c.done_at != e.done_at =>
+            {
+                sqlx::query!(
+                    "UPDATE queue_entries SET wanted = ?, position = ?, parts = ?, note = ?,
+                       added_at = ?, done_at = ?, updated_at = ?
+                     WHERE model_id = ?",
+                    wanted,
+                    e.position,
+                    parts,
+                    e.note,
+                    e.added_at,
+                    e.done_at,
+                    now,
+                    model
+                )
+                .execute(&mut *tx)
+                .await?;
+                changed = true;
+            }
+            Some(_) => {}
+        }
+        let mut lost = false;
+        for (&attempt, &on) in counted {
+            let n = if on {
+                // Only an attempt of this model that this install has.
+                sqlx::query!(
+                    "INSERT OR IGNORE INTO queue_counted (model_id, attempt_id)
+                     SELECT ?, id FROM attempts WHERE id = ? AND model_id = ?",
+                    model,
+                    attempt,
+                    model
+                )
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+            } else {
+                let n = sqlx::query!(
+                    "DELETE FROM queue_counted WHERE model_id = ? AND attempt_id = ?",
+                    model,
+                    attempt
+                )
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                lost |= n > 0;
+                n
+            };
+            changed |= n > 0;
+        }
+        let before = done_at(&mut tx, model).await?;
+        settle(&mut tx, model, now).await?;
+        if lost {
+            reopen(&mut tx, model, now).await?;
+        }
+        let settled = done_at(&mut tx, model).await? != before;
+        tx.commit().await?;
+        Ok((changed || settled, settled))
+    }
+
     /// Deletes done entries finished before `cutoff`. Returns how many.
+    /// Not published to sync: every install purges on its own.
     pub async fn purge_done_queue(&self, cutoff: i64) -> Result<u64> {
         let n = sqlx::query!(
             // Safe because only entries done for longer than the keep time.

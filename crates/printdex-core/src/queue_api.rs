@@ -56,7 +56,10 @@ pub struct MaterialStock {
 }
 
 impl Engine {
+    /// After a write: the page refreshes and sync runs soon (the write
+    /// marked its models for sync).
     fn queue_changed(&self) {
+        self.sync.poke.notify_one();
         let _ = self.events.send(EngineEvent::QueueChanged);
     }
 
