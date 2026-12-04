@@ -91,7 +91,15 @@ pub fn model_state(
     put(field(ModelField::Notes), json!(data.notes), at);
     put(field(ModelField::Source), json!(data.source), at);
     put(field(ModelField::Number), json!(number), at);
-    put(field(ModelField::Favourite), json!(data.favourite), at);
+    // Unstarred carries no authority the first time it is published: an
+    // install that synced before favourites existed has no Favourite row,
+    // and its first capture must not beat a real star from elsewhere. An
+    // unstar after a published star is a change, stamped by the clock.
+    put(
+        field(ModelField::Favourite),
+        json!(data.favourite),
+        if data.favourite { at } else { 0 },
+    );
     for t in &data.tags {
         put(
             Key::Tag {

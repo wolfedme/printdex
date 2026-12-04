@@ -1153,3 +1153,72 @@ async fn favourite_syncs() {
     fx.round().await;
     assert!(!starred(fx.a.engine.clone()).await);
 }
+
+/// Whether `name` is starred on `e`.
+async fn starred(e: &Engine, name: &str) -> bool {
+    e.search(name, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.name == name)
+        .unwrap()
+        .favourite
+}
+
+/// Forgets every published favourite key on `who`'s install, as an
+/// install that synced before favourites existed.
+async fn forget_favourite_rows(fx: &OwnCopies, who: &str) {
+    use sqlx::Connection;
+    let path = fx.dir.path().join(who).join("data/printdex.db");
+    let mut c = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let n = sqlx::query("DELETE FROM sync_fields WHERE key LIKE '%favourite%'")
+        .execute(&mut c)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert!(n > 0, "favourite rows were published");
+    c.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn star_survives_first_sync_after_upgrade() {
+    let fx = OwnCopies::new("").await;
+    forget_favourite_rows(&fx, "a").await;
+    forget_favourite_rows(&fx, "b").await;
+    let da = fx.a.model("dragon").await;
+    let db = fx.b.model("dragon").await;
+    fx.a.engine.set_favourite(da, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // A later edit on B: its never-set favourite must not beat A's star.
+    fx.b.engine.set_notes(db, "from B").await.unwrap();
+    fx.round().await;
+    fx.b.sync().await;
+    assert!(starred(&fx.a.engine, "dragon").await, "A keeps its star");
+    assert!(starred(&fx.b.engine, "dragon").await, "B gets the star");
+    assert_eq!(fx.a.notes("dragon").await, "from B");
+}
+
+#[tokio::test]
+async fn unstar_after_star_syncs() {
+    let fx = OwnCopies::new("").await;
+    let da = fx.a.model("dragon").await;
+    let db = fx.b.model("dragon").await;
+    fx.a.engine.set_favourite(da, true).await.unwrap();
+    fx.round().await;
+    assert!(starred(&fx.b.engine, "dragon").await);
+    // Unstarred where it was starred.
+    fx.a.engine.set_favourite(da, false).await.unwrap();
+    fx.round().await;
+    assert!(!starred(&fx.b.engine, "dragon").await);
+    // Starred again on B, then unstarred on A later: the unstar wins.
+    fx.b.engine.set_favourite(db, true).await.unwrap();
+    fx.round().await;
+    assert!(starred(&fx.a.engine, "dragon").await);
+    fx.a.engine.set_favourite(da, false).await.unwrap();
+    fx.round().await;
+    fx.b.sync().await;
+    assert!(!starred(&fx.a.engine, "dragon").await);
+    assert!(!starred(&fx.b.engine, "dragon").await);
+}
