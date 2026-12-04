@@ -13,6 +13,7 @@ mod model;
 mod organize;
 mod preview;
 mod prints;
+mod queue;
 mod queue_popover;
 mod restore;
 pub mod settings;
@@ -72,6 +73,7 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         Screen::Model(_) => model::view(app, p),
         Screen::Settings => settings::view(app, p),
         Screen::Filament => filament::view(app, p),
+        Screen::Queue => queue::view(app, p),
         Screen::Library => library(app, p),
     };
     // Screens cross-fade: the new one comes up out of the ground.

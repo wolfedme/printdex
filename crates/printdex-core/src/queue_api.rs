@@ -170,6 +170,11 @@ impl Engine {
         self.queue_items(entries, false).await
     }
 
+    /// How many entries are active, for the sidebar. Reads no files.
+    pub async fn queue_count(&self) -> Result<u64> {
+        Ok(self.db.queue_entries().await?.len() as u64)
+    }
+
     /// Done entries, newest done first, at most `limit`.
     pub async fn queue_done(&self, limit: u32) -> Result<Vec<QueueItem>> {
         let entries = self.db.queue_done_entries(limit).await?;

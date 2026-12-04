@@ -78,6 +78,11 @@ icon_files! {
     Star => "star.svg",
     StarFilled => "star-filled.svg",
     ListPlus => "list-plus.svg",
+    Grip => "grip-vertical.svg",
+    Clock => "clock.svg",
+    ArrowUp => "arrow-up.svg",
+    ArrowDown => "arrow-down.svg",
+    Skip => "skip-forward.svg",
 }
 
 /// `icon` at `size` px, tinted `color`.

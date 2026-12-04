@@ -1064,3 +1064,66 @@ queue-pane-note = Note
 queue-pane-edit = Edit
 log-queue-line = Takes one off the queue ({ $left } of { $wanted } left)
 log-queue-only-success = Only a successful print counts.
+
+## Print queue: the page
+sidebar-queue = Print queue
+sidebar-queue-tip = What to print next
+queue-title = Print queue
+queue-models = { $count ->
+    [one] 1 model
+   *[other] { $n } models
+}
+queue-prints = { $count ->
+    [one] 1 print
+   *[other] { $n } prints
+}
+queue-summary = { $models } · { $prints }
+queue-summary-timed = { $models } · { $prints } · about { $time }
+queue-group-timed = { $models } · { $prints } · { $time }
+queue-sort-order = In order
+queue-sort-material = By material
+queue-up-next = Up next
+queue-each = { $time } each
+queue-open-slicer = Open in slicer
+queue-log = Log a print
+queue-skip = Skip for now
+queue-skip-tip = Move it to second place
+queue-move-up = Move up (Alt+↑)
+queue-move-down = Move down (Alt+↓)
+queue-remove = Remove from queue (Del)
+queue-drag-tip = Drag to reorder
+queue-col-model = Model
+queue-col-material = Material
+queue-col-left = Left
+queue-col-time = Time
+queue-time-unknown = –
+queue-no-material = No material set
+queue-parts = { $count ->
+    [one] 1 part
+   *[other] { $n } parts
+}
+queue-offline = Offline
+queue-missing = Missing
+queue-files-off = Its files can't be reached right now
+queue-week = { $count ->
+    [one] 1 printed from the queue this week
+   *[other] { $n } printed from the queue this week
+}
+queue-show-done = Show done
+queue-hide-done = Hide done
+queue-done-on = Done { $date }
+queue-again = Queue again
+queue-stock = { $count ->
+    [one] 1 spool in the drawer
+   *[other] { $n } spools in the drawer
+} · { $weight }
+queue-stock-low = Low: { $have } in the drawer, about { $need } needed
+queue-stock-none = No spools in the drawer
+queue-time = Time I have
+queue-time-any = Any
+queue-time-under = Under { $time }
+queue-loading = Reading the queue…
+queue-empty-title = Nothing in the queue yet
+queue-empty-body = Press Q on a model, or its Queue button, to plan what to print next.
+status-key-reorder = Reorder
+status-key-remove = Remove

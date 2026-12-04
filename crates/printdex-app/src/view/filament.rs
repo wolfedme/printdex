@@ -14,7 +14,7 @@ use crate::filament_ui::{
     AdjustForm, FilamentForm, FilamentInput, FilamentUi, Fx, Panel, RuleKind, SpoolForm, Target,
     WeighForm, panel_input_id,
 };
-use crate::format::group;
+use crate::format::{group, weight};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
@@ -349,17 +349,6 @@ fn shelf<'a>(
         .width(Length::Fill)
         .style(move |_| p.pane(false, false))
         .into()
-}
-
-/// "3.9 kg" over a kilo, else "640 g".
-fn weight(g: u64) -> String {
-    if g >= 1000 {
-        #[expect(clippy::cast_precision_loss, reason = "display only")]
-        let kg = g as f64 / 1000.0;
-        format!("{kg:.1} kg")
-    } else {
-        format!("{g} g")
-    }
 }
 
 fn spool_item<'a>(

@@ -1,16 +1,23 @@
 //! Queueing and starring (print queue design §7.1-§7.3): the card buttons,
 //! the model page's header and "In the queue" pane, Q / Shift+Q / F, the
 //! selection bar's bulk actions, the toast with Undo, and the entry
-//! popover's state (its view is in `view/queue_popover.rs`).
+//! popover's state (its view is in `view/queue_popover.rs`), and the
+//! queue page (§7.4; its view is in `view/queue.rs`).
 
 use std::sync::Arc;
 
 use iced::Task;
-use printdex_core::{AttemptResult, CoreError, ModelId, Place, QueueItem, QueueOptions};
+use printdex_core::{
+    AttemptResult, CoreError, Material, MaterialStock, ModelHit, ModelId, Place, PrintableFormat,
+    QueueItem, QueueOptions,
+};
 
 use crate::app::{App, Message, ModelView, Screen};
 use crate::i18n::{Arg, t, t_args};
+use crate::log_form::format_duration;
+use crate::nav::Move;
 use crate::prints::Pr;
+use crate::settings::{QueueSort, Settings};
 
 /// Most prints one entry asks for (constraints: amount 1–99).
 pub const MAX_AMOUNT: u32 = 99;
@@ -25,6 +32,8 @@ pub struct QueueUi {
     pending: Option<ModelId>,
     /// The open model's entry, for its header button and side pane.
     pub page: Option<PageEntry>,
+    /// The queue page.
+    pub board: Board,
 }
 
 impl QueueUi {
@@ -245,6 +254,8 @@ pub enum Step {
     Add(ModelId, QueueOptions),
     Update(ModelId, QueueOptions),
     Remove(ModelId),
+    Move(ModelId, Place),
+    Skip(ModelId),
 }
 
 /// A key the queue handles.
@@ -256,6 +267,10 @@ pub enum QKey {
     Options,
     /// F: favourite (Failed while the log form is open).
     Favourite,
+    /// Alt+↑: on the queue page, moves the cursor's entry up.
+    MoveUp,
+    /// Alt+↓: on the queue page, moves the cursor's entry down.
+    MoveDown,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,6 +324,8 @@ pub enum Qu {
     FavouriteFailed(Vec<ModelId>, bool, Arc<CoreError>),
     Done(Result<Done, Arc<CoreError>>),
     HideToast(u64),
+    /// The queue page.
+    Page(PageMsg),
 }
 
 impl From<Qu> for Message {
@@ -438,6 +455,15 @@ impl App {
 
     /// The message for a queue key, given what is on screen.
     pub fn route_key(&self, key: QKey) -> Option<Message> {
+        // Alt+↑/↓ reorder on the queue page and move the cursor elsewhere.
+        if let QKey::MoveUp | QKey::MoveDown = key {
+            let up = key == QKey::MoveUp;
+            return Some(if self.screen == Screen::Queue {
+                Qu::Page(PageMsg::AltMove(up)).into()
+            } else {
+                Message::Nav(if up { Move::Up } else { Move::Down })
+            });
+        }
         // While logging, F picks Failed (S, P, F).
         if key == QKey::Favourite && self.prints.form.is_some() {
             return Some(Message::Prints(Pr::Outcome(AttemptResult::Failed)));
@@ -463,6 +489,7 @@ impl App {
             QKey::Queue if several => Some(Qu::AddPicked.into()),
             QKey::Queue => self.selected.map(|id| Qu::Quick(id).into()),
             QKey::Options => self.selected.map(|id| Qu::Options(id).into()),
+            QKey::MoveUp | QKey::MoveDown => None,
         }
     }
 
@@ -567,6 +594,8 @@ impl App {
                     Step::Add(m, opts) => engine.queue_add(m, &opts).await,
                     Step::Update(m, opts) => engine.queue_update(m, &opts).await,
                     Step::Remove(m) => engine.queue_remove(m).await,
+                    Step::Move(m, place) => engine.queue_move(m, place).await,
+                    Step::Skip(m) => engine.queue_skip(m).await,
                 }
                 .map(|()| done)
                 .map_err(Arc::new)
@@ -720,9 +749,14 @@ impl App {
             },
             Qu::Done(Err(e)) => {
                 self.show_error(&e);
+                // A move or remove shown ahead of the engine didn't happen.
+                if self.screen == Screen::Queue {
+                    return self.load_board();
+                }
                 Task::none()
             }
             Qu::Pop(msg) => self.on_popover(msg),
+            Qu::Page(msg) => self.on_board(msg),
         }
     }
 
@@ -764,6 +798,776 @@ impl App {
         }
         Task::none()
     }
+}
+
+// ---- The queue page (print queue design §7.4) ----
+
+/// One table row on the queue page, its divider included.
+pub const PAGE_ROW_HEIGHT: f32 = 52.0;
+/// Done entries read for "Show done" and the week's count.
+const DONE_LIMIT: u32 = 100;
+/// "This week": the last seven days.
+const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// "Time I have": Any, then under 1, 2, 4 and 8 hours (in minutes).
+pub const TIME_CAPS: [Option<u32>; 5] = [None, Some(60), Some(120), Some(240), Some(480)];
+
+/// What the page reads when it shows and when the queue changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageData {
+    pub items: Vec<QueueItem>,
+    pub stock: Vec<MaterialStock>,
+    pub done: Vec<QueueItem>,
+}
+
+/// A row being dragged by its handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Drag {
+    pub model: ModelId,
+    /// The gap under the pointer (0 is above the first row); `None` while
+    /// the pointer is off the table.
+    pub slot: Option<usize>,
+}
+
+/// The queue page's state. The In order / By material switch is a
+/// setting (`Settings::queue_sort`); the time filter is not kept.
+#[derive(Default)]
+pub struct Board {
+    /// The active queue, next up first, as last read.
+    pub items: Vec<QueueItem>,
+    pub stock: Vec<MaterialStock>,
+    /// Done entries, newest first.
+    pub done: Vec<QueueItem>,
+    pub loaded: bool,
+    /// The latest read; older answers are dropped.
+    pub seq: u64,
+    pub show_done: bool,
+    /// "Time I have" in minutes; `None` is Any.
+    pub time: Option<u32>,
+    pub time_menu: bool,
+    /// The keyboard cursor's entry.
+    pub cursor: Option<ModelId>,
+    pub drag: Option<Drag>,
+    /// The table's scroll offset and height, for its visible rows.
+    pub scroll: (f32, f32),
+}
+
+impl Board {
+    /// The active entries' models, next up first.
+    pub fn order(&self) -> Vec<ModelId> {
+        self.items.iter().map(|i| i.entry.model).collect()
+    }
+
+    pub fn index(&self, id: ModelId) -> Option<usize> {
+        self.items.iter().position(|i| i.entry.model == id)
+    }
+
+    pub fn item(&self, id: ModelId) -> Option<&QueueItem> {
+        self.items.iter().find(|i| i.entry.model == id)
+    }
+
+    /// The table rows to build for the current scroll.
+    pub fn visible_rows(&self) -> std::ops::Range<usize> {
+        let (offset, height) = self.scroll;
+        // Until the table reports its size, build a tall window's worth.
+        let height = if height > 0.0 { height } else { 1600.0 };
+        crate::grid::visible_range(offset, height, PAGE_ROW_HEIGHT, self.items.len())
+    }
+
+    /// Entries finished in the last seven days.
+    pub fn done_this_week(&self, now_ms: i64) -> usize {
+        self.done
+            .iter()
+            .filter(|d| d.entry.done_at.is_some_and(|t| now_ms - t < WEEK_MS))
+            .count()
+    }
+
+    /// Shows a move at once (the engine's answer confirms it).
+    fn apply_move(&mut self, id: ModelId, place: &Place) {
+        let Some(from) = self.index(id) else {
+            return;
+        };
+        let item = self.items.remove(from);
+        let to = match place {
+            Place::Next => 0,
+            Place::End => self.items.len(),
+            Place::After(m) => self.index(*m).map_or(self.items.len(), |i| i + 1),
+        };
+        self.items.insert(to, item);
+        self.renumber();
+    }
+
+    fn take(&mut self, id: ModelId) {
+        self.items.retain(|i| i.entry.model != id);
+        self.renumber();
+    }
+
+    fn renumber(&mut self) {
+        for (n, item) in self.items.iter_mut().enumerate() {
+            item.place = u32::try_from(n + 1).unwrap_or(u32::MAX);
+        }
+    }
+
+    /// Moves the keyboard cursor through the table.
+    fn step_cursor(&mut self, mv: Move) {
+        let n = self.items.len();
+        if n == 0 {
+            return;
+        }
+        let at = self.cursor.and_then(|c| self.index(c));
+        let to = match (mv, at) {
+            (Move::Home, _) | (Move::Down | Move::Right, None) => 0,
+            (Move::End, _) | (Move::Up | Move::Left, None) => n - 1,
+            (Move::Up | Move::Left, Some(i)) => i.saturating_sub(1),
+            (Move::Down | Move::Right, Some(i)) => (i + 1).min(n - 1),
+        };
+        self.cursor = self.items.get(to).map(|i| i.entry.model).or(self.cursor);
+    }
+}
+
+/// "5 models · 9 prints · about 11 h", in numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub models: u32,
+    pub prints: u32,
+    /// Time for every print left whose per-print time is known; `None`
+    /// when none is.
+    pub minutes: Option<u32>,
+}
+
+/// Prints left × per-print time over the entries whose time is known.
+fn known_minutes<'a>(items: impl Iterator<Item = &'a QueueItem>) -> Option<u32> {
+    items
+        .filter_map(|i| i.minutes_per_print.map(|m| m.saturating_mul(i.left)))
+        .fold(None, |sum: Option<u32>, m| {
+            Some(sum.unwrap_or(0).saturating_add(m))
+        })
+}
+
+pub fn summary(items: &[QueueItem]) -> Summary {
+    Summary {
+        models: u32::try_from(items.len()).unwrap_or(u32::MAX),
+        prints: items.iter().fold(0_u32, |n, i| n.saturating_add(i.left)),
+        minutes: known_minutes(items.iter()),
+    }
+}
+
+fn models_text(n: u32) -> String {
+    count_text("queue-models", n)
+}
+
+fn prints_text(n: u32) -> String {
+    count_text("queue-prints", n)
+}
+
+fn count_text(key: &str, n: u32) -> String {
+    t_args(
+        key,
+        &[
+            ("count", Arg::count(u64::from(n))),
+            ("n", Arg::str(crate::format::group(u64::from(n)))),
+        ],
+    )
+}
+
+/// The header's summary. The total is rough (only known times count), so
+/// it says "about" and rounds to the hour past an hour.
+pub fn summary_text(s: &Summary) -> String {
+    let models = models_text(s.models);
+    let prints = prints_text(s.prints);
+    match s.minutes {
+        Some(m) => {
+            let rounded = if m < 60 { m } else { (m + 30) / 60 * 60 };
+            t_args(
+                "queue-summary-timed",
+                &[
+                    ("models", Arg::str(models)),
+                    ("prints", Arg::str(prints)),
+                    ("time", Arg::str(format_duration(rounded))),
+                ],
+            )
+        }
+        None => t_args(
+            "queue-summary",
+            &[("models", Arg::str(models)), ("prints", Arg::str(prints))],
+        ),
+    }
+}
+
+/// The material an entry is grouped under: its recipe's (or latest
+/// attempt's), else the one its preview is drawn in.
+pub fn group_material(hit: &ModelHit) -> Option<Material> {
+    use printdex_render::Material as Ramp;
+    hit.material.clone().or(match hit.preview_material {
+        Ramp::Petg => Some(Material::Petg),
+        Ramp::Pla => Some(Material::Pla),
+        Ramp::Tpu => Some(Material::Tpu),
+        Ramp::Asa => Some(Material::Asa),
+        Ramp::Unknown => None,
+    })
+}
+
+/// One material's group on By material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatGroup {
+    /// `None` is "No material set".
+    pub material: Option<Material>,
+    /// Indexes into the items, in queue order.
+    pub items: Vec<usize>,
+    pub prints: u32,
+    /// Known per-print time × prints left.
+    pub minutes: Option<u32>,
+    /// Known grams per print × prints left; entries with unknown grams
+    /// don't count. `None` when no entry's grams are known.
+    pub grams: Option<u32>,
+}
+
+/// Groups by material, each group in queue order. Groups come in the
+/// order their first entry does; "No material set" comes last.
+pub fn material_groups(items: &[QueueItem]) -> Vec<MatGroup> {
+    let mut groups: Vec<MatGroup> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let m = group_material(&item.hit);
+        if !groups.iter().any(|g| g.material == m) {
+            groups.push(MatGroup {
+                material: m.clone(),
+                items: Vec::new(),
+                prints: 0,
+                minutes: None,
+                grams: None,
+            });
+        }
+        let Some(g) = groups.iter_mut().find(|g| g.material == m) else {
+            continue;
+        };
+        g.items.push(i);
+        g.prints = g.prints.saturating_add(item.left);
+        if let Some(m) = item.minutes_per_print {
+            g.minutes = Some(
+                g.minutes
+                    .unwrap_or(0)
+                    .saturating_add(m.saturating_mul(item.left)),
+            );
+        }
+        if let Some(gr) = item.grams_per_print {
+            g.grams = Some(
+                g.grams
+                    .unwrap_or(0)
+                    .saturating_add(gr.saturating_mul(item.left)),
+            );
+        }
+    }
+    // Stable: the others keep their order.
+    groups.sort_by_key(|g| g.material.is_none());
+    groups
+}
+
+/// "2 models · 5 prints · 8 h 50 m" under a group's material.
+pub fn group_text(g: &MatGroup) -> String {
+    let models = models_text(u32::try_from(g.items.len()).unwrap_or(u32::MAX));
+    let prints = prints_text(g.prints);
+    match g.minutes {
+        Some(m) => t_args(
+            "queue-group-timed",
+            &[
+                ("models", Arg::str(models)),
+                ("prints", Arg::str(prints)),
+                ("time", Arg::str(format_duration(m))),
+            ],
+        ),
+        None => t_args(
+            "queue-summary",
+            &[("models", Arg::str(models)), ("prints", Arg::str(prints))],
+        ),
+    }
+}
+
+/// A material group's line about the drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StockLine {
+    /// No spools of it that aren't used up, and nothing known to need.
+    Empty,
+    Have {
+        spools: u32,
+        grams: u32,
+    },
+    /// The known grams needed exceed what the drawer holds.
+    Low {
+        have: u32,
+        need: u32,
+    },
+}
+
+/// Low only when the needed grams are known and exceed the stock.
+pub fn stock_line(need: Option<u32>, stock: Option<&MaterialStock>) -> StockLine {
+    let have = stock.map_or(0, |s| s.total_g);
+    match (need, stock) {
+        (Some(need), _) if need > have => StockLine::Low { have, need },
+        (_, Some(s)) => StockLine::Have {
+            spools: s.spools,
+            grams: s.total_g,
+        },
+        (_, None) => StockLine::Empty,
+    }
+}
+
+pub fn stock_text(line: &StockLine) -> String {
+    let w = |g: u32| crate::format::weight(u64::from(g));
+    match *line {
+        StockLine::Empty => t("queue-stock-none"),
+        StockLine::Have { spools, grams } => t_args(
+            "queue-stock",
+            &[
+                ("count", Arg::count(u64::from(spools))),
+                ("n", Arg::str(crate::format::group(u64::from(spools)))),
+                ("weight", Arg::str(w(grams))),
+            ],
+        ),
+        StockLine::Low { have, need } => t_args(
+            "queue-stock-low",
+            &[("have", Arg::str(w(have))), ("need", Arg::str(w(need)))],
+        ),
+    }
+}
+
+/// Whether the time filter dims `item`: only when its per-print time is
+/// known and longer than the cap.
+pub fn dimmed(item: &QueueItem, cap: Option<u32>) -> bool {
+    matches!((cap, item.minutes_per_print), (Some(c), Some(m)) if m > c)
+}
+
+/// Whether the entry's files can be reached: Log a print and Open need
+/// them.
+pub fn files_ok(item: &QueueItem) -> bool {
+    !item.offline && !item.hit.missing
+}
+
+/// "2 of 4 left".
+pub fn left_text(item: &QueueItem) -> String {
+    t_args(
+        "queue-pane-left",
+        &[
+            ("left", Arg::str(item.left.to_string())),
+            ("wanted", Arg::str(item.entry.wanted.to_string())),
+        ],
+    )
+}
+
+/// "Under 2 h", or "Any".
+pub fn time_label(cap: Option<u32>) -> String {
+    match cap {
+        None => t("queue-time-any"),
+        Some(m) => t_args(
+            "queue-time-under",
+            &[("time", Arg::str(format_duration(m)))],
+        ),
+    }
+}
+
+/// The gap a row dropped at `y` (from the top of the rows) goes into:
+/// the nearer edge of the row under the pointer.
+pub fn drop_slot(y: f32, rows: usize) -> usize {
+    let at = (y / PAGE_ROW_HEIGHT + 0.5).floor().max(0.0);
+    crate::format::to_u32(at).min(u32::try_from(rows).unwrap_or(u32::MAX)) as usize
+}
+
+/// Where a row dragged from `from` and dropped into gap `slot` goes:
+/// above the first row is next up, else after the row above the gap.
+/// `None` when it lands where it is.
+pub fn drop_index_to_place(order: &[ModelId], from: usize, slot: usize) -> Option<Place> {
+    if from >= order.len() || slot > order.len() || slot == from || slot == from + 1 {
+        return None;
+    }
+    match slot.checked_sub(1) {
+        None => Some(Place::Next),
+        Some(above) => order.get(above).map(|m| Place::After(*m)),
+    }
+}
+
+/// Alt+↑/↓ (and the row's arrows) for the entry at `index`; `None` at
+/// the ends.
+pub fn alt_move(order: &[ModelId], index: usize, up: bool) -> Option<Place> {
+    if index >= order.len() {
+        return None;
+    }
+    if up {
+        drop_index_to_place(order, index, index.checked_sub(1)?)
+    } else {
+        drop_index_to_place(order, index, index + 2)
+    }
+}
+
+/// The options that queue `item` again as it is (Undo of a remove).
+fn options_of(board: &Board, item: &QueueItem) -> QueueOptions {
+    let at = board.index(item.entry.model).unwrap_or(0);
+    QueueOptions {
+        wanted: item.entry.wanted.clamp(1, MAX_AMOUNT),
+        place: at
+            .checked_sub(1)
+            .and_then(|prev| board.items.get(prev))
+            .map_or(Place::Next, |prev| Place::After(prev.entry.model)),
+        parts: item.entry.parts.clone(),
+        note: item.entry.note.clone(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum PageMsg {
+    Loaded(u64, Result<PageData, Arc<CoreError>>),
+    Sort(QueueSort),
+    TimeMenu(bool),
+    Time(Option<u32>),
+    /// A click on a row: the keyboard cursor goes there.
+    Cursor(ModelId),
+    /// Open the model (Enter, a double click, the name).
+    Open(ModelId),
+    /// Log a print, back here after Save.
+    Log(ModelId),
+    /// Open the entry's parts in the chosen app (Open in slicer).
+    OpenFiles(ModelId),
+    /// The files to open were read.
+    Launch(Option<(Vec<std::path::PathBuf>, PrintableFormat)>),
+    Skip(ModelId),
+    Move(ModelId, Place),
+    /// Alt+↑ (true) or Alt+↓ on the cursor's entry.
+    AltMove(bool),
+    Remove(ModelId),
+    ShowDone(bool),
+    /// "Queue again" on a done entry.
+    Requeue(ModelId),
+    DragStart(ModelId),
+    /// The pointer moved over the rows, `y` from their top.
+    DragOver(f32),
+    DragLeave,
+    /// The mouse button went up somewhere on the page.
+    Release,
+    Scrolled(f32, f32),
+}
+
+impl From<PageMsg> for Message {
+    fn from(m: PageMsg) -> Message {
+        Message::Queue(Qu::Page(m))
+    }
+}
+
+impl App {
+    /// Shows the queue page and reads it.
+    pub fn open_queue(&mut self) -> Task<Message> {
+        self.screen = Screen::Queue;
+        self.queue.popover = None;
+        self.load_board()
+    }
+
+    /// Reads the queue with grams, the drawer and done entries. Costly
+    /// (folder checks and 3MF reads): on show and on queue changes only.
+    pub(crate) fn load_board(&mut self) -> Task<Message> {
+        self.queue.board.seq += 1;
+        let seq = self.queue.board.seq;
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                Ok::<_, CoreError>(PageData {
+                    items: engine.queue().await?,
+                    stock: engine.queue_stock().await?,
+                    done: engine.queue_done(DONE_LIMIT).await?,
+                })
+            },
+            move |r| PageMsg::Loaded(seq, r.map_err(Arc::new)).into(),
+        )
+    }
+
+    /// The queue page's previews to render: Up next and the table's
+    /// visible rows, or every entry By material; done ones when shown.
+    pub(crate) fn queue_thumbnails(&self) -> Vec<printdex_core::ThumbTarget> {
+        let b = &self.queue.board;
+        let (up_next, shown): (Option<&QueueItem>, &[QueueItem]) = match self.settings.queue_sort {
+            QueueSort::InOrder => {
+                let rows = b.visible_rows();
+                // Up next first, unless the table already starts with it.
+                let first = (rows.start > 0).then(|| b.items.first()).flatten();
+                (first, b.items.get(rows).unwrap_or_default())
+            }
+            QueueSort::ByMaterial => (None, &b.items),
+        };
+        let done: &[QueueItem] = if b.show_done { &b.done } else { &[] };
+        up_next
+            .into_iter()
+            .chain(shown)
+            .chain(done)
+            .map(|i| printdex_core::ThumbTarget::Model(i.entry.model))
+            .collect()
+    }
+
+    /// The cursor's entry, for the page's keys.
+    pub fn board_cursor(&self) -> Option<ModelId> {
+        let b = &self.queue.board;
+        b.cursor.filter(|c| b.index(*c).is_some())
+    }
+
+    /// A move shown at once, then written.
+    fn board_move(&mut self, id: ModelId, place: Place) -> Task<Message> {
+        let b = &mut self.queue.board;
+        b.apply_move(id, &place);
+        // An answer already on its way is older than this.
+        b.seq += 1;
+        self.run_step(Step::Move(id, place), Done::Quiet)
+    }
+
+    /// The table's Up/Down/Home/End.
+    pub(crate) fn board_nav(&mut self, mv: Move) -> Task<Message> {
+        if self.settings.queue_sort == QueueSort::InOrder {
+            self.queue.board.step_cursor(mv);
+            if let Some(i) = self.board_cursor().and_then(|c| self.queue.board.index(c)) {
+                return self.scroll_board_to(i);
+            }
+        }
+        Task::none()
+    }
+
+    fn scroll_board_to(&self, row: usize) -> Task<Message> {
+        let (offset, height) = self.queue.board.scroll;
+        match crate::grid::scroll_target(row, offset, height, PAGE_ROW_HEIGHT, PAGE_ROW_HEIGHT) {
+            Some(y) => iced::widget::operation::scroll_to(
+                board_id(),
+                iced::widget::scrollable::AbsoluteOffset { x: 0.0, y },
+            ),
+            None => Task::none(),
+        }
+    }
+
+    fn on_board(&mut self, msg: PageMsg) -> Task<Message> {
+        let b = &mut self.queue.board;
+        match msg {
+            PageMsg::Loaded(seq, _) if seq != b.seq => {}
+            PageMsg::Loaded(_, Ok(data)) => {
+                b.items = data.items;
+                b.stock = data.stock;
+                b.done = data.done;
+                b.loaded = true;
+                if b.cursor.is_some_and(|c| b.index(c).is_none()) {
+                    b.cursor = None;
+                }
+                if b.drag.is_some_and(|d| b.index(d.model).is_none()) {
+                    b.drag = None;
+                }
+            }
+            PageMsg::Loaded(_, Err(e)) => {
+                b.loaded = true;
+                self.show_error(&e);
+            }
+            PageMsg::Sort(sort) => {
+                b.drag = None;
+                b.time_menu = false;
+                let settings = Settings {
+                    queue_sort: sort,
+                    ..self.settings
+                };
+                return self.update(Message::SettingsChanged(settings));
+            }
+            PageMsg::TimeMenu(open) => b.time_menu = open,
+            PageMsg::Time(cap) => {
+                b.time = cap;
+                b.time_menu = false;
+            }
+            PageMsg::Cursor(id) => b.cursor = Some(id),
+            PageMsg::Open(id) => {
+                b.cursor = Some(id);
+                let open = self.update(Message::OpenModel(id));
+                // Back (and Esc) come back here.
+                self.prints.return_to = Some(Screen::Queue);
+                return open;
+            }
+            PageMsg::Log(id) => {
+                b.cursor = Some(id);
+                if b.item(id).is_some_and(files_ok) {
+                    return self.update(Message::Prints(Pr::LogFrom(id, Screen::Queue)));
+                }
+            }
+            PageMsg::OpenFiles(id) => return self.open_entry_files(id),
+            PageMsg::Launch(None) => {}
+            PageMsg::Launch(Some((paths, format))) => {
+                let Some(first) = paths.first().cloned() else {
+                    return Task::none();
+                };
+                let Some(app) = self
+                    .files
+                    .apps
+                    .get(format)
+                    .map(std::path::Path::to_path_buf)
+                else {
+                    return self.update(Message::OpenFile(first));
+                };
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            crate::apps::open_command(&app, &paths).spawn().map(|_| ())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                        .map_err(Arc::new)
+                    },
+                    Message::Launched,
+                );
+            }
+            PageMsg::Skip(id) => {
+                let order = b.order();
+                if order.first() == Some(&id)
+                    && let Some(&second) = order.get(1)
+                {
+                    b.apply_move(id, &Place::After(second));
+                    b.seq += 1;
+                    return self.run_step(Step::Skip(id), Done::Quiet);
+                }
+            }
+            PageMsg::Move(id, place) => {
+                let order = b.order();
+                let Some(from) = b.index(id) else {
+                    return Task::none();
+                };
+                // Already there: nothing to write.
+                let there = match &place {
+                    Place::Next => from == 0,
+                    Place::End => from + 1 == order.len(),
+                    Place::After(m) => from.checked_sub(1).and_then(|i| order.get(i)) == Some(m),
+                };
+                if !there && order.len() > 1 {
+                    return self.board_move(id, place);
+                }
+            }
+            PageMsg::AltMove(up) => {
+                if self.settings.queue_sort != QueueSort::InOrder {
+                    return Task::none();
+                }
+                let Some(id) = b.cursor else {
+                    return Task::none();
+                };
+                let Some(at) = b.index(id) else {
+                    return Task::none();
+                };
+                if let Some(place) = alt_move(&b.order(), at, up) {
+                    let to = if up { at - 1 } else { at + 1 };
+                    let scroll = self.scroll_board_to(to);
+                    return Task::batch([self.board_move(id, place), scroll]);
+                }
+            }
+            PageMsg::Remove(id) => {
+                let Some(item) = b.item(id).cloned() else {
+                    return Task::none();
+                };
+                let before = options_of(b, &item);
+                let at = b.index(id).unwrap_or(0);
+                b.take(id);
+                // The cursor stays on the row that took its place.
+                if b.cursor == Some(id) {
+                    b.cursor = b
+                        .items
+                        .get(at)
+                        .or_else(|| b.items.last())
+                        .map(|i| i.entry.model);
+                }
+                b.seq += 1;
+                return self.run_step(
+                    Step::Remove(id),
+                    Done::Changed(t("queue-removed"), QueueUndo::Removed(id, before)),
+                );
+            }
+            PageMsg::ShowDone(on) => b.show_done = on,
+            PageMsg::Requeue(id) => {
+                let Some(d) = b.done.iter().find(|d| d.entry.model == id) else {
+                    return Task::none();
+                };
+                let opts = QueueOptions {
+                    wanted: d.entry.wanted.clamp(1, MAX_AMOUNT),
+                    place: Place::End,
+                    parts: d.entry.parts.clone(),
+                    note: d.entry.note.clone(),
+                };
+                return self.run_step(Step::Add(id, opts), Done::Quick(id));
+            }
+            PageMsg::DragStart(id) => {
+                if self.settings.queue_sort == QueueSort::InOrder && b.index(id).is_some() {
+                    b.cursor = Some(id);
+                    b.drag = Some(Drag {
+                        model: id,
+                        slot: None,
+                    });
+                }
+            }
+            PageMsg::DragOver(y) => {
+                let rows = b.items.len();
+                if let Some(d) = &mut b.drag {
+                    d.slot = Some(drop_slot(y, rows));
+                }
+            }
+            PageMsg::DragLeave => {
+                if let Some(d) = &mut b.drag {
+                    d.slot = None;
+                }
+            }
+            PageMsg::Release => {
+                let Some(Drag {
+                    model,
+                    slot: Some(slot),
+                }) = b.drag.take()
+                else {
+                    return Task::none();
+                };
+                let Some(from) = b.index(model) else {
+                    return Task::none();
+                };
+                if let Some(place) = drop_index_to_place(&b.order(), from, slot) {
+                    return self.board_move(model, place);
+                }
+            }
+            PageMsg::Scrolled(offset, height) => b.scroll = (offset, height),
+        }
+        Task::none()
+    }
+
+    /// Open in slicer: the entry's parts (all of them for the whole
+    /// model), one file per part, in the app chosen for the first one's
+    /// format, else the system's.
+    fn open_entry_files(&mut self, id: ModelId) -> Task<Message> {
+        let Some(item) = self.queue.board.item(id).filter(|i| files_ok(i)) else {
+            return Task::none();
+        };
+        let Some(root) = self.library(item.hit.library_id).map(|l| l.path.clone()) else {
+            return Task::none();
+        };
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let wanted = item.entry.parts.clone();
+        Task::perform(
+            async move {
+                let detail = engine.model(id).await.ok().flatten()?;
+                let mut files = Vec::new();
+                for group in crate::view::part_groups(&detail.parts) {
+                    let Some(pt) = group.first().and_then(|&i| detail.parts.get(i)) else {
+                        continue;
+                    };
+                    let name = crate::format::file_name(&pt.rel_path);
+                    if wanted.is_empty() || wanted.iter().any(|w| w == name) {
+                        files.push(pt);
+                    }
+                }
+                let format = files.first()?.format;
+                let paths = files
+                    .iter()
+                    .map(|pt| pt.rel_path.split('/').fold(root.clone(), |p, s| p.join(s)))
+                    .collect();
+                Some((paths, format))
+            },
+            |r| PageMsg::Launch(r).into(),
+        )
+    }
+}
+
+/// The queue table's scrollable.
+pub fn board_id() -> iced::widget::Id {
+    iced::widget::Id::new("queue-board")
 }
 
 #[cfg(test)]
@@ -1129,5 +1933,232 @@ mod tests {
     fn save_label_counts_prints() {
         assert_eq!(add_label(1), "Add to queue");
         assert_eq!(add_label(3), "Add 3 prints to queue");
+    }
+
+    // ---- The queue page (§7.4) ----
+
+    fn page_item(name: &str, place: u32, left: u32, minutes: Option<u32>) -> QueueItem {
+        let h = hit(name);
+        QueueItem {
+            left,
+            minutes_per_print: minutes,
+            ..item(&h, left, place)
+        }
+    }
+
+    fn with_material(mut i: QueueItem, m: Option<Material>) -> QueueItem {
+        i.hit.material = m;
+        i
+    }
+
+    #[test]
+    fn summary_counts_prints_and_time() {
+        let items = vec![
+            page_item("a", 1, 2, Some(15)),
+            page_item("b", 2, 3, None),
+            page_item("c", 3, 4, Some(150)),
+        ];
+        let s = summary(&items);
+        assert_eq!(s.models, 3);
+        assert_eq!(s.prints, 9);
+        // Unknown times are left out: 2 × 15 + 4 × 150.
+        assert_eq!(s.minutes, Some(630));
+        assert_eq!(summary_text(&s), "3 models · 9 prints · about 11 h");
+        let short = summary(&[page_item("a", 1, 2, Some(20))]);
+        assert_eq!(summary_text(&short), "1 model · 2 prints · about 40 m");
+        // No time known: no time said.
+        let none = summary(&[page_item("a", 1, 1, None)]);
+        assert_eq!(none.minutes, None);
+        assert_eq!(summary_text(&none), "1 model · 1 print");
+    }
+
+    #[test]
+    fn group_by_material_keeps_place_order() {
+        let mut tpu = page_item("e", 5, 1, None);
+        tpu.hit.preview_material = printdex_render::Material::Tpu;
+        let items = vec![
+            with_material(page_item("a", 1, 1, Some(10)), Some(Material::Petg)),
+            with_material(page_item("b", 2, 2, None), Some(Material::Pla)),
+            with_material(page_item("c", 3, 3, Some(20)), Some(Material::Petg)),
+            page_item("d", 4, 1, None),
+            tpu,
+        ];
+        let groups = material_groups(&items);
+        let shape: Vec<(Option<Material>, Vec<usize>)> = groups
+            .iter()
+            .map(|g| (g.material.clone(), g.items.clone()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (Some(Material::Petg), vec![0, 2]),
+                (Some(Material::Pla), vec![1]),
+                // Inferred from what the preview is drawn in.
+                (Some(Material::Tpu), vec![4]),
+                // "No material set" comes last.
+                (None, vec![3]),
+            ]
+        );
+        assert_eq!(groups[0].prints, 4);
+        assert_eq!(groups[0].minutes, Some(10 + 3 * 20));
+        assert_eq!(groups[1].minutes, None);
+    }
+
+    #[test]
+    fn low_stock_only_when_grams_known() {
+        let stock = printdex_core::MaterialStock {
+            material: Material::Petg,
+            total_g: 180,
+            spools: 2,
+        };
+        // Grams for a group: known grams × prints left; unknown left out.
+        let mut known = with_material(page_item("a", 1, 2, None), Some(Material::Petg));
+        known.grams_per_print = Some(210);
+        let unknown = with_material(page_item("b", 2, 5, None), Some(Material::Petg));
+        let groups = material_groups(&[known, unknown.clone()]);
+        assert_eq!(groups[0].grams, Some(420));
+        assert_eq!(
+            stock_line(groups[0].grams, Some(&stock)),
+            StockLine::Low {
+                have: 180,
+                need: 420
+            }
+        );
+        // Nothing known about the grams: never low.
+        let groups = material_groups(&[unknown]);
+        assert_eq!(groups[0].grams, None);
+        assert_eq!(
+            stock_line(groups[0].grams, Some(&stock)),
+            StockLine::Have {
+                spools: 2,
+                grams: 180
+            }
+        );
+        assert_eq!(
+            stock_line(Some(100), Some(&stock)),
+            StockLine::Have {
+                spools: 2,
+                grams: 180
+            }
+        );
+        assert_eq!(stock_line(None, None), StockLine::Empty);
+        assert_eq!(
+            stock_line(Some(50), None),
+            StockLine::Low { have: 0, need: 50 }
+        );
+        assert_eq!(
+            stock_text(&StockLine::Have {
+                spools: 2,
+                grams: 1400
+            }),
+            "2 spools in the drawer · 1.4 kg"
+        );
+        assert_eq!(
+            stock_text(&StockLine::Low {
+                have: 180,
+                need: 420
+            }),
+            "Low: 180 g in the drawer, about 420 g needed"
+        );
+    }
+
+    #[test]
+    fn time_filter_dims_known_longer_only() {
+        let long = page_item("a", 1, 1, Some(90));
+        let short = page_item("b", 2, 1, Some(45));
+        let unknown = page_item("c", 3, 1, None);
+        assert!(!dimmed(&long, None), "Any dims nothing");
+        assert!(dimmed(&long, Some(60)));
+        assert!(!dimmed(&short, Some(60)));
+        assert!(!dimmed(&unknown, Some(60)), "unknown time is never dimmed");
+        assert!(!dimmed(&page_item("d", 4, 1, Some(60)), Some(60)));
+    }
+
+    #[test]
+    fn drop_index_to_place() {
+        let ids: Vec<ModelId> = (0..4).map(|_| ModelId::new()).collect();
+        // Dropped above the first row: next up.
+        assert_eq!(super::drop_index_to_place(&ids, 2, 0), Some(Place::Next));
+        // Between rows: after the row above the gap.
+        assert_eq!(
+            super::drop_index_to_place(&ids, 0, 3),
+            Some(Place::After(ids[2]))
+        );
+        assert_eq!(
+            super::drop_index_to_place(&ids, 3, 1),
+            Some(Place::After(ids[0]))
+        );
+        assert_eq!(
+            super::drop_index_to_place(&ids, 1, 4),
+            Some(Place::After(ids[3]))
+        );
+        // Dropped where it already is: nothing to do.
+        assert_eq!(super::drop_index_to_place(&ids, 2, 2), None);
+        assert_eq!(super::drop_index_to_place(&ids, 2, 3), None);
+        assert_eq!(super::drop_index_to_place(&ids, 0, 0), None);
+        // Out of range: nothing.
+        assert_eq!(super::drop_index_to_place(&ids, 9, 1), None);
+        assert_eq!(super::drop_index_to_place(&ids, 1, 9), None);
+        // The slot under the pointer, by half rows.
+        assert_eq!(drop_slot(0.0, 4), 0);
+        assert_eq!(drop_slot(PAGE_ROW_HEIGHT * 0.6, 4), 1);
+        assert_eq!(drop_slot(PAGE_ROW_HEIGHT * 99.0, 4), 4);
+    }
+
+    #[test]
+    fn alt_move_bounds_noop() {
+        let ids: Vec<ModelId> = (0..3).map(|_| ModelId::new()).collect();
+        assert_eq!(alt_move(&ids, 0, true), None, "first up");
+        assert_eq!(alt_move(&ids, 2, false), None, "last down");
+        assert_eq!(alt_move(&ids[..1], 0, true), None, "only one");
+        assert_eq!(alt_move(&ids[..1], 0, false), None, "only one");
+        assert_eq!(alt_move(&ids, 1, true), Some(Place::Next));
+        assert_eq!(alt_move(&ids, 2, true), Some(Place::After(ids[0])));
+        assert_eq!(alt_move(&ids, 0, false), Some(Place::After(ids[1])));
+        assert_eq!(alt_move(&ids, 9, false), None);
+        // Through the app: Alt+↑ on the first entry writes nothing.
+        let mut a = app();
+        let items = vec![page_item("a", 1, 1, None), page_item("b", 2, 1, None)];
+        let first = items[0].entry.model;
+        open_page(&mut a, items);
+        a.queue.board.cursor = Some(first);
+        let _ = a.update(Qu::Key(QKey::MoveUp).into());
+        assert_eq!(a.queue.board.items[0].entry.model, first, "still first");
+        let _ = a.update(Qu::Key(QKey::MoveDown).into());
+        assert_eq!(a.queue.board.items[1].entry.model, first, "moved down");
+        assert_eq!(a.queue.board.items[1].place, 2);
+    }
+
+    fn open_page(a: &mut App, items: Vec<QueueItem>) {
+        let _ = a.update(Message::OpenQueue);
+        assert_eq!(a.screen, Screen::Queue);
+        let seq = a.queue.board.seq;
+        let data = PageData {
+            items,
+            stock: vec![],
+            done: vec![],
+        };
+        let _ = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data))).into());
+    }
+
+    #[test]
+    fn offline_item_disables_log_and_open() {
+        let mut offline = page_item("a", 1, 1, None);
+        offline.offline = true;
+        let mut missing = page_item("b", 2, 1, None);
+        missing.hit.missing = true;
+        let fine = page_item("c", 3, 1, None);
+        assert!(!files_ok(&offline));
+        assert!(!files_ok(&missing));
+        assert!(files_ok(&fine));
+        // L on an offline entry does nothing: no model opens.
+        let mut a = app();
+        let id = offline.entry.model;
+        open_page(&mut a, vec![offline, missing, fine]);
+        a.queue.board.cursor = Some(id);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        assert_eq!(a.screen, Screen::Queue, "stays on the queue");
+        // It still renders without its files.
+        let _ = crate::view::view(&a);
     }
 }

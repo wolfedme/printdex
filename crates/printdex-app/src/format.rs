@@ -13,6 +13,17 @@ pub fn group(n: u64) -> String {
     out
 }
 
+/// "3.9 kg" over a kilo, else "640 g".
+pub fn weight(g: u64) -> String {
+    if g >= 1000 {
+        #[expect(clippy::cast_precision_loss, reason = "display only")]
+        let kg = g as f64 / 1000.0;
+        format!("{kg:.1} kg")
+    } else {
+        format!("{g} g")
+    }
+}
+
 /// The folder part of a library-relative path: `Minis/Dragons/Red` →
 /// `Minis/Dragons`; a top-level entry has none.
 pub fn parent_path(rel: &str) -> &str {

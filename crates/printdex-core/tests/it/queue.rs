@@ -285,8 +285,14 @@ async fn remove_and_mark_done() {
     f.add(2).await;
     f.e.queue_remove(f.m[1]).await.unwrap();
     assert_eq!(f.order().await, [0, 2]);
+    assert_eq!(f.e.queue_count().await.unwrap(), 2);
     f.e.queue_mark_done(f.m[0]).await.unwrap();
     assert_eq!(f.order().await, [2]);
+    assert_eq!(
+        f.e.queue_count().await.unwrap(),
+        1,
+        "done entries don't count"
+    );
     let done = f.e.queue_done(10).await.unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].entry.model, f.m[0]);

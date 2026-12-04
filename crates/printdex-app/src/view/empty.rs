@@ -85,6 +85,22 @@ pub fn empty_scope<'a>(p: Palette, scope: &Scope) -> Element<'a, Message> {
     ])
 }
 
+/// The print queue with nothing in it: how things get there.
+pub fn empty_queue<'a>(p: Palette) -> Element<'a, Message> {
+    centered(column![
+        icons::icon(Icon::List, theme::S9, p.n.ink_3),
+        text(t("queue-empty-title"))
+            .size(theme::SIZE_SECTION)
+            .font(theme::FONT_BOLD)
+            .color(p.n.ink),
+        text(t("queue-empty-body"))
+            .size(theme::SIZE_BODY)
+            .color(p.n.ink_2)
+            .width(BODY_WIDTH)
+            .align_x(Alignment::Center),
+    ])
+}
+
 /// Three prints waiting on the bed, one per material colour: the
 /// library's signature before it holds anything.
 fn shelf<'a>() -> Element<'a, Message> {

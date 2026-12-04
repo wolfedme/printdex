@@ -31,6 +31,27 @@ pub enum ViewMode {
     List,
 }
 
+/// How the print queue page lists entries (print queue design §7.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueueSort {
+    /// The order the user set, with Up next.
+    #[default]
+    InOrder,
+    /// Grouped by material, with stock and time.
+    ByMaterial,
+}
+
+impl QueueSort {
+    pub const ALL: [QueueSort; 2] = [QueueSort::InOrder, QueueSort::ByMaterial];
+
+    fn key(self) -> &'static str {
+        match self {
+            QueueSort::InOrder => "in-order",
+            QueueSort::ByMaterial => "by-material",
+        }
+    }
+}
+
 /// Window translucency: glass where the OS can blur, or always solid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Translucency {
@@ -54,6 +75,8 @@ pub struct Settings {
     pub mode: ThemeMode,
     pub view: ViewMode,
     pub sort: SortOrder,
+    /// The print queue page's In order / By material switch.
+    pub queue_sort: QueueSort,
     pub translucency: Translucency,
     /// Draw Printdex's own title bar instead of the system one.
     pub own_title_bar: bool,
@@ -75,6 +98,7 @@ impl Default for Settings {
             mode: ThemeMode::default(),
             view: ViewMode::default(),
             sort: SortOrder::default(),
+            queue_sort: QueueSort::default(),
             translucency: Translucency::default(),
             own_title_bar: OWN_TITLE_BAR_DEFAULT,
             reduce_motion: false,
@@ -236,6 +260,11 @@ impl Settings {
         }) {
             s.sort = v;
         }
+        if let Some(v) =
+            str_field("queue-sort").and_then(|k| QueueSort::ALL.into_iter().find(|v| v.key() == k))
+        {
+            s.queue_sort = v;
+        }
         if let Some(v) = str_field("translucency").and_then(|k| {
             [Translucency::Auto, Translucency::Off]
                 .into_iter()
@@ -273,6 +302,7 @@ impl Settings {
         t.insert("mode".into(), self.mode.key().into());
         t.insert("view".into(), view_key(self.view).into());
         t.insert("sort".into(), sort_key(self.sort).into());
+        t.insert("queue-sort".into(), self.queue_sort.key().into());
         t.insert(
             "translucency".into(),
             translucency_key(self.translucency).into(),
@@ -387,6 +417,7 @@ mod tests {
             mode: ThemeMode::Dark,
             view: ViewMode::List,
             sort: SortOrder::RecentlyAdded,
+            queue_sort: QueueSort::ByMaterial,
             translucency: Translucency::Off,
             own_title_bar: !OWN_TITLE_BAR_DEFAULT,
             reduce_motion: true,

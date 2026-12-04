@@ -41,6 +41,8 @@ pub struct Lists {
     pub smart: SmartCounts,
     /// Folders holding models, per library, sorted by path.
     pub folders: Vec<FolderCount>,
+    /// Active print queue entries, for the sidebar.
+    pub queue: u64,
 }
 
 /// Where a new collection is being named.
@@ -224,6 +226,7 @@ impl App {
                     collections: engine.collections().await?,
                     smart: engine.smart_counts().await?,
                     folders: engine.model_folders().await?,
+                    queue: engine.queue_count().await?,
                 })
             },
             |r| Message::Org(Org::Lists(r.map_err(Arc::new))),

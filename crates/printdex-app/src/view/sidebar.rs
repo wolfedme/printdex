@@ -15,7 +15,10 @@ use crate::theme::{self, Palette};
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     // The scope is highlighted only while the library is on screen.
-    let on_library = !matches!(app.screen, Screen::Settings | Screen::Filament);
+    let on_library = !matches!(
+        app.screen,
+        Screen::Settings | Screen::Filament | Screen::Queue
+    );
     let scope = &app.search.query.scope;
     let active = |s: &Scope| {
         let on = on_library && scope == s;
@@ -167,6 +170,12 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             smart.added_this_week,
         ),
         (
+            Smart::Favourites,
+            Icon::Star,
+            t("smart-favourites"),
+            smart.favourites,
+        ),
+        (
             Smart::Missing,
             Icon::Offline,
             t("smart-missing"),
@@ -254,6 +263,48 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     if let Some(line) = super::sync::status(app, p) {
         foot = foot.push(line);
     }
+
+    let on_queue = app.screen == Screen::Queue;
+    let queue = super::widgets::with_tip(
+        p,
+        button(
+            row![
+                icons::icon(
+                    Icon::List,
+                    theme::ICON,
+                    if on_queue {
+                        p.t.accent_ink
+                    } else {
+                        p.n.on_rail_2
+                    }
+                ),
+                text(t("sidebar-queue"))
+                    .size(theme::SIZE_BODY)
+                    .font(if on_queue {
+                        theme::FONT_STRONG
+                    } else {
+                        theme::FONT_BODY
+                    })
+                    .width(Length::Fill),
+                text(group(app.org.lists.queue))
+                    .size(theme::SIZE_CAPTION)
+                    .font(theme::FONT_MEDIUM)
+                    .color(p.n.on_rail_2),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(theme::RAIL_ITEM_HEIGHT)
+        .padding([5, 8])
+        .style(move |_, status| p.rail_item(on_queue, status))
+        .on_press(if on_queue {
+            Message::Back
+        } else {
+            Message::OpenQueue
+        }),
+        t("sidebar-queue-tip"),
+    );
 
     let on_filament = app.screen == Screen::Filament;
     let low = app.filament.low_count();
@@ -345,7 +396,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     });
 
     container(
-        column![groups, foot, filament, settings]
+        column![groups, foot, queue, filament, settings]
             .spacing(theme::S4)
             .height(Length::Fill),
     )
