@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT duration_min as \"d!: i64\" FROM attempts\n               WHERE model_id = ? AND duration_min IS NOT NULL\n               ORDER BY result = 'success' DESC, printed_at DESC, created_at DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "d!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "duration_min"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "c37ea053f737dff0e50cfc3cb29ee3bc1c7cc7eafcb567126882cc20086418e7"
+}

@@ -291,6 +291,10 @@ impl Engine {
             Ok(names) => *engine.recovered.lock().unwrap_or_else(|p| p.into_inner()) = names,
             Err(e) => tracing::warn!(error = %e, "could not check interrupted file actions"),
         }
+        let cutoff = crate::time::now_ms() - crate::queue::DONE_KEEP_MS;
+        if let Err(e) = engine.db.purge_done_queue(cutoff).await {
+            tracing::warn!(error = %e, "could not drop old finished queue entries");
+        }
         Ok(engine)
     }
 

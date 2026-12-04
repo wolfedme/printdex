@@ -10,6 +10,7 @@ mod models;
 pub(crate) mod numbers;
 pub(crate) mod organize;
 mod prints;
+pub(crate) mod queue;
 mod search;
 mod sidecars;
 mod skips;

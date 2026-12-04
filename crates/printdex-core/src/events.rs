@@ -70,6 +70,8 @@ pub enum EngineEvent {
     OrganizeChanged,
     /// The filament drawer changed (filaments, spools, weigh-ins, usage).
     FilamentChanged,
+    /// The print queue or a favourite changed.
+    QueueChanged,
     /// A missing model was forgotten.
     ModelForgotten(ModelId),
     /// A file action (rename, move, trash) finished or was undone.

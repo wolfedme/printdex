@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO queue_entries (model_id, wanted, position, parts, note, added_at,\n                   done_at, updated_at)\n                 VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "58def359eea262b08db6f98f5e995d5e70cc8cb2932cdd618c4bdca6ac581bab"
+}

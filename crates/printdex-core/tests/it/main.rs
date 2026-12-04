@@ -21,6 +21,7 @@ mod open;
 mod part_columns;
 mod photos_bounds;
 mod prints;
+mod queue;
 mod rescan;
 mod scoped_rescan;
 mod sidecar_values;

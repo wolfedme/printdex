@@ -135,6 +135,8 @@ mod tests {
             preview_material: Default::default(),
             recipe: None,
             last_print: None,
+            favourite: false,
+            queue_place: None,
         }
     }
 

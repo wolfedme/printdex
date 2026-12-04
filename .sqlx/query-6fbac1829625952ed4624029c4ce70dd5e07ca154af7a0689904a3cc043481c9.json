@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE queue_entries SET wanted = ?, position = ?, parts = ?, note = ?,\n                   added_at = ?, done_at = NULL, updated_at = ?\n                 WHERE model_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "6fbac1829625952ed4624029c4ce70dd5e07ca154af7a0689904a3cc043481c9"
+}

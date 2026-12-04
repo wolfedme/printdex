@@ -19,9 +19,9 @@ pub struct Purged {
 impl Db {
     /// Forgets rows of `lib` missing since before `now - MISSING_GRACE_MS`.
     /// Models the user wrote anything about (notes, source, tags,
-    /// collections, recipe, attempts) are never forgotten here; they stay
-    /// under the Missing filter until the user forgets them. Run only after
-    /// a scan that reached the library folder.
+    /// collections, recipe, attempts, a star, a queue entry) are never
+    /// forgotten here; they stay under the Missing filter until the user
+    /// forgets them. Run only after a scan that reached the library folder.
     pub async fn purge_missing(&self, lib: LibraryId, now: i64) -> Result<Purged> {
         let cutoff = now - MISSING_GRACE_MS;
         let mut tx = self.begin_write().await?;
@@ -33,7 +33,9 @@ impl Db {
                AND NOT EXISTS (SELECT 1 FROM model_tags t WHERE t.model_id = models.id)
                AND NOT EXISTS (SELECT 1 FROM collection_models c WHERE c.model_id = models.id)
                AND NOT EXISTS (SELECT 1 FROM recipes r WHERE r.model_id = models.id)
-               AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.model_id = models.id)",
+               AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.model_id = models.id)
+               AND favourite = 0
+               AND NOT EXISTS (SELECT 1 FROM queue_entries q WHERE q.model_id = models.id)",
             lib,
             cutoff
         )

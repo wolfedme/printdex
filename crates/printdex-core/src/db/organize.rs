@@ -90,7 +90,11 @@ pub(crate) async fn existing_models(
 }
 
 /// [`touch`] for many models in one statement.
-async fn touch_many(conn: &mut SqliteConnection, ids: &[ModelId], at: i64) -> Result<()> {
+pub(crate) async fn touch_many(
+    conn: &mut SqliteConnection,
+    ids: &[ModelId],
+    at: i64,
+) -> Result<()> {
     let mut q = QueryBuilder::new("UPDATE models SET data_updated_at = ");
     q.push_bind(at).push(" WHERE id IN (");
     push_ids(&mut q, ids);

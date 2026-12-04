@@ -1903,6 +1903,8 @@ impl App {
                 Task::batch([self.load_lists(), self.run_search(ticket)])
             }
             EngineEvent::FilamentChanged => self.load_filament(),
+            // The queue page and card badges come later (print queue design §7).
+            EngineEvent::QueueChanged => Task::none(),
             EngineEvent::SidecarForeign { library } => {
                 let name = self
                     .library(library)
@@ -2695,6 +2697,8 @@ mod tests {
             preview_material: Default::default(),
             recipe: None,
             last_print: None,
+            favourite: false,
+            queue_place: None,
         }
     }
 

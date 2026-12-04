@@ -1,0 +1,506 @@
+//! The print queue's tables (print queue design §8) and the favourite flag.
+
+use std::collections::HashMap;
+
+use sqlx::SqliteConnection;
+
+use crate::db::Db;
+use crate::db::organize::{ensure_model, touch, touch_many};
+use crate::error::Result;
+use crate::ids::ModelId;
+use crate::queue::{Place, QueueEntry, QueueOptions, position_for};
+
+/// Fewest and most prints an entry can want.
+pub const WANTED_MIN: u32 = 1;
+pub const WANTED_MAX: u32 = 99;
+
+/// `wanted` kept to 1–99.
+pub fn clamp_wanted(wanted: u32) -> u32 {
+    wanted.clamp(WANTED_MIN, WANTED_MAX)
+}
+
+struct EntryRow {
+    model_id: ModelId,
+    wanted: i64,
+    position: f64,
+    parts: String,
+    note: String,
+    added_at: i64,
+    done_at: Option<i64>,
+    updated_at: i64,
+}
+
+impl EntryRow {
+    fn into_entry(self) -> QueueEntry {
+        QueueEntry {
+            model: self.model_id,
+            wanted: u32::try_from(self.wanted).unwrap_or(WANTED_MIN),
+            position: self.position,
+            parts: serde_json::from_str(&self.parts).unwrap_or_default(),
+            note: self.note,
+            added_at: self.added_at,
+            done_at: self.done_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// The active entries, next up first (ties by model id).
+async fn active_order(conn: &mut SqliteConnection) -> Result<Vec<(ModelId, f64)>> {
+    let rows = sqlx::query!(
+        r#"SELECT model_id as "model_id!: ModelId", position FROM queue_entries
+           WHERE done_at IS NULL ORDER BY position, model_id"#
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.model_id, r.position)).collect())
+}
+
+/// Spreads the active entries out to 1.0, 2.0, … in their order, for when
+/// a midpoint has run out of precision.
+async fn renumber(conn: &mut SqliteConnection, now: i64) -> Result<()> {
+    for (i, (id, _)) in active_order(conn).await?.into_iter().enumerate() {
+        let p = f64::from(u32::try_from(i + 1).unwrap_or(u32::MAX));
+        sqlx::query!(
+            "UPDATE queue_entries SET position = ?, updated_at = ? WHERE model_id = ?",
+            p,
+            now,
+            id
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The position `model` gets at `place` among the other active entries.
+/// When the gap is too narrow for a new position, renumbers first.
+async fn position_at(
+    conn: &mut SqliteConnection,
+    model: ModelId,
+    place: &Place,
+    now: i64,
+) -> Result<f64> {
+    let others = |all: Vec<(ModelId, f64)>| -> Vec<(ModelId, f64)> {
+        all.into_iter().filter(|(id, _)| *id != model).collect()
+    };
+    let order = others(active_order(conn).await?);
+    let p = position_for(place, &order);
+    if p.is_finite() && !order.iter().any(|&(_, q)| q == p) {
+        return Ok(p);
+    }
+    renumber(conn, now).await?;
+    let order = others(active_order(conn).await?);
+    Ok(position_for(place, &order))
+}
+
+/// Whether active `model` already sits at `place`: the entry before it is
+/// the one `place` would put it after. An unknown `After` is the end.
+fn already_there(order: &[(ModelId, f64)], model: ModelId, place: &Place) -> bool {
+    let Some(i) = order.iter().position(|(id, _)| *id == model) else {
+        return false;
+    };
+    let before = i
+        .checked_sub(1)
+        .and_then(|j| order.get(j))
+        .map(|(id, _)| *id);
+    let others: Vec<ModelId> = order
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| *id != model)
+        .collect();
+    let target = match place {
+        Place::Next => None,
+        Place::End => others.last().copied(),
+        Place::After(m) if *m == model => return true,
+        Place::After(m) if others.contains(m) => Some(*m),
+        Place::After(_) => others.last().copied(),
+    };
+    before == target
+}
+
+/// Moves active `model` to `place` unless it is already there.
+async fn move_to(
+    conn: &mut SqliteConnection,
+    model: ModelId,
+    place: &Place,
+    now: i64,
+) -> Result<()> {
+    if already_there(&active_order(conn).await?, model, place) {
+        return Ok(());
+    }
+    let p = position_at(conn, model, place, now).await?;
+    sqlx::query!(
+        "UPDATE queue_entries SET position = ?, updated_at = ? WHERE model_id = ?",
+        p,
+        now,
+        model
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Whether `model` has an entry, and whether that entry is done.
+async fn entry_state(conn: &mut SqliteConnection, model: ModelId) -> Result<Option<bool>> {
+    let done = sqlx::query_scalar!(
+        r#"SELECT done_at IS NOT NULL as "done!: bool" FROM queue_entries WHERE model_id = ?"#,
+        model
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(done)
+}
+
+/// Marks `model`'s entry done when its counted prints reach what it wants.
+async fn settle(conn: &mut SqliteConnection, model: ModelId, now: i64) -> Result<()> {
+    sqlx::query!(
+        "UPDATE queue_entries SET done_at = ?, updated_at = ?
+         WHERE model_id = ? AND done_at IS NULL
+           AND wanted <= (SELECT count(*) FROM queue_counted c WHERE c.model_id = ?)",
+        now,
+        now,
+        model,
+        model
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Queues `model` (it must exist): a new entry, an active one updated and
+/// moved, or a done one reopened with its counted prints cleared.
+async fn add(
+    conn: &mut SqliteConnection,
+    model: ModelId,
+    opts: &QueueOptions,
+    now: i64,
+) -> Result<()> {
+    let wanted = i64::from(clamp_wanted(opts.wanted));
+    let parts = serde_json::to_string(&opts.parts).unwrap_or_else(|_| "[]".into());
+    match entry_state(conn, model).await? {
+        Some(false) => {
+            update(conn, model, opts, now).await?;
+        }
+        Some(true) => {
+            sqlx::query!("DELETE FROM queue_counted WHERE model_id = ?", model)
+                .execute(&mut *conn)
+                .await?;
+            let p = position_at(conn, model, &opts.place, now).await?;
+            sqlx::query!(
+                "UPDATE queue_entries SET wanted = ?, position = ?, parts = ?, note = ?,
+                   added_at = ?, done_at = NULL, updated_at = ?
+                 WHERE model_id = ?",
+                wanted,
+                p,
+                parts,
+                opts.note,
+                now,
+                now,
+                model
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        None => {
+            let p = position_at(conn, model, &opts.place, now).await?;
+            sqlx::query!(
+                "INSERT INTO queue_entries (model_id, wanted, position, parts, note, added_at,
+                   done_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+                model,
+                wanted,
+                p,
+                parts,
+                opts.note,
+                now,
+                now
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Sets active `model`'s amount, parts and note and moves it to the place.
+/// Does nothing when it isn't queued.
+async fn update(
+    conn: &mut SqliteConnection,
+    model: ModelId,
+    opts: &QueueOptions,
+    now: i64,
+) -> Result<()> {
+    let wanted = i64::from(clamp_wanted(opts.wanted));
+    let parts = serde_json::to_string(&opts.parts).unwrap_or_else(|_| "[]".into());
+    let n = sqlx::query!(
+        "UPDATE queue_entries SET wanted = ?, parts = ?, note = ?, updated_at = ?
+         WHERE model_id = ? AND done_at IS NULL",
+        wanted,
+        parts,
+        opts.note,
+        now,
+        model
+    )
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Ok(());
+    }
+    move_to(conn, model, &opts.place, now).await?;
+    settle(conn, model, now).await
+}
+
+async fn load_entries(
+    conn: &mut SqliteConnection,
+    done: bool,
+    limit: i64,
+) -> Result<Vec<QueueEntry>> {
+    let rows = if done {
+        sqlx::query_as!(
+            EntryRow,
+            r#"SELECT model_id as "model_id!: ModelId", wanted, position, parts, note, added_at,
+                      done_at, updated_at
+               FROM queue_entries WHERE done_at IS NOT NULL
+               ORDER BY done_at DESC, model_id LIMIT ?"#,
+            limit
+        )
+        .fetch_all(&mut *conn)
+        .await?
+    } else {
+        sqlx::query_as!(
+            EntryRow,
+            r#"SELECT model_id as "model_id!: ModelId", wanted, position, parts, note, added_at,
+                      done_at, updated_at
+               FROM queue_entries WHERE done_at IS NULL
+               ORDER BY position, model_id"#
+        )
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    Ok(rows.into_iter().map(EntryRow::into_entry).collect())
+}
+
+impl Db {
+    /// Queues `model`; see [`crate::Engine::queue_add`].
+    pub async fn queue_add(&self, model: ModelId, opts: &QueueOptions) -> Result<()> {
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        ensure_model(&mut tx, model).await?;
+        add(&mut tx, model, opts, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Updates active `model`'s entry; nothing when it isn't queued.
+    pub async fn queue_update(&self, model: ModelId, opts: &QueueOptions) -> Result<()> {
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        update(&mut tx, model, opts, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Moves active `model` to `place`; nothing when it isn't queued or is
+    /// already there.
+    pub async fn queue_move(&self, model: ModelId, place: &Place) -> Result<()> {
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        move_to(&mut tx, model, place, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Moves active `model` to second place (after the first of the others).
+    pub async fn queue_skip(&self, model: ModelId) -> Result<()> {
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        let order = active_order(&mut tx).await?;
+        if order.iter().any(|(id, _)| *id == model)
+            && let Some(&(first, _)) = order.iter().find(|(id, _)| *id != model)
+        {
+            move_to(&mut tx, model, &Place::After(first), now).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Takes `model` off the queue (done or not).
+    pub async fn queue_remove(&self, model: ModelId) -> Result<()> {
+        sqlx::query!("DELETE FROM queue_entries WHERE model_id = ?", model)
+            .execute(self.writer())
+            .await?;
+        Ok(())
+    }
+
+    /// Marks active `model` done now.
+    pub async fn queue_mark_done(&self, model: ModelId) -> Result<()> {
+        let now = crate::time::now_ms();
+        sqlx::query!(
+            "UPDATE queue_entries SET done_at = ?, updated_at = ?
+             WHERE model_id = ? AND done_at IS NULL",
+            now,
+            now,
+            model
+        )
+        .execute(self.writer())
+        .await?;
+        Ok(())
+    }
+
+    /// Adds one print of each of `ids` at the end, in order, skipping
+    /// models already queued and ids of no model. Done entries reopen.
+    /// Returns how many were added.
+    pub async fn queue_add_many(&self, ids: &[ModelId]) -> Result<u32> {
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        let mut n = 0_u32;
+        for &id in ids {
+            let exists =
+                sqlx::query_scalar!(r#"SELECT 1 as "x!: i64" FROM models WHERE id = ?"#, id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .is_some();
+            if !exists || entry_state(&mut tx, id).await? == Some(false) {
+                continue;
+            }
+            add(&mut tx, id, &QueueOptions::default(), now).await?;
+            n += 1;
+        }
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    /// Active entries, next up first.
+    pub async fn queue_entries(&self) -> Result<Vec<QueueEntry>> {
+        let mut conn = self.reader().acquire().await?;
+        load_entries(&mut conn, false, 0).await
+    }
+
+    /// Done entries, newest done first, at most `limit`.
+    pub async fn queue_done_entries(&self, limit: u32) -> Result<Vec<QueueEntry>> {
+        let mut conn = self.reader().acquire().await?;
+        load_entries(&mut conn, true, i64::from(limit)).await
+    }
+
+    /// Counted attempts per queued model.
+    pub async fn queue_counts(&self) -> Result<HashMap<ModelId, u32>> {
+        let rows = sqlx::query!(
+            r#"SELECT model_id as "model_id!: ModelId", count(*) as "n!: i64"
+               FROM queue_counted GROUP BY model_id"#
+        )
+        .fetch_all(self.reader())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.model_id, u32::try_from(r.n).unwrap_or(0)))
+            .collect())
+    }
+
+    /// Minutes one print of `model` takes: the latest successful attempt
+    /// with a duration, else the latest attempt with one.
+    pub async fn minutes_per_print(&self, model: ModelId) -> Result<Option<u32>> {
+        let m = sqlx::query_scalar!(
+            r#"SELECT duration_min as "d!: i64" FROM attempts
+               WHERE model_id = ? AND duration_min IS NOT NULL
+               ORDER BY result = 'success' DESC, printed_at DESC, created_at DESC LIMIT 1"#,
+            model
+        )
+        .fetch_optional(self.reader())
+        .await?;
+        Ok(m.and_then(|d| u32::try_from(d).ok()))
+    }
+
+    /// Deletes done entries finished before `cutoff`. Returns how many.
+    pub async fn purge_done_queue(&self, cutoff: i64) -> Result<u64> {
+        let n = sqlx::query!(
+            // Safe because only entries done for longer than the keep time.
+            "DELETE FROM queue_entries WHERE done_at IS NOT NULL AND done_at < ?",
+            cutoff
+        )
+        .execute(self.writer())
+        .await?
+        .rows_affected();
+        Ok(n)
+    }
+
+    /// Stars or unstars model `id`.
+    pub async fn set_favourite(&self, id: ModelId, on: bool) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        ensure_model(&mut tx, id).await?;
+        sqlx::query!("UPDATE models SET favourite = ? WHERE id = ?", on, id)
+            .execute(&mut *tx)
+            .await?;
+        touch(&mut tx, id, crate::time::now_ms()).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Stars or unstars every model in `ids`, in one transaction. Ids of
+    /// models that don't exist are skipped. Returns the models that
+    /// changed, each once.
+    pub(crate) async fn set_favourite_many(
+        &self,
+        ids: &[ModelId],
+        on: bool,
+    ) -> Result<Vec<ModelId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        let mut q = sqlx::QueryBuilder::new("SELECT id FROM models WHERE favourite <> ");
+        q.push_bind(on).push(" AND id IN (");
+        crate::db::organize::push_ids(&mut q, ids);
+        q.push(")");
+        let changed: Vec<ModelId> = q.build_query_scalar().fetch_all(&mut *tx).await?;
+        if !changed.is_empty() {
+            let mut q = sqlx::QueryBuilder::new("UPDATE models SET favourite = ");
+            q.push_bind(on).push(" WHERE id IN (");
+            crate::db::organize::push_ids(&mut q, &changed);
+            q.push(")");
+            q.build().execute(&mut *tx).await?;
+            touch_many(&mut tx, &changed, now).await?;
+            crate::db::sync::mark_sync_dirty_in(&mut tx, &changed).await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order(n: u128) -> Vec<(ModelId, f64)> {
+        (0..n)
+            .map(|i| (ModelId(uuid::Uuid::from_u128(i)), i as f64))
+            .collect()
+    }
+
+    #[test]
+    fn already_there_bounds() {
+        let o = order(3);
+        let id = |i: usize| o[i].0;
+        assert!(already_there(&o, id(0), &Place::Next));
+        assert!(!already_there(&o, id(1), &Place::Next));
+        assert!(already_there(&o, id(2), &Place::End));
+        assert!(already_there(&o, id(1), &Place::After(id(0))));
+        assert!(already_there(&o, id(1), &Place::After(id(1))));
+        assert!(!already_there(&o, id(0), &Place::After(id(1))));
+        // After an unknown model is the end.
+        assert!(already_there(&o, id(2), &Place::After(ModelId::new())));
+        // Alone: every place is where it is.
+        let one = order(1);
+        assert!(already_there(&one, one[0].0, &Place::End));
+        assert!(already_there(&one, one[0].0, &Place::Next));
+    }
+
+    #[test]
+    fn wanted_clamps() {
+        assert_eq!(clamp_wanted(0), 1);
+        assert_eq!(clamp_wanted(7), 7);
+        assert_eq!(clamp_wanted(150), 99);
+    }
+}

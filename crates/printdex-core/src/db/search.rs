@@ -24,6 +24,8 @@ pub enum Smart {
     AddedThisWeek,
     /// No longer found in its library (kept while it has user data).
     Missing,
+    /// Starred by the user.
+    Favourites,
 }
 
 /// Length of "this week" for [`Smart::AddedThisWeek`].
@@ -86,6 +88,11 @@ pub struct ModelHit {
     pub preview_material: printdex_render::Material,
     pub recipe: Option<RecipeFacts>,
     pub last_print: Option<LastPrint>,
+    /// Starred by the user.
+    pub favourite: bool,
+    /// Its place in the print queue, from 1 (next up); `None` when it
+    /// isn't queued (or its entry is done).
+    pub queue_place: Option<u32>,
 }
 
 /// Row counts across all libraries. `models`, `parts` and `assets` count
@@ -106,6 +113,7 @@ pub struct SmartCounts {
     pub failed_last: u64,
     pub added_this_week: u64,
     pub missing: u64,
+    pub favourites: u64,
 }
 
 /// Structured narrowing of a search. The default narrows nothing.
@@ -316,6 +324,9 @@ fn push_from_where_with(
                 .push_bind(now_ms() - WEEK_MS);
         }
         Scope::Smart(Smart::Missing) => {}
+        Scope::Smart(Smart::Favourites) => {
+            q.push(" AND m.favourite = 1");
+        }
         Scope::Folder(id, path) => {
             // '0' sorts right after '/', so the range is everything under
             // `path/` and uses the (library_id, rel_path) index.
@@ -383,15 +394,8 @@ fn ranks(sort: SortOrder, scope: &Scope) -> bool {
     )
 }
 
-/// Pushes a whole search query (`SELECT … LIMIT limit`) onto `q`.
-fn push_search(
-    q: &mut QueryBuilder<Sqlite>,
-    scope: &Scope,
-    text: &Text,
-    filter: &SearchFilter,
-    sort: SortOrder,
-    limit: u32,
-) {
+/// Pushes the columns [`hit_from_row`] reads (`SELECT …`, no `FROM`).
+fn push_select(q: &mut QueryBuilder<Sqlite>) {
     q.push(format!(
         "SELECT m.id, m.library_id, m.name, m.rel_path, m.kind, m.created_at, m.number, m.missing_since,
                 CASE WHEN m.kind = 'file' THEN min(m.part_count, 1) ELSE m.part_count END as part_count,
@@ -402,11 +406,28 @@ fn push_search(
                 (SELECT p.rel_path FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
                    ORDER BY p.rel_path LIMIT 1) as cover_path,
                 (SELECT p.file_material FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
-                   ORDER BY p.rel_path LIMIT 1) as cover_material",
+                   ORDER BY p.rel_path LIMIT 1) as cover_material,
+                m.favourite,
+                (SELECT (SELECT count(*) FROM queue_entries q2 WHERE q2.done_at IS NULL
+                           AND (q2.position < q.position
+                                OR (q2.position = q.position AND q2.model_id <= q.model_id)))
+                   FROM queue_entries q WHERE q.model_id = m.id AND q.done_at IS NULL) as queue_place",
         latest("result"),
         latest("printed_at"),
         material_sql()
     ));
+}
+
+/// Pushes a whole search query (`SELECT … LIMIT limit`) onto `q`.
+fn push_search(
+    q: &mut QueryBuilder<Sqlite>,
+    scope: &Scope,
+    text: &Text,
+    filter: &SearchFilter,
+    sort: SortOrder,
+    limit: u32,
+) {
+    push_select(q);
     push_from_where(q, scope, text, filter);
     q.push(" ORDER BY ");
     if let Text::Number(n, _) = text {
@@ -485,6 +506,10 @@ fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
         preview_material,
         recipe,
         last_print,
+        favourite: row.try_get("favourite")?,
+        queue_place: row
+            .try_get::<Option<i64>, _>("queue_place")?
+            .and_then(|n| u32::try_from(n).ok()),
     })
 }
 
@@ -563,6 +588,24 @@ impl Db {
         rows.iter().map(hit_from_row).collect()
     }
 
+    /// Hits for models `ids`, missing ones included, in no set order.
+    /// Ids of models that don't exist are left out.
+    pub(crate) async fn hits_by_id(&self, ids: &[ModelId]) -> Result<Vec<ModelHit>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let mut q = QueryBuilder::<Sqlite>::new("");
+            push_select(&mut q);
+            q.push(" FROM models m WHERE m.id IN (");
+            super::organize::push_ids(&mut q, chunk);
+            q.push(")");
+            let rows = q.build().fetch_all(self.reader()).await?;
+            for row in &rows {
+                out.push(hit_from_row(row)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// How many present models match (all of them when `input` is blank),
     /// with the same narrowing as search and no limit.
     pub async fn count_models(
@@ -586,6 +629,7 @@ impl Db {
             (Smart::FailedLast, &mut out.failed_last),
             (Smart::AddedThisWeek, &mut out.added_this_week),
             (Smart::Missing, &mut out.missing),
+            (Smart::Favourites, &mut out.favourites),
         ] {
             *slot = self
                 .count_models(&Scope::Smart(smart), "", &SearchFilter::default())
@@ -1397,7 +1441,8 @@ mod tests {
                 never_printed: 1,
                 failed_last: 1,
                 added_this_week: 1,
-                missing: 0
+                missing: 0,
+                favourites: 0
             }
         );
     }

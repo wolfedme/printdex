@@ -59,6 +59,31 @@ impl Engine {
         .await
     }
 
+    /// Stars (`true`) or unstars model `id`.
+    pub async fn set_favourite(&self, id: ModelId, on: bool) -> Result<()> {
+        self.user_write(async {
+            self.db.set_favourite(id, on).await?;
+            self.changed(id);
+            let _ = self.events.send(EngineEvent::QueueChanged);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Stars or unstars every model in `ids`, a thousand per transaction.
+    /// Ids of models that don't exist are skipped. Returns how many
+    /// models changed.
+    pub async fn set_favourites(&self, ids: &[ModelId], on: bool) -> Result<usize> {
+        self.user_write(async {
+            let n = self
+                .bulk(ids, |chunk| self.db.set_favourite_many(chunk, on))
+                .await?;
+            let _ = self.events.send(EngineEvent::QueueChanged);
+            Ok(n)
+        })
+        .await
+    }
+
     /// Sets or clears (`None`, blank) the source link of model `id`.
     pub async fn set_source(&self, id: ModelId, url: Option<&str>) -> Result<()> {
         self.user_write(async {

@@ -1,0 +1,243 @@
+//! Engine commands for the print queue (print queue design §5-§9). Every
+//! write emits [`EngineEvent::QueueChanged`]. Favourites live with the
+//! other model data in `user_data.rs`.
+
+use std::collections::HashMap;
+
+use crate::db::ModelHit;
+use crate::engine::{Engine, LibraryStatus, folder_status};
+use crate::error::Result;
+use crate::events::EngineEvent;
+use crate::ids::{LibraryId, ModelId};
+use crate::model_data::Material;
+use crate::queue::{Place, QueueEntry, QueueOptions, left};
+
+/// A queue entry with what the queue page shows about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueueItem {
+    pub entry: QueueEntry,
+    /// Place among the active entries, from 1; 0 for a done entry.
+    pub place: u32,
+    /// Prints still to do.
+    pub left: u32,
+    /// Successful prints that took one off.
+    pub counted: u32,
+    pub hit: ModelHit,
+    /// Its library's folder can't be reached: actions that need the files
+    /// are off.
+    pub offline: bool,
+    /// From the latest successful attempt with a duration, else the latest
+    /// attempt with one.
+    pub minutes_per_print: Option<u32>,
+    /// Filament one print uses, from the sliced 3MFs of its parts; `None`
+    /// when unknown (and always for done entries).
+    pub grams_per_print: Option<u32>,
+}
+
+/// Filament of one material on hand in the drawer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialStock {
+    pub material: Material,
+    /// Grams left on its spools that aren't used up.
+    pub total_g: u32,
+    /// Spools that aren't used up.
+    pub spools: u32,
+}
+
+impl Engine {
+    fn queue_changed(&self) {
+        let _ = self.events.send(EngineEvent::QueueChanged);
+    }
+
+    /// Queues `model` with `opts`. An active entry gets the new amount,
+    /// parts and note and moves to the place; a done one reopens with its
+    /// counted prints cleared. Amounts are kept to 1–99.
+    pub async fn queue_add(&self, model: ModelId, opts: &QueueOptions) -> Result<()> {
+        self.user_write(async {
+            self.db.queue_add(model, opts).await?;
+            self.queue_changed();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Changes the amount, parts and note of `model`'s active entry and
+    /// moves it to the place (unless it is already there). Nothing when
+    /// it isn't queued.
+    pub async fn queue_update(&self, model: ModelId, opts: &QueueOptions) -> Result<()> {
+        self.user_write(async {
+            self.db.queue_update(model, opts).await?;
+            self.queue_changed();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Moves `model` to `place`. Nothing when it is already there, alone,
+    /// or not queued.
+    pub async fn queue_move(&self, model: ModelId, place: Place) -> Result<()> {
+        self.user_write(async {
+            self.db.queue_move(model, &place).await?;
+            self.queue_changed();
+            Ok(())
+        })
+        .await
+    }
+
+    /// "Skip for now": moves `model` to second place.
+    pub async fn queue_skip(&self, model: ModelId) -> Result<()> {
+        self.user_write(async {
+            self.db.queue_skip(model).await?;
+            self.queue_changed();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Takes `model` off the queue.
+    pub async fn queue_remove(&self, model: ModelId) -> Result<()> {
+        self.user_write(async {
+            self.db.queue_remove(model).await?;
+            self.queue_changed();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Marks `model`'s entry done, however many are left.
+    pub async fn queue_mark_done(&self, model: ModelId) -> Result<()> {
+        self.user_write(async {
+            self.db.queue_mark_done(model).await?;
+            self.queue_changed();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Adds one print of each of `ids` at the end. Models already queued
+    /// are left as they are. Returns how many were added.
+    pub async fn queue_add_many(&self, ids: &[ModelId]) -> Result<u32> {
+        self.user_write(async {
+            let n = self.db.queue_add_many(ids).await?;
+            self.queue_changed();
+            Ok(n)
+        })
+        .await
+    }
+
+    /// The active queue, next up first, with per-print time and grams.
+    /// Reads sliced 3MFs for the grams: for the queue page, not the grid.
+    pub async fn queue(&self) -> Result<Vec<QueueItem>> {
+        let entries = self.db.queue_entries().await?;
+        self.queue_items(entries, true).await
+    }
+
+    /// Done entries, newest done first, at most `limit`.
+    pub async fn queue_done(&self, limit: u32) -> Result<Vec<QueueItem>> {
+        let entries = self.db.queue_done_entries(limit).await?;
+        self.queue_items(entries, false).await
+    }
+
+    /// Filament on hand per material, from spools not used up.
+    pub async fn queue_stock(&self) -> Result<Vec<MaterialStock>> {
+        let mut out: Vec<MaterialStock> = Vec::new();
+        for f in self.db.drawer().await? {
+            let (grams, spools) = f.on_hand().fold((0_u64, 0_u32), |(g, n), s| {
+                (g + u64::from(s.remaining_g), n + 1)
+            });
+            if spools == 0 {
+                continue;
+            }
+            let grams = u32::try_from(grams).unwrap_or(u32::MAX);
+            match out.iter_mut().find(|s| s.material == f.filament.material) {
+                Some(s) => {
+                    s.total_g = s.total_g.saturating_add(grams);
+                    s.spools += spools;
+                }
+                None => out.push(MaterialStock {
+                    material: f.filament.material.clone(),
+                    total_g: grams,
+                    spools,
+                }),
+            }
+        }
+        out.sort_by(|a, b| a.material.cmp(&b.material));
+        Ok(out)
+    }
+
+    async fn queue_items(&self, entries: Vec<QueueEntry>, grams: bool) -> Result<Vec<QueueItem>> {
+        let ids: Vec<ModelId> = entries.iter().map(|e| e.model).collect();
+        let mut hits: HashMap<ModelId, ModelHit> = self
+            .db
+            .hits_by_id(&ids)
+            .await?
+            .into_iter()
+            .map(|h| (h.id, h))
+            .collect();
+        let counts = self.db.queue_counts().await?;
+        let offline = self
+            .offline_libraries(hits.values().map(|h| h.library_id))
+            .await?;
+        let mut out = Vec::with_capacity(entries.len());
+        let mut place = 0_u32;
+        for entry in entries {
+            // Forgotten while we read: its entry went with it.
+            let Some(hit) = hits.remove(&entry.model) else {
+                continue;
+            };
+            let active = entry.done_at.is_none();
+            if active {
+                place += 1;
+            }
+            let counted = counts.get(&entry.model).copied().unwrap_or(0);
+            let offline = offline.contains(&hit.library_id);
+            let grams_per_print = if grams && !offline && !hit.missing {
+                self.grams_per_print(entry.model, &entry.parts).await?
+            } else {
+                None
+            };
+            out.push(QueueItem {
+                place: if active { place } else { 0 },
+                left: left(entry.wanted, counted),
+                counted,
+                offline,
+                minutes_per_print: self.db.minutes_per_print(entry.model).await?,
+                grams_per_print,
+                hit,
+                entry,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Libraries among `ids` whose folder can't be reached now.
+    async fn offline_libraries(
+        &self,
+        ids: impl Iterator<Item = LibraryId>,
+    ) -> Result<Vec<LibraryId>> {
+        let mut ids: Vec<LibraryId> = ids.collect();
+        ids.sort();
+        ids.dedup();
+        let mut checks = Vec::with_capacity(ids.len());
+        for id in ids {
+            let lib = self.db.library(id).await?;
+            checks.push((id, tokio::spawn(folder_status(self.fs.clone(), lib.path))));
+        }
+        let mut out = Vec::new();
+        for (id, check) in checks {
+            if check.await.unwrap_or(LibraryStatus::Offline) == LibraryStatus::Offline {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Grams one print of `parts` of `model` uses, from its sliced 3MFs.
+    async fn grams_per_print(&self, model: ModelId, parts: &[String]) -> Result<Option<u32>> {
+        let rows = self.usage_prefill(model, parts).await?;
+        let g = rows
+            .iter()
+            .fold(0_u32, |sum, r| sum.saturating_add(r.grams));
+        Ok((g > 0).then_some(g))
+    }
+}
