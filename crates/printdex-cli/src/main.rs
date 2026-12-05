@@ -114,6 +114,11 @@ const EXIT_BENCH_REFINGERPRINTED: u8 = 2;
 /// Exit code for a scan stopped with Ctrl-C (128 + SIGINT).
 const EXIT_CANCELLED: u8 = 130;
 
+/// mimalloc returns memory freed after a scan to the OS; glibc kept it in
+/// per-thread arenas (#222). Safe: the crate implements `GlobalAlloc`.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
