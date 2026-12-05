@@ -149,29 +149,32 @@ fn lock_unsupported(e: &std::io::Error) -> bool {
     false
 }
 
-/// How often, and how far apart, a busy scan lock is tried again.
+/// How often, and how far apart, a busy lock is tried again.
 const SCAN_LOCK_RETRIES: u32 = 10;
 const SCAN_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// Takes the cross-process scan lock for library `id`. On a file system
-/// that can't lock, goes on without it (the in-process claim still holds).
-fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
-    let (file, path) = lock_file(data_dir, &format!("scan-{id}.lock"))?;
-    // A child process spawned elsewhere (the trash crate runs `osascript`
-    // on macOS) can hold the lock for a moment between fork and exec, so a
-    // busy lock gets a few short retries before it counts as a second
-    // Printdex scanning (#160).
+/// `try_lock`, with a few short retries while the lock is busy: a child
+/// process spawned elsewhere (the trash crate runs `osascript` on macOS)
+/// can hold a lock for a moment between fork and exec, which must not read
+/// as a second Printdex (#160).
+fn try_lock_briefly(file: &std::fs::File) -> std::result::Result<(), std::fs::TryLockError> {
     let mut tries = 0;
-    let locked = loop {
+    loop {
         match file.try_lock() {
             Err(std::fs::TryLockError::WouldBlock) if tries < SCAN_LOCK_RETRIES => {
                 tries += 1;
                 std::thread::sleep(SCAN_LOCK_RETRY_DELAY);
             }
-            other => break other,
+            other => return other,
         }
-    };
-    match locked {
+    }
+}
+
+/// Takes the cross-process scan lock for library `id`. On a file system
+/// that can't lock, goes on without it (the in-process claim still holds).
+fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
+    let (file, path) = lock_file(data_dir, &format!("scan-{id}.lock"))?;
+    match try_lock_briefly(&file) {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::AlreadyScanning(id)),
         Err(std::fs::TryLockError::Error(source)) if lock_unsupported(&source) => {
@@ -190,7 +193,7 @@ fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
 fn instance_lock(data_dir: &Path, db: &Path) -> Result<std::fs::File> {
     let (file, path) =
         lock_file(data_dir, "instance.lock").map_err(|e| crate::db::classify_open_error(e, db))?;
-    match file.try_lock() {
+    match try_lock_briefly(&file) {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => {
             Err(CoreError::AlreadyRunning(data_dir.to_path_buf()))
@@ -582,6 +585,12 @@ impl Engine {
     /// Takes library `id` for a scan or a file action: no other scan or
     /// file action of it runs, in this process or another, until the
     /// guard drops.
+    /// Libraries this engine is scanning (or holding for a file action)
+    /// right now.
+    pub fn scanning_libraries(&self) -> Vec<LibraryId> {
+        lock(&self.scanning).iter().copied().collect()
+    }
+
     pub(crate) fn claim(&self, id: LibraryId) -> Result<ScanGuard<'_>> {
         if !lock(&self.scanning).insert(id) {
             return Err(CoreError::AlreadyScanning(id));

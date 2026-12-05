@@ -1043,13 +1043,27 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
     let Fx { dir, e, m, .. } = f;
     e.close().await;
     drop(e);
-    // Back to the schema before 0015 (queue and favourites), data kept.
+    // Back to the schema before 0015 (queue and favourites), data kept;
+    // later migrations (0017 material columns) are undone first.
     {
         let path = dir.path().join("data/printdex.db");
         let mut c = SqliteConnection::connect(&format!("sqlite://{}", path.display()))
             .await
             .unwrap();
         for sql in [
+            "DROP TRIGGER parts_material_ai",
+            "DROP TRIGGER parts_material_ad",
+            "DROP TRIGGER parts_material_leave",
+            "DROP TRIGGER parts_material_arrive",
+            "DROP TRIGGER recipes_material_ai",
+            "DROP TRIGGER recipes_material_au",
+            "DROP TRIGGER recipes_material_ad",
+            "DROP TRIGGER attempts_material_ai",
+            "DROP TRIGGER attempts_material_au",
+            "DROP TRIGGER attempts_material_ad",
+            "DROP INDEX parts_present_material",
+            "ALTER TABLE models DROP COLUMN own_material",
+            "ALTER TABLE models DROP COLUMN part_materials",
             "DROP VIEW queue_order",
             "DROP TABLE queue_counted",
             "DROP TABLE queue_entries",

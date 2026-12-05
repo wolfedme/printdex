@@ -73,6 +73,11 @@ enum ModeArg {
     Dark,
 }
 
+/// mimalloc returns memory freed after a scan to the OS; glibc kept it in
+/// per-thread arenas (#222). Safe: the crate implements `GlobalAlloc`.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> anyhow::Result<()> {
     // First thing: Velopack's install/update hooks may run and exit here.
     velopack::VelopackApp::build().run();

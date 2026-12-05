@@ -1091,6 +1091,12 @@ impl App {
             Message::Engine(event) => self.on_engine_event(event),
             Message::EventsLagged(n) => {
                 tracing::debug!(n, "UI lagged behind engine events; refreshing everything");
+                // A lost ScanFinished would leave its progress line up for
+                // good: keep only the scans still running (#222).
+                if let Some(engine) = &self.engine {
+                    let running = engine.scanning_libraries();
+                    self.scans.retain(|id, _| running.contains(id));
+                }
                 self.changes.everything = true;
                 self.arm_changes()
             }
@@ -3324,6 +3330,19 @@ pub(crate) mod tests {
         a.skips_open = Some(lib);
         let _ = a.update(Message::Engine(EngineEvent::LibraryRemoved(lib)));
         assert!(a.skips.is_empty() && a.skips_open.is_none());
+    }
+
+    /// A lost ScanFinished doesn't leave the progress line up (#222).
+    #[tokio::test]
+    async fn lag_drops_progress_of_scans_that_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.engine = Some(printdex_core::Engine::open(dir.path()).await.unwrap());
+        let lib = LibraryId::new();
+        let _ = a.update(Message::Engine(EngineEvent::ScanStarted { library: lib }));
+        assert!(a.scans.contains_key(&lib));
+        let _ = a.update(Message::EventsLagged(3));
+        assert!(a.scans.is_empty());
     }
 
     #[test]

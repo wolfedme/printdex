@@ -236,12 +236,25 @@ fn latest(col: &str) -> String {
     )
 }
 
-/// SQL for a model's preview material key.
+/// SQL for a model's preview material key: the recipe's, else the latest
+/// print's (kept on the row by migration 0017's triggers).
 fn material_sql() -> String {
-    "coalesce((SELECT r.material FROM recipes r WHERE r.model_id = m.id), \
-     (SELECT a.material FROM attempts a WHERE a.model_id = m.id AND a.material IS NOT NULL \
-      ORDER BY a.printed_at DESC, a.id DESC LIMIT 1))"
-        .to_owned()
+    "m.own_material".to_owned()
+}
+
+/// A known material's bit in `models.part_materials` (migration 0017);
+/// `None` for one only the parts table can answer.
+fn part_material_bit(m: &Material) -> Option<i64> {
+    Some(match m {
+        Material::Pla => 1,
+        Material::Petg => 2,
+        Material::Abs => 4,
+        Material::Asa => 8,
+        Material::Tpu => 16,
+        Material::Pa => 32,
+        Material::Pc => 64,
+        Material::Other(_) => return None,
+    })
 }
 
 /// Pushes `FROM … WHERE …` for a search: present models in `scope`,
@@ -355,6 +368,16 @@ fn push_from_where_with(
         let mut sep = q.separated(", ");
         for m in &filter.materials {
             sep.push_bind(m.key());
+        }
+        // Known materials read the row's part bits; another one (a 3MF
+        // naming something else) still looks at the parts.
+        let bits: Option<Vec<i64>> = filter.materials.iter().map(part_material_bit).collect();
+        if let Some(bits) = bits {
+            let mask = bits.iter().fold(0, |a, b| a | b);
+            q.push(") ELSE m.part_materials & ")
+                .push_bind(mask)
+                .push(" <> 0 END");
+            return;
         }
         q.push(
             ") ELSE EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
@@ -605,6 +628,27 @@ impl Db {
             }
         }
         Ok(out)
+    }
+
+    /// Models whose stored material columns (migration 0017) differ from
+    /// what the recipes, prints and parts say.
+    #[cfg(test)]
+    pub(crate) async fn material_columns_drift(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM models m WHERE m.own_material IS NOT coalesce(
+               (SELECT r.material FROM recipes r WHERE r.model_id = m.id),
+               (SELECT a.material FROM attempts a WHERE a.model_id = m.id AND a.material IS NOT NULL
+                ORDER BY a.printed_at DESC, a.id DESC LIMIT 1))
+             OR m.part_materials IS NOT coalesce((
+               SELECT sum(DISTINCT CASE coalesce(p.file_material, nullif(p.path_material, ''))
+                 WHEN 'pla' THEN 1 WHEN 'petg' THEN 2 WHEN 'abs' THEN 4 WHEN 'asa' THEN 8
+                 WHEN 'tpu' THEN 16 WHEN 'pa' THEN 32 WHEN 'pc' THEN 64 ELSE 128 END)
+               FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
+                 AND coalesce(p.file_material, nullif(p.path_material, '')) IS NOT NULL), 0)",
+        )
+        .fetch_one(self.reader())
+        .await
+        .unwrap_or(-1)
     }
 
     /// How many present models match (all of them when `input` is blank),

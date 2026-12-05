@@ -112,6 +112,24 @@ pub struct SidecarCtx<'a> {
     pub install: crate::ids::Uuid,
 }
 
+/// Stored rows by path. A path can have a part row and an asset row (one
+/// of them missing, until the purge): the present one is kept, so an
+/// unchanged library still reads as unchanged (#222).
+fn known_by_path(rows: &[KnownFile]) -> HashMap<&str, &KnownFile> {
+    let mut known: HashMap<&str, &KnownFile> = HashMap::with_capacity(rows.len());
+    for k in rows {
+        known
+            .entry(k.rel_path.as_str())
+            .and_modify(|had| {
+                if k.present && !had.present {
+                    *had = k;
+                }
+            })
+            .or_insert(k);
+    }
+    known
+}
+
 /// Whether `entry` must be read: a printable file that is new, changed in
 /// size or mtime, or has no stored fingerprint.
 pub fn needs_fingerprint(known: &HashMap<&str, &KnownFile>, entry: &FileEntry) -> bool {
@@ -523,10 +541,7 @@ async fn run_scan_with(
         }
     }
     let known_rows = known;
-    let known: HashMap<&str, &KnownFile> = known_rows
-        .iter()
-        .map(|k| (k.rel_path.as_str(), k))
-        .collect();
+    let known = known_by_path(&known_rows);
     let which: Vec<usize> = files
         .iter()
         .enumerate()
@@ -1563,6 +1578,19 @@ mod tests {
             model_id: crate::ids::ModelId::new(),
             format: Some(crate::walk::PrintableFormat::Stl),
         };
+        // A missing asset row beside the present part row at one path:
+        // the present one counts, whichever comes first.
+        let gone = KnownFile {
+            is_part: false,
+            present: false,
+            format: None,
+            ..k.clone()
+        };
+        for rows in [vec![k.clone(), gone.clone()], vec![gone.clone(), k.clone()]] {
+            let by_path = known_by_path(&rows);
+            assert!(by_path["a.stl"].present && by_path["a.stl"].is_part);
+            assert!(unchanged_files(std::slice::from_ref(&e), &by_path));
+        }
         let mut known = HashMap::new();
         assert!(needs_fingerprint(&known, &e));
         known.insert("a.stl", &k);
@@ -1704,11 +1732,39 @@ mod tests {
         // A recipe's material decides over what the files say.
         let clips = f.model("Clips").await.0;
         sqlx::query("INSERT INTO recipes (model_id, material, created_at, updated_at) VALUES (?, 'pla', 1, 1)")
-            .bind(clips)
+            .bind(clips.clone())
             .execute(f.db.writer())
             .await
             .unwrap();
         assert!(names(vec![Material::Petg]).await.is_empty());
         assert_eq!(names(vec![Material::Pla]).await, vec!["Clips"]);
+        assert_eq!(f.db.material_columns_drift().await, 0);
+
+        // The row's columns follow every change: a print, the recipe gone,
+        // a second part of the same material leaving, one renamed.
+        sqlx::query("INSERT INTO attempts (id, model_id, printed_at, result, material, created_at, updated_at) VALUES (randomblob(16), ?, 5, 'success', 'tpu', 5, 5)")
+            .bind(clips.clone())
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM recipes WHERE model_id = ?")
+            .bind(clips.clone())
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        assert_eq!(names(vec![Material::Tpu]).await, vec!["Clips"]);
+        write(&f.root, "Clips/clip2_PETG.stl", b"solid x\nendsolid x\n");
+        write(&f.root, "Plain/plate_ABS.stl", b"solid x\nendsolid x\n");
+        f.scan().await;
+        assert_eq!(f.db.material_columns_drift().await, 0);
+        std::fs::remove_file(f.root.join("Clips/clip_PETG.stl")).unwrap();
+        std::fs::rename(
+            f.root.join("Plain/plate_ABS.stl"),
+            f.root.join("Plain/plate2.stl"),
+        )
+        .unwrap();
+        f.scan().await;
+        assert_eq!(f.db.material_columns_drift().await, 0);
+        assert!(names(vec![Material::Abs]).await.is_empty());
     }
 }
