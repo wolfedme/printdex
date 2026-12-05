@@ -22,7 +22,7 @@ Reminders and tracking only. Printdex never talks to a printer (printer control 
 - **Due rules and presets (2026-12-05, Claude's recommendations, which Max accepted):** a job is due by print hours, by days, or whichever comes first. Printdex ships editable starting lists for common printer models.
 - **Questions (2026-12-05):** Max wants every question as a choice he can pick.
 - **Filament-used trigger (2026-12-05):** a job can also be due after N kg of filament (§6).
-- **How it speaks up** (pending, recommended "badge plus a toast"): see §9.
+- **How it speaks up (2026-12-05):** badge plus a toast, no OS notifications (§9).
 - Inherited: local-first, no server, GPL-compatible deps, no `unsafe`, async engine, model files never modified.
 
 ## 3. Goals, non-goals, anti-goals
@@ -108,7 +108,7 @@ A prefilled value is shown as such ("from slicer estimate") and stays editable. 
 - **Printers page**: one card per printer, showing the name, model, usage ("412 h · 3.1 kg since added", "≈" when estimated), the due and soon jobs with a progress bar and a **Done** button, and a "N jobs OK" line. Unadded printer names from the log sit at the top. An empty state explains the feature and offers "Add printer".
 - **Printer detail**: all jobs grouped Due / Soon / OK / When needed. Each job shows its how-to, source link, last done, and Done (date + note) and Edit. It also has the history of done records and counter readings (removable, with undo), "Enter hour counter", printer settings (rename, model, archive), and "Reset to maker's list".
 - **Done** marks the job done now, and a toast offers Undo. Shift-click (or the menu) opens date + note.
-- **Speaking up** (pending, recommended badge plus a toast): the sidebar badge, plus one toast per job when it **becomes** due, either after Log a print pushes it over or at launch. It is never repeated for the same due period. No OS notifications. "Already announced" is a per-job `notified_for` marker (the done record or start time it was announced against), stored locally and not synced, so each machine announces once.
+- **Speaking up** (Max's pick): the sidebar badge, plus one toast per job when it **becomes** due, either after Log a print pushes it over or at launch. It is never repeated for the same due period. No OS notifications. "Already announced" is a per-job `notified_for` marker (the done record or start time it was announced against), stored locally and not synced, so each machine announces once.
 - **Layout**: 2–3 mockups (Frosted print, current theme system) go to Max to pick before the page is built, as with the filament drawer.
 - Keyboard: the page is reachable from the command list and sidebar, Done works on focused rows, and Esc closes popovers.
 
