@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE models SET notes = ?, source_url = ?, favourite = ?, data_updated_at = ?\n             WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "12d94a20f6f4b1f766005ffcbce936323b7e45b2ca1cfaa883975923ec9b5ca7"
+}

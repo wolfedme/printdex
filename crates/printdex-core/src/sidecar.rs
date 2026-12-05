@@ -86,6 +86,9 @@ pub struct SidecarFile {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collections: Vec<String>,
+    /// Starred; left out when not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favourite: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe: Option<SidecarRecipe>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -138,6 +141,7 @@ impl SidecarFile {
             source: org.source.clone(),
             tags: org.tags.clone(),
             collections: org.collections.clone(),
+            favourite: org.favourite,
             recipe: data.recipe.as_ref().map(|r| SidecarRecipe {
                 updated_at: r.updated_at,
                 required: r.required.clone(),
@@ -171,6 +175,7 @@ impl SidecarFile {
             && self.source.is_none()
             && self.tags.is_empty()
             && self.collections.is_empty()
+            && !self.favourite
             && self.recipe.is_none()
             && self.attempts.is_empty()
     }
@@ -664,6 +669,7 @@ pub async fn import(
                 source: file.source.clone(),
                 tags: file.tags.clone(),
                 collections: file.collections.clone(),
+                favourite: file.favourite,
                 updated_at: file.updated_at,
             },
         )
@@ -710,6 +716,8 @@ pub async fn import(
             photos: Vec::new(),
             number: 0,
             updated_at: a.updated_at,
+            // Import never counts the queue down.
+            queue_count: false,
         };
         db.import_attempt(id, &attempt).await?;
     }
@@ -1167,6 +1175,7 @@ mod tests {
             source: Some("https://printables.com/model/1".into()),
             tags: vec!["gridfinity".into(), "functional".into()],
             collections: vec!["Desk organizers".into()],
+            favourite: true,
             recipe: Some(SidecarRecipe {
                 updated_at: 7,
                 required: ["material".to_owned()].into(),

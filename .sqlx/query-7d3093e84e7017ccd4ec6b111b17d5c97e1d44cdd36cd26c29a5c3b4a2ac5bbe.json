@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT model_id as \"model_id!: ModelId\", count(*) as \"n!: i64\"\n               FROM queue_counted GROUP BY model_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "model_id!: ModelId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "queue_counted",
+            "name": "model_id"
+          }
+        }
+      },
+      {
+        "name": "n!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "7d3093e84e7017ccd4ec6b111b17d5c97e1d44cdd36cd26c29a5c3b4a2ac5bbe"
+}

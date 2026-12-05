@@ -59,6 +59,31 @@ impl Engine {
         .await
     }
 
+    /// Stars (`true`) or unstars model `id`.
+    pub async fn set_favourite(&self, id: ModelId, on: bool) -> Result<()> {
+        self.user_write(async {
+            self.db.set_favourite(id, on).await?;
+            self.changed(id);
+            let _ = self.events.send(EngineEvent::QueueChanged);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Stars or unstars every model in `ids`, a thousand per transaction.
+    /// Ids of models that don't exist are skipped. Returns how many
+    /// models changed.
+    pub async fn set_favourites(&self, ids: &[ModelId], on: bool) -> Result<usize> {
+        self.user_write(async {
+            let n = self
+                .bulk(ids, |chunk| self.db.set_favourite_many(chunk, on))
+                .await?;
+            let _ = self.events.send(EngineEvent::QueueChanged);
+            Ok(n)
+        })
+        .await
+    }
+
     /// Sets or clears (`None`, blank) the source link of model `id`.
     pub async fn set_source(&self, id: ModelId, url: Option<&str>) -> Result<()> {
         self.user_write(async {
@@ -279,6 +304,8 @@ impl Engine {
     pub async fn log_attempt(&self, id: ModelId, attempt: &NewAttempt) -> Result<AttemptId> {
         self.user_write(async {
             let a = self.db.log_attempt(id, attempt).await?;
+            // It may have counted the queue down (or no longer).
+            let _ = self.events.send(EngineEvent::QueueChanged);
             self.changed(id);
             if !attempt.spools.is_empty() {
                 let _ = self.events.send(EngineEvent::FilamentChanged);
@@ -292,6 +319,8 @@ impl Engine {
     pub async fn update_attempt(&self, attempt: &Attempt) -> Result<()> {
         self.user_write(async {
             let model = self.db.update_attempt(attempt).await?;
+            // It may have counted the queue down (or no longer).
+            let _ = self.events.send(EngineEvent::QueueChanged);
             self.changed(model);
             // Its spool use may have changed or gone.
             let _ = self.events.send(EngineEvent::FilamentChanged);
@@ -306,6 +335,8 @@ impl Engine {
             let (model, photos) = self.db.delete_attempt(id).await?;
             let paths: Vec<_> = photos.into_iter().map(|p| p.path).collect();
             let _ = tokio::task::spawn_blocking(move || crate::photos::delete_files(&paths)).await;
+            // It may have counted the queue down (or no longer).
+            let _ = self.events.send(EngineEvent::QueueChanged);
             self.changed(model);
             // Grams it took go back to its spools.
             let _ = self.events.send(EngineEvent::FilamentChanged);

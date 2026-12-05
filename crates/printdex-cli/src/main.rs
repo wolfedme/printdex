@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use printdex_core::{CoreError, Engine, EngineEvent, ScanPhase};
+use printdex_core::{CoreError, Engine, EngineEvent, ModelId, Place, QueueOptions, ScanPhase};
 use tokio_util::sync::CancellationToken;
 
 /// Printdex: organize your 3D-print model library.
@@ -54,6 +54,9 @@ enum Command {
     /// Spools in the filament drawer and grams left.
     #[command(subcommand)]
     Filament(FilamentCommand),
+    /// The print queue: what to print next.
+    #[command(subcommand)]
+    Queue(QueueCommand),
     /// Synthetic libraries and benchmarks.
     #[command(subcommand)]
     Bench(BenchCommand),
@@ -66,6 +69,23 @@ enum FilamentCommand {
         /// Only filaments their stock rule says to reorder.
         #[arg(long)]
         low: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum QueueCommand {
+    /// List the queue, next up first: place, model, prints left.
+    List,
+    /// Queue a model (or update its entry when it is queued).
+    Add {
+        /// The model's id.
+        model: String,
+        /// How many to print (1 to 99).
+        #[arg(long, default_value_t = 1)]
+        amount: u32,
+        /// Put it first instead of at the end.
+        #[arg(long)]
+        next: bool,
     },
 }
 
@@ -199,6 +219,30 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     );
                 }
             }
+        }
+        Command::Queue(QueueCommand::List) => {
+            // No grams or time printed: the cheap read, no 3MF opened.
+            for q in engine.queue_order().await? {
+                println!(
+                    "{}  {}  {} of {} left",
+                    q.place, q.hit.name, q.left, q.entry.wanted
+                );
+            }
+        }
+        Command::Queue(QueueCommand::Add {
+            model,
+            amount,
+            next,
+        }) => {
+            let id = printdex_core::ids::Uuid::parse_str(model.trim())
+                .map(ModelId)
+                .map_err(|_| anyhow::anyhow!("not a model id: {model}"))?;
+            let opts = QueueOptions {
+                wanted: amount,
+                place: if next { Place::Next } else { Place::End },
+                ..QueueOptions::default()
+            };
+            engine.queue_add(id, &opts).await?;
         }
         Command::Bench(_) => unreachable!("handled above"),
     }

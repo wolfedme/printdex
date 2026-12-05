@@ -435,6 +435,9 @@ pub struct Attempt {
     /// 1 for the oldest attempt of the model.
     pub number: u32,
     pub updated_at: i64,
+    /// It took one off its model's queue entry. Install-wide, like the
+    /// queue: never in sidecars. On save, "Takes one off the queue".
+    pub queue_count: bool,
 }
 
 /// A new attempt, as the "Log a print" form sends it.
@@ -448,6 +451,9 @@ pub struct NewAttempt {
     pub parts: Vec<String>,
     /// Spools it used, with grams (none is fine).
     pub spools: Vec<SpoolUse>,
+    /// "Takes one off the queue": counts a successful print against the
+    /// model's active queue entry.
+    pub queue_count: bool,
 }
 
 /// A collection with its model count.
@@ -483,6 +489,8 @@ pub struct ModelData {
     pub tags: Vec<String>,
     /// Collections the model is in, by name.
     pub collections: Vec<CollectionInfo>,
+    /// Starred.
+    pub favourite: bool,
     pub recipe: Option<Recipe>,
     /// Newest first.
     pub attempts: Vec<Attempt>,

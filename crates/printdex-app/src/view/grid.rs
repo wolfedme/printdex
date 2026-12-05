@@ -53,7 +53,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     .into()
 }
 
-fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'a, Message> {
+fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'a, Message> {
     let hovered = app.hovered == Some(hit.id);
     let motion = &app.motion;
     // One model selected: wash and ring together. Several picked: the
@@ -102,30 +102,64 @@ fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'
             .padding(theme::S3),
         );
     }
+    // Bottom left: the queue pill, then the parts count.
+    let mut tags = row![].spacing(theme::S2).align_y(Alignment::Center);
+    if let Some(place) = hit.queue_place {
+        tags = tags.push(super::queue_popover::pill(p, place));
+    }
     if hit.part_count > 1 {
         let n = u64::from(hit.part_count);
-        well = well.push(
+        tags = tags.push(
             container(
-                container(
-                    row![
-                        icons::icon(Icon::Layers, theme::ICON_CHIP, p.n.ink_2),
-                        text(t_args(
-                            "pane-parts",
-                            &[("count", Arg::count(n)), ("n", Arg::str(group(n)))],
-                        ))
-                        .size(theme::SIZE_DATA)
-                        .font(theme::FONT_MEDIUM),
-                    ]
-                    .spacing(theme::S2)
-                    .align_y(Alignment::Center),
-                )
-                .padding([1.0, 7.0])
-                .style(move |_| p.chip()),
+                row![
+                    icons::icon(Icon::Layers, theme::ICON_CHIP, p.n.ink_2),
+                    text(t_args(
+                        "pane-parts",
+                        &[("count", Arg::count(n)), ("n", Arg::str(group(n)))],
+                    ))
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_MEDIUM)
+                    .wrapping(text::Wrapping::None),
+                ]
+                .spacing(theme::S2)
+                .align_y(Alignment::Center),
             )
+            .padding([1.0, 7.0])
+            .style(move |_| p.chip()),
+        );
+    }
+    // Every overlay layer is always there (empty or faded out), so the
+    // buttons keep their place in the stack and their widget state.
+    well = well.push(
+        container(tags)
             .padding(theme::S3)
             .height(Length::Fill)
             .align_y(Alignment::End),
-        );
+    );
+    // Top right: a favourite's star at rest; the star and Queue buttons
+    // fade in over it while hovered or under the cursor. The card keeps
+    // its size either way.
+    let shown = super::queue_popover::actions_shown(app, hit.id);
+    let top_right = |e: Element<'a, Message>| {
+        container(e)
+            .padding(theme::S3)
+            .width(Length::Fill)
+            .align_x(Alignment::End)
+    };
+    well = well.push(if hit.favourite {
+        top_right(super::queue_popover::rest_star(
+            p.faded((1.0 - shown).max(0.0)),
+            theme::ICON,
+        ))
+    } else {
+        top_right(Space::new().into())
+    });
+    if shown > 0.0 {
+        well = well.push(top_right(super::queue_popover::actions(
+            app,
+            p.faded(shown),
+            hit,
+        )));
     }
 
     // Name and meta read as one group under the well: the meta follows

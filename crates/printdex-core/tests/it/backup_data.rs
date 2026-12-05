@@ -145,6 +145,7 @@ fn attempt() -> NewAttempt {
         notes: String::new(),
         parts: vec![],
         spools: vec![],
+        queue_count: false,
     }
 }
 

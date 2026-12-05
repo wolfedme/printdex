@@ -64,6 +64,7 @@ pub fn empty_scope<'a>(p: Palette, scope: &Scope) -> Element<'a, Message> {
         Scope::Smart(Smart::NeverPrinted) => (Icon::Success, p.status.ok, "empty-never-printed"),
         Scope::Smart(Smart::Missing) => (Icon::Success, p.status.ok, "empty-missing"),
         Scope::Smart(Smart::AddedThisWeek) => (Icon::Recent, p.n.ink_3, "empty-added-week"),
+        Scope::Smart(Smart::Favourites) => (Icon::Star, p.n.ink_3, "empty-favourites"),
         Scope::Collection(_) => (Icon::Collection, p.n.ink_3, "empty-collection"),
         Scope::Tag(_) => (Icon::Tag, p.n.ink_3, "empty-tag"),
         Scope::Library(_) | Scope::Folder(..) | Scope::All => {
@@ -77,6 +78,22 @@ pub fn empty_scope<'a>(p: Palette, scope: &Scope) -> Element<'a, Message> {
             .font(theme::FONT_BOLD)
             .color(p.n.ink),
         text(t(&format!("{key}-body")))
+            .size(theme::SIZE_BODY)
+            .color(p.n.ink_2)
+            .width(BODY_WIDTH)
+            .align_x(Alignment::Center),
+    ])
+}
+
+/// The print queue with nothing in it: how things get there.
+pub fn empty_queue<'a>(p: Palette) -> Element<'a, Message> {
+    centered(column![
+        icons::icon(Icon::List, theme::S9, p.n.ink_3),
+        text(t("queue-empty-title"))
+            .size(theme::SIZE_SECTION)
+            .font(theme::FONT_BOLD)
+            .color(p.n.ink),
+        text(t("queue-empty-body"))
             .size(theme::SIZE_BODY)
             .color(p.n.ink_2)
             .width(BODY_WIDTH)

@@ -309,6 +309,7 @@ pub fn scope_title(app: &App) -> (String, u64) {
         Scope::Smart(Smart::FailedLast) => (t("smart-failed-last"), lists.smart.failed_last),
         Scope::Smart(Smart::AddedThisWeek) => (t("smart-added-week"), lists.smart.added_this_week),
         Scope::Smart(Smart::Missing) => (t("smart-missing"), lists.smart.missing),
+        Scope::Smart(Smart::Favourites) => (t("smart-favourites"), lists.smart.favourites),
         Scope::Folder(lib, path) => (
             path.rsplit('/').next().unwrap_or(path).to_owned(),
             lists

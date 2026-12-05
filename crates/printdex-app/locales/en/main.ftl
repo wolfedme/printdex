@@ -146,6 +146,8 @@ empty-missing-title = Nothing is missing
 empty-missing-body = Every model is where Printdex last saw it.
 empty-added-week-title = Nothing new this week
 empty-added-week-body = Models first found in the last seven days show up here.
+empty-favourites-title = No favourites yet
+empty-favourites-body = Star a model to find it here.
 empty-collection-title = This collection is empty
 empty-collection-body = Select models in the library and choose Add to collection, or add one from its page.
 empty-tag-title = No models have this tag
@@ -286,6 +288,7 @@ smart-never-printed = Never printed
 smart-failed-last = Failed last time
 smart-added-week = Added this week
 smart-missing = Missing
+smart-favourites = Favourites
 header-tag = Tagged “{ $tag }”
 sort-collection = Collection order
 collection-rename = Rename collection
@@ -1000,3 +1003,136 @@ files-collected = { $count ->
     [one] Added 1 model to { $collection }
    *[other] Added { $count } models to { $collection }
 }
+
+## Print queue: cards, keys and bulk
+queue-button = Queue
+queue-in-queue = In queue
+queue-place = #{ $place }
+queue-pill = In queue ·
+favourite-add = Favourite
+favourite-remove = Remove from favourites
+queue-added = Added to queue · #{ $place }
+queue-added-plain = Added to queue
+queue-already-in = Already in the queue
+queue-added-many = { $count ->
+    [one] Added 1 to queue
+   *[other] Added { $n } to queue
+}
+queue-already = { $count ->
+    [one] 1 was already queued
+   *[other] { $n } were already queued
+}
+queue-added-and-already = { $added } · { $already }
+queue-saved = Queue entry saved
+queue-removed = Removed from queue
+queue-removed-name = Removed { $name } from the queue
+queue-add-many = { $count ->
+    [one] Add 1 to queue
+   *[other] Add { $n } to queue
+}
+queue-pop-title-add = Add to print queue
+queue-pop-title-edit = In the print queue
+queue-pop-amount = How many
+queue-pop-less = One fewer
+queue-pop-more = One more
+# Under How many once prints have counted off the entry.
+queue-pop-printed = { $printed } printed so far · { $left } left
+queue-pop-printed-done = { $printed } printed so far · done when you save
+queue-pop-save = Save
+queue-pop-remove = Remove from queue
+queue-pop-cancel = Cancel
+queue-pop-add = { $count ->
+    [one] Add to queue
+   *[other] Add { $n } prints to queue
+}
+queue-pop-place = Place in queue
+queue-place-next = Next up
+queue-place-end = At the end
+queue-place-after = After…
+queue-pop-after-tip = Choose the model it follows
+queue-pop-parts = Parts
+queue-pop-note = Note
+queue-pop-note-placeholder = Optional
+queue-pop-loading = Reading the queue…
+files-favourite = Favourite
+files-unfavourite = Unfavourite
+status-key-queue = Queue
+status-key-favourite = Favourite
+
+## Print queue: model page and Log a print
+queue-header-add = Add to queue
+queue-header-in = In queue · #{ $place }
+queue-header-options = Queue options
+queue-pane-title = In the queue
+queue-pane-place = Place
+queue-pane-left = { $left } of { $wanted } left
+queue-pane-parts = Parts
+queue-pane-whole = Whole model
+queue-pane-note = Note
+queue-pane-edit = Edit
+log-queue-line = Takes one off the queue ({ $left } of { $wanted } left)
+log-queue-only-success = Only a successful print counts.
+
+## Print queue: the page
+sidebar-queue = Print queue
+sidebar-queue-tip = What to print next
+queue-title = Print queue
+queue-models = { $count ->
+    [one] 1 model
+   *[other] { $n } models
+}
+queue-prints = { $count ->
+    [one] 1 print
+   *[other] { $n } prints
+}
+queue-summary = { $models } · { $prints }
+queue-summary-timed = { $models } · { $prints } · about { $time }
+queue-group-timed = { $models } · { $prints } · { $time }
+queue-sort-order = In order
+queue-sort-material = By material
+queue-up-next = Up next
+queue-each = { $time } each
+queue-open-slicer = Open in slicer
+queue-log = Log a print
+queue-skip = Skip for now
+queue-skip-tip = Move it to second place
+queue-move-up = Move up (Alt+↑)
+queue-move-down = Move down (Alt+↓)
+queue-remove = Remove from queue (Del)
+queue-drag-tip = Drag to reorder
+queue-col-place = #
+queue-col-model = Model
+queue-col-material = Material
+queue-col-left = Left
+queue-col-time = Time
+queue-time-unknown = –
+queue-no-material = No material set
+queue-parts = { $count ->
+    [one] 1 part
+   *[other] { $n } parts
+}
+queue-offline = Offline
+queue-missing = Missing
+queue-files-off = Its files can't be reached right now
+queue-week = { $count ->
+    [one] 1 printed from the queue this week
+   *[other] { $n } printed from the queue this week
+}
+queue-show-done = Show done
+queue-hide-done = Hide done
+queue-done-on = Done { $date }
+queue-again = Queue again
+queue-stock = { $count ->
+    [one] 1 spool in the drawer
+   *[other] { $n } spools in the drawer
+} · { $weight }
+queue-stock-low = Low: { $have } in the drawer, about { $need } needed
+queue-stock-none = No spools in the drawer
+queue-time = Time I have
+queue-time-any = Any
+queue-time-under = Under { $time }
+queue-loading = Reading the queue…
+queue-empty-title = Nothing in the queue yet
+queue-empty-body = Press Q on a model, or its Queue button, to plan what to print next.
+status-key-reorder = Reorder
+status-key-remove = Remove

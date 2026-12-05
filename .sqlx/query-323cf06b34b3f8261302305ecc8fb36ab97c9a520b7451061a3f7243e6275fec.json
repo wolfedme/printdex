@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR IGNORE INTO queue_counted (model_id, attempt_id)\n             SELECT ?, id FROM attempts WHERE id = ? AND model_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "323cf06b34b3f8261302305ecc8fb36ab97c9a520b7451061a3f7243e6275fec"
+}

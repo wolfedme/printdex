@@ -36,6 +36,8 @@ pub mod model_data;
 pub mod monitor;
 pub mod paths;
 pub mod photos;
+pub mod queue;
+mod queue_api;
 pub mod scan;
 pub mod sidecar;
 mod supervise;
@@ -69,6 +71,8 @@ pub use model_data::{
     PartOverride, PhotoRef, PrintSettings, Recipe, RecipeNote, Supports, TagCount,
 };
 pub use monitor::{Monitor, MonitorConfig, WatchMode};
+pub use queue::{DONE_KEEP_MS, Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued};
+pub use queue_api::{MaterialStock, QueueItem, QueueLine};
 pub use scan::ScanSummary;
 pub use supervise::TaskName;
 pub use thumbs::{

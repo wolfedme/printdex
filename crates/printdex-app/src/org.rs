@@ -41,6 +41,8 @@ pub struct Lists {
     pub smart: SmartCounts,
     /// Folders holding models, per library, sorted by path.
     pub folders: Vec<FolderCount>,
+    /// Active print queue entries, for the sidebar.
+    pub queue: u64,
 }
 
 /// Where a new collection is being named.
@@ -224,6 +226,7 @@ impl App {
                     collections: engine.collections().await?,
                     smart: engine.smart_counts().await?,
                     folders: engine.model_folders().await?,
+                    queue: engine.queue_count().await?,
                 })
             },
             |r| Message::Org(Org::Lists(r.map_err(Arc::new))),
@@ -296,6 +299,7 @@ impl App {
                         return Task::batch([
                             self.viewer.set_material(material).map(Message::Viewer),
                             self.load_model_sync(id),
+                            self.data_arrived(id, true),
                         ]);
                     }
                     Ok(None) => {
@@ -305,7 +309,7 @@ impl App {
                     }
                     Err(e) => self.show_error(&e),
                 }
-                Task::none()
+                self.data_arrived(id, false)
             }
             Org::StartTag => {
                 if self.open_model().is_none() {

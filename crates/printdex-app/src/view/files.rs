@@ -13,6 +13,7 @@ use crate::files::{Dialog, Fx, name_list, rename_field_id, toast_text};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
 use crate::motion::{Cue, DROP, RISE};
+use crate::queue_ui::Qu;
 use crate::theme::{self, Palette};
 
 const DIALOG_WIDTH: f32 = 440.0;
@@ -169,31 +170,31 @@ pub fn toast(app: &App, p: Palette) -> Option<Element<'_, Message>> {
             .spacing(theme::S4)
             .align_y(Alignment::Center);
             if op.undoable {
-                r = r.push(
-                    button(
-                        row![
-                            icons::icon(Icon::Undo, theme::ICON_CHIP, p.t.accent_ink),
-                            text(t("files-undo"))
-                                .size(theme::SIZE_CAPTION)
-                                .font(theme::FONT_STRONG)
-                                .color(p.t.accent_ink),
-                        ]
-                        .spacing(theme::S2)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([3.0, theme::S3])
-                    .style(move |_, status| p.button_ghost(status))
-                    .on_press(Message::Files(Fx::Undo(op.id))),
-                );
+                r = r.push(undo_button(p, Message::Files(Fx::Undo(op.id))));
             }
             (r.into(), true)
         }
-        (None, None) => (
-            text(app.files.info.clone()?)
-                .size(theme::SIZE_CAPTION)
-                .into(),
-            true,
-        ),
+        (None, None) => match app.visible_queue_toast() {
+            Some(q) => {
+                let mut r = row![
+                    text(q.text.clone())
+                        .size(theme::SIZE_CAPTION)
+                        .width(Length::Fill),
+                ]
+                .spacing(theme::S4)
+                .align_y(Alignment::Center);
+                if q.undo.is_some() {
+                    r = r.push(undo_button(p, Message::Queue(Qu::Undo)));
+                }
+                (r.into(), true)
+            }
+            None => (
+                text(app.files.info.clone()?)
+                    .size(theme::SIZE_CAPTION)
+                    .into(),
+                true,
+            ),
+        },
     };
     let card = container(
         row![
@@ -229,6 +230,25 @@ pub fn toast(app: &App, p: Palette) -> Option<Element<'_, Message>> {
     )
 }
 
+/// "Undo" in a toast.
+fn undo_button<'a>(p: Palette, msg: Message) -> Element<'a, Message> {
+    button(
+        row![
+            icons::icon(Icon::Undo, theme::ICON_CHIP, p.t.accent_ink),
+            text(t("files-undo"))
+                .size(theme::SIZE_CAPTION)
+                .font(theme::FONT_STRONG)
+                .color(p.t.accent_ink),
+        ]
+        .spacing(theme::S2)
+        .align_y(Alignment::Center),
+    )
+    .padding([3.0, theme::S3])
+    .style(move |_, status| p.button_ghost(status))
+    .on_press(msg)
+    .into()
+}
+
 /// Height of the selection bar: a 32px control with 6px above and below.
 const SELECTION_BAR_HEIGHT: f32 = theme::CONTROL_HEIGHT + 2.0 * theme::S3;
 
@@ -255,6 +275,30 @@ pub fn selection_bar<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message
                     .font(theme::FONT_STRONG)
                     .color(p.n.ink),
                 Space::new().width(Length::Fill),
+                icon_button(
+                    p,
+                    Icon::ListPlus,
+                    t_args(
+                        "queue-add-many",
+                        &[
+                            ("count", Arg::count(n as u64)),
+                            ("n", Arg::str(crate::format::group(n as u64))),
+                        ],
+                    ),
+                    Palette::button_secondary,
+                    Some(Message::Queue(Qu::AddPicked)),
+                ),
+                icon_button(
+                    p,
+                    Icon::Star,
+                    t(if app.picked_all_favourite() {
+                        "files-unfavourite"
+                    } else {
+                        "files-favourite"
+                    }),
+                    Palette::button_secondary,
+                    Some(Message::Queue(Qu::FavouritePicked)),
+                ),
                 tag_menu(app, p),
                 collection_menu(app, p),
                 material_menu(app, p),

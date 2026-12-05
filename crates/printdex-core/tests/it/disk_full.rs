@@ -322,6 +322,7 @@ async fn photo_import_disk_full_leaves_no_file() {
                 notes: String::new(),
                 parts: vec![],
                 spools: vec![],
+                queue_count: false,
             },
         )
         .await

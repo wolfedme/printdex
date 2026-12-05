@@ -185,6 +185,8 @@ pub enum Screen {
     Model(ModelId),
     Settings,
     Filament,
+    /// The print queue page.
+    Queue,
 }
 
 /// Startup state.
@@ -388,6 +390,8 @@ pub struct App {
     pub org: OrgState,
     /// Recipe editor, print log and the "Log a print" form.
     pub prints: PrintsUi,
+    /// The queue popover and toast.
+    pub queue: crate::queue_ui::QueueUi,
     cancel: CancellationToken,
     started: std::time::Instant,
 }
@@ -401,7 +405,7 @@ struct Seen {
     screen: Screen,
     section: SettingsSection,
     dialog: bool,
-    menu: (bool, bool, bool),
+    menu: (bool, bool, bool, bool),
     toast: (Option<u64>, bool, bool),
     saved_toast: bool,
     notes: usize,
@@ -417,7 +421,10 @@ struct Seen {
 
 impl Seen {
     fn of(app: &App) -> Seen {
-        let on_library = !matches!(app.screen, Screen::Settings | Screen::Filament);
+        let on_library = !matches!(
+            app.screen,
+            Screen::Settings | Screen::Filament | Screen::Queue
+        );
         Seen {
             screen: app.screen,
             section: app.settings_section,
@@ -426,9 +433,14 @@ impl Seen {
                 app.files.open_menu,
                 app.files.material_menu,
                 app.sync.popover,
+                app.queue.popover.is_some() || app.queue.board.time_menu,
             ),
             toast: (
-                app.files.toast.as_ref().map(|(_, seq)| *seq),
+                app.files
+                    .toast
+                    .as_ref()
+                    .map(|(_, seq)| *seq)
+                    .or(app.visible_queue_toast().map(|q| q.seq)),
                 app.files.note.is_some(),
                 app.files.info.is_some(),
             ),
@@ -466,6 +478,7 @@ impl Seen {
         if opened(self.menu.0, before.menu.0)
             || opened(self.menu.1, before.menu.1)
             || opened(self.menu.2, before.menu.2)
+            || opened(self.menu.3, before.menu.3)
         {
             motion.cue(Cue::Menu, now);
         }
@@ -554,6 +567,8 @@ pub enum Message {
     Sync(crate::sync_ui::Sx),
     Filament(crate::filament_ui::Fx),
     OpenFilament,
+    /// The print queue page.
+    OpenQueue,
     Restore(crate::restore_ui::Rx),
     Libraries(Result<LibrarySnapshot, Arc<CoreError>>),
     Engine(EngineEvent),
@@ -573,6 +588,8 @@ pub enum Message {
     QuerySort(SortOrder),
     Org(Org),
     Prints(Pr),
+    /// Queue and favourite from cards, keys and the selection bar.
+    Queue(crate::queue_ui::Qu),
     /// Ctrl+Enter: saves whatever is being edited.
     SaveShortcut,
     PickLibrary,
@@ -734,6 +751,7 @@ impl App {
             clearing_cache: false,
             org: OrgState::default(),
             prints: PrintsUi::default(),
+            queue: crate::queue_ui::QueueUi::default(),
             cancel: CancellationToken::new(),
             started: std::time::Instant::now(),
         }
@@ -928,6 +946,7 @@ impl App {
                 _ => Vec::new(),
             },
             Screen::Settings | Screen::Filament => Vec::new(),
+            Screen::Queue => self.queue_thumbnails(),
             Screen::Library => {
                 let hits = &self.search.hits;
                 let vp = self.grid_viewport();
@@ -986,6 +1005,18 @@ impl App {
                     self.load_filament(),
                 ])
             }
+            Message::Prints(Pr::OpenLog) if self.screen == Screen::Queue => {
+                match self.board_cursor() {
+                    Some(id) => self.update(crate::queue_ui::PageMsg::Log(id).into()),
+                    None => Task::none(),
+                }
+            }
+            Message::Files(crate::files::Fx::AskTrash) if self.screen == Screen::Queue => {
+                match self.board_cursor() {
+                    Some(id) => self.update(crate::queue_ui::PageMsg::Remove(id).into()),
+                    None => Task::none(),
+                }
+            }
             Message::Files(f) => self.on_files(f),
             Message::Updates(u) => self.on_updates(u),
             Message::WhatsNew(w) => self.on_whats_new(w),
@@ -993,6 +1024,7 @@ impl App {
             Message::Sync(m) => self.on_sync(m),
             Message::Filament(m) => self.on_filament(m),
             Message::OpenFilament => self.open_filament(),
+            Message::OpenQueue => self.open_queue(),
             Message::Restore(r) => self.on_restore(r),
             Message::MonitorStarted(monitor) => {
                 self.monitor = Some(monitor);
@@ -1050,6 +1082,8 @@ impl App {
             // A newer query started: drop these before any other work.
             Message::Results(ticket, _) if !self.search.is_current(&ticket) => Task::none(),
             Message::Libraries(Err(e)) | Message::Results(_, Err(e)) => {
+                // A quick add's toast waited for these results.
+                self.queue.forget_pending();
                 self.show_error(&e);
                 self.search.loading = false;
                 Task::none()
@@ -1073,6 +1107,7 @@ impl App {
             },
             Message::Org(msg) => self.handle_org(msg),
             Message::Prints(msg) => self.handle_prints(msg),
+            Message::Queue(msg) => self.on_queue(msg),
             Message::SaveShortcut => {
                 if self.prints.form.is_some() {
                     self.update(Message::Prints(Pr::Save))
@@ -1108,6 +1143,7 @@ impl App {
                         self.selected = None;
                     }
                     self.sync_picked();
+                    return self.queue_results();
                 }
                 Task::none()
             }
@@ -1219,9 +1255,15 @@ impl App {
                 self.step_part(mv);
                 Task::none()
             }
+            Message::Nav(mv) if self.screen == Screen::Queue => self.board_nav(mv),
             Message::Nav(_) if matches!(self.screen, Screen::Settings | Screen::Filament) => {
                 Task::none()
             }
+            // The queue page's keys act on its cursor row.
+            Message::OpenSelected if self.screen == Screen::Queue => match self.board_cursor() {
+                Some(id) => self.update(crate::queue_ui::PageMsg::Open(id).into()),
+                None => Task::none(),
+            },
             Message::Nav(mv) => self.navigate(mv),
             Message::FocusMove(forward) => {
                 if forward {
@@ -1234,6 +1276,14 @@ impl App {
                 operation::focus(search_id()),
                 operation::select_all(search_id()),
             ]),
+            Message::Escape if self.queue.popover.is_some() => {
+                // The "After…" list first, then the popover.
+                match &mut self.queue.popover {
+                    Some(p) if p.after_open => p.after_open = false,
+                    _ => self.queue.popover = None,
+                }
+                Task::none()
+            }
             Message::Escape if self.whats_new.is_some() => {
                 self.update(Message::WhatsNew(crate::whats_new::Wx::Close))
             }
@@ -1272,6 +1322,14 @@ impl App {
                 if self.filament.panel.take().is_none() {
                     self.filament.selected = None;
                 }
+                Task::none()
+            }
+            Message::Escape
+                if self.screen == Screen::Queue
+                    && (self.queue.board.time_menu || self.queue.board.drag.is_some()) =>
+            {
+                self.queue.board.time_menu = false;
+                self.queue.board.drag = None;
                 Task::none()
             }
             Message::Escape if self.screen != Screen::Library => self.update(Message::Back),
@@ -1487,7 +1545,11 @@ impl App {
                 if self.restore.model.model != Some(id) {
                     self.restore.model = crate::restore_ui::ModelRestore::default();
                 }
-                Task::batch([self.load_model(id), self.load_data(id)])
+                Task::batch([
+                    self.load_model(id),
+                    self.load_data(id),
+                    self.load_page_entry(id),
+                ])
             }
             Message::ModelLoaded(id, result) => {
                 // A load for a model that is no longer on screen is stale.
@@ -1584,11 +1646,14 @@ impl App {
                 _ => Task::none(),
             },
             Message::Back => {
-                self.screen = Screen::Library;
-                self.model = None;
-                self.org.cancel_edits();
-                self.prints.reset();
-                Task::none()
+                // A log started from the queue goes back to it.
+                let to = self
+                    .prints
+                    .return_to
+                    .take()
+                    .or(self.prints.back_to.take())
+                    .unwrap_or(Screen::Library);
+                self.leave_model(to)
             }
             Message::SettingsChanged(settings) => {
                 let mut old = self.settings;
@@ -1744,6 +1809,22 @@ impl App {
             everything,
         });
         Task::batch(tasks)
+    }
+
+    /// Leaves the model view for `to`.
+    pub(crate) fn leave_model(&mut self, to: Screen) -> Task<Message> {
+        self.screen = to;
+        self.model = None;
+        self.org.cancel_edits();
+        self.prints.reset();
+        self.queue.popover = None;
+        // The queue page reads itself again when it comes back, with its
+        // table rebuilt at the top.
+        if to == Screen::Queue {
+            self.queue.board.scroll = (0.0, 0.0);
+            return self.load_board();
+        }
+        Task::none()
     }
 
     pub(crate) fn load_model(&self, id: ModelId) -> Task<Message> {
@@ -1902,10 +1983,17 @@ impl App {
                     self.selected = None;
                 }
                 let ticket = self.search.refresh();
+                // Its entry went with it.
+                let board = if self.screen == Screen::Queue {
+                    self.load_board()
+                } else {
+                    Task::none()
+                };
                 Task::batch([
                     self.load_libraries(),
                     self.run_search(ticket),
                     self.load_lists(),
+                    board,
                 ])
             }
             EngineEvent::OrganizeChanged => {
@@ -1913,6 +2001,21 @@ impl App {
                 Task::batch([self.load_lists(), self.run_search(ticket)])
             }
             EngineEvent::FilamentChanged => self.load_filament(),
+            // Badges, stars and the Favourites count follow the queue.
+            EngineEvent::QueueChanged => {
+                let ticket = self.search.refresh();
+                let page = match self.screen {
+                    Screen::Model(id) => self.load_page_entry(id),
+                    Screen::Queue => self.load_board(),
+                    _ => Task::none(),
+                };
+                Task::batch([
+                    self.run_search(ticket),
+                    self.load_lists(),
+                    page,
+                    self.reload_queue_line(),
+                ])
+            }
             EngineEvent::SidecarForeign { library } => {
                 let name = self
                     .library(library)
@@ -2188,7 +2291,7 @@ impl App {
         )
     }
 
-    fn run_search(&mut self, ticket: Ticket) -> Task<Message> {
+    pub(crate) fn run_search(&mut self, ticket: Ticket) -> Task<Message> {
         #[cfg(test)]
         self.search_runs.push(ticket.query.text.clone());
         let Some(engine) = self.engine.clone() else {
@@ -2237,8 +2340,19 @@ impl App {
                     .map(|_| Message::Updates(crate::updates::Ux::Tick)),
             );
         }
-        if self.motion.animating(std::time::Instant::now()) {
+        // Judged at the last frame drawn, not the wall clock: on a slow
+        // renderer the clock can pass a cue's end before a frame shows it,
+        // and the screen would stay part-faded until the next event.
+        if self.motion.animating(self.motion.now) {
             subs.push(window::frames().map(Message::Frame));
+        }
+        // A row drag ends however the button goes up, even off the page.
+        if let Some(d) = self.queue.board.drag {
+            subs.push(
+                event::listen_with(crate::queue_ui::drag_event)
+                    .with(d.token)
+                    .map(|(token, p)| crate::queue_ui::PageMsg::DragPointer(token, p).into()),
+            );
         }
         if let Some(engine) = &self.engine {
             subs.push(Subscription::run_with(
@@ -2450,15 +2564,38 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
                 keyboard::Key::Character("/") if free => Some(Message::FocusSearch),
                 // Log a print: the outcome by its first letter (ignored
                 // when no form is open).
-                keyboard::Key::Character(c @ ("s" | "p" | "f"))
+                keyboard::Key::Character(c @ ("s" | "p"))
                     if free && !modifiers.command() && !modifiers.alt() =>
                 {
                     let o = match c {
                         "s" => AttemptResult::Success,
-                        "p" => AttemptResult::Partial,
-                        _ => AttemptResult::Failed,
+                        _ => AttemptResult::Partial,
                     };
                     Some(Message::Prints(Pr::Outcome(o)))
+                }
+                // F is Failed while the form is open, else favourite
+                // (`App::route_key` decides); Q queues, Shift+Q asks how.
+                keyboard::Key::Character(c @ ("f" | "q"))
+                    if free && !modifiers.command() && !modifiers.alt() =>
+                {
+                    use crate::queue_ui::{QKey, Qu};
+                    let k = match c {
+                        "f" => QKey::Favourite,
+                        _ if modifiers.shift() => QKey::Options,
+                        _ => QKey::Queue,
+                    };
+                    Some(Message::Queue(Qu::Key(k)))
+                }
+                // Alt+↑/↓ reorder the queue page (and move elsewhere).
+                keyboard::Key::Named(k @ (key::Named::ArrowUp | key::Named::ArrowDown))
+                    if free && modifiers.alt() =>
+                {
+                    use crate::queue_ui::{QKey, Qu};
+                    Some(Message::Queue(Qu::Key(if k == key::Named::ArrowUp {
+                        QKey::MoveUp
+                    } else {
+                        QKey::MoveDown
+                    })))
                 }
                 keyboard::Key::Named(named) if free => match named {
                     key::Named::ArrowLeft => Some(Message::Nav(Move::Left)),
@@ -2504,7 +2641,7 @@ fn event_stream(rx: tokio::sync::broadcast::Receiver<EngineEvent>) -> impl Strea
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn summary(added: u64, moved: u64, missing: u64, ms: u64) -> ScanSummary {
@@ -2707,11 +2844,11 @@ mod tests {
         );
     }
 
-    fn app() -> App {
+    pub(crate) fn app() -> App {
         App::new(Options::in_memory(PathBuf::from("/nonexistent")))
     }
 
-    fn hit(name: &str) -> ModelHit {
+    pub(crate) fn hit(name: &str) -> ModelHit {
         ModelHit {
             id: ModelId::new(),
             library_id: LibraryId::new(),
@@ -2726,11 +2863,13 @@ mod tests {
             preview_material: Default::default(),
             recipe: None,
             last_print: None,
+            favourite: false,
+            queue_place: None,
         }
     }
 
     /// Delivers `hits` as the results of a fresh run of the current query.
-    fn deliver(app: &mut App, hits: Vec<ModelHit>) {
+    pub(crate) fn deliver(app: &mut App, hits: Vec<ModelHit>) {
         let ticket = app.search.refresh();
         let total = hits.len() as u64;
         let _ = app.update(Message::Results(ticket, Ok((hits, total))));
@@ -3648,7 +3787,7 @@ mod tests {
         assert_eq!(a.org.collection_edit, None);
     }
 
-    fn detail(id: ModelId, parts: &[&str]) -> ModelDetail {
+    pub(crate) fn detail(id: ModelId, parts: &[&str]) -> ModelDetail {
         ModelDetail {
             id,
             library_id: LibraryId::new(),
@@ -4384,7 +4523,7 @@ mod tests {
         assert_eq!(app().surface(), Surface::Solid);
     }
 
-    fn key(c: &str, modifiers: keyboard::Modifiers) -> Option<Message> {
+    pub(crate) fn key(c: &str, modifiers: keyboard::Modifiers) -> Option<Message> {
         let event = Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Character(c.into()),
             modified_key: keyboard::Key::Character(c.into()),
@@ -4397,7 +4536,7 @@ mod tests {
         on_event(event, event::Status::Ignored, window::Id::unique())
     }
 
-    fn petg_data() -> printdex_core::ModelData {
+    pub(crate) fn petg_data() -> printdex_core::ModelData {
         use printdex_core::{Material, PrintSettings, Recipe};
         printdex_core::ModelData {
             recipe: Some(Recipe {
@@ -4414,7 +4553,7 @@ mod tests {
     }
 
     /// An app showing a model whose recipe is PETG at 0.20 mm.
-    fn model_open(a: &mut App) -> ModelId {
+    pub(crate) fn model_open(a: &mut App) -> ModelId {
         let id = ModelId::new();
         let _ = a.update(Message::OpenModel(id));
         let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));
@@ -4520,6 +4659,137 @@ mod tests {
         assert!(a.prints.form.is_none());
         assert_eq!(a.prints.fresh, Some(attempt));
         assert_eq!(a.prints.toast.as_deref(), Some("Attempt 4 saved"));
+    }
+
+    #[tokio::test]
+    async fn log_from_another_screen_returns_there_after_save() {
+        let mut a = app();
+        let id = ModelId::new();
+        let _ = a.update(Message::Prints(Pr::LogFrom(id, Screen::Filament)));
+        assert_eq!(a.screen, Screen::Model(id));
+        assert!(a.prints.form.is_none(), "waits for the model's data");
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));
+        let _ = a.update(Message::Org(crate::org::Org::DataLoaded(
+            id,
+            Ok(Some(Box::new(petg_data()))),
+        )));
+        let f = a.prints.form.as_ref().expect("the log opens");
+        assert_eq!(f.material, "PETG", "prefilled from the recipe");
+        let attempt = printdex_core::AttemptId::new();
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            attempt,
+            "Attempt 1 saved".into(),
+        ))))));
+        assert_eq!(a.screen, Screen::Filament, "back where it started");
+        // Logged from the model page itself: it stays.
+        let mut a = app();
+        model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            attempt,
+            "Attempt 1 saved".into(),
+        ))))));
+        assert!(matches!(a.screen, Screen::Model(_)));
+    }
+
+    #[tokio::test]
+    async fn log_from_queue_page_comes_back_with_its_toast() {
+        use crate::queue_ui::{PageData, PageMsg, Qu};
+        let mut a = app();
+        let h = hit("bin");
+        let id = h.id;
+        let _ = a.update(Message::OpenQueue);
+        let seq = a.queue.board.seq;
+        let item = printdex_core::QueueItem {
+            entry: printdex_core::QueueEntry {
+                model: id,
+                wanted: 2,
+                position: 1.0,
+                parts: vec![],
+                note: String::new(),
+                added_at: 0,
+                done_at: None,
+                updated_at: 0,
+            },
+            place: 1,
+            left: 2,
+            counted: 0,
+            hit: h,
+            offline: false,
+            minutes_per_print: Some(15),
+            grams_per_print: None,
+        };
+        let data = PageData {
+            items: vec![item],
+            stock: vec![],
+            done: vec![],
+            printed_week: 0,
+        };
+        let _ = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data))).into());
+        // L logs the cursor's entry.
+        let _ = a.update(Message::Nav(Move::Down));
+        assert_eq!(a.queue.board.cursor, Some(id));
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        assert_eq!(a.screen, Screen::Model(id));
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));
+        let _ = a.update(Message::Org(crate::org::Org::DataLoaded(
+            id,
+            Ok(Some(Box::new(petg_data()))),
+        )));
+        assert!(a.prints.form.is_some(), "the log opens");
+        let attempt = printdex_core::AttemptId::new();
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            attempt,
+            "Attempt 1 saved".into(),
+        ))))));
+        assert_eq!(a.screen, Screen::Queue, "back on the queue");
+        assert_eq!(a.prints.toast.as_deref(), Some("Attempt 1 saved"));
+        let _ = crate::view::view(&a);
+    }
+
+    #[tokio::test]
+    async fn opened_from_queue_back_returns_but_a_save_stays() {
+        let mut a = app();
+        let id = ModelId::new();
+        let _ = a.update(Message::OpenQueue);
+        let _ = a.update(crate::queue_ui::PageMsg::Open(id).into());
+        assert_eq!(a.screen, Screen::Model(id));
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));
+        let _ = a.update(Message::Org(crate::org::Org::DataLoaded(
+            id,
+            Ok(Some(Box::new(petg_data()))),
+        )));
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        assert!(a.prints.form.is_some());
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            printdex_core::AttemptId::new(),
+            "Attempt 1 saved".into(),
+        ))))));
+        assert_eq!(a.screen, Screen::Model(id), "a log saved here stays here");
+        let _ = a.update(Message::Back);
+        assert_eq!(a.screen, Screen::Queue, "Back still returns to the queue");
+    }
+
+    #[test]
+    fn alt_arrows_reorder_on_the_queue_page() {
+        use crate::queue_ui::{QKey, Qu};
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key::Named::ArrowUp),
+            modified_key: keyboard::Key::Named(key::Named::ArrowUp),
+            physical_key: key::Physical::Code(key::Code::ArrowUp),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::ALT,
+            text: None,
+            repeat: false,
+        });
+        let msg = on_event(event, event::Status::Ignored, window::Id::unique());
+        assert!(matches!(msg, Some(Message::Queue(Qu::Key(QKey::MoveUp)))));
+        // Elsewhere it moves the cursor as ↑ does.
+        let a = app();
+        assert!(matches!(
+            a.route_key(QKey::MoveUp),
+            Some(Message::Nav(Move::Up))
+        ));
     }
 
     #[test]

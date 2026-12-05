@@ -11,7 +11,7 @@ use iced::Task;
 use iced::widget::{operation, text_editor};
 use printdex_core::{
     Adhesion, AttemptId, AttemptResult, CoreError, Engine, FilamentId, ModelId, PhotoId,
-    PrefillRow, SpoolId, Supports,
+    PrefillRow, QueueLine, SpoolId, Supports,
 };
 
 use crate::app::{App, Message, Screen};
@@ -117,6 +117,13 @@ pub struct PrintsUi {
     photo_failed: HashSet<PathBuf>,
     /// The view the photos were last asked for in: open model, form open.
     photo_view: Option<(Option<ModelId>, bool)>,
+    /// Where Save (or Back) goes after a log started on another screen.
+    pub return_to: Option<Screen>,
+    /// Where Back goes from a model opened from another screen (the
+    /// queue page). Unlike `return_to`, Save stays on the model.
+    pub back_to: Option<Screen>,
+    /// The log form opens once this model's data is read.
+    log_pending: Option<ModelId>,
 }
 
 impl PrintsUi {
@@ -164,6 +171,9 @@ impl PrintsUi {
     /// Closes the form and inline prompts.
     pub fn reset(&mut self) {
         self.close_form();
+        self.return_to = None;
+        self.back_to = None;
+        self.log_pending = None;
         self.confirm_delete = None;
         self.note_for = None;
         self.show_all = false;
@@ -207,6 +217,13 @@ impl PrintsUi {
 #[derive(Clone, Debug)]
 pub enum Pr {
     OpenLog,
+    /// Opens the model with "Log a print" open (once its data is read);
+    /// Save, and Back, return to `Screen` (the print queue).
+    LogFrom(ModelId, Screen),
+    /// The model's queue line for the open form.
+    QueueLine(ModelId, Option<QueueLine>),
+    /// "Takes one off the queue" flipped.
+    QueueOn(bool),
     OpenEdit(AttemptId),
     OpenRecipe,
     /// The recipe editor, showing one part's settings.
@@ -366,6 +383,55 @@ impl App {
         })
     }
 
+    /// Reads the queue line for a log of `parts` of `id` (empty: the
+    /// whole model).
+    pub fn load_queue_line(&self, id: ModelId, parts: Vec<String>) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                engine.queue_line(id, &parts).await.unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "could not read the queue line");
+                    None
+                })
+            },
+            move |line| Message::Prints(Pr::QueueLine(id, line)),
+        )
+    }
+
+    /// The queue changed: the open form's line follows (its counts).
+    pub fn reload_queue_line(&self) -> Task<Message> {
+        let (Some(id), Some(f)) = (self.prints.form_for, &self.prints.form) else {
+            return Task::none();
+        };
+        let parts = match f.mode {
+            FormMode::Log => Vec::new(),
+            FormMode::Edit(a) => self
+                .org
+                .data_for(id)
+                .and_then(|d| d.attempts.iter().find(|x| x.id == a))
+                .map(|a| a.parts.clone())
+                .unwrap_or_default(),
+            FormMode::Recipe => return Task::none(),
+        };
+        self.load_queue_line(id, parts)
+    }
+
+    /// The model's data arrived: a log asked for from another screen
+    /// opens now.
+    pub fn data_arrived(&mut self, id: ModelId, found: bool) -> Task<Message> {
+        if self.prints.log_pending != Some(id) {
+            return Task::none();
+        }
+        self.prints.log_pending = None;
+        if found {
+            self.update(Message::Prints(Pr::OpenLog))
+        } else {
+            Task::none()
+        }
+    }
+
     /// Loads printer names for suggestions.
     pub fn load_printers(&self) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
@@ -415,6 +481,17 @@ impl App {
                     }
                     _ => LogForm::recipe(recipe, &self.part_names(id)),
                 };
+                let attempt_parts = match form.mode {
+                    FormMode::Edit(a) => data
+                        .and_then(|d| d.attempts.iter().find(|x| x.id == a))
+                        .map(|a| a.parts.clone()),
+                    FormMode::Log => Some(Vec::new()),
+                    FormMode::Recipe => None,
+                };
+                let line = match attempt_parts {
+                    Some(parts) => self.load_queue_line(id, parts),
+                    None => Task::none(),
+                };
                 self.org.cancel_edits();
                 self.prints.confirm_delete = None;
                 self.prints.note_for = None;
@@ -435,7 +512,32 @@ impl App {
                     ),
                     _ => Task::none(),
                 };
-                Task::batch([self.load_printers(), focus, prefill])
+                Task::batch([self.load_printers(), focus, prefill, line])
+            }
+            Pr::LogFrom(id, back) => {
+                let open = self.update(Message::OpenModel(id));
+                self.prints.return_to = Some(back);
+                if self.org.data_for(id).is_some() {
+                    return Task::batch([open, self.update(Message::Prints(Pr::OpenLog))]);
+                }
+                // The form prefills from the recipe: wait for it.
+                self.prints.log_pending = Some(id);
+                open
+            }
+            Pr::QueueLine(id, line) => {
+                if self.prints.form_for == Some(id)
+                    && let Some(f) = &mut self.prints.form
+                    && f.mode != FormMode::Recipe
+                {
+                    f.set_queue(line);
+                }
+                Task::none()
+            }
+            Pr::QueueOn(on) => {
+                if let Some(f) = &mut self.prints.form {
+                    f.toggle_queue(on);
+                }
+                Task::none()
             }
             Pr::Close => self.close_log_form(),
             Pr::Scope(scope) => {
@@ -456,7 +558,7 @@ impl App {
                 if let Some(f) = &mut self.prints.form
                     && f.mode != FormMode::Recipe
                 {
-                    f.outcome = Some(o);
+                    f.set_outcome(o);
                     if f.error
                         .as_ref()
                         .is_some_and(|(field, _)| *field == Field::Outcome)
@@ -637,11 +739,18 @@ impl App {
                 let Some((attempt, toast)) = saved else {
                     return Task::none();
                 };
+                // Logged from the queue: back to it (the toast still says
+                // it was saved).
+                let back = match self.prints.return_to.take() {
+                    Some(screen) => self.leave_model(screen),
+                    None => Task::none(),
+                };
                 self.prints.fresh = Some(attempt);
                 self.prints.toast_seq += 1;
                 let seq = self.prints.toast_seq;
                 self.prints.toast = Some(toast);
                 Task::batch([
+                    back,
                     Task::perform(tokio::time::sleep(TOAST), move |()| {
                         Message::Prints(Pr::HideToast(seq))
                     }),
@@ -903,6 +1012,7 @@ mod tests {
             number: 1,
             updated_at: 0,
             spools: vec![],
+            queue_count: false,
         }
     }
 

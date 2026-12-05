@@ -34,6 +34,7 @@ async fn fx() -> (tempfile::TempDir, Engine, printdex_core::AttemptId) {
                 notes: String::new(),
                 parts: vec![],
                 spools: vec![],
+                queue_count: false,
             },
         )
         .await
