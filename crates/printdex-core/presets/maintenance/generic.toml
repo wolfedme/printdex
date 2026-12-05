@@ -1,0 +1,50 @@
+key = "generic"
+name = "Other FDM printer"
+maker = ""
+aliases = ["generic", "other", "fdm"]
+revision = 1
+# No maker source: these are Printdex's suggestions, marked as such.
+suggested = true
+
+[[job]]
+key = "clean-bed"
+title = "Clean the print surface"
+how_to = "Wipe it with isopropyl alcohol; wash it with dish soap now and then."
+as_needed = true
+
+[[job]]
+key = "nozzle"
+title = "Check and clean the nozzle"
+how_to = "Brush off residue while hot and look for wear."
+every_hours = 200
+
+[[job]]
+key = "belts"
+title = "Check the belt tension"
+how_to = "Belts should be snug and sound alike on parallel axes."
+every_hours = 200
+
+[[job]]
+key = "motion"
+title = "Clean and lubricate the motion system"
+how_to = "Wipe the rods or rails and lead screws and relubricate them as the maker recommends."
+every_hours = 200
+every_days = 90
+
+[[job]]
+key = "fans"
+title = "Clean the fans"
+how_to = "Blow out dust and filament strings."
+every_hours = 200
+
+[[job]]
+key = "frame"
+title = "Tighten the frame screws"
+how_to = "Check frame, gantry and bed screws for looseness."
+every_days = 90
+
+[[job]]
+key = "wiring"
+title = "Check the wiring and connectors"
+how_to = "Look for loose connectors and wear on moving cables."
+every_hours = 600

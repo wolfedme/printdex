@@ -1,0 +1,66 @@
+key = "bambu-a1"
+name = "Bambu Lab A1"
+maker = "Bambu Lab"
+aliases = ["a1", "bambu a1", "bambulab a1"]
+revision = 1
+source = "https://wiki.bambulab.com/en/a1/maintenance/basic-maintenance"
+
+[[job]]
+key = "x-rail"
+title = "Clean and oil the X rail"
+how_to = "Wipe the rail and apply lubricant oil."
+every_days = 30
+
+[[job]]
+key = "y-rail"
+title = "Clean and oil the Y rail"
+how_to = "Wipe the rail and apply lubricant oil."
+every_days = 30
+
+[[job]]
+key = "hotend"
+title = "Clean the hotend heating assembly"
+how_to = "Remove filament residue from the heater assembly."
+every_days = 30
+
+[[job]]
+key = "fans"
+title = "Clean the part and hotend cooling fans"
+how_to = "Clear dust and strings from both fans."
+every_days = 7
+
+[[job]]
+key = "lead-screws"
+title = "Grease the lead screws"
+how_to = "Apply lubricant grease to the Z lead screws."
+every_days = 90
+
+[[job]]
+key = "idlers"
+title = "Lubricate the X and Y idler pulleys"
+how_to = "Apply lubricant to both idler pulleys."
+every_days = 90
+
+[[job]]
+key = "cutter"
+title = "Check the filament cutter blade"
+how_to = "Bambu says once every 3 rolls of PLA, ABS or PETG."
+every_grams = 3000
+
+[[job]]
+key = "ptfe"
+title = "Replace the PTFE tube"
+how_to = "Bambu says every 6 rolls of non-carbon-fibre filament, every 2 rolls of carbon fibre or other abrasive filament."
+every_grams = 6000
+
+[[job]]
+key = "belts"
+title = "Re-tension the belts"
+how_to = "When the printer asks for it."
+as_needed = true
+
+[[job]]
+key = "extruder"
+title = "Clean the extruder"
+how_to = "On under-extrusion or a clog."
+as_needed = true

@@ -32,6 +32,8 @@ pub mod fsx;
 pub mod grouping;
 pub mod identity;
 pub mod ids;
+pub mod maintenance;
+mod maintenance_api;
 pub mod model_data;
 pub mod monitor;
 pub mod paths;
@@ -63,8 +65,11 @@ pub use filament_api::PrefillRow;
 pub use file_ops::{OpKind, OpState, OpSummary};
 pub use grouping::ModelKind;
 pub use ids::{
-    AssetId, AttemptId, CollectionId, FilamentId, LibraryId, ModelId, PartId, PhotoId,
-    SpoolEventId, SpoolId, TagId,
+    AssetId, AttemptId, CollectionId, DoneId, FilamentId, JobId, LibraryId, ModelId, PartId,
+    PhotoId, PrinterId, ReadingId, SpoolEventId, SpoolId, TagId,
+};
+pub use maintenance_api::{
+    HistoryEntry, JobView, LastMaintained, Maintenance, NewlyDue, PrinterView, UnaddedPrinter,
 };
 pub use model_data::{
     Adhesion, Attempt, AttemptResult, CollectionInfo, LastPrint, Material, ModelData, NewAttempt,

@@ -1,0 +1,66 @@
+key = "bambu-p1"
+name = "Bambu Lab P1P / P1S"
+maker = "Bambu Lab"
+aliases = ["p1", "p1p", "p1s", "bambu p1s", "bambulab p1s"]
+revision = 1
+source = "https://wiki.bambulab.com/en/p1/maintenance/p1p-maintenance"
+
+[[job]]
+key = "carbon-rods"
+title = "Check and clean the carbon rods"
+how_to = "Wipe dust and buildup off the X-axis carbon rods. No oil on carbon rods."
+every_days = 30
+
+[[job]]
+key = "linear-rods"
+title = "Check the Y and Z linear rods"
+how_to = "Wipe dust and particles off the rods. With ABS or ASA, clean every 5 rolls."
+every_days = 30
+
+[[job]]
+key = "anti-rust"
+title = "Treat the Y and Z rods against rust"
+how_to = "Apply a thin anti-rust film to the Y and Z rods."
+every_days = 90
+
+[[job]]
+key = "lead-screws"
+title = "Grease the Z lead screws"
+how_to = "Check the lead screws and apply fresh grease."
+every_days = 90
+
+[[job]]
+key = "fans"
+title = "Check the cooling fans"
+how_to = "Clear dust and debris from the hotend, front cover and auxiliary fans."
+every_days = 7
+
+[[job]]
+key = "cutter"
+title = "Check the filament cutter blade"
+how_to = "Bambu says every 3–5 rolls of PLA, PETG, ABS or PC, and every 1–2 rolls of PA-CF or PA-GF. This uses 3 kg."
+every_grams = 3000
+
+[[job]]
+key = "ptfe"
+title = "Check the PTFE tubes"
+how_to = "Bambu says after about 10 rolls of regular filament, or about 5 rolls of abrasive filament."
+every_grams = 10000
+
+[[job]]
+key = "wiper"
+title = "Check the nozzle wiper"
+how_to = "Bambu suggests checking it before every print."
+as_needed = true
+
+[[job]]
+key = "camera"
+title = "Clean the chamber camera lens"
+how_to = "When the video looks blurred or dirty; weekly when printing ABS."
+as_needed = true
+
+[[job]]
+key = "idlers"
+title = "Lubricate the idler pulleys"
+how_to = "Only when they squeak."
+as_needed = true
