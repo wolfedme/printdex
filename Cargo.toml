@@ -11,6 +11,9 @@ rust-version = "1.94"
 repository = "https://github.com/wolfedme/printdex"
 
 [workspace.dependencies]
+# Allocator for the binaries: returns freed memory to the OS after a scan,
+# where glibc kept it in per-thread arenas (#222).
+mimalloc = { version = "0.1.52", default-features = false }
 printdex-core = { path = "crates/printdex-core" }
 printdex-mesh = { path = "crates/printdex-mesh" }
 printdex-render = { path = "crates/printdex-render" }
