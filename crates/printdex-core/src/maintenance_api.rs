@@ -8,12 +8,13 @@ use crate::db::maintenance::{LoggedPrint, MaintenanceData};
 use crate::engine::Engine;
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
-use crate::ids::{DoneId, JobId, PrinterId, ReadingId};
+use crate::ids::{DoneId, JobId, ModelId, PrinterId, ReadingId};
 use crate::maintenance::{
     Done, Job, JobStatus, PrintUse, Printer, Reading, State, Usage, job_status, name_key,
     period_start, presets, usage_between,
 };
 use crate::time::now_ms;
+use crate::walk::PrintableFormat;
 
 /// Where a new printer's jobs start counting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -469,5 +470,75 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+}
+
+/// Where a prefilled print duration comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurationSource {
+    /// The slicer's estimate in the model's sliced 3MF.
+    Slicer,
+    /// The model's last print with a duration.
+    LastPrint,
+}
+
+impl Engine {
+    /// A duration to start Log a print with, for model `model` printing
+    /// `parts` (file names; empty: the whole model): the sliced 3MFs'
+    /// estimate, else the model's last print with a duration.
+    pub async fn duration_estimate(
+        &self,
+        model: ModelId,
+        parts: &[String],
+    ) -> Result<Option<(u32, DurationSource)>> {
+        let Some(detail) = self.db.model_detail(model).await? else {
+            return Ok(None);
+        };
+        let lib = self.db.library(detail.library_id).await?;
+        let files: Vec<std::path::PathBuf> = detail
+            .parts
+            .iter()
+            .filter(|p| {
+                p.format == PrintableFormat::ThreeMf
+                    && crate::filament_api::part_chosen(&p.rel_path, parts)
+            })
+            .map(|p| lib.path.join(&p.rel_path))
+            .collect();
+        if !files.is_empty() {
+            let fs = self.fs.clone();
+            let secs = tokio::task::spawn_blocking(move || {
+                let mut total: Option<u64> = None;
+                for path in files {
+                    let read = fs
+                        .open(&path)
+                        .map_err(printdex_mesh::MeshError::from)
+                        .and_then(|f| {
+                            printdex_mesh::threemf_print_seconds(f, printdex_mesh::Limits::default())
+                        });
+                    match read {
+                        Ok(Some(s)) => total = Some(total.unwrap_or(0) + s),
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::debug!(path = %path.display(), error = %e, "no 3MF print time");
+                        }
+                    }
+                }
+                total
+            })
+            .await
+            .unwrap_or_default();
+            if let Some(s) = secs.filter(|s| *s > 0) {
+                let min = u32::try_from(s.div_ceil(60)).unwrap_or(u32::MAX);
+                return Ok(Some((min, DurationSource::Slicer)));
+            }
+        }
+        let last = self.db.model_data(model).await?.and_then(|d| {
+            d.attempts
+                .iter()
+                .filter(|a| a.duration_min.is_some())
+                .max_by_key(|a| a.printed_at)
+                .and_then(|a| a.duration_min)
+        });
+        Ok(last.map(|m| (m, DurationSource::LastPrint)))
     }
 }

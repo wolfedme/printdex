@@ -5,8 +5,8 @@ use std::fs;
 
 use printdex_core::maintenance::State;
 use printdex_core::{
-    AttemptResult, CoreError, Engine, HistoryEntry, LastMaintained, Maintenance, ModelId,
-    NewAttempt, PrintSettings,
+    AttemptResult, CoreError, DurationSource, Engine, HistoryEntry, LastMaintained, Maintenance,
+    ModelId, NewAttempt, PrintSettings,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -194,4 +194,34 @@ async fn reset_restores_the_makers_list() {
         .find(|j| j.job.id == fans.id)
         .unwrap();
     assert_eq!(fans.job.every.days, Some(7));
+}
+
+#[tokio::test]
+async fn duration_comes_from_the_slicer_then_the_last_print() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib/Clip");
+    fs::create_dir_all(&root).unwrap();
+    crate::filament::sliced_3mf(
+        &root.join("clip.3mf"),
+        r#"<config><plate><metadata key="prediction" value="3164"/></plate></config>"#,
+    );
+    fs::write(root.join("b.stl"), b"x").unwrap();
+    let e = Engine::open(&dir.path().join("data")).await.unwrap();
+    let lib = e.add_library(&dir.path().join("lib"), None).await.unwrap();
+    e.rescan(lib.id, CancellationToken::new()).await.unwrap();
+    let m = e.search("clip", 1).await.unwrap()[0].id;
+    assert_eq!(
+        e.duration_estimate(m, &[]).await.unwrap(),
+        Some((53, DurationSource::Slicer))
+    );
+    // Printing only the STL: no slicer estimate, no earlier print.
+    assert_eq!(
+        e.duration_estimate(m, &["b.stl".into()]).await.unwrap(),
+        None
+    );
+    e.log_attempt(m, &print("MK4", 1, Some(95))).await.unwrap();
+    assert_eq!(
+        e.duration_estimate(m, &["b.stl".into()]).await.unwrap(),
+        Some((95, DurationSource::LastPrint))
+    );
 }

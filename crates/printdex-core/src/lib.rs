@@ -69,7 +69,8 @@ pub use ids::{
     PhotoId, PrinterId, ReadingId, SpoolEventId, SpoolId, TagId,
 };
 pub use maintenance_api::{
-    HistoryEntry, JobView, LastMaintained, Maintenance, NewlyDue, PrinterView, UnaddedPrinter,
+    DurationSource, HistoryEntry, JobView, LastMaintained, Maintenance, NewlyDue, PrinterView,
+    UnaddedPrinter,
 };
 pub use model_data::{
     Adhesion, Attempt, AttemptResult, CollectionInfo, LastPrint, Material, ModelData, NewAttempt,

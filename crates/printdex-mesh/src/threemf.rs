@@ -700,6 +700,51 @@ fn slice_info_usage(xml: &[u8]) -> Vec<FilamentUse> {
         .collect()
 }
 
+/// The slicer's print-time estimate of a sliced 3MF (Bambu Studio, Orca
+/// Slicer), in seconds, added up across its sliced plates. `None` when the
+/// file isn't sliced or has no estimate.
+pub fn print_seconds<R: Read + Seek>(reader: R, limits: Limits) -> Result<Option<u64>> {
+    let mut zip =
+        zip::ZipArchive::new(BufReader::with_capacity(1 << 16, reader)).map_err(zip_err)?;
+    let cap = limits.max_entry_bytes.min(MAX_CONFIG);
+    let Some(name) = entry_name(&zip, "Metadata/slice_info.config") else {
+        return Ok(None);
+    };
+    let bytes = read_entry(&mut zip, &name, cap)?;
+    Ok(slice_info_seconds(&bytes))
+}
+
+/// Sum of `<metadata key="prediction" value="…"/>` over the plates.
+fn slice_info_seconds(xml: &[u8]) -> Option<u64> {
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut buf = Vec::new();
+    let mut total: Option<u64> = None;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == b"metadata" => {
+                if attr(&e, b"key").as_deref() == Some("prediction") {
+                    if let Some(s) = attr(&e, b"value")
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0 && *v < 1e8)
+                    {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "checked positive and bounded"
+                        )]
+                        let s = s.round() as u64;
+                        total = Some(total.unwrap_or(0) + s);
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    total
+}
+
 /// A usable filament name: trimmed, not blank.
 fn clean(s: &str) -> Option<String> {
     let s = s.trim();
@@ -1205,5 +1250,12 @@ mod tests {
             None
         );
         assert!(filament(Cursor::new(b"not a zip".to_vec()), Limits::default()).is_err());
+    }
+
+    #[test]
+    fn print_seconds_add_up_across_plates() {
+        let xml = br#"<config><plate><metadata key="index" value="1"/><metadata key="prediction" value="3164"/></plate><plate><metadata key="prediction" value="600"/></plate></config>"#;
+        assert_eq!(slice_info_seconds(xml), Some(3764));
+        assert_eq!(slice_info_seconds(b"<config><plate/></config>"), None);
     }
 }
