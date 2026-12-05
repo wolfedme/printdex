@@ -356,6 +356,14 @@ impl Db {
         Ok(())
     }
 
+    /// Printer rows deleted on this install.
+    pub(crate) async fn printer_tombstones(&self) -> Result<std::collections::HashSet<uuid::Uuid>> {
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM printer_tombstones")
+            .fetch_all(self.reader())
+            .await?;
+        Ok(ids.into_iter().collect())
+    }
+
     /// Records that this install announced `job` as due for the period
     /// starting at `period_start`.
     pub async fn set_notified(&self, job: JobId, period_start: i64) -> Result<()> {

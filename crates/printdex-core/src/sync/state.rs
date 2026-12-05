@@ -399,9 +399,11 @@ pub fn diff(published: &[FieldRow], current: &ModelState) -> Vec<Change> {
             continue;
         }
         let gone = match &key {
-            Key::Tag { .. } | Key::Member { .. } | Key::Photo { .. } | Key::QueueCount { .. } => {
-                (!row.value.is_null()).then_some(Value::Null)
-            }
+            Key::Tag { .. }
+            | Key::Member { .. }
+            | Key::Photo { .. }
+            | Key::QueueCount { .. }
+            | Key::Device { .. } => (!row.value.is_null()).then_some(Value::Null),
             Key::Attempt {
                 field: AttemptField::Deleted,
                 ..
