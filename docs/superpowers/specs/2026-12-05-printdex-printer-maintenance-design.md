@@ -21,7 +21,7 @@ Reminders and tracking only. Printdex never talks to a printer (printer control 
 - **Counting usage (2026-12-05, approach A, §4):** print hours come from the print log. Gaps are filled from the slicer's time estimate or the model's last print, then from the printer's typical print length. You can correct the total from the printer's own hour counter.
 - **Due rules and presets (2026-12-05, Claude's recommendations, which Max accepted):** a job is due by print hours, by days, or whichever comes first. Printdex ships editable starting lists for common printer models.
 - **Questions (2026-12-05):** Max wants every question as a choice he can pick.
-- **Filament-used trigger** (pending, recommended yes): a job can also be due after N kg of filament (§6).
+- **Filament-used trigger (2026-12-05):** a job can also be due after N kg of filament (§6).
 - **How it speaks up** (pending, recommended "badge plus a toast"): see §9.
 - Inherited: local-first, no server, GPL-compatible deps, no `unsafe`, async engine, model files never modified.
 
@@ -69,13 +69,13 @@ Reminders and tracking only. Printdex never talks to a printer (printer control 
 **Printer usage at time t** (derived, never stored as truth):
 - **Hours**: the latest counter reading at or before t (else 0 at the added date), plus the hours of every attempt on this printer whose `printed_at` is after that reading and at or before t. This is the same "reading plus events after it" rule as spool weigh-ins (filament design §5).
 - **Attempt hours** = `duration_min / 60` when set. Otherwise it's an **estimate**: the median duration of this printer's attempts that have one, or 2 h if none do *(Claude's call)*. A total that includes estimated attempts is shown with "≈" and a count ("≈ 412 h, 6 prints estimated").
-- **Filament used** (if Max picks the filament trigger): the sum of spool `used` events for the attempt, else the model's sliced 3MF grams (already parsed for the drawer), else nothing (counted as unknown, shown the same way).
+- **Filament used**: the sum of spool `used` events for the attempt, else the model's sliced 3MF grams (already parsed for the drawer), else nothing (counted as unknown, shown the same way).
 - Failed prints count too. The printer still moved. A failed attempt with a duration uses it.
 
 **A job is due** when any trigger set on it is reached since its last done record (or since the printer's added date when never done):
 - `every_hours`: usage hours since then ≥ N.
 - `every_days`: calendar days since then ≥ N.
-- `every_grams`: filament since then ≥ N (if picked).
+- `every_grams`: filament since then ≥ N.
 
 **Progress** = the largest fraction over the job's triggers. States *(Claude's call)*:
 - **Due**: ≥ 100 %.
