@@ -225,3 +225,72 @@ async fn duration_comes_from_the_slicer_then_the_last_print() {
         Some((95, DurationSource::LastPrint))
     );
 }
+
+/// Builds a demo data dir for screenshots: `PRINTDEX_DEMO=/tmp/pd cargo
+/// test -p printdex-core --test it maintenance_demo -- --ignored`.
+#[tokio::test]
+#[ignore = "writes a demo data dir for screenshots"]
+async fn maintenance_demo() {
+    let Ok(out) = std::env::var("PRINTDEX_DEMO") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(out);
+    let _ = fs::remove_dir_all(&out);
+    let root = out.join("lib/Benchy");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("benchy.stl"), b"x").unwrap();
+    let e = Engine::open(&out.join("data")).await.unwrap();
+    let lib = e.add_library(&out.join("lib"), None).await.unwrap();
+    e.rescan(lib.id, CancellationToken::new()).await.unwrap();
+    let m = e.search("benchy", 1).await.unwrap()[0].id;
+    // MK4S: busy, three-hour prints over the last three months.
+    for i in 0..70 {
+        let mins = if i % 9 == 0 {
+            None
+        } else {
+            Some(150 + (i % 5) * 20)
+        };
+        e.log_attempt(m, &print("MK4S", 6 + i64::from(i) * 30, mins))
+            .await
+            .unwrap();
+    }
+    // P1S: lighter use.
+    for i in 0..24 {
+        e.log_attempt(m, &print("Bambu P1S", 20 + i64::from(i) * 60, Some(95)))
+            .await
+            .unwrap();
+    }
+    // A printer only in the log.
+    for i in 0..3 {
+        e.log_attempt(m, &print("Ender 3", 40 + i64::from(i) * 100, None))
+            .await
+            .unwrap();
+    }
+    let mk4 = e
+        .add_printer("MK4S", Some("prusa-mk4"), LastMaintained::Unknown)
+        .await
+        .unwrap();
+    let p1 = e
+        .add_printer("Bambu P1S", Some("bambu-p1"), LastMaintained::Unknown)
+        .await
+        .unwrap();
+    let now = printdex_core::time::now_ms();
+    e.add_reading(mk4, 820 * 60, now - 100 * 24 * HOUR)
+        .await
+        .unwrap();
+    let page = e.maintenance().await.unwrap();
+    let ago = [30_i64, 2, 12, 55, 8, 80, 20, 40, 5, 70];
+    for pv in &page.printers {
+        for (i, jv) in pv.jobs.iter().enumerate() {
+            let days = ago.get(i).copied().unwrap_or(15);
+            let days = if pv.printer.id == p1 {
+                days / 2 + 3
+            } else {
+                days
+            };
+            e.mark_done(jv.job.id, now - days * 24 * HOUR, "")
+                .await
+                .unwrap();
+        }
+    }
+}

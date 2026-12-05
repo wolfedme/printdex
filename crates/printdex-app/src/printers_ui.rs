@@ -180,19 +180,25 @@ impl PrintersUi {
 
 impl AddForm {
     pub fn new(name: Option<String>) -> AddForm {
-        let guess = name
-            .as_deref()
-            .and_then(presets::guess)
-            .map(|p| p.key.clone());
+        let from_log = name.is_some();
         AddForm {
             query: String::new(),
+            model: Some(guess_or_generic(name.as_deref().unwrap_or_default())),
             name: name.unwrap_or_default(),
-            model: guess,
             // A printer from the log has history worth counting.
-            last: LastMaintained::Today,
+            last: if from_log {
+                LastMaintained::Unknown
+            } else {
+                LastMaintained::Today
+            },
             error: None,
         }
     }
+}
+
+/// The model a name suggests, else the general list.
+fn guess_or_generic(name: &str) -> String {
+    presets::guess(name).map_or_else(|| presets::GENERIC.to_owned(), |p| p.key.clone())
 }
 
 /// Whole hours, days or a kg amount; blank is none.
@@ -487,8 +493,11 @@ impl App {
             }
             Px::AddName(v) => {
                 if let Some(Panel::Add(f)) = &mut ui.panel {
-                    if f.model.is_none() || f.name.is_empty() {
-                        f.model = presets::guess(&v).map(|p| p.key.clone()).or(f.model.take());
+                    // Follow the name until a model is picked by hand.
+                    if f.model.as_deref() == Some(presets::GENERIC)
+                        || f.model == presets::guess(&f.name).map(|p| p.key.clone())
+                    {
+                        f.model = Some(guess_or_generic(&v));
                     }
                     f.name = v;
                     f.error = None;
@@ -856,6 +865,10 @@ mod tests {
             AddForm::new(Some("MK4S".into())).model.as_deref(),
             Some("prusa-mk4")
         );
-        assert_eq!(AddForm::new(Some("Ender".into())).model, None);
+        // No match: the general list, and the log's history counts.
+        let f = AddForm::new(Some("Ender".into()));
+        assert_eq!(f.model.as_deref(), Some(presets::GENERIC));
+        assert_eq!(f.last, LastMaintained::Unknown);
+        assert_eq!(AddForm::new(None).last, LastMaintained::Today);
     }
 }

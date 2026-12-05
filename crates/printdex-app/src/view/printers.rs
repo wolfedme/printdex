@@ -313,39 +313,43 @@ fn state_color(p: Palette, s: State) -> Color {
 
 /// How far through its interval a job is, as a thin bar.
 fn bar<'a>(p: Palette, jv: &JobView, width: f32) -> Element<'a, Message> {
-    let frac = jv.status.progress.clamp(0.0, 1.0) as f32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0..=1000"
+    )]
+    let on = (jv.status.progress.clamp(0.0, 1.0) * 1000.0).round() as u16;
     let c = state_color(p, jv.status.state);
     let track = p.n.rule;
-    container(
-        row![
-            container(
-                Space::new()
-                    .height(5)
-                    .width(Length::FillPortion((frac * 1000.0).round().max(1.0) as u16))
-            )
-            .style(move |_| container::Style {
-                background: Some(c.into()),
-                border: iced::Border {
-                    radius: 3.0.into(),
-                    ..iced::Border::default()
-                },
-                ..container::Style::default()
-            }),
-            Space::new()
+    let mut r = row![].width(width).height(5);
+    if on > 0 {
+        r = r.push(
+            container(Space::new())
+                .width(Length::FillPortion(on))
                 .height(5)
-                .width(Length::FillPortion(((1.0 - frac) * 1000.0).round() as u16)),
-        ]
-        .width(width),
-    )
-    .style(move |_| container::Style {
-        background: Some(track.into()),
-        border: iced::Border {
-            radius: 3.0.into(),
-            ..iced::Border::default()
-        },
-        ..container::Style::default()
-    })
-    .into()
+                .style(move |_| container::Style {
+                    background: Some(c.into()),
+                    border: iced::Border {
+                        radius: 3.0.into(),
+                        ..iced::Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+        );
+    }
+    if on < 1000 {
+        r = r.push(Space::new().width(Length::FillPortion(1000 - on)).height(5));
+    }
+    container(r)
+        .style(move |_| container::Style {
+            background: Some(track.into()),
+            border: iced::Border {
+                radius: 3.0.into(),
+                ..iced::Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 fn done_button<'a>(p: Palette, jv: &JobView) -> Element<'a, Message> {
@@ -624,10 +628,14 @@ fn rail<'a>(p: Palette, pv: &PrinterView) -> Element<'a, Message> {
         let mut lanes = [f32::MIN, f32::MIN];
         for m in sorted {
             let x = x_of(m.left_h);
-            let Some(lane) = lanes.iter().position(|end| x - end >= LABEL_GAP) else {
+            let Some((lane, end)) = lanes
+                .iter_mut()
+                .enumerate()
+                .find(|(_, end)| x - **end >= LABEL_GAP)
+            else {
                 continue;
             };
-            lanes[lane] = x;
+            *end = x;
             let label: String = m.title.chars().take(18).collect();
             let label = if m.title.chars().count() > 18 {
                 format!("{}…", label.trim_end())

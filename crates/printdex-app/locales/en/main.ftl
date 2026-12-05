@@ -1233,13 +1233,13 @@ printers-add-title = Add a printer
 printers-name = Name
 printers-model = Model
 printers-model-search = Search models
-printers-model-none = Other
+printers-model-none = No list
 printers-model-jobs = { $n ->
     [one] 1 job
    *[other] { $n } jobs
 } from { $source }
 printers-model-suggested = Printdex's suggestions
-printers-model-none-hint = A short general list you can edit.
+printers-model-none-hint = Starts with no jobs. Add your own.
 printers-last-maintained = Last maintained
 printers-last-today = Today
 printers-last-unknown = Don't know
