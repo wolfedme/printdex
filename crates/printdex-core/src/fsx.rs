@@ -127,6 +127,20 @@ const RESTORED_INFIX: &str = ".restored-";
 /// [`sweep_temp_files`] removes.
 const TEMP_INFIX: &str = ".tmp-";
 
+/// Opens `path` for reading only when it is a regular file (following
+/// symlinks). A named pipe or device would block the open, and so a worker
+/// or a scan, until something writes to it (#208): those are refused with
+/// [`io::ErrorKind::InvalidInput`] before they are opened.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    File::open(path)
+}
+
 /// Start of the name of the file a scan creates to see whether a library
 /// can be written to. Its temporary sibling is `.` plus this plus
 /// `<pid>.tmp-<uuid>`, see [`is_temp_name`].
@@ -810,6 +824,27 @@ pub fn is_temp_name(n: &str) -> bool {
 mod tests {
     use super::faults::{self, Action, Op};
     use super::*;
+
+    /// A named pipe is refused without blocking on the open (#208).
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_refuses_a_pipe() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("cover.png");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return; // no mkfifo here
+        }
+        let e = open_regular(&fifo).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let file = d.path().join("a.txt");
+        fs::write(&file, "x").unwrap();
+        open_regular(&file).unwrap();
+        assert_eq!(
+            open_regular(&d.path().join("gone")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
     use std::fs;
     use std::io::ErrorKind;
     use std::path::PathBuf;
