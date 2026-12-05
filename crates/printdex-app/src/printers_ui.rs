@@ -1,0 +1,861 @@
+//! The Printers screen: every printer with how much it printed and which
+//! maintenance jobs are due, plus the forms that add printers, edit jobs
+//! and record work (printer maintenance design §9).
+
+use std::sync::Arc;
+
+use iced::Task;
+use iced::widget::{Id, operation};
+use printdex_core::maintenance::{self, Job, State, presets};
+use printdex_core::{
+    CoreError, DoneId, HistoryEntry, JobId, LastMaintained, Maintenance, NewlyDue, PrinterId,
+    PrinterView, ReadingId,
+};
+
+use crate::app::{App, Message, Screen};
+use crate::i18n::{Arg, t, t_args};
+use crate::log_form::{parse_date, today};
+
+/// The first field of an open panel, focused when it opens.
+pub fn panel_input_id() -> Id {
+    Id::new("printers-panel")
+}
+
+/// What the panel at the top of the page is doing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Panel {
+    Add(AddForm),
+    Job(JobForm),
+    DoneEarlier(DoneForm),
+    Counter(CounterForm),
+    Rename(RenameForm),
+    Confirm(Confirm),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    DeletePrinter(PrinterId),
+    Reset(PrinterId),
+    RemoveJob(JobId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AddForm {
+    pub name: String,
+    /// Search over the shipped printer lists.
+    pub query: String,
+    /// Preset key; `None` starts without jobs.
+    pub model: Option<String>,
+    pub last: LastMaintained,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobForm {
+    pub id: Option<JobId>,
+    pub printer: PrinterId,
+    pub title: String,
+    pub how_to: String,
+    pub hours: String,
+    pub days: String,
+    pub kg: String,
+    pub as_needed: bool,
+    pub source: String,
+    pub error: Option<(JobInput, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobInput {
+    Title,
+    HowTo,
+    Hours,
+    Days,
+    Kg,
+    Source,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DoneForm {
+    pub job: JobId,
+    pub date: String,
+    pub note: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CounterForm {
+    pub printer: PrinterId,
+    pub hours: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenameForm {
+    pub printer: PrinterId,
+    pub name: String,
+    pub rewrite: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Px {
+    Load,
+    Loaded(Result<Maintenance, Arc<CoreError>>),
+    /// Show one printer's detail, or the overview.
+    Open(Option<PrinterId>),
+    HistoryLoaded(PrinterId, Result<Vec<HistoryEntry>, Arc<CoreError>>),
+    /// Mark done now (undo in the toast).
+    Done(JobId),
+    Marked(Result<(String, DoneId), Arc<CoreError>>),
+    Undo,
+    HideToast(u64),
+    DoneEarlier(JobId),
+    // Add printer.
+    Add(Option<String>),
+    AddName(String),
+    AddQuery(String),
+    AddModel(Option<String>),
+    AddLast(LastMaintained),
+    Added(Result<PrinterId, Arc<CoreError>>),
+    // Jobs.
+    NewJob(PrinterId),
+    EditJob(JobId),
+    JobInput(JobInput, String),
+    JobAsNeeded(bool),
+    // Printer actions.
+    Counter(PrinterId),
+    Rename(PrinterId),
+    RenameRewrite(bool),
+    Archive(PrinterId, bool),
+    Ask(Confirm),
+    RemoveDone(DoneId),
+    RemoveReading(ReadingId),
+    // Panel text fields without their own message.
+    Text(String),
+    Note(String),
+    Save,
+    Cancel,
+    Saved(Result<(), Arc<CoreError>>),
+    /// Jobs that just became due, to announce.
+    NewlyDue(Vec<NewlyDue>),
+}
+
+/// The toast after Done.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DoneToast {
+    pub text: String,
+    pub undo: Option<DoneId>,
+    pub seq: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct PrintersUi {
+    pub loaded: bool,
+    pub page: Maintenance,
+    /// The printer whose detail shows; `None` shows them all.
+    pub open: Option<PrinterId>,
+    pub history: Vec<HistoryEntry>,
+    pub panel: Option<Panel>,
+    pub error: Option<String>,
+    pub toast: Option<DoneToast>,
+}
+
+impl PrintersUi {
+    pub fn printer(&self, id: PrinterId) -> Option<&PrinterView> {
+        self.page.printers.iter().find(|p| p.printer.id == id)
+    }
+
+    pub fn job(&self, id: JobId) -> Option<(&PrinterView, &Job)> {
+        self.page
+            .printers
+            .iter()
+            .find_map(|p| p.jobs.iter().find(|j| j.job.id == id).map(|j| (p, &j.job)))
+    }
+
+    /// Due jobs, for the sidebar badge.
+    pub fn due_count(&self) -> usize {
+        self.page.due_count()
+    }
+}
+
+impl AddForm {
+    pub fn new(name: Option<String>) -> AddForm {
+        let guess = name
+            .as_deref()
+            .and_then(presets::guess)
+            .map(|p| p.key.clone());
+        AddForm {
+            query: String::new(),
+            name: name.unwrap_or_default(),
+            model: guess,
+            // A printer from the log has history worth counting.
+            last: LastMaintained::Today,
+            error: None,
+        }
+    }
+}
+
+/// Whole hours, days or a kg amount; blank is none.
+fn opt_number(s: &str, max: f64) -> Result<Option<f64>, ()> {
+    let s = s.trim().replace(',', ".");
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let v: f64 = s.parse().map_err(|_| ())?;
+    if v > 0.0 && v <= max {
+        Ok(Some(v))
+    } else {
+        Err(())
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "checked positive and bounded"
+)]
+fn whole(v: f64) -> u32 {
+    v.round().max(1.0) as u32
+}
+
+/// "1.5" kg for 1500 g, "3" for 3000.
+pub fn kg_text(g: u32) -> String {
+    let kg = f64::from(g) / 1000.0;
+    let s = format!("{kg:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+impl JobForm {
+    pub fn new(printer: PrinterId) -> JobForm {
+        JobForm {
+            id: None,
+            printer,
+            title: String::new(),
+            how_to: String::new(),
+            hours: String::new(),
+            days: String::new(),
+            kg: String::new(),
+            as_needed: false,
+            source: String::new(),
+            error: None,
+        }
+    }
+
+    pub fn edit(j: &Job) -> JobForm {
+        JobForm {
+            id: Some(j.id),
+            printer: j.printer,
+            title: j.title.clone(),
+            how_to: j.how_to.clone(),
+            hours: j.every.hours.map(|h| h.to_string()).unwrap_or_default(),
+            days: j.every.days.map(|d| d.to_string()).unwrap_or_default(),
+            kg: j.every.grams.map(kg_text).unwrap_or_default(),
+            as_needed: j.as_needed,
+            source: j.source_url.clone().unwrap_or_default(),
+            error: None,
+        }
+    }
+
+    pub fn set(&mut self, field: JobInput, v: String) {
+        let slot = match field {
+            JobInput::Title => &mut self.title,
+            JobInput::HowTo => &mut self.how_to,
+            JobInput::Hours => &mut self.hours,
+            JobInput::Days => &mut self.days,
+            JobInput::Kg => &mut self.kg,
+            JobInput::Source => &mut self.source,
+        };
+        *slot = v;
+        self.error = None;
+    }
+
+    /// The job the form describes, on top of `base` when editing.
+    pub fn build(&self, base: Option<&Job>, now: i64) -> Result<Job, (JobInput, String)> {
+        let mut j = base
+            .cloned()
+            .unwrap_or_else(|| Job::new(self.printer, &self.title, now));
+        j.title = self.title.trim().to_owned();
+        if j.title.is_empty() {
+            return Err((JobInput::Title, t("printers-error-title")));
+        }
+        j.how_to = self.how_to.trim().to_owned();
+        let bad = |f| (f, t("printers-error-number"));
+        let hours = opt_number(&self.hours, 100_000.0).map_err(|()| bad(JobInput::Hours))?;
+        let days = opt_number(&self.days, 100_000.0).map_err(|()| bad(JobInput::Days))?;
+        let kg = opt_number(&self.kg, 100.0).map_err(|()| bad(JobInput::Kg))?;
+        j.every.hours = hours.map(whole);
+        j.every.days = days.map(whole);
+        j.every.grams = kg.map(|k| whole(k * 1000.0));
+        j.as_needed = self.as_needed;
+        if !j.as_needed && j.every.is_empty() {
+            return Err((JobInput::Hours, t("printers-error-interval")));
+        }
+        let src = self.source.trim();
+        j.source_url = (!src.is_empty()).then(|| src.to_owned());
+        if j.source_url
+            .as_deref()
+            .is_some_and(|u| !(u.starts_with("http://") || u.starts_with("https://")))
+        {
+            return Err((JobInput::Source, t("printers-error-link")));
+        }
+        Ok(j)
+    }
+}
+
+/// Print hours as typed ("1,234", "1234.5") to minutes.
+pub fn parse_hours(s: &str) -> Option<u64> {
+    let clean: String = s
+        .trim()
+        .trim_end_matches('h')
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ',' | '\'' | ' ' | '\u{a0}'))
+        .collect();
+    let h: f64 = clean.parse().ok()?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked non-negative and bounded"
+    )]
+    ((0.0..=166_000.0).contains(&h)).then(|| (h * 60.0).round() as u64)
+}
+
+fn arc<T>(r: Result<T, CoreError>) -> Result<T, Arc<CoreError>> {
+    r.map_err(Arc::new)
+}
+
+impl App {
+    pub fn open_printers(&mut self) -> Task<Message> {
+        self.screen = Screen::Printers;
+        self.printers.open = None;
+        self.on_printers(Px::Load)
+    }
+
+    pub fn load_printers_page(&self) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(async move { arc(engine.maintenance().await) }, |r| {
+            Message::Printers(Px::Loaded(r))
+        })
+    }
+
+    /// Checks for jobs that just became due (at launch and after prints).
+    pub fn check_newly_due(&self) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { engine.newly_due().await.unwrap_or_default() },
+            |d| Message::Printers(Px::NewlyDue(d)),
+        )
+    }
+
+    fn load_history(&self, id: PrinterId) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { arc(engine.printer_history(id).await) },
+            move |r| Message::Printers(Px::HistoryLoaded(id, r)),
+        )
+    }
+
+    fn printers_job<F>(&mut self, job: F) -> Task<Message>
+    where
+        F: Future<Output = Result<(), CoreError>> + Send + 'static,
+    {
+        Task::perform(async move { arc(job.await) }, |r| {
+            Message::Printers(Px::Saved(r))
+        })
+    }
+
+    /// Shows the Done toast in the undo toast's place.
+    fn printers_toast(&mut self, text: String, undo: Option<DoneId>) -> Task<Message> {
+        self.files.toast = None;
+        self.files.note = None;
+        self.files.info = None;
+        self.queue.toast = None;
+        self.files.toast_seq += 1;
+        let seq = self.files.toast_seq;
+        self.printers.toast = Some(DoneToast { text, undo, seq });
+        Task::perform(
+            async { tokio::time::sleep(crate::files::TOAST).await },
+            move |()| Message::Printers(Px::HideToast(seq)),
+        )
+    }
+
+    /// The Done toast, unless a newer toast took its place.
+    pub fn visible_printers_toast(&self) -> Option<&DoneToast> {
+        self.printers.toast.as_ref().filter(|q| {
+            q.seq == self.files.toast_seq
+                && self.files.toast.is_none()
+                && self.files.note.is_none()
+                && self.files.info.is_none()
+        })
+    }
+
+    pub fn on_printers(&mut self, msg: Px) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let ui = &mut self.printers;
+        match msg {
+            Px::Load => {
+                let page = self.load_printers_page();
+                return match self.printers.open {
+                    Some(id) => Task::batch([page, self.load_history(id)]),
+                    None => page,
+                };
+            }
+            Px::Loaded(r) => match r {
+                Ok(m) => {
+                    ui.page = m;
+                    ui.loaded = true;
+                    if ui.open.is_some_and(|id| ui.printer(id).is_none()) {
+                        ui.open = None;
+                    }
+                }
+                Err(e) => ui.error = Some(crate::app::error_text(&e)),
+            },
+            Px::Open(id) => {
+                ui.open = id;
+                ui.panel = None;
+                ui.history.clear();
+                if let Some(id) = id {
+                    return self.load_history(id);
+                }
+            }
+            Px::HistoryLoaded(id, r) => {
+                if ui.open == Some(id) {
+                    match r {
+                        Ok(h) => ui.history = h,
+                        Err(e) => ui.error = Some(crate::app::error_text(&e)),
+                    }
+                }
+            }
+            Px::Done(job) => {
+                let title = ui
+                    .job(job)
+                    .map(|(_, j)| j.title.clone())
+                    .unwrap_or_default();
+                let at = crate::format::now_ms();
+                return Task::perform(
+                    async move { arc(engine.mark_done(job, at, "").await.map(|d| (title, d))) },
+                    |r| Message::Printers(Px::Marked(r)),
+                );
+            }
+            Px::Marked(r) => {
+                let reload = self.on_printers(Px::Load);
+                return match r {
+                    Ok((title, id)) => Task::batch([
+                        reload,
+                        self.printers_toast(
+                            t_args("printers-done-toast", &[("job", Arg::str(title))]),
+                            Some(id),
+                        ),
+                    ]),
+                    Err(e) => {
+                        self.printers.error = Some(crate::app::error_text(&e));
+                        reload
+                    }
+                };
+            }
+            Px::Undo => {
+                let Some(id) = ui.toast.take().and_then(|t| t.undo) else {
+                    return Task::none();
+                };
+                return self.printers_job(async move { engine.undo_done(id).await });
+            }
+            Px::HideToast(seq) => {
+                if ui.toast.as_ref().is_some_and(|t| t.seq == seq) {
+                    ui.toast = None;
+                }
+            }
+            Px::DoneEarlier(job) => {
+                ui.panel = Some(Panel::DoneEarlier(DoneForm {
+                    job,
+                    date: today(),
+                    note: String::new(),
+                    error: None,
+                }));
+                return operation::focus(panel_input_id());
+            }
+            Px::Add(name) => {
+                ui.panel = Some(Panel::Add(AddForm::new(name)));
+                return operation::focus(panel_input_id());
+            }
+            Px::AddName(v) => {
+                if let Some(Panel::Add(f)) = &mut ui.panel {
+                    if f.model.is_none() || f.name.is_empty() {
+                        f.model = presets::guess(&v).map(|p| p.key.clone()).or(f.model.take());
+                    }
+                    f.name = v;
+                    f.error = None;
+                }
+            }
+            Px::AddQuery(v) => {
+                if let Some(Panel::Add(f)) = &mut ui.panel {
+                    f.query = v;
+                }
+            }
+            Px::AddModel(m) => {
+                if let Some(Panel::Add(f)) = &mut ui.panel {
+                    f.model = m;
+                }
+            }
+            Px::AddLast(l) => {
+                if let Some(Panel::Add(f)) = &mut ui.panel {
+                    f.last = l;
+                }
+            }
+            Px::Added(r) => match r {
+                Ok(id) => {
+                    ui.panel = None;
+                    ui.error = None;
+                    ui.open = Some(id);
+                    return self.on_printers(Px::Load);
+                }
+                Err(e) => return self.on_printers(Px::Saved(Err(e))),
+            },
+            Px::NewJob(p) => {
+                ui.panel = Some(Panel::Job(JobForm::new(p)));
+                return operation::focus(panel_input_id());
+            }
+            Px::EditJob(id) => {
+                if let Some((_, j)) = ui.job(id) {
+                    ui.panel = Some(Panel::Job(JobForm::edit(j)));
+                    return operation::focus(panel_input_id());
+                }
+            }
+            Px::JobInput(field, v) => {
+                if let Some(Panel::Job(f)) = &mut ui.panel {
+                    f.set(field, v);
+                }
+            }
+            Px::JobAsNeeded(v) => {
+                if let Some(Panel::Job(f)) = &mut ui.panel {
+                    f.as_needed = v;
+                    f.error = None;
+                }
+            }
+            Px::Counter(p) => {
+                let hours = ui
+                    .printer(p)
+                    .map(|v| format!("{:.0}", v.total.hours()))
+                    .unwrap_or_default();
+                ui.panel = Some(Panel::Counter(CounterForm {
+                    printer: p,
+                    hours,
+                    error: None,
+                }));
+                return Task::batch([
+                    operation::focus(panel_input_id()),
+                    operation::select_all(panel_input_id()),
+                ]);
+            }
+            Px::Rename(p) => {
+                if let Some(v) = ui.printer(p) {
+                    ui.panel = Some(Panel::Rename(RenameForm {
+                        printer: p,
+                        name: v.printer.name.clone(),
+                        rewrite: true,
+                        error: None,
+                    }));
+                    return operation::focus(panel_input_id());
+                }
+            }
+            Px::RenameRewrite(v) => {
+                if let Some(Panel::Rename(f)) = &mut ui.panel {
+                    f.rewrite = v;
+                }
+            }
+            Px::Archive(id, archived) => {
+                let Some(mut p) = ui
+                    .printer(id)
+                    .map(|v| v.printer.clone())
+                    .or_else(|| ui.page.archived.iter().find(|p| p.id == id).cloned())
+                else {
+                    return Task::none();
+                };
+                p.archived = archived;
+                if archived {
+                    ui.open = None;
+                }
+                return self.printers_job(async move { engine.update_printer(&p).await });
+            }
+            Px::Ask(c) => ui.panel = Some(Panel::Confirm(c)),
+            Px::RemoveDone(id) => {
+                return self.printers_job(async move { engine.undo_done(id).await });
+            }
+            Px::RemoveReading(id) => {
+                return self.printers_job(async move { engine.remove_reading(id).await });
+            }
+            Px::Text(v) => match &mut ui.panel {
+                Some(Panel::DoneEarlier(f)) => {
+                    f.date = v;
+                    f.error = None;
+                }
+                Some(Panel::Counter(f)) => {
+                    f.hours = v;
+                    f.error = None;
+                }
+                Some(Panel::Rename(f)) => {
+                    f.name = v;
+                    f.error = None;
+                }
+                _ => {}
+            },
+            Px::Note(v) => {
+                if let Some(Panel::DoneEarlier(f)) = &mut ui.panel {
+                    f.note = v;
+                }
+            }
+            Px::Cancel => ui.panel = None,
+            Px::Save => return self.save_printers_panel(engine),
+            Px::Saved(r) => {
+                match r {
+                    Ok(()) => {
+                        ui.error = None;
+                        ui.panel = None;
+                    }
+                    Err(e) => {
+                        let text = match &*e {
+                            CoreError::NameTaken(n) => {
+                                t_args("printers-error-taken", &[("name", Arg::str(n.clone()))])
+                            }
+                            e => crate::app::error_text(e),
+                        };
+                        match &mut ui.panel {
+                            Some(Panel::Add(f)) => f.error = Some(text),
+                            Some(Panel::Rename(f)) => f.error = Some(text),
+                            _ => ui.error = Some(text),
+                        }
+                    }
+                }
+                return self.on_printers(Px::Load);
+            }
+            Px::NewlyDue(due) => {
+                // One note for all of them; the badge stays until done.
+                let text = match due.as_slice() {
+                    [] => return Task::none(),
+                    [one] => t_args(
+                        "printers-due-toast",
+                        &[
+                            ("job", Arg::str(one.title.clone())),
+                            ("printer", Arg::str(one.printer.clone())),
+                        ],
+                    ),
+                    many => t_args(
+                        "printers-due-toast-many",
+                        &[("n", Arg::count(many.len() as u64))],
+                    ),
+                };
+                return Task::batch([self.show_info(text), self.load_printers_page()]);
+            }
+        }
+        Task::none()
+    }
+
+    fn save_printers_panel(&mut self, engine: printdex_core::Engine) -> Task<Message> {
+        let ui = &mut self.printers;
+        let now = crate::format::now_ms();
+        let base = match &ui.panel {
+            Some(Panel::Job(f)) => f.id.and_then(|id| ui.job(id)).map(|(_, j)| j.clone()),
+            _ => None,
+        };
+        match &mut ui.panel {
+            Some(Panel::Add(f)) => {
+                let name = f.name.trim().to_owned();
+                if name.is_empty() {
+                    f.error = Some(t("printers-error-name"));
+                    return Task::none();
+                }
+                let (model, last) = (f.model.clone(), f.last);
+                Task::perform(
+                    async move { arc(engine.add_printer(&name, model.as_deref(), last).await) },
+                    |r| Message::Printers(Px::Added(r)),
+                )
+            }
+            Some(Panel::Job(f)) => match f.build(base.as_ref(), now) {
+                Ok(j) => self.printers_job(async move { engine.save_job(&j).await }),
+                Err(e) => {
+                    f.error = Some(e);
+                    Task::none()
+                }
+            },
+            Some(Panel::DoneEarlier(f)) => match parse_date(&f.date) {
+                Some(at) => {
+                    let (job, note) = (f.job, f.note.clone());
+                    self.printers_job(
+                        async move { engine.mark_done(job, at, &note).await.map(|_| ()) },
+                    )
+                }
+                None => {
+                    f.error = Some(t("printers-error-date"));
+                    Task::none()
+                }
+            },
+            Some(Panel::Counter(f)) => match parse_hours(&f.hours) {
+                Some(min) => {
+                    let p = f.printer;
+                    self.printers_job(
+                        async move { engine.add_reading(p, min, now).await.map(|_| ()) },
+                    )
+                }
+                None => {
+                    f.error = Some(t("printers-error-hours"));
+                    Task::none()
+                }
+            },
+            Some(Panel::Rename(f)) => {
+                let (p, name, rewrite) = (f.printer, f.name.trim().to_owned(), f.rewrite);
+                if name.is_empty() {
+                    f.error = Some(t("printers-error-name"));
+                    return Task::none();
+                }
+                self.printers_job(async move { engine.rename_printer(p, &name, rewrite).await })
+            }
+            Some(Panel::Confirm(c)) => {
+                let c = *c;
+                if let Confirm::DeletePrinter(_) = c {
+                    ui.open = None;
+                }
+                self.printers_job(async move {
+                    match c {
+                        Confirm::DeletePrinter(p) => engine.delete_printer(p).await,
+                        Confirm::Reset(p) => engine.reset_to_preset(p).await,
+                        Confirm::RemoveJob(j) => engine.remove_job(j).await,
+                    }
+                })
+            }
+            None => Task::none(),
+        }
+    }
+}
+
+/// "in ~18 print hours", "12 h over", "in 4 days", "0.8 kg left".
+/// `a / b` rounded up, for non-negative `a`.
+fn ceil_div(a: i64, b: i64) -> u64 {
+    u64::try_from(a.max(0))
+        .unwrap_or(0)
+        .div_ceil(b.unsigned_abs())
+}
+
+pub fn left_text(left: Option<maintenance::Left>) -> String {
+    use maintenance::Left;
+    const DAY: i64 = 86_400_000;
+    match left {
+        None => String::new(),
+        Some(Left::Minutes(m)) if m >= 0 => {
+            t_args("printers-left-hours", &[("n", Arg::count(ceil_div(m, 60)))])
+        }
+        Some(Left::Minutes(m)) => t_args(
+            "printers-over-hours",
+            &[("n", Arg::count(ceil_div(-m, 60)))],
+        ),
+        Some(Left::Time(ms)) if ms >= 0 => t_args(
+            "printers-left-days",
+            &[("n", Arg::count(ceil_div(ms, DAY)))],
+        ),
+        Some(Left::Time(ms)) => t_args(
+            "printers-over-days",
+            &[("n", Arg::count(ceil_div(-ms, DAY)))],
+        ),
+        Some(Left::Grams(g)) if g >= 0 => t_args(
+            "printers-left-kg",
+            &[("kg", Arg::str(kg_text(u32::try_from(g).unwrap_or(0))))],
+        ),
+        Some(Left::Grams(g)) => t_args(
+            "printers-over-kg",
+            &[("kg", Arg::str(kg_text(u32::try_from(-g).unwrap_or(0))))],
+        ),
+    }
+}
+
+/// Every interval of a job: "every 200 h or 90 days".
+pub fn every_text(j: &Job) -> String {
+    if !j.scheduled() {
+        return t("printers-when-needed");
+    }
+    let mut parts = Vec::new();
+    if let Some(h) = j.every.hours {
+        parts.push(t_args(
+            "printers-every-hours",
+            &[("n", Arg::count(u64::from(h)))],
+        ));
+    }
+    if let Some(d) = j.every.days {
+        parts.push(t_args(
+            "printers-every-days",
+            &[("n", Arg::count(u64::from(d)))],
+        ));
+    }
+    if let Some(g) = j.every.grams {
+        parts.push(t_args("printers-every-kg", &[("kg", Arg::str(kg_text(g)))]));
+    }
+    t_args(
+        "printers-every",
+        &[("what", Arg::str(parts.join(&t("printers-or"))))],
+    )
+}
+
+/// The state's label.
+pub fn state_text(s: State) -> String {
+    match s {
+        State::Due => t("printers-state-due"),
+        State::Soon => t("printers-state-soon"),
+        State::Ok => t("printers-state-ok"),
+        State::WhenNeeded => t("printers-state-when-needed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hours_parse() {
+        assert_eq!(parse_hours("1,234"), Some(1234 * 60));
+        assert_eq!(parse_hours("412.5 h"), Some(24_750));
+        assert_eq!(parse_hours("-3"), None);
+        assert_eq!(parse_hours("abc"), None);
+    }
+
+    #[test]
+    fn kg_reads_back() {
+        assert_eq!(kg_text(3000), "3");
+        assert_eq!(kg_text(1500), "1.5");
+        assert_eq!(kg_text(800), "0.8");
+    }
+
+    #[test]
+    fn job_form_needs_title_and_interval() {
+        let p = PrinterId::new();
+        let mut f = JobForm::new(p);
+        assert_eq!(f.build(None, 0).unwrap_err().0, JobInput::Title);
+        f.set(JobInput::Title, "Lube rails".into());
+        assert_eq!(f.build(None, 0).unwrap_err().0, JobInput::Hours);
+        f.set(JobInput::Hours, "200".into());
+        f.set(JobInput::Kg, "1,5".into());
+        let j = f.build(None, 0).unwrap();
+        assert_eq!(j.every.hours, Some(200));
+        assert_eq!(j.every.grams, Some(1500));
+        f.set(JobInput::Source, "help.prusa3d.com".into());
+        assert_eq!(f.build(None, 0).unwrap_err().0, JobInput::Source);
+        f.set(JobInput::Source, String::new());
+        f.as_needed = true;
+        f.set(JobInput::Hours, String::new());
+        f.set(JobInput::Kg, String::new());
+        assert!(f.build(None, 0).unwrap().as_needed);
+    }
+
+    #[test]
+    fn add_form_guesses_the_model() {
+        assert_eq!(
+            AddForm::new(Some("MK4S".into())).model.as_deref(),
+            Some("prusa-mk4")
+        );
+        assert_eq!(AddForm::new(Some("Ender".into())).model, None);
+    }
+}

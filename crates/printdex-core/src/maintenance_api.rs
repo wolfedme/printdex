@@ -105,7 +105,7 @@ impl HistoryEntry {
     }
 }
 
-fn prints_of<'a>(prints: &'a [LoggedPrint], key: &str) -> Vec<PrintUse> {
+fn prints_of(prints: &[LoggedPrint], key: &str) -> Vec<PrintUse> {
     prints
         .iter()
         .filter(|p| p.printer_key == key)

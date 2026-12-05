@@ -270,6 +270,8 @@ pub enum Pr {
     Unmark(AttemptId),
     /// Spool rows worked out from the sliced file and the drawer.
     Prefill(Vec<PrefillRow>),
+    /// The duration to start a new log with, and where it comes from.
+    DurationPrefill(Option<(u32, printdex_core::DurationSource)>),
     SpoolPick(usize, SpoolId),
     SpoolGrams(usize, String),
     AddSpoolRow,
@@ -440,7 +442,24 @@ impl App {
             return Task::none();
         };
         Task::perform(
-            async move { engine.printers().await.unwrap_or_default() },
+            async move {
+                // Added printers first, then names from the print log.
+                let mut names: Vec<String> = engine
+                    .maintenance()
+                    .await
+                    .map(|m| m.printers.into_iter().map(|p| p.printer.name).collect())
+                    .unwrap_or_default();
+                for n in engine.printers().await.unwrap_or_default() {
+                    let key = printdex_core::maintenance::name_key(&n);
+                    if !names
+                        .iter()
+                        .any(|x| printdex_core::maintenance::name_key(x) == key)
+                    {
+                        names.push(n);
+                    }
+                }
+                names
+            },
             |p| Message::Prints(Pr::Printers(p)),
         )
     }
@@ -508,10 +527,19 @@ impl App {
                 self.prints.form_for = Some(id);
                 self.motion.panel_opened(std::time::Instant::now());
                 let prefill = match (msg_is_log, self.engine.clone()) {
-                    (true, Some(engine)) => Task::perform(
-                        async move { engine.usage_prefill(id, &[]).await.unwrap_or_default() },
-                        |rows| Message::Prints(Pr::Prefill(rows)),
-                    ),
+                    (true, Some(engine)) => {
+                        let e2 = engine.clone();
+                        Task::batch([
+                            Task::perform(
+                                async move { engine.usage_prefill(id, &[]).await.unwrap_or_default() },
+                                |rows| Message::Prints(Pr::Prefill(rows)),
+                            ),
+                            Task::perform(
+                                async move { e2.duration_estimate(id, &[]).await.ok().flatten() },
+                                |d| Message::Prints(Pr::DurationPrefill(d)),
+                            ),
+                        ])
+                    }
                     _ => Task::none(),
                 };
                 Task::batch([self.load_printers(), focus, prefill, line])
@@ -593,6 +621,9 @@ impl App {
                         Input::NewNote => &mut f.new_note,
                     };
                     *slot = value;
+                    if field == Input::Duration {
+                        f.duration_from = None;
+                    }
                     f.error = None;
                 }
                 Task::none()
@@ -600,6 +631,12 @@ impl App {
             Pr::Notes(action) => {
                 if let Some(f) = &mut self.prints.form {
                     f.notes.perform(action);
+                }
+                Task::none()
+            }
+            Pr::DurationPrefill(d) => {
+                if let Some(f) = &mut self.prints.form {
+                    f.apply_duration(d);
                 }
                 Task::none()
             }
@@ -778,6 +815,9 @@ impl App {
                 self.prints.toast = Some(toast);
                 Task::batch([
                     back,
+                    // The print may have brought maintenance due.
+                    self.load_printers_page(),
+                    self.check_newly_due(),
                     Task::perform(tokio::time::sleep(TOAST), move |()| {
                         Message::Prints(Pr::HideToast(seq))
                     }),

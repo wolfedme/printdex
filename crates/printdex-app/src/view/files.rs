@@ -174,6 +174,23 @@ pub fn toast(app: &App, p: Palette) -> Option<Element<'_, Message>> {
             }
             (r.into(), true)
         }
+        (None, None) if app.visible_printers_toast().is_some() => {
+            let d = app.visible_printers_toast()?;
+            let mut r = row![
+                text(d.text.clone())
+                    .size(theme::SIZE_CAPTION)
+                    .width(Length::Fill),
+            ]
+            .spacing(theme::S4)
+            .align_y(Alignment::Center);
+            if d.undo.is_some() {
+                r = r.push(undo_button(
+                    p,
+                    Message::Printers(crate::printers_ui::Px::Undo),
+                ));
+            }
+            (r.into(), true)
+        }
         (None, None) => match app.visible_queue_toast() {
             Some(q) => {
                 let mut r = row![

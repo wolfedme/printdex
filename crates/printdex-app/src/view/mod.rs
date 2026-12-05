@@ -12,6 +12,7 @@ mod list;
 mod model;
 mod organize;
 mod preview;
+mod printers;
 mod prints;
 mod queue;
 mod queue_popover;
@@ -73,6 +74,7 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         Screen::Model(_) => model::view(app, p),
         Screen::Settings => settings::view(app, p),
         Screen::Filament => filament::view(app, p),
+        Screen::Printers => printers::view(app, p),
         Screen::Queue => queue::view(app, p),
         Screen::Library => library(app, p),
     };

@@ -125,7 +125,7 @@ pub fn search(query: &str) -> Vec<&'static Preset> {
         .filter_map(|p| {
             let name = name_key(&p.name);
             let aliases: Vec<String> = p.aliases.iter().map(|a| name_key(a)).collect();
-            let rank = if aliases.iter().any(|a| *a == q) || p.key == q {
+            let rank = if aliases.contains(&q) || p.key == q {
                 0
             } else if name.starts_with(&q) || aliases.iter().any(|a| a.starts_with(&q)) {
                 1

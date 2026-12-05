@@ -722,19 +722,18 @@ fn slice_info_seconds(xml: &[u8]) -> Option<u64> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == b"metadata" => {
-                if attr(&e, b"key").as_deref() == Some("prediction") {
-                    if let Some(s) = attr(&e, b"value")
+                if attr(&e, b"key").as_deref() == Some("prediction")
+                    && let Some(s) = attr(&e, b"value")
                         .and_then(|v| v.trim().parse::<f64>().ok())
                         .filter(|v| v.is_finite() && *v > 0.0 && *v < 1e8)
-                    {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            clippy::cast_sign_loss,
-                            reason = "checked positive and bounded"
-                        )]
-                        let s = s.round() as u64;
-                        total = Some(total.unwrap_or(0) + s);
-                    }
+                {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "checked positive and bounded"
+                    )]
+                    let s = s.round() as u64;
+                    total = Some(total.unwrap_or(0) + s);
                 }
             }
             Ok(Event::Eof) | Err(_) => break,

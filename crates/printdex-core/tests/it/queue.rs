@@ -1051,6 +1051,13 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
             .await
             .unwrap();
         for sql in [
+            // Printer maintenance (0018) came later.
+            "DROP TABLE maintenance_notified",
+            "DROP TABLE printer_tombstones",
+            "DROP TABLE maintenance_done",
+            "DROP TABLE printer_readings",
+            "DROP TABLE maintenance_jobs",
+            "DROP TABLE printers",
             "DROP TRIGGER parts_material_ai",
             "DROP TRIGGER parts_material_ad",
             "DROP TRIGGER parts_material_leave",

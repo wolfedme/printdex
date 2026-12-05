@@ -1,0 +1,1398 @@
+//! The Printers screen (printer maintenance design §9, layout A "Hour
+//! rail"): each printer gets a rail of its print hours with a line where
+//! it is now and every hour-based job pinned where it comes due, so how
+//! much printing is left before each job reads at a glance. Due and
+//! coming-up jobs sit under the rail with Done.
+
+use iced::widget::{
+    Space, column, container, pin, responsive, row, scrollable, stack, svg, text, text_input,
+};
+use iced::{Alignment, Color, Element, Length};
+use printdex_core::maintenance::{State, presets};
+use printdex_core::{HistoryEntry, JobView, LastMaintained, PrinterView, UnaddedPrinter};
+
+use super::focus::button;
+use super::widgets::{self, ghost_icon, segmented};
+use crate::app::{App, Message};
+use crate::format::group;
+use crate::i18n::{Arg, t, t_args};
+use crate::icons::{self, Icon};
+use crate::printers_ui::{
+    AddForm, Confirm, CounterForm, DoneForm, JobForm, JobInput, Panel, PrintersUi, Px, RenameForm,
+    every_text, kg_text, left_text, panel_input_id, state_text,
+};
+use crate::theme::{self, Palette};
+
+const CONTENT_MAX: f32 = 1080.0;
+const RAIL_HEIGHT: f32 = 78.0;
+const FIELD_NARROW: f32 = 110.0;
+/// Rail labels closer than this share a lane.
+const LABEL_GAP: f32 = 96.0;
+
+fn px(m: Px) -> Message {
+    Message::Printers(m)
+}
+
+pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
+    let ui = &app.printers;
+    let mut body = column![].spacing(theme::S6);
+    if let Some(e) = &ui.error {
+        body = body.push(
+            container(text(e.clone()).size(theme::SIZE_BODY))
+                .padding([theme::S3, theme::S5])
+                .width(Length::Fill)
+                .style(move |_| p.error_line()),
+        );
+    }
+    if let Some(el) = ui.panel.as_ref().and_then(|panel| panel_view(ui, p, panel)) {
+        body = body.push(el);
+    }
+    let open = ui.open.and_then(|id| ui.printer(id));
+    match open {
+        Some(pv) => body = body.push(detail(ui, p, pv)),
+        None => {
+            for u in &ui.page.unadded {
+                body = body.push(unadded_band(p, u));
+            }
+            if ui.loaded && ui.page.printers.is_empty() && !matches!(ui.panel, Some(Panel::Add(_)))
+            {
+                body = body.push(empty(p, !ui.page.unadded.is_empty()));
+            }
+            for pv in &ui.page.printers {
+                body = body.push(printer_pane(p, pv));
+            }
+            if !ui.page.archived.is_empty() {
+                body = body.push(archived(ui, p));
+            }
+        }
+    }
+    column![
+        toolbar(ui, p),
+        widgets::hairline(p),
+        container(
+            scrollable(
+                container(body)
+                    .max_width(CONTENT_MAX + 2.0 * theme::S8)
+                    .padding([theme::S7, theme::S8]),
+            )
+            .height(Length::Fill)
+            .style(move |_, s| p.scrollbar(s)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| p.ground()),
+    ]
+    .into()
+}
+
+fn toolbar<'a>(ui: &'a PrintersUi, p: Palette) -> Element<'a, Message> {
+    let mut r = row![].spacing(theme::S6).align_y(Alignment::Center);
+    if ui.open.is_some() {
+        r = r.push(
+            button(
+                row![
+                    icons::icon(Icon::ChevronLeft, theme::ICON_DENSE, p.n.ink_2),
+                    text(t("printers-all")).size(theme::SIZE_CAPTION),
+                ]
+                .spacing(theme::S2)
+                .align_y(Alignment::Center),
+            )
+            .padding([3.0, theme::S3])
+            .style(move |_, s| p.button_ghost(s))
+            .on_press(px(Px::Open(None))),
+        );
+    }
+    r = r.push(
+        text(t("printers-title"))
+            .size(theme::SIZE_TITLE)
+            .font(theme::FONT_BOLD)
+            .color(p.n.ink),
+    );
+    let due = ui.due_count();
+    if due > 0 && ui.open.is_none() {
+        r = r.push(
+            text(t_args(
+                "printers-due-count",
+                &[("n", Arg::count(due as u64))],
+            ))
+            .size(theme::SIZE_BODY)
+            .color(p.status.fail),
+        );
+    }
+    r = r.push(Space::new().width(Length::Fill));
+    let empty = ui.loaded && ui.page.printers.is_empty();
+    if !empty {
+        r = r.push(
+            button(
+                row![
+                    icons::icon(Icon::Plus, theme::ICON, p.t.on_primary),
+                    text(t("printers-add")).size(theme::SIZE_BODY),
+                ]
+                .spacing(theme::S3)
+                .align_y(Alignment::Center),
+            )
+            .height(theme::CONTROL_HEIGHT)
+            .padding([7.0, theme::S5])
+            .style(move |_, s| p.button_primary(s))
+            .on_press(px(Px::Add(None))),
+        );
+    }
+    container(r)
+        .padding([theme::S5, theme::S8])
+        .style(move |_| p.bar())
+        .into()
+}
+
+/// "“Ender” printed 3 times but isn't added yet."
+fn unadded_band<'a>(p: Palette, u: &'a UnaddedPrinter) -> Element<'a, Message> {
+    container(
+        row![
+            icons::icon(Icon::Printer, theme::ICON, p.t.accent_ink),
+            text(t_args(
+                "printers-unadded",
+                &[
+                    ("name", Arg::str(u.name.clone())),
+                    ("n", Arg::count(u64::from(u.prints))),
+                ],
+            ))
+            .size(theme::SIZE_BODY)
+            .color(p.n.ink)
+            .width(Length::Fill),
+            button(
+                text(t_args(
+                    "printers-add-named",
+                    &[("name", Arg::str(u.name.clone()))]
+                ))
+                .size(theme::SIZE_CAPTION)
+            )
+            .padding([3.0, theme::S4])
+            .style(move |_, s| p.button_secondary(s))
+            .on_press(px(Px::Add(Some(u.name.clone())))),
+        ]
+        .spacing(theme::S4)
+        .align_y(Alignment::Center),
+    )
+    .padding([theme::S4, theme::S5])
+    .width(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(p.t.accent_soft.into()),
+        border: iced::Border {
+            radius: theme::RADIUS_CONTROL.into(),
+            ..iced::Border::default()
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn empty<'a>(p: Palette, from_log: bool) -> Element<'a, Message> {
+    let mut col = column![
+        icons::icon(Icon::Printer, 40.0, p.n.ink_3),
+        text(t("printers-empty-title"))
+            .size(theme::SIZE_SECTION)
+            .font(theme::FONT_BOLD)
+            .color(p.n.ink),
+        text(t("printers-empty-body"))
+            .size(theme::SIZE_BODY)
+            .color(p.n.ink_2)
+            .width(Length::Fixed(460.0))
+            .align_x(Alignment::Center),
+    ]
+    .spacing(theme::S4)
+    .align_x(Alignment::Center);
+    if !from_log {
+        col = col.push(
+            button(
+                row![
+                    icons::icon(Icon::Plus, theme::ICON, p.t.on_primary),
+                    text(t("printers-add")).size(theme::SIZE_BODY),
+                ]
+                .spacing(theme::S3)
+                .align_y(Alignment::Center),
+            )
+            .padding([7.0, theme::S5])
+            .style(move |_, s| p.button_primary(s))
+            .on_press(px(Px::Add(None))),
+        );
+    }
+    container(col)
+        .padding([theme::S9 * 2.0, theme::S8])
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .into()
+}
+
+/// "≈ 412 h" and "3.1 kg · 6 prints estimated".
+fn odometer<'a>(p: Palette, pv: &PrinterView) -> Element<'a, Message> {
+    let hours = pv.total.minutes / 60;
+    let approx = pv.total.estimated > 0;
+    let big = if approx {
+        t_args("printers-hours-approx", &[("h", Arg::str(group(hours)))])
+    } else {
+        t_args("printers-hours", &[("h", Arg::str(group(hours)))])
+    };
+    let mut facts: Vec<String> = Vec::new();
+    if pv.since_added.grams > 0 {
+        facts.push(t_args(
+            "printers-kg-since",
+            &[(
+                "kg",
+                Arg::str(kg_text(
+                    u32::try_from(pv.since_added.grams).unwrap_or(u32::MAX),
+                )),
+            )],
+        ));
+    }
+    if approx {
+        facts.push(t_args(
+            "printers-estimated",
+            &[("n", Arg::count(u64::from(pv.total.estimated)))],
+        ));
+    }
+    if let Some(r) = &pv.last_reading {
+        facts.push(t_args(
+            "printers-from-counter",
+            &[("date", Arg::str(widgets::date(r.at)))],
+        ));
+    }
+    row![
+        text(big)
+            .size(theme::SIZE_DISPLAY)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink),
+        text(facts.join(" · "))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_3),
+    ]
+    .spacing(theme::S4)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn pane<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .padding(theme::S6)
+        .width(Length::Fill)
+        .style(move |_| p.pane(false, false))
+        .into()
+}
+
+fn state_pill<'a>(p: Palette, s: State) -> Element<'a, Message> {
+    let (bg, fg) = match s {
+        State::Due => (p.status.fail_soft, p.status.fail),
+        State::Soon => (p.status.partial_soft, p.status.partial),
+        State::Ok => (p.status.ok_soft, p.status.ok),
+        State::WhenNeeded => (p.n.rule_soft, p.n.ink_2),
+    };
+    container(
+        text(state_text(s))
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_STRONG)
+            .color(fg),
+    )
+    .padding([1.0, theme::S4])
+    .style(move |_| container::Style {
+        background: Some(bg.into()),
+        border: iced::Border {
+            radius: theme::RADIUS_CHIP.into(),
+            ..iced::Border::default()
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn state_color(p: Palette, s: State) -> Color {
+    match s {
+        State::Due => p.status.fail,
+        State::Soon => p.status.partial,
+        State::Ok => p.status.ok,
+        State::WhenNeeded => p.n.ink_3,
+    }
+}
+
+/// How far through its interval a job is, as a thin bar.
+fn bar<'a>(p: Palette, jv: &JobView, width: f32) -> Element<'a, Message> {
+    let frac = jv.status.progress.clamp(0.0, 1.0) as f32;
+    let c = state_color(p, jv.status.state);
+    let track = p.n.rule;
+    container(
+        row![
+            container(
+                Space::new()
+                    .height(5)
+                    .width(Length::FillPortion((frac * 1000.0).round().max(1.0) as u16))
+            )
+            .style(move |_| container::Style {
+                background: Some(c.into()),
+                border: iced::Border {
+                    radius: 3.0.into(),
+                    ..iced::Border::default()
+                },
+                ..container::Style::default()
+            }),
+            Space::new()
+                .height(5)
+                .width(Length::FillPortion(((1.0 - frac) * 1000.0).round() as u16)),
+        ]
+        .width(width),
+    )
+    .style(move |_| container::Style {
+        background: Some(track.into()),
+        border: iced::Border {
+            radius: 3.0.into(),
+            ..iced::Border::default()
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn done_button<'a>(p: Palette, jv: &JobView) -> Element<'a, Message> {
+    button(
+        row![
+            icons::icon(Icon::Check, theme::ICON_DENSE, p.n.ink),
+            text(t("printers-done")).size(theme::SIZE_CAPTION),
+        ]
+        .spacing(theme::S2)
+        .align_y(Alignment::Center),
+    )
+    .padding([3.0, theme::S4])
+    .style(move |_, s| p.button_secondary(s))
+    .on_press(px(Px::Done(jv.job.id)))
+    .into()
+}
+
+/// One due or coming-up job: state, title, what's left, bar, Done.
+fn job_line<'a>(p: Palette, jv: &'a JobView) -> Element<'a, Message> {
+    row![
+        container(state_pill(p, jv.status.state)).width(64),
+        button(
+            text(jv.job.title.clone())
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_MEDIUM)
+                .color(p.n.ink)
+        )
+        .padding(0)
+        .style(move |_, _| p.bare())
+        .on_press(px(Px::Open(Some(jv.job.printer))))
+        .width(Length::Fill),
+        text(left_text(jv.status.left))
+            .size(theme::SIZE_CAPTION)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_2),
+        bar(p, jv, 110.0),
+        done_button(p, jv),
+    ]
+    .spacing(theme::S5)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// One printer on the overview: name, hours, rail, due jobs, the rest.
+fn printer_pane<'a>(p: Palette, pv: &'a PrinterView) -> Element<'a, Message> {
+    let id = pv.printer.id;
+    let model = pv
+        .printer
+        .model
+        .as_deref()
+        .and_then(presets::get)
+        .map(|m| m.name.clone())
+        .unwrap_or_default();
+    let head = row![
+        button(
+            text(pv.printer.name.clone())
+                .size(theme::SIZE_SECTION)
+                .font(theme::FONT_BOLD)
+                .color(p.n.ink)
+        )
+        .padding(0)
+        .style(move |_, _| p.bare())
+        .on_press(px(Px::Open(Some(id)))),
+        text(model).size(theme::SIZE_CAPTION).color(p.n.ink_3),
+        Space::new().width(Length::Fill),
+        odometer(p, pv),
+    ]
+    .spacing(theme::S4)
+    .align_y(Alignment::Center);
+
+    let mut col = column![head].spacing(theme::S4);
+    if pv
+        .jobs
+        .iter()
+        .any(|j| j.job.every.hours.is_some() && j.job.scheduled())
+    {
+        col = col.push(rail(p, pv));
+    }
+    let urgent: Vec<&JobView> = pv
+        .jobs
+        .iter()
+        .filter(|j| matches!(j.status.state, State::Due | State::Soon))
+        .collect();
+    if !urgent.is_empty() {
+        let mut list = column![].spacing(theme::S3);
+        for jv in urgent {
+            list = list.push(job_line(p, jv));
+        }
+        col = col.push(widgets::hairline(p)).push(list);
+    }
+    col = col.push(footer(p, pv));
+    pane(p, col)
+}
+
+/// Date-only jobs coming next, and how many are fine.
+fn footer<'a>(p: Palette, pv: &'a PrinterView) -> Element<'a, Message> {
+    let by_date: Vec<String> = pv
+        .jobs
+        .iter()
+        .filter(|j| j.status.state == State::Ok && j.job.every.hours.is_none() && j.job.scheduled())
+        .take(2)
+        .map(|j| format!("{} {}", j.job.title, left_text(j.status.left)))
+        .collect();
+    let mut r = row![].spacing(theme::S4).align_y(Alignment::Center);
+    if !by_date.is_empty() {
+        r = r.push(
+            text(t_args(
+                "printers-next-by-date",
+                &[("jobs", Arg::str(by_date.join(" · ")))],
+            ))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_2),
+        );
+    }
+    r = r.push(Space::new().width(Length::Fill));
+    r = r.push(
+        text(t_args(
+            "printers-rest",
+            &[
+                ("ok", Arg::count(pv.count(State::Ok) as u64)),
+                ("needed", Arg::count(pv.count(State::WhenNeeded) as u64)),
+            ],
+        ))
+        .size(theme::SIZE_CAPTION)
+        .color(p.n.ink_3),
+    );
+    r = r.push(
+        button(text(t("printers-details")).size(theme::SIZE_CAPTION))
+            .padding([3.0, theme::S4])
+            .style(move |_, s| p.button_ghost(s))
+            .on_press(px(Px::Open(Some(pv.printer.id)))),
+    );
+    r.into()
+}
+
+/// A job on the rail.
+#[derive(Clone)]
+struct Mark {
+    title: String,
+    /// Print hours until due; negative when overdue.
+    left_h: f32,
+    color: Color,
+}
+
+fn hex(c: Color) -> String {
+    let [r, g, b, _] = c.into_rgba8();
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// The hour rail: now in the accent, past and future to scale, each
+/// hour-based job pinned where it comes due.
+fn rail<'a>(p: Palette, pv: &PrinterView) -> Element<'a, Message> {
+    let marks: Vec<Mark> = pv
+        .jobs
+        .iter()
+        .filter(|j| j.job.scheduled())
+        .filter_map(|j| {
+            let h = j.job.every.hours?;
+            let left = h as f32 - j.used.minutes as f32 / 60.0;
+            Some(Mark {
+                title: j.job.title.clone(),
+                left_h: left,
+                color: state_color(p, j.status.state),
+            })
+        })
+        .collect();
+    let now_h = pv.total.minutes / 60;
+    // Ahead: enough to show every job, in steps of 50 h; behind: a quarter.
+    let ahead = marks
+        .iter()
+        .map(|m| m.left_h)
+        .fold(150.0_f32, f32::max)
+        .min(2000.0);
+    let ahead = (ahead / 50.0).ceil() * 50.0;
+    let behind = (ahead / 4.0 / 10.0).ceil() * 10.0;
+    let span = ahead + behind;
+    let approx = pv.total.estimated > 0;
+    responsive(move |size| {
+        let w = size.width.max(200.0);
+        let x_of = |h: f32| ((h + behind) / span).clamp(0.0, 1.0) * (w - 16.0) + 8.0;
+        let line_y = 44.0;
+        let now_x = x_of(0.0);
+        let mut svg_s = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{RAIL_HEIGHT}" viewBox="0 0 {w} {RAIL_HEIGHT}">"#
+        );
+        svg_s += &format!(
+            r#"<rect x="8" y="{}" width="{}" height="3" rx="1.5" fill="{}"/>"#,
+            line_y - 1.5,
+            w - 16.0,
+            hex(p.n.rule)
+        );
+        // Overdue stretch behind now.
+        let overdue = marks
+            .iter()
+            .map(|m| m.left_h)
+            .fold(0.0_f32, f32::min);
+        if overdue < 0.0 {
+            let x0 = x_of(overdue);
+            svg_s += &format!(
+                r#"<rect x="{x0}" y="{}" width="{}" height="3" rx="1.5" fill="{}" fill-opacity="0.55"/>"#,
+                line_y - 1.5,
+                (now_x - x0).max(0.0),
+                hex(p.status.fail)
+            );
+        }
+        svg_s += &format!(
+            r#"<rect x="{}" y="10" width="2" height="{}" fill="{}"/>"#,
+            now_x - 1.0,
+            line_y + 4.0 - 10.0,
+            hex(p.t.accent)
+        );
+        for m in &marks {
+            let x = x_of(m.left_h);
+            svg_s += &format!(
+                r#"<circle cx="{x}" cy="{line_y}" r="7" fill="{}" stroke="{}" stroke-width="2"/>"#,
+                hex(m.color),
+                hex(p.t.surface)
+            );
+        }
+        svg_s += "</svg>";
+        let mut layers = stack![
+            svg(svg::Handle::from_memory(svg_s.into_bytes()))
+                .width(w)
+                .height(RAIL_HEIGHT)
+        ];
+        // Tick labels every quarter of the span.
+        let step = (span / 5.0 / 50.0).ceil().max(1.0) * 50.0;
+        let mut h = -((behind / step).floor() * step);
+        while h <= ahead {
+            if h.abs() > 1.0 {
+                let label = if h > 0.0 {
+                    format!("+{h:.0} h")
+                } else {
+                    format!("{h:.0} h")
+                };
+                layers = layers.push(
+                    pin(text(label)
+                        .size(theme::SIZE_DATA)
+                        .font(theme::FONT_DATA)
+                        .color(p.n.ink_3))
+                    .x((x_of(h) - 16.0).clamp(0.0, w - 44.0))
+                    .y(line_y + 8.0),
+                );
+            }
+            h += step;
+        }
+        // Now, above the line.
+        let now_label = if approx {
+            format!("≈ {} h", group(now_h))
+        } else {
+            format!("{} h", group(now_h))
+        };
+        layers = layers.push(
+            pin(container(
+                text(now_label)
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.t.accent_ink),
+            )
+            .padding([0.0, 5.0])
+            .style(move |_| container::Style {
+                background: Some(p.t.accent_soft.into()),
+                border: iced::Border {
+                    radius: 6.0.into(),
+                    ..iced::Border::default()
+                },
+                ..container::Style::default()
+            }))
+            .x((now_x + 6.0).min(w - 70.0))
+            .y(0.0),
+        );
+        // Job names above their marks, in two lanes so close ones don't
+        // collide; a third that would is left to the list below.
+        let mut sorted: Vec<&Mark> = marks.iter().collect();
+        sorted.sort_by(|a, b| a.left_h.total_cmp(&b.left_h));
+        let mut lanes = [f32::MIN, f32::MIN];
+        for m in sorted {
+            let x = x_of(m.left_h);
+            let Some(lane) = lanes.iter().position(|end| x - end >= LABEL_GAP) else {
+                continue;
+            };
+            lanes[lane] = x;
+            let label: String = m.title.chars().take(18).collect();
+            let label = if m.title.chars().count() > 18 {
+                format!("{}…", label.trim_end())
+            } else {
+                label
+            };
+            layers = layers.push(
+                pin(text(label).size(theme::SIZE_DATA).color(p.n.ink_2))
+                    .x((x - 40.0).clamp(0.0, w - 110.0))
+                    .y(if lane == 0 { 24.0 } else { 12.0 }),
+            );
+        }
+        container(layers).height(RAIL_HEIGHT).into()
+    })
+    .height(RAIL_HEIGHT)
+    .into()
+}
+
+/// One printer in full: every job, its history and its settings.
+fn detail<'a>(ui: &'a PrintersUi, p: Palette, pv: &'a PrinterView) -> Element<'a, Message> {
+    let id = pv.printer.id;
+    let model = pv.printer.model.as_deref().and_then(presets::get);
+    let mut actions = row![
+        ghost_icon(p, Icon::Clock, t("printers-counter"), px(Px::Counter(id))),
+        ghost_icon(p, Icon::Wrench, t("printers-new-job"), px(Px::NewJob(id))),
+        ghost_icon(p, Icon::Rename, t("printers-rename"), px(Px::Rename(id))),
+    ]
+    .spacing(theme::S1)
+    .align_y(Alignment::Center);
+    if model.is_some() {
+        actions = actions.push(ghost_icon(
+            p,
+            Icon::Undo,
+            t("printers-reset"),
+            px(Px::Ask(Confirm::Reset(id))),
+        ));
+    }
+    actions = actions
+        .push(ghost_icon(
+            p,
+            Icon::Backup,
+            t("printers-archive"),
+            px(Px::Archive(id, true)),
+        ))
+        .push(ghost_icon(
+            p,
+            Icon::Remove,
+            t("printers-delete"),
+            px(Px::Ask(Confirm::DeletePrinter(id))),
+        ));
+    let head = row![
+        column![
+            text(pv.printer.name.clone())
+                .size(theme::SIZE_DISPLAY)
+                .font(theme::FONT_BOLD)
+                .color(p.n.ink),
+            text(
+                model
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| t("printers-no-model"))
+            )
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_3),
+        ]
+        .spacing(theme::S1),
+        Space::new().width(Length::Fill),
+        odometer(p, pv),
+        actions,
+    ]
+    .spacing(theme::S5)
+    .align_y(Alignment::Center);
+    let mut col = column![head].spacing(theme::S6);
+    if pv.preset_updated {
+        col = col.push(
+            text(t("printers-preset-updated"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.t.accent_ink),
+        );
+    }
+    if pv
+        .jobs
+        .iter()
+        .any(|j| j.job.every.hours.is_some() && j.job.scheduled())
+    {
+        col = col.push(rail(p, pv));
+    }
+    for state in [State::Due, State::Soon, State::Ok, State::WhenNeeded] {
+        let jobs: Vec<&JobView> = pv.jobs.iter().filter(|j| j.status.state == state).collect();
+        if jobs.is_empty() {
+            continue;
+        }
+        let mut group = column![
+            text(state_text(state))
+                .size(theme::SIZE_GROUP)
+                .font(theme::FONT_STRONG)
+                .color(p.n.ink_3)
+        ]
+        .spacing(theme::S3);
+        for jv in jobs {
+            group = group.push(job_card(p, jv));
+        }
+        col = col.push(group);
+    }
+    if pv.jobs.is_empty() {
+        col = col.push(
+            text(t("printers-no-jobs"))
+                .size(theme::SIZE_BODY)
+                .color(p.n.ink_2),
+        );
+    }
+    col = col.push(history(ui, p));
+    pane(p, col)
+}
+
+/// A job in the detail: what to do, how often, where it stands.
+fn job_card<'a>(p: Palette, jv: &'a JobView) -> Element<'a, Message> {
+    let j = &jv.job;
+    let mut info = column![
+        row![
+            text(j.title.clone())
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_MEDIUM)
+                .color(p.n.ink),
+            text(every_text(j))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        ]
+        .spacing(theme::S4)
+        .align_y(Alignment::Center)
+    ]
+    .spacing(theme::S1)
+    .width(Length::Fill);
+    if !j.how_to.is_empty() {
+        info = info.push(
+            text(j.how_to.clone())
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_2),
+        );
+    }
+    let last = match jv.last_done {
+        Some(at) => t_args(
+            "printers-last-done",
+            &[("date", Arg::str(widgets::date(at)))],
+        ),
+        None => t("printers-never-done"),
+    };
+    let mut meta_row = row![text(last).size(theme::SIZE_CAPTION).color(p.n.ink_3)]
+        .spacing(theme::S4)
+        .align_y(Alignment::Center);
+    if let Some(url) = j.source_url.clone() {
+        meta_row = meta_row.push(
+            button(
+                row![
+                    text(t("printers-guide"))
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.t.accent_ink),
+                    icons::icon(Icon::ExternalLink, theme::ICON_CHIP, p.t.accent_ink),
+                ]
+                .spacing(theme::S2)
+                .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(move |_, _| p.bare())
+            .on_press(Message::OpenUrl(url)),
+        );
+    }
+    info = info.push(meta_row);
+    let mut r = row![info].spacing(theme::S5).align_y(Alignment::Center);
+    if j.scheduled() {
+        r = r
+            .push(
+                text(left_text(jv.status.left))
+                    .size(theme::SIZE_CAPTION)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink_2),
+            )
+            .push(bar(p, jv, 90.0));
+    }
+    r = r
+        .push(done_button(p, jv))
+        .push(ghost_icon(
+            p,
+            Icon::Clock,
+            t("printers-done-earlier"),
+            px(Px::DoneEarlier(j.id)),
+        ))
+        .push(ghost_icon(
+            p,
+            Icon::Rename,
+            t("printers-edit-job"),
+            px(Px::EditJob(j.id)),
+        ))
+        .push(ghost_icon(
+            p,
+            Icon::Remove,
+            t("printers-remove-job"),
+            px(Px::Ask(Confirm::RemoveJob(j.id))),
+        ));
+    container(r)
+        .padding([theme::S4, theme::S5])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(p.t.tray.into()),
+            border: iced::Border {
+                radius: theme::RADIUS_CONTROL.into(),
+                ..iced::Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn history<'a>(ui: &'a PrintersUi, p: Palette) -> Element<'a, Message> {
+    let mut col = column![
+        text(t("printers-history"))
+            .size(theme::SIZE_GROUP)
+            .font(theme::FONT_STRONG)
+            .color(p.n.ink_3)
+    ]
+    .spacing(theme::S2);
+    if ui.history.is_empty() {
+        col = col.push(
+            text(t("printers-history-empty"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        );
+    }
+    for e in ui.history.iter().take(50) {
+        let (what, remove) = match e {
+            HistoryEntry::Done { done, title } => (
+                if done.note.is_empty() {
+                    t_args("printers-history-done", &[("job", Arg::str(title.clone()))])
+                } else {
+                    t_args(
+                        "printers-history-done-note",
+                        &[
+                            ("job", Arg::str(title.clone())),
+                            ("note", Arg::str(done.note.clone())),
+                        ],
+                    )
+                },
+                px(Px::RemoveDone(done.id)),
+            ),
+            HistoryEntry::Reading(r) => (
+                t_args(
+                    "printers-history-reading",
+                    &[("h", Arg::str(group(r.minutes / 60)))],
+                ),
+                px(Px::RemoveReading(r.id)),
+            ),
+        };
+        col = col.push(
+            row![
+                text(widgets::date(e.at()))
+                    .size(theme::SIZE_CAPTION)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink_3)
+                    .width(110),
+                text(what)
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.n.ink_2)
+                    .width(Length::Fill),
+                ghost_icon(p, Icon::Remove, t("printers-history-remove"), remove),
+            ]
+            .spacing(theme::S4)
+            .align_y(Alignment::Center),
+        );
+    }
+    col.into()
+}
+
+fn archived<'a>(ui: &'a PrintersUi, p: Palette) -> Element<'a, Message> {
+    let mut r = row![
+        text(t("printers-archived"))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_3)
+    ]
+    .spacing(theme::S4)
+    .align_y(Alignment::Center);
+    for a in &ui.page.archived {
+        r = r.push(
+            button(
+                text(t_args(
+                    "printers-unarchive",
+                    &[("name", Arg::str(a.name.clone()))],
+                ))
+                .size(theme::SIZE_CAPTION),
+            )
+            .padding([3.0, theme::S4])
+            .style(move |_, s| p.button_ghost(s))
+            .on_press(px(Px::Archive(a.id, false))),
+        );
+    }
+    r.into()
+}
+
+// -------------------------------------------------------------------------
+// Panels
+
+fn panel_box<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .padding(theme::S5)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            border: iced::Border {
+                color: p.n.edge,
+                width: 1.0,
+                radius: theme::RADIUS_CONTROL.into(),
+            },
+            background: Some(p.t.surface.into()),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn save_cancel<'a>(p: Palette, save: String) -> Element<'a, Message> {
+    row![
+        button(text(save).size(theme::SIZE_BODY))
+            .padding([5.0, theme::S5])
+            .style(move |_, s| p.button_primary(s))
+            .on_press(px(Px::Save)),
+        button(text(t("printers-cancel")).size(theme::SIZE_BODY))
+            .padding([5.0, theme::S5])
+            .style(move |_, s| p.button_ghost(s))
+            .on_press(px(Px::Cancel)),
+    ]
+    .spacing(theme::S3)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn error_text<'a>(p: Palette, e: &str) -> Element<'a, Message> {
+    text(e.to_owned())
+        .size(theme::SIZE_CAPTION)
+        .color(p.status.fail)
+        .into()
+}
+
+#[expect(clippy::too_many_arguments, reason = "one labelled field")]
+fn field<'a>(
+    p: Palette,
+    label: String,
+    value: &str,
+    hint: &str,
+    unit: Option<String>,
+    error: bool,
+    first: bool,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    let mut inp = text_input(hint, value);
+    if first {
+        inp = inp.id(panel_input_id());
+    }
+    let inp = inp
+        .on_input(on_input)
+        .on_submit(px(Px::Save))
+        .size(theme::SIZE_BODY)
+        .padding([6.0, theme::S4])
+        .style(move |_, status| {
+            let mut s = p.search_field(status);
+            if error {
+                s.border.color = p.status.fail;
+                s.border.width = 1.5;
+            }
+            s
+        });
+    let mut r = row![inp].spacing(theme::S2).align_y(Alignment::Center);
+    if let Some(u) = unit {
+        r = r.push(
+            text(u)
+                .size(theme::SIZE_CAPTION)
+                .font(theme::FONT_DATA)
+                .color(p.n.ink_3),
+        );
+    }
+    column![text(label).size(theme::SIZE_DATA).color(p.n.ink_2), r]
+        .spacing(theme::S1)
+        .into()
+}
+
+fn title<'a>(p: Palette, s: String) -> Element<'a, Message> {
+    text(s)
+        .size(theme::SIZE_SECTION)
+        .font(theme::FONT_BOLD)
+        .color(p.n.ink)
+        .into()
+}
+
+fn panel_view<'a>(
+    ui: &'a PrintersUi,
+    p: Palette,
+    panel: &'a Panel,
+) -> Option<Element<'a, Message>> {
+    Some(match panel {
+        Panel::Add(f) => add_panel(p, f),
+        Panel::Job(f) => job_panel(p, f),
+        Panel::DoneEarlier(f) => done_panel(ui, p, f),
+        Panel::Counter(f) => counter_panel(p, f),
+        Panel::Rename(f) => rename_panel(ui, p, f),
+        Panel::Confirm(c) => confirm_panel(ui, p, *c)?,
+    })
+}
+
+fn add_panel<'a>(p: Palette, f: &'a AddForm) -> Element<'a, Message> {
+    let mut models = row![].spacing(theme::S3).align_y(Alignment::Center);
+    let shown: Vec<&presets::Preset> = presets::search(&f.query).into_iter().take(8).collect();
+    for m in &shown {
+        let on = f.model.as_deref() == Some(m.key.as_str());
+        models = models.push(
+            button(
+                text(m.name.clone())
+                    .size(theme::SIZE_CAPTION)
+                    .font(theme::FONT_MEDIUM),
+            )
+            .padding([3.0, 10.0])
+            .style(move |_, s| p.quick_filter(on, s))
+            .on_press(px(Px::AddModel(Some(m.key.clone())))),
+        );
+    }
+    models = models.push(
+        button(text(t("printers-model-none")).size(theme::SIZE_CAPTION))
+            .padding([3.0, 10.0])
+            .style(move |_, s| p.quick_filter(f.model.is_none(), s))
+            .on_press(px(Px::AddModel(None))),
+    );
+    let jobs_hint = match f.model.as_deref().and_then(presets::get) {
+        Some(m) => t_args(
+            "printers-model-jobs",
+            &[
+                ("n", Arg::count(m.jobs.len() as u64)),
+                (
+                    "source",
+                    Arg::str(if m.suggested {
+                        t("printers-model-suggested")
+                    } else {
+                        m.maker.clone()
+                    }),
+                ),
+            ],
+        ),
+        None => t("printers-model-none-hint"),
+    };
+    let mut col = column![
+        title(p, t("printers-add-title")),
+        row![
+            container(field(
+                p,
+                t("printers-name"),
+                &f.name,
+                "MK4",
+                None,
+                false,
+                true,
+                |s| px(Px::AddName(s)),
+            ))
+            .width(220),
+            container(field(
+                p,
+                t("printers-model"),
+                &f.query,
+                &t("printers-model-search"),
+                None,
+                false,
+                false,
+                |s| px(Px::AddQuery(s)),
+            ))
+            .width(220),
+        ]
+        .spacing(theme::S5)
+        .align_y(Alignment::End),
+        models.wrap().vertical_spacing(theme::S3),
+        text(jobs_hint).size(theme::SIZE_CAPTION).color(p.n.ink_3),
+        row![
+            text(t("printers-last-maintained"))
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_MEDIUM)
+                .color(p.n.ink),
+            segmented(
+                p,
+                &[
+                    (LastMaintained::Today, None, Some(t("printers-last-today"))),
+                    (
+                        LastMaintained::Unknown,
+                        None,
+                        Some(t("printers-last-unknown"))
+                    ),
+                ],
+                f.last,
+                |l| px(Px::AddLast(l)),
+            ),
+        ]
+        .spacing(theme::S5)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(theme::S5);
+    if let Some(e) = &f.error {
+        col = col.push(error_text(p, e));
+    }
+    col = col.push(save_cancel(p, t("printers-add-save")));
+    panel_box(p, col)
+}
+
+fn job_panel<'a>(p: Palette, f: &'a JobForm) -> Element<'a, Message> {
+    let err = |x: JobInput| f.error.as_ref().is_some_and(|(e, _)| *e == x);
+    let input = |x: JobInput| move |s| px(Px::JobInput(x, s));
+    let mut col = column![
+        title(
+            p,
+            if f.id.is_some() {
+                t("printers-edit-job-title")
+            } else {
+                t("printers-new-job-title")
+            }
+        ),
+        field(
+            p,
+            t("printers-job-title"),
+            &f.title,
+            &t("printers-job-title-hint"),
+            None,
+            err(JobInput::Title),
+            true,
+            input(JobInput::Title),
+        ),
+        field(
+            p,
+            t("printers-job-how"),
+            &f.how_to,
+            &t("printers-job-how-hint"),
+            None,
+            err(JobInput::HowTo),
+            false,
+            input(JobInput::HowTo),
+        ),
+        row![
+            text(t("printers-job-kind"))
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_MEDIUM)
+                .color(p.n.ink),
+            segmented(
+                p,
+                &[
+                    (false, None, Some(t("printers-job-scheduled"))),
+                    (true, None, Some(t("printers-when-needed"))),
+                ],
+                f.as_needed,
+                |v| px(Px::JobAsNeeded(v)),
+            ),
+        ]
+        .spacing(theme::S5)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(theme::S5);
+    if !f.as_needed {
+        col = col.push(
+            column![
+                row![
+                    container(field(
+                        p,
+                        t("printers-job-hours"),
+                        &f.hours,
+                        "200",
+                        Some("h".into()),
+                        err(JobInput::Hours),
+                        false,
+                        input(JobInput::Hours),
+                    ))
+                    .width(FIELD_NARROW),
+                    container(field(
+                        p,
+                        t("printers-job-days"),
+                        &f.days,
+                        "90",
+                        Some(t("printers-unit-days")),
+                        err(JobInput::Days),
+                        false,
+                        input(JobInput::Days),
+                    ))
+                    .width(FIELD_NARROW + 24.0),
+                    container(field(
+                        p,
+                        t("printers-job-kg"),
+                        &f.kg,
+                        "3",
+                        Some("kg".into()),
+                        err(JobInput::Kg),
+                        false,
+                        input(JobInput::Kg),
+                    ))
+                    .width(FIELD_NARROW),
+                ]
+                .spacing(theme::S5)
+                .align_y(Alignment::End),
+                text(t("printers-job-any"))
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.n.ink_3),
+            ]
+            .spacing(theme::S2),
+        );
+    }
+    col = col.push(field(
+        p,
+        t("printers-job-source"),
+        &f.source,
+        "https://",
+        None,
+        err(JobInput::Source),
+        false,
+        input(JobInput::Source),
+    ));
+    if let Some((_, e)) = &f.error {
+        col = col.push(error_text(p, e));
+    }
+    col = col.push(save_cancel(p, t("printers-save")));
+    panel_box(p, col)
+}
+
+fn done_panel<'a>(ui: &'a PrintersUi, p: Palette, f: &'a DoneForm) -> Element<'a, Message> {
+    let job = ui
+        .job(f.job)
+        .map(|(_, j)| j.title.clone())
+        .unwrap_or_default();
+    let mut col = column![
+        title(
+            p,
+            t_args("printers-done-earlier-title", &[("job", Arg::str(job))])
+        ),
+        row![
+            container(field(
+                p,
+                t("printers-done-date"),
+                &f.date,
+                "2026-12-05",
+                None,
+                f.error.is_some(),
+                true,
+                |s| px(Px::Text(s)),
+            ))
+            .width(150),
+            field(
+                p,
+                t("printers-done-note"),
+                &f.note,
+                &t("printers-done-note-hint"),
+                None,
+                false,
+                false,
+                |s| px(Px::Note(s)),
+            ),
+        ]
+        .spacing(theme::S5)
+        .align_y(Alignment::End),
+    ]
+    .spacing(theme::S5);
+    if let Some(e) = &f.error {
+        col = col.push(error_text(p, e));
+    }
+    col = col.push(save_cancel(p, t("printers-done-save")));
+    panel_box(p, col)
+}
+
+fn counter_panel<'a>(p: Palette, f: &'a CounterForm) -> Element<'a, Message> {
+    let mut col = column![
+        title(p, t("printers-counter-title")),
+        text(t("printers-counter-body"))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_2),
+        container(field(
+            p,
+            t("printers-counter-hours"),
+            &f.hours,
+            "1086",
+            Some("h".into()),
+            f.error.is_some(),
+            true,
+            |s| px(Px::Text(s)),
+        ))
+        .width(FIELD_NARROW + 40.0),
+    ]
+    .spacing(theme::S4);
+    if let Some(e) = &f.error {
+        col = col.push(error_text(p, e));
+    }
+    col = col.push(save_cancel(p, t("printers-save")));
+    panel_box(p, col)
+}
+
+fn rename_panel<'a>(ui: &'a PrintersUi, p: Palette, f: &'a RenameForm) -> Element<'a, Message> {
+    let old = ui
+        .printer(f.printer)
+        .map(|v| v.printer.name.clone())
+        .unwrap_or_default();
+    let mut col = column![
+        title(p, t("printers-rename-title")),
+        container(field(
+            p,
+            t("printers-name"),
+            &f.name,
+            "",
+            None,
+            f.error.is_some(),
+            true,
+            |s| px(Px::Text(s)),
+        ))
+        .width(260),
+        iced::widget::checkbox(f.rewrite)
+            .label(t_args("printers-rename-rewrite", &[("old", Arg::str(old))]))
+            .on_toggle(|v| px(Px::RenameRewrite(v)))
+            .text_size(theme::SIZE_BODY)
+            .style(move |_, s| p.checkbox(s)),
+    ]
+    .spacing(theme::S4);
+    if let Some(e) = &f.error {
+        col = col.push(error_text(p, e));
+    }
+    col = col.push(save_cancel(p, t("printers-save")));
+    panel_box(p, col)
+}
+
+fn confirm_panel<'a>(ui: &'a PrintersUi, p: Palette, c: Confirm) -> Option<Element<'a, Message>> {
+    let (question, action) = match c {
+        Confirm::DeletePrinter(id) => (
+            t_args(
+                "printers-delete-confirm",
+                &[("name", Arg::str(ui.printer(id)?.printer.name.clone()))],
+            ),
+            t("printers-delete"),
+        ),
+        Confirm::Reset(id) => (
+            t_args(
+                "printers-reset-confirm",
+                &[("name", Arg::str(ui.printer(id)?.printer.name.clone()))],
+            ),
+            t("printers-reset"),
+        ),
+        Confirm::RemoveJob(j) => (
+            t_args(
+                "printers-remove-job-confirm",
+                &[("job", Arg::str(ui.job(j)?.1.title.clone()))],
+            ),
+            t("printers-remove-job"),
+        ),
+    };
+    let danger = !matches!(c, Confirm::Reset(_));
+    Some(panel_box(
+        p,
+        row![
+            text(question)
+                .size(theme::SIZE_BODY)
+                .color(p.n.ink)
+                .width(Length::Fill),
+            button(text(action).size(theme::SIZE_BODY))
+                .padding([5.0, theme::S5])
+                .style(move |_, s| if danger {
+                    p.button_danger(s)
+                } else {
+                    p.button_primary(s)
+                })
+                .on_press(px(Px::Save)),
+            button(text(t("printers-cancel")).size(theme::SIZE_BODY))
+                .padding([5.0, theme::S5])
+                .style(move |_, s| p.button_ghost(s))
+                .on_press(px(Px::Cancel)),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+    ))
+}

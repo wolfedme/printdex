@@ -17,7 +17,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     // The scope is highlighted only while the library is on screen.
     let on_library = !matches!(
         app.screen,
-        Screen::Settings | Screen::Filament | Screen::Queue
+        Screen::Settings | Screen::Filament | Screen::Printers | Screen::Queue
     );
     let scope = &app.search.query.scope;
     let active = |s: &Scope| {
@@ -362,6 +362,62 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         },
     );
 
+    let on_printers = app.screen == Screen::Printers;
+    let due = app.printers.due_count();
+    let mut printers_row = row![
+        icons::icon(
+            Icon::Printer,
+            theme::ICON,
+            if on_printers {
+                p.t.accent_ink
+            } else {
+                p.n.on_rail_2
+            }
+        ),
+        text(t("sidebar-printers"))
+            .size(theme::SIZE_BODY)
+            .width(Length::Fill),
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
+    if due > 0 {
+        printers_row = printers_row.push(
+            container(
+                text(due.to_string())
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.status.fail),
+            )
+            .padding([0.0, theme::S3])
+            .style(move |_| container::Style {
+                background: Some(p.status.fail_soft.into()),
+                border: iced::Border {
+                    radius: theme::RADIUS_CHIP.into(),
+                    ..iced::Border::default()
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+    let printers = super::widgets::with_tip(
+        p,
+        button(printers_row)
+            .width(Length::Fill)
+            .height(theme::RAIL_ITEM_HEIGHT)
+            .padding([5, 8])
+            .style(move |_, status| p.rail_item(on_printers, status))
+            .on_press(if on_printers {
+                Message::Back
+            } else {
+                Message::OpenPrinters
+            }),
+        if due > 0 {
+            t_args("sidebar-printers-due", &[("n", Arg::count(due as u64))])
+        } else {
+            t("sidebar-printers-tip")
+        },
+    );
+
     let on_settings = app.screen == Screen::Settings;
     let settings = button(
         row![
@@ -396,7 +452,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     });
 
     container(
-        column![groups, foot, queue, filament, settings]
+        column![groups, foot, queue, filament, printers, settings]
             .spacing(theme::S4)
             .height(Length::Fill),
     )

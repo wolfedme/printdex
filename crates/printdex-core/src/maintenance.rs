@@ -217,10 +217,10 @@ pub fn typical_minutes(prints: &[PrintUse]) -> u32 {
     }
     known.sort_unstable();
     let mid = known.len() / 2;
-    if known.len() % 2 == 0 {
-        (known[mid - 1] + known[mid]) / 2
-    } else {
-        known[mid]
+    let upper = known.get(mid).copied().unwrap_or(FALLBACK_PRINT_MIN);
+    match mid.checked_sub(1).and_then(|i| known.get(i)) {
+        Some(lower) if known.len().is_multiple_of(2) => (lower + upper) / 2,
+        _ => upper,
     }
 }
 
