@@ -141,3 +141,42 @@ async fn library_worker_restarts_after_panic() {
     assert!(stopped(&mut rx).is_empty());
     monitor.stop().await;
 }
+
+/// Closing doesn't wait on a sidecar writer that keeps panicking (and
+/// stopped for good): the restore "Restart" stays quick (#165). The data
+/// is in the database either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn close_does_not_hang_on_a_panicking_sidecar_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lib");
+    touch(&root, "Bin/a.stl");
+    let data = dir.path().join("data");
+    let engine = Engine::open(&data).await.unwrap();
+    let lib = engine.add_library(&root, None).await.unwrap();
+    engine
+        .rescan(lib.id, CancellationToken::new())
+        .await
+        .unwrap();
+    let bin = engine.search("Bin", 10).await.unwrap()[0].id;
+    let _guard = faults::arm_panic(TaskName::SidecarWriter, usize::MAX);
+    engine.add_tag(bin, "Gridfinity").await.unwrap();
+    let start = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), engine.close())
+        .await
+        .expect("close returned");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    drop(engine);
+    let again = Engine::open(&data).await.unwrap();
+    assert!(
+        again
+            .search("Gridfinity", 10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.id == bin)
+    );
+}

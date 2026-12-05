@@ -57,7 +57,7 @@ pub fn store_photo(
         return Err(CoreError::PhotoInvalid);
     }
     let mut head = [0_u8; 32];
-    let n = std::fs::File::open(src)
+    let n = crate::fsx::open_regular(src)
         .and_then(|mut f| f.read(&mut head))
         .map_err(io)?;
     let ext = photo_extension(head.get(..n).unwrap_or_default()).ok_or(CoreError::PhotoInvalid)?;

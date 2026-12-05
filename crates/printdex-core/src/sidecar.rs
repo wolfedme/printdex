@@ -510,7 +510,7 @@ fn set_aside_if_broken(path: &Path) -> std::io::Result<()> {
     // Broken: too large, not UTF-8, or not a sidecar. Missing: nothing to
     // do. Any other I/O error is returned, so the write doesn't go over a
     // file that couldn't be looked at.
-    let broken = match std::fs::File::open(path) {
+    let broken = match crate::fsx::open_regular(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
         Ok(f) => {
@@ -568,7 +568,7 @@ fn bytes_too_big(text: &str) -> bool {
 /// Reads a sidecar, refusing files over [`MAX_BYTES`]. Blocking.
 fn read_capped(path: &Path) -> std::io::Result<(String, i64)> {
     use std::io::Read;
-    let f = std::fs::File::open(path)?;
+    let f = crate::fsx::open_regular(path)?;
     let meta = f.metadata()?;
     if meta.len() > MAX_BYTES {
         return Err(std::io::Error::other("sidecar too large"));

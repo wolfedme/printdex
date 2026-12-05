@@ -275,9 +275,18 @@ impl Engine {
         crate::backup::restore::apply_staged(data_dir)?;
         sweep_data_dir(data_dir).await;
         // A share has no shared memory for WAL: use the rollback journal.
-        let kind = options
-            .force_data_kind
-            .unwrap_or_else(|| crate::volume::data_kind(data_dir, &crate::volume::mounts()));
+        // Listing mounts can stall on a hung share: off the runtime (#198).
+        let kind = match options.force_data_kind {
+            Some(kind) => kind,
+            None => {
+                let dir = data_dir.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    crate::volume::data_kind(&dir, &crate::volume::mounts())
+                })
+                .await
+                .unwrap_or(LibraryKind::Local)
+            }
+        };
         let data_on_share = kind == LibraryKind::Network;
         let opened = async {
             let db = Db::open_with(&db_path, crate::db::journal_mode_for(kind)).await?;

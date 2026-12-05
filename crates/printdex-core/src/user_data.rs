@@ -20,6 +20,9 @@ use crate::model_data::{
 /// Most models a bulk edit writes in one transaction.
 pub(crate) const BULK_CHUNK: usize = 1_000;
 
+/// How long [`Engine::close`] waits for queued sidecar writes.
+const CLOSE_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Engine {
     fn changed(&self, id: ModelId) {
         self.sidecars.queue(id);
@@ -508,7 +511,16 @@ impl Engine {
     /// such as the restart after a restore; every clone of this engine
     /// stops working.
     pub async fn close(&self) {
-        self.sidecars.flush().await;
+        // A writer restarting after a panic can wait up to 30 s before it
+        // takes the flush: closing (the restore "Restart") waits a few
+        // seconds at most (#165). Everything is in the database; a sidecar
+        // left behind is rewritten when the next scan finds it older.
+        if tokio::time::timeout(CLOSE_FLUSH_WAIT, self.sidecars.flush())
+            .await
+            .is_err()
+        {
+            tracing::warn!("sidecar writes still pending at close; the next scan catches up");
+        }
         self.db.close().await;
         // Hand the data folder over: the next open may come before every
         // clone of this engine is dropped.
