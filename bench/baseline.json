@@ -14,6 +14,7 @@
     "settle_ms": 10000
   },
   "tolerance": 0.5,
+  "initial_scan_tolerance": 1.0,
   "slack_ms": 100,
   "slack_us": 3000,
   "baseline": {

@@ -31,6 +31,25 @@ pub struct Stamp {
     pub install: Uuid,
 }
 
+/// How far ahead of this install's clock another install's stamps may be.
+pub const MAX_CLOCK_LEAD_MS: i64 = 24 * 60 * 60 * 1000;
+
+impl Stamp {
+    /// This stamp, its wall time held to at most `limit_ms`.
+    #[must_use]
+    pub fn clamped(self, limit_ms: i64) -> Stamp {
+        if self.wall_ms > limit_ms {
+            Stamp {
+                wall_ms: limit_ms,
+                counter: 0,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+}
+
 /// A hybrid logical clock: never goes back, even when the wall clock does,
 /// and moves past every stamp it has seen.
 #[derive(Clone, Debug)]
@@ -530,6 +549,29 @@ mod tests {
 
     fn me() -> Uuid {
         Uuid::from_u128(1)
+    }
+
+    #[test]
+    fn far_future_stamps_are_held_to_the_limit() {
+        let far = Stamp {
+            wall_ms: 9_000_000,
+            counter: 7,
+            install: me(),
+        };
+        let held = far.clamped(1_000);
+        assert_eq!((held.wall_ms, held.counter, held.install), (1_000, 0, me()));
+        let near = Stamp {
+            wall_ms: 900,
+            ..far
+        };
+        assert_eq!(near.clamped(1_000), near);
+        let mut hlc = Hlc::new(Uuid::from_u128(2), None);
+        hlc.observe(far.clamped(1_000));
+        assert_eq!(
+            hlc.tick(500).wall_ms,
+            1_000,
+            "the clock only moved to the limit"
+        );
     }
 
     fn sample() -> Batch {

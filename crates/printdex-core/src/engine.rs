@@ -35,6 +35,16 @@ pub enum LibraryStatus {
     Offline,
 }
 
+/// Like [`folder_status`], from the same single listing: `None` when the
+/// folder is offline, else whether it is empty.
+pub(crate) async fn folder_is_empty(fs: Arc<dyn Fs>, path: PathBuf) -> Option<bool> {
+    let check = tokio::task::spawn_blocking(move || fs.read_dir(&path).map(|e| e.is_empty()));
+    match tokio::time::timeout(STATUS_TIMEOUT, check).await {
+        Ok(Ok(Ok(empty))) => Some(empty),
+        _ => None,
+    }
+}
+
 pub(crate) async fn folder_status(fs: Arc<dyn Fs>, path: PathBuf) -> LibraryStatus {
     let check = tokio::task::spawn_blocking(move || fs.read_dir(&path).is_ok());
     match tokio::time::timeout(STATUS_TIMEOUT, check).await {
@@ -139,11 +149,29 @@ fn lock_unsupported(e: &std::io::Error) -> bool {
     false
 }
 
+/// How often, and how far apart, a busy scan lock is tried again.
+const SCAN_LOCK_RETRIES: u32 = 10;
+const SCAN_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// Takes the cross-process scan lock for library `id`. On a file system
 /// that can't lock, goes on without it (the in-process claim still holds).
 fn scan_lock(data_dir: &Path, id: LibraryId) -> Result<std::fs::File> {
     let (file, path) = lock_file(data_dir, &format!("scan-{id}.lock"))?;
-    match file.try_lock() {
+    // A child process spawned elsewhere (the trash crate runs `osascript`
+    // on macOS) can hold the lock for a moment between fork and exec, so a
+    // busy lock gets a few short retries before it counts as a second
+    // Printdex scanning (#160).
+    let mut tries = 0;
+    let locked = loop {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) if tries < SCAN_LOCK_RETRIES => {
+                tries += 1;
+                std::thread::sleep(SCAN_LOCK_RETRY_DELAY);
+            }
+            other => break other,
+        }
+    };
+    match locked {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::AlreadyScanning(id)),
         Err(std::fs::TryLockError::Error(source)) if lock_unsupported(&source) => {

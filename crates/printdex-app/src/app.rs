@@ -668,19 +668,23 @@ impl App {
             .map(crate::apps::Apps::load_with_status)
             .unwrap_or_default();
         use crate::settings::ConfigStatus as Cs;
-        let settings_kept = options.settings_status == Cs::BrokenKept;
-        let apps_kept = apps_status == Cs::BrokenKept;
-        let config_notice = if settings_kept {
-            Some(t("settings-broken-kept"))
-        } else if apps_kept {
-            Some(t("apps-broken-kept"))
-        } else if matches!(options.settings_status, Cs::SetAside(_)) {
-            Some(t("settings-broken"))
-        } else if matches!(apps_status, Cs::SetAside(_)) {
-            Some(t("apps-broken"))
-        } else {
-            None
+        let settings_kept = options.settings_status.keeps_file();
+        let apps_kept = apps_status.keeps_file();
+        // Both files can be broken at once: say so for each.
+        let notice = |status: &Cs, file: &str| match status {
+            Cs::Ok => None,
+            Cs::SetAside(_) => Some(t(&format!("{file}-broken"))),
+            Cs::BrokenKept => Some(t(&format!("{file}-broken-kept"))),
+            Cs::Unreadable => Some(t(&format!("{file}-unreadable"))),
         };
+        let notices: Vec<String> = [
+            notice(&options.settings_status, "settings"),
+            notice(&apps_status, "apps"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let config_notice = (!notices.is_empty()).then(|| notices.join(". "));
         let settings = options.settings;
         let crash = options.crash.clone();
         let mut search = SearchState::default();
@@ -2717,6 +2721,27 @@ pub(crate) mod tests {
         });
         assert!(!b.settings_kept);
         assert_eq!(b.config_notice, Some(t("settings-broken")));
+        let c = App::new(Options {
+            settings_status: crate::settings::ConfigStatus::Unreadable,
+            ..Options::in_memory(tmp.path().to_path_buf())
+        });
+        assert!(c.settings_kept);
+        assert_eq!(c.config_notice, Some(t("settings-unreadable")));
+    }
+
+    /// Both config files broken at once: the notice names both (#154).
+    #[test]
+    fn two_broken_config_files_are_both_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("apps.toml"), "x = = 1").unwrap();
+        let a = App::new(Options {
+            settings_status: crate::settings::ConfigStatus::SetAside("x".into()),
+            config_dir: Some(tmp.path().to_path_buf()),
+            ..Options::in_memory(tmp.path().to_path_buf())
+        });
+        let notice = a.config_notice.unwrap();
+        assert!(notice.contains(&t("settings-broken")), "{notice}");
+        assert!(notice.contains(&t("apps-broken")), "{notice}");
     }
 
     #[test]

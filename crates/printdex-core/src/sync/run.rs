@@ -848,7 +848,24 @@ impl Engine {
         let space = open.row.id;
         // Records by (model sync id) so each model's rows load once.
         let mut groups: BTreeMap<Option<(Uuid, Uuid)>, Vec<&Record>> = BTreeMap::new();
-        for r in &batch.records {
+        // An install whose clock runs far ahead would win every concurrent
+        // edit and drag this clock along with it: its stamps are held to at
+        // most a day ahead of ours (#154 F7).
+        let limit = crate::time::now_ms().saturating_add(crate::sync::log::MAX_CLOCK_LEAD_MS);
+        let records: Vec<Record> = batch
+            .records
+            .iter()
+            .map(|r| {
+                if r.stamp.wall_ms > limit {
+                    tracing::warn!(install = %r.stamp.install, "a change from another install is stamped far in the future; holding it to a day ahead");
+                }
+                Record {
+                    stamp: r.stamp.clamped(limit),
+                    ..r.clone()
+                }
+            })
+            .collect();
+        for r in &records {
             hlc.observe(r.stamp);
             if r.stamp.install != batch.install && !snapshot {
                 // A batch only carries its writer's own changes.

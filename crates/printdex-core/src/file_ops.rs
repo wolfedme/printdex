@@ -640,6 +640,9 @@ impl Engine {
         let (handle, db) = (tokio::runtime::Handle::current(), self.db.clone());
         let outcome = tokio::task::spawn_blocking(move || {
             let mut done: Vec<How> = Vec::new();
+            // Folders this action made for its targets, removed again
+            // (when still empty) if it rolls back.
+            let mut created: Vec<PathBuf> = Vec::new();
             for (i, s) in work.iter().enumerate() {
                 // Journaled before a copy starts, so that after a crash
                 // `reconcile_ops` knows a copy at the target is ours.
@@ -658,6 +661,7 @@ impl Engine {
                     &work_roots[&s.to_lib],
                     s,
                     &journal_copy,
+                    &mut created,
                 ) {
                     Ok(how) => done.push(how),
                     Err(f) => {
@@ -673,6 +677,7 @@ impl Engine {
                                 stuck.push((j, *how, apart));
                             }
                         }
+                        remove_empty_dirs(&created);
                         return Err((i, f.path, f.err, stuck));
                     }
                 }
@@ -720,6 +725,37 @@ impl Engine {
                         "file action failed; some models could not be put back and stay at their new place"
                     );
                     let _ = self.events.send(EngineEvent::OrganizeChanged);
+                }
+                // A trash that stopped halfway may have taken the sidecar
+                // (it goes first) and left the model: write it again from
+                // the database (#154 F2).
+                if steps[i].how == How::Trash
+                    && steps[i].kind == ModelKind::SingleFile
+                    && self.db.library(steps[i].from_lib).await?.sidecar_enabled
+                {
+                    self.sidecars.queue(steps[i].model);
+                }
+                // Trashed files that could not come back from the trash
+                // (macOS has no restore), and whatever of the failed step
+                // went: the scan brings the database to the disk (#154 F3).
+                if steps[i].how == How::Trash {
+                    let mut by_lib: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
+                    for j in stuck.iter().map(|(j, _, _)| *j).chain([i]) {
+                        by_lib
+                            .entry(steps[j].from_lib)
+                            .or_default()
+                            .push(steps[j].from_rel.clone());
+                    }
+                    drop(writes);
+                    drop(guards);
+                    for (lib, paths) in by_lib {
+                        if let Err(err) = self
+                            .rescan_paths(lib, paths, tokio_util::sync::CancellationToken::new())
+                            .await
+                        {
+                            tracing::warn!(error = %err, "could not rescan after a failed trash");
+                        }
+                    }
                 }
                 return Err(step_error(&path, e, &steps[i]));
             }
@@ -1116,6 +1152,7 @@ fn do_step(
     to_root: &Path,
     s: &Step,
     journal_copy: &dyn Fn() -> io::Result<()>,
+    created: &mut Vec<PathBuf>,
 ) -> Result<How, StepFailure> {
     let from = join_rel(from_root, &s.from_rel);
     let side_from = (s.kind == ModelKind::SingleFile)
@@ -1151,7 +1188,15 @@ fn do_step(
     }
     let to = join_rel(to_root, &s.to_rel);
     if let Some(parent) = to.parent() {
+        // Note which folders are new before making them, deepest last.
+        let mut missing: Vec<PathBuf> = parent
+            .ancestors()
+            .take_while(|a| a.starts_with(to_root) && *a != to_root && !a.exists())
+            .map(Path::to_path_buf)
+            .collect();
+        missing.reverse();
         std::fs::create_dir_all(parent).map_err(|e| (parent.to_path_buf(), e))?;
+        created.extend(missing);
     }
     let others: Vec<(PathBuf, PathBuf)> = if s.kind == ModelKind::SingleFile {
         companions(from_root, &s.from_rel)
@@ -1418,6 +1463,18 @@ fn trash_path(p: &Path) -> io::Result<()> {
         // Safe because only originals whose verified copy is in place are trashed, and the trash keeps them.
         trash::delete(p).map_err(|e| io::Error::other(e.to_string()))
     })
+}
+
+/// Removes the folders in `dirs` (made in that order, parents first)
+/// that are empty, deepest first. A folder something landed in stays.
+fn remove_empty_dirs(dirs: &[PathBuf]) {
+    for d in dirs.iter().rev() {
+        if let Err(e) = std::fs::remove_dir(d)
+            && d.exists()
+        {
+            tracing::debug!(path = %d.display(), error = %e, "kept a folder a rolled-back action made");
+        }
+    }
 }
 
 fn remove_path(p: &Path) -> io::Result<()> {
