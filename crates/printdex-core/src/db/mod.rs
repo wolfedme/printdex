@@ -5,6 +5,7 @@ pub(crate) mod filament;
 pub mod file_ops;
 mod files;
 mod libraries;
+pub mod maintenance;
 mod missing;
 mod models;
 pub(crate) mod numbers;

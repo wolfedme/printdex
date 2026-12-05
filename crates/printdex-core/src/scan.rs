@@ -450,6 +450,9 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
         CoreError::SpoolNotFound => CoreError::SpoolNotFound,
         CoreError::SpoolInUse => CoreError::SpoolInUse,
         CoreError::FilamentValueInvalid(w) => CoreError::FilamentValueInvalid(w),
+        CoreError::PrinterNotFound => CoreError::PrinterNotFound,
+        CoreError::JobNotFound => CoreError::JobNotFound,
+        CoreError::PrinterValueInvalid(w) => CoreError::PrinterValueInvalid(w),
         CoreError::SourceInvalid => CoreError::SourceInvalid,
         CoreError::TextTooLong => CoreError::TextTooLong,
         CoreError::SettingOutOfRange { field, min, max } => CoreError::SettingOutOfRange {

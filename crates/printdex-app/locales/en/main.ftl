@@ -186,6 +186,12 @@ header-match = { $shown } of { $total } models match
 sidebar-settings = Settings
 sidebar-filament = Filament
 sidebar-filament-tip = Your spools and how much is left
+sidebar-printers = Printers
+sidebar-printers-tip = Your printers and their maintenance
+sidebar-printers-due = { $n ->
+    [one] 1 maintenance job due
+   *[other] { $n } maintenance jobs due
+}
 sidebar-filament-low = { $n ->
     [one] 1 filament to reorder
    *[other] { $n } filaments to reorder
@@ -405,6 +411,8 @@ form-outcome-keys = S, P or F
 form-settings-folded = Same settings as the recipe
 form-settings-change = Change
 form-duration-hint = e.g. 2h 15m
+form-duration-from-slicer = From the slicer's estimate
+form-duration-from-last = Same as the last print
 form-prefilled = Filled in from the recipe. Change what you did differently.
 form-printer = Printer
 form-date = Date
@@ -1136,3 +1144,141 @@ queue-empty-title = Nothing in the queue yet
 queue-empty-body = Press Q on a model, or its Queue button, to plan what to print next.
 status-key-reorder = Reorder
 status-key-remove = Remove
+
+## Printers and maintenance
+
+printers-title = Printers
+printers-all = All printers
+printers-add = Add printer
+printers-add-named = Add “{ $name }”
+printers-due-count = { $n ->
+    [one] 1 job due
+   *[other] { $n } jobs due
+}
+printers-unadded = “{ $name }” is in your print log { $n ->
+    [one] once
+   *[other] { $n } times
+} but isn't added yet.
+printers-empty-title = Keep your printers in shape
+printers-empty-body = Add a printer and Printdex counts its print hours from your print log, then tells you when the nozzle, belts or bed need care.
+printers-hours = { $h } h
+printers-hours-approx = ≈ { $h } h
+printers-kg-since = { $kg } kg since added
+printers-estimated = { $n ->
+    [one] 1 print estimated
+   *[other] { $n } prints estimated
+}
+printers-from-counter = from the counter on { $date }
+printers-done = Done
+printers-details = Details
+printers-next-by-date = By date: { $jobs }
+printers-rest = { $ok } OK · { $needed } when needed
+printers-state-due = Due
+printers-state-soon = Soon
+printers-state-ok = OK
+printers-state-when-needed = When needed
+printers-left-hours = { $n ->
+    [one] 1 h left
+   *[other] { $n } h left
+}
+printers-over-hours = { $n ->
+    [one] 1 h over
+   *[other] { $n } h over
+}
+printers-left-days = { $n ->
+    [one] 1 day left
+   *[other] { $n } days left
+}
+printers-over-days = { $n ->
+    [one] 1 day over
+   *[other] { $n } days over
+}
+printers-left-kg = { $kg } kg left
+printers-over-kg = { $kg } kg over
+printers-every = Every { $what }
+printers-every-hours = { $n } h
+printers-every-days = { $n ->
+    [one] day
+   *[other] { $n } days
+}
+printers-every-kg = { $kg } kg
+printers-or = {" or "}
+printers-when-needed = When needed
+printers-counter = Set hour counter
+printers-new-job = New job
+printers-rename = Rename
+printers-reset = Reset to maker's list
+printers-archive = Archive
+printers-delete = Delete printer
+printers-no-model = No model picked
+printers-preset-updated = The maker's list for this model changed since you added it. Reset to see the new one.
+printers-no-jobs = No maintenance jobs yet. Add one with New job.
+printers-last-done = Last done { $date }
+printers-never-done = Not done yet
+printers-guide = Maker's guide
+printers-done-earlier = Done on another day
+printers-edit-job = Edit job
+printers-remove-job = Remove job
+printers-history = History
+printers-history-empty = Nothing done yet.
+printers-history-done = { $job }
+printers-history-done-note = { $job }: { $note }
+printers-history-reading = Hour counter set to { $h } h
+printers-history-remove = Remove from history
+printers-archived = Archived:
+printers-unarchive = { $name }
+printers-cancel = Cancel
+printers-save = Save
+printers-add-title = Add a printer
+printers-name = Name
+printers-model = Model
+printers-model-search = Search models
+printers-model-none = No list
+printers-model-jobs = { $n ->
+    [one] 1 job
+   *[other] { $n } jobs
+} from { $source }
+printers-model-suggested = Printdex's suggestions
+printers-model-none-hint = Starts with no jobs. Add your own.
+printers-last-maintained = Last maintained
+printers-last-today = Today
+printers-last-unknown = Don't know
+printers-add-save = Add printer
+printers-new-job-title = New maintenance job
+printers-edit-job-title = Edit maintenance job
+printers-job-title = What to do
+printers-job-title-hint = Clean the nozzle
+printers-job-how = How
+printers-job-how-hint = Optional: a short how-to
+printers-job-kind = Repeat
+printers-job-scheduled = On a schedule
+printers-job-hours = Print hours
+printers-job-days = Days
+printers-job-kg = Filament
+printers-unit-days = days
+printers-job-any = Due when the first of these is reached.
+printers-job-source = Guide link
+printers-done-earlier-title = When did you do “{ $job }”?
+printers-done-date = Date
+printers-done-note = Note
+printers-done-note-hint = Optional
+printers-done-save = Mark done
+printers-counter-title = Set the hour counter
+printers-counter-body = Type the total print hours your printer shows. Printdex counts on from there.
+printers-counter-hours = Total print hours
+printers-rename-title = Rename printer
+printers-rename-rewrite = Also rename “{ $old }” in the print log
+printers-delete-confirm = Delete { $name } and its maintenance history? Prints in the log stay.
+printers-reset-confirm = Replace { $name }'s jobs with the maker's list? Your own jobs and edits go.
+printers-remove-job-confirm = Remove “{ $job }” and its history?
+printers-done-toast = { $job } marked done
+printers-due-toast = { $job } is due on { $printer }
+printers-due-toast-many = { $n } maintenance jobs are due
+printers-error-name = Give the printer a name.
+printers-error-taken = There's already a printer called { $name }.
+printers-error-title = Say what to do.
+printers-error-number = Type a number, or leave it empty.
+printers-error-interval = Give at least one of print hours, days or filament.
+printers-error-link = Links start with http:// or https://.
+printers-error-date = Type a date like 2026-12-05.
+printers-error-hours = Type the hours, like 1086.

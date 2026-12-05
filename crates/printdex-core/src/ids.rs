@@ -71,6 +71,22 @@ id_type!(
     /// Something that happened to a spool: weighed, used, adjusted, dried.
     SpoolEventId
 );
+id_type!(
+    /// A printer you own (a device on the Printers page).
+    PrinterId
+);
+id_type!(
+    /// A maintenance job on one printer ("Lubricate the X rail").
+    JobId
+);
+id_type!(
+    /// One time a maintenance job was done.
+    DoneId
+);
+id_type!(
+    /// A reading of a printer's own print-hour counter.
+    ReadingId
+);
 
 #[cfg(test)]
 mod tests {

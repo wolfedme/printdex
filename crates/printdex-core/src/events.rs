@@ -70,6 +70,8 @@ pub enum EngineEvent {
     OrganizeChanged,
     /// The filament drawer changed (filaments, spools, weigh-ins, usage).
     FilamentChanged,
+    /// Printers or their maintenance jobs, done records or readings changed.
+    PrintersChanged,
     /// The print queue or a favourite changed.
     QueueChanged,
     /// A missing model was forgotten.

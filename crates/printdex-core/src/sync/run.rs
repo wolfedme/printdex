@@ -537,6 +537,29 @@ impl Engine {
         {
             out.push(None, &ch, hlc, now);
         }
+        // Printers and maintenance: install-wide, in every space.
+        let devices = self.db.maintenance_data().await?;
+        let dev_tombs = self.db.printer_tombstones().await?;
+        let dev_now = super::printers::device_state(&devices);
+        let dev_rows: Vec<FieldRow> = self
+            .db
+            .space_fields(space)
+            .await?
+            .into_iter()
+            .filter(|r| Key::parse(&r.key).is_some_and(|k| k.is_device()))
+            .collect();
+        let dev_deleted = super::printers::deleted_here(&dev_rows, &dev_tombs);
+        for ch in state::diff(&dev_rows, &dev_now)
+            .into_iter()
+            .filter(|c| dev_now.contains_key(&c.key))
+            .chain(
+                state::diff(&dev_deleted, &state::ModelState::new())
+                    .into_iter()
+                    .filter(|c| !dev_now.contains_key(&c.key)),
+            )
+        {
+            out.push(None, &ch, hlc, now);
+        }
         let local_coll_sids: HashSet<Uuid> = coll_ids.values().copied().collect();
 
         for &id in dirty {
@@ -931,6 +954,7 @@ impl Engine {
                     }
                     (Key::Collection { .. }, _) => touched.collections = true,
                     (k, _) if k.is_drawer() => touched.drawer = true,
+                    (k, _) if k.is_device() => touched.devices = true,
                     (_, Some((lib, _))) => {
                         touched.models.insert((lib, sid.unwrap_or_default()));
                     }
@@ -963,6 +987,9 @@ impl Engine {
         // Before models, so recipes can link the filaments.
         if touched.drawer {
             self.apply_drawer(space).await?;
+        }
+        if touched.devices {
+            self.apply_devices(space).await?;
         }
         // Matching: new identities, plus parked ones when asked (first
         // sync, a link, a scan).
@@ -1833,6 +1860,7 @@ struct Touched {
     identities: BTreeSet<(Uuid, Uuid)>,
     collections: bool,
     drawer: bool,
+    devices: bool,
     losers: Vec<Loser>,
 }
 
@@ -2084,7 +2112,8 @@ impl Wanted {
                 | Key::Collection { .. }
                 | Key::Filament { .. }
                 | Key::Spool { .. }
-                | Key::SpoolEvent { .. } => {}
+                | Key::SpoolEvent { .. }
+                | Key::Device { .. } => {}
             }
         }
         w.recipe = match recipe_deleted {
