@@ -109,6 +109,20 @@ fn header(path: &Path) -> Result<Header> {
     })
 }
 
+/// Whether `src` can be stored as a print photo, read only as far as its
+/// header: [`CoreError::PhotoInvalid`] or [`CoreError::PhotoTooLarge`]
+/// when not. Lets a form refuse a photo as soon as it is picked. Blocking.
+pub fn check_photo(src: &Path) -> Result<()> {
+    let meta = std::fs::metadata(src).map_err(|source| CoreError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() || meta.len() > MAX_PHOTO_BYTES {
+        return Err(CoreError::PhotoInvalid);
+    }
+    check_pixels(header(src)?)
+}
+
 /// [`CoreError::PhotoTooLarge`] when the picture is over
 /// [`MAX_PHOTO_PIXELS`], or its decoded pixels over what a display copy
 /// may allocate ([`DECODE_MAX_ALLOC`]; a 16-bit photo takes 6 or 8 bytes

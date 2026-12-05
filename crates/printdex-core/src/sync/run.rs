@@ -709,6 +709,15 @@ impl Engine {
                     r.seq = seq;
                 }
                 self.db.put_fields(space, stamped).await?;
+            } else {
+                // Can't happen (the chunks come from `rows`); if it did, the
+                // rows would be published again next time, so say so.
+                tracing::warn!(
+                    start,
+                    end,
+                    rows = rows.len(),
+                    "sync batch rows out of range; not stamped"
+                );
             }
             since += chunk.len() as u64;
             seq += 1;

@@ -169,6 +169,8 @@ impl ThumbFailure {
 pub(crate) struct Queue {
     pending: VecDeque<ThumbTarget>,
     running: HashSet<ThumbTarget>,
+    /// Jobs whose worker panicked, until the restart that follows.
+    crashed: HashSet<ThumbTarget>,
 }
 
 impl Queue {
@@ -191,6 +193,22 @@ impl Queue {
 
     pub fn done(&mut self, t: ThumbTarget) {
         self.running.remove(&t);
+    }
+
+    /// After a panic ended every worker: the jobs that were running next
+    /// to the one that panicked go back to the front of the queue (#165);
+    /// the one that panicked waits until the app asks for it again, so it
+    /// is not retried in a loop.
+    pub fn restart(&mut self) {
+        let crashed = std::mem::take(&mut self.crashed);
+        let back: Vec<ThumbTarget> = self
+            .running
+            .drain()
+            .filter(|t| !crashed.contains(t) && !self.pending.contains(t))
+            .collect();
+        for t in back.into_iter().rev() {
+            self.pending.push_front(t);
+        }
     }
 
     /// Nothing pending or running: a batch has finished.
@@ -629,11 +647,8 @@ fn lock(q: &Mutex<Queue>) -> std::sync::MutexGuard<'_, Queue> {
 /// them ends the run (the others are aborted with it) and the supervisor
 /// restarts all of them.
 async fn run_workers(inner: Arc<Inner>, n: usize) {
-    // A restart follows a panic: nothing is running any more. The jobs that
-    // were are dropped until the app asks for them again (its visible set
-    // changes), so a model that panics the renderer is not retried in a
-    // loop.
-    lock(&inner.queue).running.clear();
+    // A restart follows a panic: nothing is running any more.
+    lock(&inner.queue).restart();
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..n {
         set.spawn(crate::diagnostics::recovering_future(worker(inner.clone())));
@@ -647,6 +662,21 @@ async fn run_workers(inner: Arc<Inner>, n: usize) {
     }
 }
 
+/// Marks its job crashed when dropped by a panic (not when the worker is
+/// aborted because a sibling panicked).
+struct CrashMark<'a> {
+    inner: &'a Inner,
+    target: ThumbTarget,
+}
+
+impl Drop for CrashMark<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            lock(&self.inner.queue).crashed.insert(self.target);
+        }
+    }
+}
+
 async fn worker(inner: Arc<Inner>) {
     loop {
         crate::fsx::faults::checkpoint(TaskName::Thumbnails);
@@ -656,6 +686,11 @@ async fn worker(inner: Arc<Inner>) {
                 break t;
             }
             notified.await;
+        };
+        // Notes the job if its worker panics (dropped while unwinding).
+        let _crash = CrashMark {
+            inner: &inner,
+            target,
         };
         let outcome = match target {
             ThumbTarget::Part(id) => inner.part(id).await,
@@ -1224,6 +1259,13 @@ mod tests {
         q.set_visible([m(3), m(1), m(4), m(3)]);
         assert_eq!(q.pending(), vec![m(3), m(4)]);
         q.done(m(1));
+        // A restart puts back what ran next to the job that panicked.
+        q.set_visible([m(5), m(6), m(7)]);
+        let (a, b) = (q.next().unwrap(), q.next().unwrap());
+        q.crashed.insert(a);
+        q.restart();
+        assert_eq!(q.pending(), vec![b, m(7)]);
+        assert!(q.running.is_empty() && q.crashed.is_empty());
         q.set_visible([m(1)]);
         assert_eq!(q.pending(), vec![m(1)]);
     }
