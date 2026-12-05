@@ -1816,6 +1816,15 @@ impl App {
                 Task::batch([self.load_libraries(), self.run_search(ticket)])
             }
             EngineEvent::LibraryRemoved(id) => {
+                // A model of that library is gone with it: leave its view
+                // rather than show it as missing (#165).
+                let open_there = matches!(
+                    &self.model,
+                    Some(ModelView::Loaded { detail, .. }) if detail.library_id == id
+                );
+                if open_there && matches!(self.screen, Screen::Model(_)) {
+                    let _ = self.update(Message::Back);
+                }
                 self.libraries.retain(|l| l.id != id);
                 self.sync_picked();
                 self.counts.remove(&id);
@@ -3688,6 +3697,30 @@ mod tests {
         }
     }
 
+    /// Moving into a library the last scan found read-only says so in
+    /// the dialog, with Move off, before anything is tried (#198).
+    #[test]
+    fn move_into_read_only_library_is_refused_in_the_dialog() {
+        use crate::files::{Dialog, Fx};
+        let mut a = app();
+        let lib = Library {
+            read_only: true,
+            ..library("NAS")
+        };
+        a.libraries.push(lib.clone());
+        let h = hit("orc");
+        deliver(&mut a, vec![h.clone()]);
+        let _ = a.update(Message::Select(h.id));
+        let _ = a.update(Message::Files(Fx::MovePicked(Some(lib.path.join("Bins")))));
+        match &a.files.dialog {
+            Some(Dialog::Move { error, folder, .. }) => {
+                assert_eq!(folder, "Bins");
+                assert_eq!(error.as_deref(), Some(t("files-error-read-only").as_str()));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn selection_view_is_linear() {
         let mut a = app();
@@ -4178,6 +4211,26 @@ mod tests {
         assert_eq!(a.selected, Some(h.id));
     }
 
+    /// Removing the library of the open model leaves the model view
+    /// (#165); removing another one doesn't.
+    #[test]
+    fn removing_the_open_models_library_closes_it() {
+        let mut a = app();
+        a.boot = Boot::Ready;
+        let id = ModelId::new();
+        let d = detail(id, &[]);
+        let lib = d.library_id;
+        let _ = a.update(Message::OpenModel(id));
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(d))));
+        let _ = a.update(Message::Engine(EngineEvent::LibraryRemoved(
+            LibraryId::new(),
+        )));
+        assert!(matches!(a.screen, Screen::Model(_)));
+        let _ = a.update(Message::Engine(EngineEvent::LibraryRemoved(lib)));
+        assert_eq!(a.screen, Screen::Library);
+        assert!(a.model.is_none());
+    }
+
     #[test]
     fn view_builds_for_odd_states() {
         // No libraries at all.
@@ -4532,9 +4585,29 @@ mod tests {
         let _ = a.update(Message::Prints(Pr::OpenLog));
         let _ = a.update(Message::Prints(Pr::FileDropped("/tmp/a.png".into())));
         let _ = a.update(Message::Prints(Pr::FileDropped("/tmp/model.stl".into())));
+        // The pick is checked off the UI thread; what passes is attached.
+        let _ = a.update(Message::Prints(Pr::PhotosChecked(
+            vec![PathBuf::from("/tmp/a.png")],
+            None,
+        )));
         assert_eq!(
             a.prints.form.as_ref().unwrap().photos,
             vec![PathBuf::from("/tmp/a.png")]
+        );
+        // A refused photo is named at once (#208).
+        let _ = a.update(Message::Prints(Pr::PhotosChecked(
+            Vec::new(),
+            Some(Arc::new(printdex_core::CoreError::PhotoTooLarge {
+                width: 30_000,
+                height: 30_000,
+            })),
+        )));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.photos.len(), 1);
+        assert!(
+            f.error.as_ref().unwrap().1.contains("30000"),
+            "{:?}",
+            f.error
         );
     }
 

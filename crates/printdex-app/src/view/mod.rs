@@ -184,9 +184,13 @@ fn boot_failed<'a>(p: Palette, dir: &std::path::Path, reason: BootFailure) -> El
             .into()
     };
     let actions: Vec<Element<'a, Message>> = match reason {
-        BootFailure::TooNew | BootFailure::ReadOnly => {
-            vec![button_for("boot-show-folder", BootUx::ShowFolder, true)]
-        }
+        BootFailure::TooNew => vec![button_for("boot-show-folder", BootUx::ShowFolder, true)],
+        // Fixed from outside (permissions, a remount): try again in place
+        // instead of restarting Printdex (#165).
+        BootFailure::ReadOnly => vec![
+            button_for("boot-try-again", BootUx::Retry, true),
+            button_for("boot-show-folder", BootUx::ShowFolder, false),
+        ],
         BootFailure::Corrupt => vec![
             button_for("boot-set-aside", BootUx::SetAside, true),
             button_for("boot-show-folder", BootUx::ShowFolder, false),

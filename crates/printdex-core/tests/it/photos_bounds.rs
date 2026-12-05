@@ -123,6 +123,14 @@ async fn add_photo_refuses_pixel_bomb() {
         other => panic!("expected PhotoTooLarge, got {other:?}"),
     }
     assert!(files_under(&d.path().join("data/photos")).is_empty());
+    // The same answer from the header check a form runs on pick (#208).
+    assert!(matches!(
+        printdex_core::photos::check_photo(&src),
+        Err(CoreError::PhotoTooLarge { .. })
+    ));
+    let small = d.path().join("small.png");
+    write_png(&small, 8, 8);
+    printdex_core::photos::check_photo(&small).unwrap();
 }
 
 #[tokio::test]

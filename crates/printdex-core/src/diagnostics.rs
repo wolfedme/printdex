@@ -218,13 +218,19 @@ fn write_panic_record(
     std::fs::create_dir_all(dir)?;
     let at = unix_ms();
     let backtrace = std::backtrace::Backtrace::force_capture();
-    let (prefix, flag) = if recovered {
-        (RECOVERED_PREFIX, "recovered: yes\n")
+    // A recovered panic was caught and the task restarted: the record
+    // says so, since it goes into Save diagnostics next to real crashes.
+    let (prefix, flag, what) = if recovered {
+        (
+            RECOVERED_PREFIX,
+            "recovered: yes\n",
+            "recovered from a panic",
+        )
     } else {
-        (source.prefix(), "")
+        (source.prefix(), "", "crashed")
     };
     let body = format!(
-        "Printdex {version} crashed\ntime: {at}\n{flag}os: {} {}\nthread: {thread}\nmessage: {}\nlocation: {location}\nbacktrace:\n{backtrace}\n",
+        "Printdex {version} {what}\ntime: {at}\n{flag}os: {} {}\nthread: {thread}\nmessage: {}\nlocation: {location}\nbacktrace:\n{backtrace}\n",
         std::env::consts::OS,
         std::env::consts::ARCH,
         message.replace(['\r', '\n'], " "),
@@ -568,6 +574,10 @@ mod tests {
         assert_eq!(found.len(), 1);
         let text = std::fs::read_to_string(&found[0]).unwrap();
         assert!(text.contains("recovered: yes"), "{text}");
+        assert!(
+            text.contains("recovered from a panic") && !text.contains("crashed"),
+            "{text}"
+        );
         assert!(records_with(dir, CRASH_PREFIX, "rec-boom").is_empty());
     }
 

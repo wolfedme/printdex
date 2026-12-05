@@ -405,7 +405,9 @@ impl App {
                             )
                         },
                         folder,
-                        error: None,
+                        // A library the last scan found read-only is named
+                        // before Move is pressed, not after (#198).
+                        error: lib.read_only.then(|| t("files-error-read-only")),
                     },
                     None => Dialog::Move {
                         ids,

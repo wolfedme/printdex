@@ -325,9 +325,24 @@ fn probe_writable(root: &Path) -> Option<bool> {
         crate::fsx::PROBE_PREFIX,
         std::process::id()
     ));
+    // A probe an earlier scan could not remove goes now (#198). Only the
+    // scan holding this library's lock probes it, so none is in use.
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for e in entries.flatten() {
+            if e.file_name()
+                .to_str()
+                .is_some_and(crate::fsx::is_probe_name)
+            {
+                // Safe because it is our own probe file, named by PROBE_PREFIX.
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     match crate::fsx::durable_write(&probe, b"probe", crate::fsx::Durability::Cache) {
         Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
+            if let Err(e) = std::fs::remove_file(&probe) {
+                tracing::warn!(path = %probe.display(), error = %e, "could not remove the write probe; the next scan tries again");
+            }
             Some(true)
         }
         Err(e)
@@ -1497,6 +1512,25 @@ mod tests {
                 .await,
             0
         );
+    }
+
+    /// A probe an earlier scan left behind is removed by the next one.
+    #[tokio::test]
+    async fn leftover_write_probe_is_removed() {
+        let f = Fixture::new(TREE).await;
+        let left = f.root.join(format!("{}1", crate::fsx::PROBE_PREFIX));
+        fs::write(&left, b"probe").unwrap();
+        assert_eq!(probe_writable(&f.root), Some(true));
+        let probes: Vec<_> = fs::read_dir(&f.root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(crate::fsx::is_probe_name)
+            })
+            .collect();
+        assert!(probes.is_empty(), "{probes:?}");
     }
 
     /// Whether this process can ignore file permissions (root on unix).

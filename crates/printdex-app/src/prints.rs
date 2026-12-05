@@ -227,6 +227,8 @@ pub enum Pr {
     RemoveRecipeNote(usize),
     PickPhotos,
     PhotosPicked(Vec<PathBuf>),
+    /// The picked photos that can be stored, and the first refusal.
+    PhotosChecked(Vec<PathBuf>, Option<Arc<CoreError>>),
     /// The display file for a photo, or `None` when it can't be shown.
     PhotoShown(PathBuf, Option<PathBuf>),
     RemovePendingPhoto(usize),
@@ -602,10 +604,35 @@ impl App {
                 },
                 |p| Message::Prints(Pr::PhotosPicked(p)),
             ),
-            Pr::PhotosPicked(paths) => {
+            // Checked as soon as they are picked, so a photo that is too
+            // large is refused here, not on Save (#208).
+            Pr::PhotosPicked(paths) => Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let mut ok = Vec::new();
+                        let mut refused = None;
+                        for p in paths {
+                            match printdex_core::photos::check_photo(&p) {
+                                Ok(()) => ok.push(p),
+                                Err(e) => {
+                                    refused.get_or_insert(Arc::new(e));
+                                }
+                            }
+                        }
+                        (ok, refused)
+                    })
+                    .await
+                    .unwrap_or_default()
+                },
+                |(ok, refused)| Message::Prints(Pr::PhotosChecked(ok, refused)),
+            ),
+            Pr::PhotosChecked(paths, refused) => {
                 if let Some(f) = &mut self.prints.form
                     && f.mode != FormMode::Recipe
                 {
+                    if let Some(err) = refused.as_deref().and_then(crate::log_form::error_message) {
+                        f.error = Some(err);
+                    }
                     for p in paths {
                         if !f.photos.contains(&p) && f.photos.len() < printdex_core::db::MAX_PHOTOS
                         {
