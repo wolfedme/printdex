@@ -97,7 +97,7 @@ impl Fs for RealFs {
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
         faults::check(Op::Read, path)?;
-        Ok(Box::new(std::fs::File::open(path)?))
+        Ok(Box::new(crate::fsx::open_regular(path)?))
     }
 }
 

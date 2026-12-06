@@ -266,7 +266,7 @@ pub(crate) fn weight_of(format: PrintableFormat, path: &Path, size: u64) -> u32 
 /// Sum of the uncompressed sizes of the `.model` entries of the 3MF at
 /// `path`, as the central directory states them.
 fn threemf_model_bytes(path: &Path) -> Option<u64> {
-    let file = std::fs::File::open(path).ok()?;
+    let file = crate::fsx::open_regular(path).ok()?;
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
     let models: Vec<usize> = (0..zip.len())
         .filter(|&i| {
@@ -799,7 +799,7 @@ fn read_image_capped(path: &Path) -> Result<Vec<u8>, ThumbFailure> {
     use std::io::Read as _;
     crate::fsx::faults::check(crate::fsx::faults::Op::Read, path)
         .map_err(|_| ThumbFailure::Unreadable)?;
-    let file = std::fs::File::open(path).map_err(|_| ThumbFailure::Unreadable)?;
+    let file = crate::fsx::open_regular(path).map_err(|_| ThumbFailure::Unreadable)?;
     let mut bytes = Vec::new();
     file.take(MAX_IMAGE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -850,7 +850,7 @@ async fn budgeted_image_file(
         crate::diagnostics::recovering(|| {
             crate::fsx::faults::check(crate::fsx::faults::Op::Read, &head)
                 .map_err(|_| ThumbFailure::Unreadable)?;
-            let file = std::fs::File::open(&head).map_err(|_| ThumbFailure::Unreadable)?;
+            let file = crate::fsx::open_regular(&head).map_err(|_| ThumbFailure::Unreadable)?;
             image_dimensions(std::io::BufReader::new(file))
         })
     })
