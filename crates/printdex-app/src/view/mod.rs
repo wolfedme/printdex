@@ -365,7 +365,7 @@ pub fn task_stopped(app: &App, p: Palette) -> Option<Element<'_, Message>> {
     for &task in &app.stopped {
         cards = cards.push(card(row![
             icons::icon(Icon::Alert, theme::ICON_DENSE, p.status.fail),
-            text(task_stopped_text(task))
+            text(task_stopped_text(task, &app.libraries))
                 .size(theme::SIZE_CAPTION)
                 .width(Length::Fill),
             button(text(t("crash-report")).size(theme::SIZE_CAPTION))

@@ -34,7 +34,14 @@ fn runtime() -> std::io::Result<&'static Runtime> {
         .thread_name("printdex-backup-io")
         .enable_all()
         .build()?;
-    Ok(RUNTIME.get_or_init(|| rt))
+    // Two threads may race to build it: the loser shuts its spare down
+    // without waiting on its idle workers.
+    if let Err(spare) = RUNTIME.set(rt) {
+        spare.shutdown_background();
+    }
+    RUNTIME
+        .get()
+        .ok_or_else(|| std::io::Error::other("backup runtime not set"))
 }
 
 /// An upload limit in bytes per second (with a one-second burst).

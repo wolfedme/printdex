@@ -522,14 +522,21 @@ impl Seen {
 }
 
 /// The toast text for an engine task that stopped after repeated errors.
-pub(crate) fn task_stopped_text(task: TaskName) -> String {
-    let label = t(match task {
-        TaskName::SidecarWriter => "task-sidecars",
-        TaskName::Thumbnails => "task-thumbnails",
-        TaskName::Monitor => "task-monitor",
-        TaskName::BackupScheduler => "task-backup",
-        TaskName::Sync => "task-sync",
-    });
+pub(crate) fn task_stopped_text(task: TaskName, libraries: &[Library]) -> String {
+    let label = match task {
+        TaskName::SidecarWriter => t("task-sidecars"),
+        TaskName::Thumbnails => t("task-thumbnails"),
+        TaskName::Monitor => t("task-monitor"),
+        TaskName::LibraryWatcher(id) => {
+            let name = libraries
+                .iter()
+                .find(|l| l.id == id)
+                .map_or_else(|| t("task-library-unknown"), |l| l.display_name.clone());
+            t_args("task-library-watch", &[("library", Arg::str(name))])
+        }
+        TaskName::BackupScheduler => t("task-backup"),
+        TaskName::Sync => t("task-sync"),
+    };
     t_args("task-stopped", &[("task", Arg::str(label))])
 }
 
@@ -2798,7 +2805,7 @@ pub(crate) mod tests {
         )));
         assert_eq!(a.stopped, [TaskName::Thumbnails], "one toast per task");
         assert_eq!(
-            task_stopped_text(TaskName::Thumbnails),
+            task_stopped_text(TaskName::Thumbnails, &[]),
             "Thumbnail rendering stopped after repeated errors. Restart Printdex to try again."
         );
         assert!(crate::view::task_stopped(&a, palette()).is_some());
@@ -3834,6 +3841,20 @@ pub(crate) mod tests {
             read_only: false,
             folder_count: None,
         }
+    }
+
+    /// One library's watcher stopping names that library, not the whole
+    /// monitor (#165).
+    #[test]
+    fn library_watcher_stop_names_the_library() {
+        let lib = library("Bins");
+        let text = task_stopped_text(TaskName::LibraryWatcher(lib.id), &[lib]);
+        assert!(
+            text.starts_with("Watching Bins for changes stopped"),
+            "{text}"
+        );
+        let gone = task_stopped_text(TaskName::LibraryWatcher(LibraryId::new()), &[]);
+        assert!(gone.contains("a removed library"), "{gone}");
     }
 
     /// Moving into a library the last scan found read-only says so in

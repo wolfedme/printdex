@@ -930,32 +930,32 @@ fn storage(app: &App, p: Palette) -> Element<'_, Message> {
                 .then_some(Message::ClearCache),
         );
     let on_share = app.engine.as_ref().is_some_and(|e| e.data_on_share());
-    let share_note: Element<'_, Message> = if on_share {
+    // Only pushed when there is one, so no empty row adds a second gap.
+    let share_note = on_share.then(|| {
         text(t("settings-data-on-share"))
             .size(theme::SIZE_CAPTION)
             .color(p.n.ink_3)
-            .into()
-    } else {
-        column![].into()
-    };
+    });
     column![
         text(t("settings-storage"))
             .size(theme::SIZE_TITLE)
             .font(theme::FONT_BOLD)
             .color(p.n.ink),
-        share_note,
-        setting(
-            p,
-            t("settings-cache-limit"),
-            t("settings-cache-limit-body"),
-            limits
-        ),
-        setting(p, t("settings-cache"), usage, clear.into()),
+    ]
+    .push(share_note)
+    .push(setting(
+        p,
+        t("settings-cache-limit"),
+        t("settings-cache-limit-body"),
+        limits,
+    ))
+    .push(setting(p, t("settings-cache"), usage, clear.into()))
+    .push(
         text(folder)
             .size(theme::SIZE_DATA)
             .font(theme::FONT_DATA)
             .color(p.n.ink_3),
-    ]
+    )
     .spacing(theme::S6)
     .into()
 }

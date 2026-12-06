@@ -334,7 +334,7 @@ fn percentile(sorted: &[u64], p: f64) -> u64 {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "the product is a rank in 0..=len (p is a fraction), so it fits a usize"
+        reason = "`as` saturates: an out-of-range or NaN `p` gives 0 or usize::MAX, and the clamp below keeps the rank in 1..=len"
     )]
     let rank = (sorted.len() as f64 * p).ceil() as usize;
     sorted
