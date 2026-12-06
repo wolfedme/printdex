@@ -47,6 +47,13 @@ pub enum CoreError {
     /// A filament or spool field is empty, too long or out of range.
     #[error("filament {0} is not valid")]
     FilamentValueInvalid(&'static str),
+    #[error("printer not found")]
+    PrinterNotFound,
+    #[error("maintenance job not found")]
+    JobNotFound,
+    /// A printer or job field is empty, too long or out of range.
+    #[error("printer {0} is not valid")]
+    PrinterValueInvalid(&'static str),
     #[error("source link must start with http:// or https://")]
     SourceInvalid,
     #[error("text is too long")]

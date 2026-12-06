@@ -1248,3 +1248,41 @@ async fn undo_of_remove_syncs() {
         assert_eq!((d.counted, d.left, d.entry.note.as_str()), (2, 2, "red"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Printers and maintenance
+
+#[tokio::test]
+async fn printers_and_done_records_sync() {
+    use printdex_core::LastMaintained;
+    let fx = OwnCopies::new("").await;
+    let p =
+        fx.a.engine
+            .add_printer("MK4", Some("prusa-mk4"), LastMaintained::Today)
+            .await
+            .unwrap();
+    fx.round().await;
+    let b = fx.b.engine.maintenance().await.unwrap();
+    assert_eq!(b.printers.len(), 1);
+    assert_eq!(b.printers[0].printer.id, p);
+    let n = b.printers[0].jobs.len();
+    assert!(n > 0);
+    let job = b.printers[0].jobs[0].job.id;
+    // Both tick the job off while apart: both records survive.
+    let t = printdex_core::time::now_ms();
+    fx.a.engine.mark_done(job, t - 1000, "a").await.unwrap();
+    fx.b.engine.mark_done(job, t - 500, "b").await.unwrap();
+    fx.round().await;
+    fx.round().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        let h = e.printer_history(p).await.unwrap();
+        assert_eq!(h.len(), 2, "both done records");
+        assert_eq!(e.maintenance().await.unwrap().printers[0].jobs.len(), n);
+    }
+    // Deleting the printer travels and isn't resurrected.
+    fx.b.engine.delete_printer(p).await.unwrap();
+    fx.round().await;
+    assert!(fx.a.engine.maintenance().await.unwrap().printers.is_empty());
+    fx.round().await;
+    assert!(fx.b.engine.maintenance().await.unwrap().printers.is_empty());
+}

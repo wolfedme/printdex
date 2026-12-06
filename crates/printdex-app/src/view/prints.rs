@@ -1100,7 +1100,29 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
                 None,
                 has_error(f, Field::Duration)
             )]
-            .push(Space::new().width(Length::FillPortion(1))),
+            .push(
+                container(match f.duration_from {
+                    Some(from) => Element::from(
+                        text(match from {
+                            printdex_core::DurationSource::Slicer => t("form-duration-from-slicer"),
+                            printdex_core::DurationSource::LastPrint => {
+                                t("form-duration-from-last")
+                            }
+                        })
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_3),
+                    ),
+                    None => Space::new().into(),
+                })
+                .width(Length::FillPortion(1))
+                .height(Length::Fill)
+                .align_y(Alignment::End)
+                .padding(iced::Padding {
+                    bottom: 7.0,
+                    ..iced::Padding::ZERO
+                }),
+            )
+            .spacing(theme::S5),
         );
         let label = match f.outcome {
             Some(AttemptResult::Partial | AttemptResult::Failed) => t("form-what-went-wrong"),

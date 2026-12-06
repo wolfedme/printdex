@@ -16,6 +16,7 @@ mod filament;
 mod file_ops;
 mod first_scan;
 mod identity;
+mod maintenance;
 mod monitor;
 mod open;
 mod part_columns;

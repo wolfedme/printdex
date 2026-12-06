@@ -32,7 +32,7 @@ pub use decimate::{PREVIEW_TRIANGLES, decimate};
 pub use normals::{CREASE_DEGREES, PackedNormal, corner_normals, pack, unpack};
 pub use threemf::{
     FilamentUse, filament as threemf_filament, filament_usage as threemf_filament_usage,
-    thumbnail as threemf_thumbnail,
+    print_seconds as threemf_print_seconds, thumbnail as threemf_thumbnail,
 };
 
 /// Buffer size for file reads: large enough that slow network shares see

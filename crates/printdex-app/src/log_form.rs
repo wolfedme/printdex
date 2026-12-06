@@ -90,6 +90,8 @@ pub struct LogForm {
     pub supports: Option<Supports>,
     pub adhesion: Option<Adhesion>,
     pub duration: String,
+    /// Log: where the prefilled duration came from, until it is edited.
+    pub duration_from: Option<printdex_core::DurationSource>,
     pub notes: text_editor::Content,
     /// Images to attach when saving.
     pub photos: Vec<PathBuf>,
@@ -174,7 +176,7 @@ pub fn format_duration(min: u32) -> String {
 }
 
 /// Today in the OS time zone as "2026-11-17".
-fn today() -> String {
+pub fn today() -> String {
     jiff::ZonedDateTime::now().date().to_string()
 }
 
@@ -318,6 +320,7 @@ impl LogForm {
             supports: None,
             adhesion: None,
             duration: String::new(),
+            duration_from: None,
             notes: text_editor::Content::new(),
             photos: Vec::new(),
             prefilled: false,
@@ -443,6 +446,18 @@ impl LogForm {
             })
             .collect();
         f
+    }
+
+    /// Starts an empty duration of a new log from the slicer's estimate or
+    /// the model's last print.
+    pub fn apply_duration(&mut self, est: Option<(u32, printdex_core::DurationSource)>) {
+        if self.mode != FormMode::Log || !self.duration.trim().is_empty() {
+            return;
+        }
+        if let Some((min, from)) = est {
+            self.duration = format_duration(min);
+            self.duration_from = Some(from);
+        }
     }
 
     /// Starts the spool rows from the sliced file and the drawer, unless

@@ -1,0 +1,42 @@
+key = "prusa-mk4"
+name = "Prusa MK4 / MK4S"
+maker = "Prusa Research"
+aliases = ["mk4", "mk4s", "mk3.9", "mk3.9s", "original prusa mk4", "prusa mk4s", "prusa mk3.9"]
+revision = 1
+source = "https://help.prusa3d.com/article/regular-printer-maintenance-mk4-s-mk3-9-s_419000"
+
+[[job]]
+key = "clean-sheet"
+title = "Clean the print sheet"
+how_to = "Wipe the sheet with isopropyl alcohol; wash it with warm water and dish soap now and then."
+as_needed = true
+
+[[job]]
+key = "clean-hotend"
+title = "Clean the nozzle and check the hotend screws"
+how_to = "Heat the nozzle to 250 °C and brush off residue with a brass brush. With the printer cold and off, check the hotend thumb screws and the nozzle position. Prusa suggests this before every print."
+as_needed = true
+
+[[job]]
+key = "check-axes"
+title = "Check the axes and belts"
+how_to = "Clean the smooth rods, check the bearings and belt pulleys, and check the belt tension."
+every_hours = 200
+
+[[job]]
+key = "fans"
+title = "Check and clean the fans"
+how_to = "Blow out dust and filament strings from the hotend and print fans."
+every_hours = 200
+
+[[job]]
+key = "extruder-gear"
+title = "Clean the Nextruder gear"
+how_to = "Brush filament dust out of the Nextruder's main gear."
+every_hours = 200
+
+[[job]]
+key = "connectors"
+title = "Check the electronics connectors"
+how_to = "Check and reseat the xBuddy, Loveboard, heatbed, PSU and display connectors. Prusa says every 600–800 print hours."
+every_hours = 600

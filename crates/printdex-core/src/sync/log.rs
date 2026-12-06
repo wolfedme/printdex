@@ -201,6 +201,16 @@ pub enum SpoolEventField {
     Deleted,
 }
 
+/// Which printer-maintenance row a [`Key::Device`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Printer,
+    Job,
+    Done,
+    Reading,
+}
+
 /// What a record changes. Model keys carry the library's and the model's
 /// sync ids.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -277,6 +287,13 @@ pub enum Key {
         id: Uuid,
         field: SpoolEventField,
     },
+    /// A printer, maintenance job, done record or counter reading
+    /// (install-wide, in every space). Value: the whole row, or `null`
+    /// once deleted; the last writer wins per row.
+    Device {
+        kind: DeviceKind,
+        id: Uuid,
+    },
 }
 
 impl Key {
@@ -308,7 +325,8 @@ impl Key {
             Key::Collection { .. }
             | Key::Filament { .. }
             | Key::Spool { .. }
-            | Key::SpoolEvent { .. } => None,
+            | Key::SpoolEvent { .. }
+            | Key::Device { .. } => None,
         }
     }
 
@@ -328,7 +346,8 @@ impl Key {
             Key::Collection { .. }
             | Key::Filament { .. }
             | Key::Spool { .. }
-            | Key::SpoolEvent { .. } => {}
+            | Key::SpoolEvent { .. }
+            | Key::Device { .. } => {}
         }
         k
     }
@@ -349,6 +368,11 @@ impl Key {
                 ..
             }
         )
+    }
+
+    /// A printer-maintenance row.
+    pub fn is_device(&self) -> bool {
+        matches!(self, Key::Device { .. })
     }
 
     /// Part of the filament drawer.

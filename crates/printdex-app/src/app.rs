@@ -185,6 +185,8 @@ pub enum Screen {
     Model(ModelId),
     Settings,
     Filament,
+    /// Printers and their maintenance.
+    Printers,
     /// The print queue page.
     Queue,
 }
@@ -311,6 +313,8 @@ pub struct App {
     pub sync: crate::sync_ui::SyncUi,
     /// The Filament screen and its forms.
     pub filament: crate::filament_ui::FilamentUi,
+    /// The Printers screen: maintenance, panels and the Done toast.
+    pub printers: crate::printers_ui::PrintersUi,
     /// Restore wizard, library relinks and single-model restore.
     pub restore: crate::restore_ui::RestoreUi,
     /// Watches libraries for changes and offline shares while the app runs.
@@ -423,7 +427,7 @@ impl Seen {
     fn of(app: &App) -> Seen {
         let on_library = !matches!(
             app.screen,
-            Screen::Settings | Screen::Filament | Screen::Queue
+            Screen::Settings | Screen::Filament | Screen::Printers | Screen::Queue
         );
         Seen {
             screen: app.screen,
@@ -567,6 +571,10 @@ pub enum Message {
     Sync(crate::sync_ui::Sx),
     Filament(crate::filament_ui::Fx),
     OpenFilament,
+    Printers(crate::printers_ui::Px),
+    /// Opens a web link (http or https only) in the browser.
+    OpenUrl(String),
+    OpenPrinters,
     /// The print queue page.
     OpenQueue,
     Restore(crate::restore_ui::Rx),
@@ -698,6 +706,7 @@ impl App {
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
             filament: crate::filament_ui::FilamentUi::default(),
+            printers: crate::printers_ui::PrintersUi::default(),
             restore: crate::restore_ui::RestoreUi::default(),
             files: crate::files::FilesUi {
                 apps,
@@ -945,7 +954,7 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Screen::Settings | Screen::Filament => Vec::new(),
+            Screen::Settings | Screen::Filament | Screen::Printers => Vec::new(),
             Screen::Queue => self.queue_thumbnails(),
             Screen::Library => {
                 let hits = &self.search.hits;
@@ -1003,6 +1012,8 @@ impl App {
                     self.load_pending(),
                     // The sidebar shows how many filaments to reorder.
                     self.load_filament(),
+                    // The sidebar shows how many jobs are due.
+                    self.load_printers_page(),
                 ])
             }
             Message::Prints(Pr::OpenLog) if self.screen == Screen::Queue => {
@@ -1024,6 +1035,8 @@ impl App {
             Message::Sync(m) => self.on_sync(m),
             Message::Filament(m) => self.on_filament(m),
             Message::OpenFilament => self.open_filament(),
+            Message::Printers(m) => self.on_printers(m),
+            Message::OpenPrinters => self.open_printers(),
             Message::OpenQueue => self.open_queue(),
             Message::Restore(r) => self.on_restore(r),
             Message::MonitorStarted(monitor) => {
@@ -1256,7 +1269,12 @@ impl App {
                 Task::none()
             }
             Message::Nav(mv) if self.screen == Screen::Queue => self.board_nav(mv),
-            Message::Nav(_) if matches!(self.screen, Screen::Settings | Screen::Filament) => {
+            Message::Nav(_)
+                if matches!(
+                    self.screen,
+                    Screen::Settings | Screen::Filament | Screen::Printers
+                ) =>
+            {
                 Task::none()
             }
             // The queue page's keys act on its cursor row.
@@ -1315,6 +1333,15 @@ impl App {
             }
             Message::Escape if self.renaming.is_some() => self.update(Message::CancelRename),
             Message::Escape if self.confirm_remove.is_some() => self.update(Message::CancelRemove),
+            Message::Escape
+                if self.screen == Screen::Printers
+                    && (self.printers.panel.is_some() || self.printers.open.is_some()) =>
+            {
+                if self.printers.panel.take().is_none() {
+                    self.printers.open = None;
+                }
+                Task::none()
+            }
             Message::Escape
                 if self.screen == Screen::Filament
                     && (self.filament.panel.is_some() || self.filament.selected.is_some()) =>
@@ -1589,6 +1616,13 @@ impl App {
             }
             Message::OpenPart if matches!(self.screen, Screen::Model(_)) => self.open_part(),
             Message::OpenPart => Task::none(),
+            Message::OpenUrl(url) => {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    launch(move || opener::open_browser(url))
+                } else {
+                    Task::none()
+                }
+            }
             Message::OpenFile(path) => launch(move || opener::open(&path)),
             Message::ShowInFolder(path) => launch(move || opener::reveal(&path)),
             Message::ShowWhereItWas(path) => launch(move || opener::open(nearest_existing(&path))),
@@ -2010,6 +2044,9 @@ impl App {
                 Task::batch([self.load_lists(), self.run_search(ticket)])
             }
             EngineEvent::FilamentChanged => self.load_filament(),
+            EngineEvent::PrintersChanged => {
+                Task::batch([self.load_printers_page(), self.check_newly_due()])
+            }
             // Badges, stars and the Favourites count follow the queue.
             EngineEvent::QueueChanged => {
                 let ticket = self.search.refresh();

@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod identity;
 pub mod log;
 pub mod merge;
+pub mod printers;
 pub(crate) mod run;
 pub mod state;
 pub mod store;

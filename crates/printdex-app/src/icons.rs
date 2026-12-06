@@ -83,6 +83,8 @@ icon_files! {
     ArrowUp => "arrow-up.svg",
     ArrowDown => "arrow-down.svg",
     Skip => "skip-forward.svg",
+    Printer => "printer.svg",
+    Wrench => "wrench.svg",
 }
 
 /// `icon` at `size` px, tinted `color`.

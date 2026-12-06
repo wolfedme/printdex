@@ -1,0 +1,60 @@
+key = "prusa-core-one"
+name = "Prusa Core One"
+maker = "Prusa Research"
+aliases = ["core one", "coreone", "core 1", "prusa core one l"]
+revision = 1
+source = "https://help.prusa3d.com/article/regular-printer-maintenance-core-one_829710"
+
+[[job]]
+key = "clean-sheet"
+title = "Clean the print sheet"
+how_to = "Wipe the sheet with isopropyl alcohol; wash it with warm water and dish soap now and then."
+as_needed = true
+
+[[job]]
+key = "clean-hotend"
+title = "Clean the nozzle and heater block"
+how_to = "Heat the nozzle and brush off residue with a brass brush."
+as_needed = true
+
+[[job]]
+key = "x-rail-clean"
+title = "Clean the X linear rail"
+how_to = "Wipe dust and filament debris off the X linear rail."
+every_hours = 200
+
+[[job]]
+key = "x-rail-lube"
+title = "Lubricate the X linear rail"
+how_to = "Prusa says every 3–6 months; this uses 3."
+every_days = 90
+
+[[job]]
+key = "y-axis"
+title = "Check the Y rods and bearings"
+how_to = "Clean the smooth rods. Service the bearings only if the axis stops running smoothly."
+every_hours = 200
+
+[[job]]
+key = "belts"
+title = "Check the belt tension"
+how_to = "Print the test circle and check the belts."
+every_hours = 200
+
+[[job]]
+key = "fans"
+title = "Check and clean the fans"
+how_to = "Prusa says after every few hundred print hours."
+every_hours = 200
+
+[[job]]
+key = "extruder"
+title = "Clean the Nextruder gear and filament sensor"
+how_to = "Brush filament dust out of the gear and the filament sensor."
+every_hours = 200
+
+[[job]]
+key = "connectors"
+title = "Check the electronics connectors"
+how_to = "Check and reseat the xBuddy, Loveboard, heatbed, PSU and display connectors. Prusa says every 600–800 print hours."
+every_hours = 600
