@@ -488,6 +488,10 @@ impl Slide<'_> {
     }
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
+)]
 impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<SlideState>()
@@ -520,10 +524,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
         self.content.as_widget().size_hint()
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn layout(
         &mut self,
         tree: &mut Tree,
@@ -535,10 +535,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
             .layout(&mut tree.children[0], renderer, limits)
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn operate(
         &mut self,
         tree: &mut Tree,
@@ -551,10 +547,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
             .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -618,10 +610,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
         );
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn mouse_interaction(
         &self,
         tree: &Tree,
@@ -639,10 +627,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
         )
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn draw(
         &self,
         tree: &Tree,
@@ -693,10 +677,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Slide<'_> {
         );
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut Tree,

@@ -103,11 +103,19 @@ pub struct Monitor {
     task: Option<JoinHandle<()>>,
 }
 
+/// How long [`Monitor::stop`] waits for a clean finish.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
 impl Monitor {
-    /// Stops the monitor and waits for it to finish.
+    /// Stops the monitor and waits for it to finish. A supervisor sleeping
+    /// out a restart backoff doesn't see the cancel, so after a short grace
+    /// it is aborted instead of waited out (#165).
     pub async fn stop(mut self) {
         self.cancel.cancel();
-        if let Some(task) = self.task.take() {
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(STOP_GRACE, &mut task).await.is_err()
+        {
+            task.abort();
             let _ = task.await;
         }
     }
@@ -195,9 +203,11 @@ async fn supervise(
             },
         );
         let (engine, config) = (engine.clone(), config.clone());
-        spawn_supervised(TaskName::Monitor, engine.events.clone(), move || {
-            run_library(engine.clone(), lib.clone(), config.clone(), token.clone())
-        });
+        spawn_supervised(
+            TaskName::LibraryWatcher(lib.id),
+            engine.events.clone(),
+            move || run_library(engine.clone(), lib.clone(), config.clone(), token.clone()),
+        );
     };
 
     let mut libs = engine.libraries().await.unwrap_or_default();

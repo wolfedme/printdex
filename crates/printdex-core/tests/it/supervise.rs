@@ -180,3 +180,26 @@ async fn close_does_not_hang_on_a_panicking_sidecar_writer() {
             .any(|h| h.id == bin)
     );
 }
+
+/// Stopping the monitor while its supervisor sleeps out the 5 s restart
+/// backoff doesn't wait the backoff out (#165).
+#[tokio::test(flavor = "multi_thread")]
+async fn monitor_stop_skips_the_restart_backoff() {
+    let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    let guard = faults::arm_panic_at(TaskName::Monitor, "supervise", 2);
+    let monitor = f.engine.start_monitor_with(fast());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while guard.fired() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the monitor panicked twice");
+    let start = std::time::Instant::now();
+    monitor.stop().await;
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
+}

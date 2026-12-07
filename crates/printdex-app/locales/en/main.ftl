@@ -324,7 +324,7 @@ notes-key-cancel = Cancel
 status-key-tag = Tag
 status-key-notes = Notes
 settings-sidecars = Sidecar files
-settings-sidecars-body = Printdex can keep a small .printdex.toml file next to each model you tag, note or log. It holds what you wrote, so it travels with the folder and survives reinstalling. Printdex never writes any other file into a library.
+settings-sidecars-body = Printdex can keep a small .printdex.toml file next to each model you tag, note or log. It holds what you wrote, so it travels with the folder and survives reinstalling. Apart from a tiny test file it removes right away (to check the folder can be written), Printdex never writes any other file into a library.
 settings-sidecars-on = Writes .printdex.toml next to models you organize
 settings-sidecars-off = Writes nothing into this library
 settings-changes = Change detection
@@ -872,6 +872,8 @@ disk-full = The disk holding { $path } is full. Printdex will keep your changes 
 task-sidecars = Saving sidecar files
 task-thumbnails = Thumbnail rendering
 task-monitor = Watching for changes
+task-library-watch = Watching { $library } for changes
+task-library-unknown = a removed library
 task-backup = Scheduled backups
 task-sync = Sync
 

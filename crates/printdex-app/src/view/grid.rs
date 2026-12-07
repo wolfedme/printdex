@@ -32,7 +32,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         }
         col = col.push(container(panes).height(stride).align_y(Alignment::Start));
     }
-    let below = (total_rows - visible.end) as f32 * stride;
+    let below = total_rows.saturating_sub(visible.end) as f32 * stride;
     col = col.push(Space::new().height(below - ROW_GAP + GRID_PAD_Y));
 
     scrollable(

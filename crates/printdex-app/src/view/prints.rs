@@ -366,7 +366,7 @@ pub fn print_log<'a>(app: &'a App, p: Palette, data: &'a ModelData) -> Element<'
         }
         col = col.push(entry(app, p, data, a));
     }
-    let hidden = data.attempts.len() - shown;
+    let hidden = data.attempts.len().saturating_sub(shown);
     if hidden > 0 || app.prints.show_all && data.attempts.len() > SHOWN_ATTEMPTS {
         let (label, all) = if hidden > 0 {
             (
