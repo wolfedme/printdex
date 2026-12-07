@@ -182,7 +182,7 @@ async fn unchanged_rescan_loads_rows_once_and_skips_apply() {
     assert_eq!((s.files_seen, s.fingerprinted), (files, 0));
     assert_eq!(f.dump().await, rows);
     // It is still a full scan.
-    std::thread::sleep(Duration::from_millis(5));
+    tokio::time::sleep(Duration::from_millis(5)).await;
     let again = f.engine.libraries().await.unwrap()[0].last_full_scan_at;
     assert!(again >= last_scan);
 }

@@ -1314,10 +1314,10 @@ mod tests {
     fn sidecar_deep_nesting_is_rejected_by_the_depth_limit() {
         for text in deep_texts("schema = 1\n") {
             let err = on_small_stack(move || SidecarFile::parse(&text)).unwrap_err();
+            let shown: String = err.chars().take(200).collect();
             assert!(
                 err.contains("recursion") || err.contains("depth"),
-                "unexpected error: {}",
-                &err[..err.len().min(200)]
+                "unexpected error: {shown}"
             );
         }
     }
