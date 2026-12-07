@@ -912,20 +912,63 @@ fn build_preview(
     target: usize,
     limits: printdex_mesh::Limits,
 ) -> Result<Preview, ThumbFailure> {
-    let mesh = load_mesh(path, format, limits)?;
-    let bounds = mesh.bounds().ok_or(ThumbFailure::Invalid)?;
-    let triangles = mesh.triangles();
+    let (mesh, bounds, triangles) = load_or_reduce(path, format, limits, target)?;
     let mesh = printdex_mesh::decimate(mesh, target);
     let normals = (mesh.triangles() <= SMOOTH_PREVIEW_TRIANGLES)
         .then(|| printdex_mesh::corner_normals(&mesh));
     Ok(Preview {
         normals,
-        decimated: mesh.triangles() < triangles,
+        decimated: (mesh.triangles() as u64) < triangles,
         mesh,
         dims: bounds.size(),
-        triangles: triangles as u64,
+        triangles,
         material,
     })
+}
+
+/// Triangles a thumbnail of a file too large to load whole is reduced to.
+const THUMB_REDUCED_TRIANGLES: usize = 2_000_000;
+
+/// The part at `path`, its exact bounds and its own triangle count. A
+/// binary STL too large to load whole is read in chunks and reduced to at
+/// most `target` triangles within the same memory (#208).
+fn load_or_reduce(
+    path: &Path,
+    format: PrintableFormat,
+    limits: printdex_mesh::Limits,
+    target: usize,
+) -> Result<(printdex_mesh::Mesh, printdex_mesh::Bounds, u64), ThumbFailure> {
+    match load_mesh(path, format, limits) {
+        Ok(mesh) => {
+            let bounds = mesh.bounds().ok_or(ThumbFailure::Invalid)?;
+            let triangles = mesh.triangles() as u64;
+            Ok((mesh, bounds, triangles))
+        }
+        Err(ThumbFailure::TooLarge) if format == PrintableFormat::Stl => {
+            // Read twice: never a pipe or device posing as a file.
+            crate::fsx::open_regular(path).map_err(|_| ThumbFailure::Unreadable)?;
+            let reduced = printdex_mesh::load_stl_reduced(path, target, limits.max_bytes())
+                .map_err(|e| match e {
+                    printdex_mesh::MeshError::Io(_) => ThumbFailure::Unreadable,
+                    printdex_mesh::MeshError::TooLarge { .. } => ThumbFailure::TooLarge,
+                    // An ASCII STL past the limit stays too large.
+                    printdex_mesh::MeshError::Malformed(_) => ThumbFailure::TooLarge,
+                })?;
+            let bounds = reduced.bounds.ok_or(ThumbFailure::Invalid)?;
+            // Too little memory for a grid that keeps any triangle.
+            if reduced.mesh.triangles() == 0 {
+                return Err(ThumbFailure::TooLarge);
+            }
+            tracing::debug!(
+                path = %path.display(),
+                triangles = reduced.triangles,
+                kept = reduced.mesh.triangles(),
+                "reduced a part too large to load whole"
+            );
+            Ok((reduced.mesh, bounds, reduced.triangles))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn load_mesh(
@@ -975,10 +1018,7 @@ fn render_part(
     gpu: &Gpu,
     limits: printdex_mesh::Limits,
 ) -> Result<Rendered, ThumbFailure> {
-    let mesh = load_mesh(path, format, limits)?;
-    let Some(bounds) = mesh.bounds() else {
-        return Err(ThumbFailure::Invalid);
-    };
+    let (mesh, bounds, triangles) = load_or_reduce(path, format, limits, THUMB_REDUCED_TRIANGLES)?;
     let img = gpu.render(
         &mesh,
         &printdex_render::RenderOptions {
@@ -988,7 +1028,6 @@ fn render_part(
             ..printdex_render::RenderOptions::default()
         },
     );
-    let triangles = mesh.triangles() as u64;
     drop(mesh);
     let top = top_row(&img) as f32 / img.height.max(1) as f32;
     let rgba =
@@ -1338,6 +1377,8 @@ mod tests {
                 budget_limits(1, cap, VIEWER),
             )
         };
+        // Past the cap the file is reduced (#208), but this cap leaves too
+        // little memory for a preview with any triangles in it.
         assert_eq!(build(11).unwrap_err(), ThumbFailure::TooLarge);
         assert_eq!(build(VIEWER_MAX_TRIANGLES).unwrap().triangles, 12);
         // The permit bounds it too: one MiB holds 13107 triangles at the
@@ -1398,6 +1439,59 @@ mod tests {
         let limits = budget_limits(permit, u64::MAX, THUMBNAIL);
         let mesh = load_mesh(&path, PrintableFormat::Obj, limits).unwrap();
         assert_eq!(mesh.triangles(), 500_000);
+    }
+
+    /// A binary STL past the triangle limit is reduced rather than
+    /// refused, keeping its exact size and own triangle count (#208).
+    #[test]
+    fn stl_past_the_limit_is_reduced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dense.stl");
+        let n = 200u32;
+        let mut bytes = vec![0u8; 80];
+        bytes.extend_from_slice(&(2 * n * n).to_le_bytes());
+        for x in 0..n {
+            for y in 0..n {
+                let (x0, y0) = (x as f32, y as f32);
+                let quad = [
+                    [
+                        [x0, y0, 0.0],
+                        [x0 + 1.0, y0, 0.0],
+                        [x0 + 1.0, y0 + 1.0, 0.0],
+                    ],
+                    [
+                        [x0, y0, 0.0],
+                        [x0 + 1.0, y0 + 1.0, 0.0],
+                        [x0, y0 + 1.0, 0.0],
+                    ],
+                ];
+                for tri in quad {
+                    bytes.extend_from_slice(&[0u8; 12]);
+                    for v in tri.iter().flatten() {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&[0u8; 2]);
+                }
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let limits = printdex_mesh::Limits {
+            max_triangles: 10_000,
+            ..printdex_mesh::Limits::default()
+        };
+        assert!(matches!(
+            load_mesh(&path, PrintableFormat::Stl, limits),
+            Err(ThumbFailure::TooLarge)
+        ));
+        let (mesh, bounds, triangles) =
+            load_or_reduce(&path, PrintableFormat::Stl, limits, 2_000).unwrap();
+        assert_eq!(triangles, 80_000);
+        assert_eq!(bounds.size(), [200.0, 200.0, 0.0]);
+        assert!(
+            mesh.triangles() > 0 && mesh.triangles() <= 2_000,
+            "{}",
+            mesh.triangles()
+        );
     }
 
     #[tokio::test]

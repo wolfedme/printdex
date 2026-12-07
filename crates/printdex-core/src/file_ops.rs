@@ -70,6 +70,10 @@ pub const CAN_RESTORE: bool = cfg!(any(
 ));
 
 /// Characters no file name may contain on any of the three systems.
+/// How long an interrupted file action whose library was offline is left
+/// before its library is probed again.
+const OFFLINE_OP_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
 const FORBIDDEN: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
 
 /// Names Windows reserves, whatever the extension.
@@ -349,18 +353,33 @@ impl Engine {
     /// can't be read now stays as it is, for a later call. Called on open,
     /// when the monitor sees a library back online, and before each file
     /// action.
+    pub async fn reconcile_ops(&self) -> Result<Vec<String>> {
+        self.reconcile_ops_with(false).await
+    }
+
+    /// [`Engine::reconcile_ops`]; with `skip_recent` (before a file
+    /// action), an op whose library was offline in the last
+    /// [`OFFLINE_OP_RETRY`] is left without probing it again.
     #[expect(
         clippy::indexing_slicing,
         reason = "roots holds an entry for every library named by the steps, since Engine::roots builds it from those same steps"
     )]
-    pub async fn reconcile_ops(&self) -> Result<Vec<String>> {
+    async fn reconcile_ops_with(&self, skip_recent: bool) -> Result<Vec<String>> {
         // Probed before taking the sidecar gate, each root with the
         // reachability timeout: a hung share counts as offline, and the
         // gate (which every file action and sidecar write needs) is never
         // held while waiting on it. Settling against an offline share would
         // read it as "nothing happened" and forget where the files are.
         let mut ready = Vec::new();
+        let now = std::time::Instant::now();
         for op in self.db.planned_ops().await? {
+            let recently_offline = skip_recent
+                && crate::engine::lock(&self.offline_ops)
+                    .get(&op.id)
+                    .is_some_and(|seen| now.duration_since(*seen) < OFFLINE_OP_RETRY);
+            if recently_offline {
+                continue;
+            }
             let roots = match self.roots(&op.steps).await {
                 Ok(roots) => roots,
                 Err(CoreError::LibraryNotFound(lib)) => {
@@ -380,7 +399,10 @@ impl Engine {
                 }
             }
             if reachable {
+                crate::engine::lock(&self.offline_ops).remove(&op.id);
                 ready.push(op.id);
+            } else {
+                crate::engine::lock(&self.offline_ops).insert(op.id, now);
             }
         }
         if ready.is_empty() {
@@ -525,7 +547,7 @@ impl Engine {
         // A model a dropped share left apart from its sidecar is settled
         // first, so this action can't strand the sidecar for good.
         if !self.db.planned_ops().await?.is_empty()
-            && let Err(e) = self.reconcile_ops().await
+            && let Err(e) = self.reconcile_ops_with(true).await
         {
             tracing::warn!(error = %e, "could not settle earlier file actions");
         }

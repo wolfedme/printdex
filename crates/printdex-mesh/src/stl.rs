@@ -59,18 +59,46 @@ fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(n.min(buf.len()))
 }
 
-fn read_binary<R: Read>(mut r: R, count: u64, limits: Limits) -> Result<Mesh> {
+fn read_binary<R: Read>(r: R, count: u64, limits: Limits) -> Result<Mesh> {
     if count > limits.max_triangles {
         return Err(MeshError::TooLarge { triangles: count });
     }
-    let count = usize::try_from(count).map_err(|_| MeshError::TooLarge { triangles: count })?;
+    let n = usize::try_from(count).map_err(|_| MeshError::TooLarge { triangles: count })?;
     let mut mesh = Mesh {
-        positions: Vec::with_capacity(count * 3),
+        positions: Vec::with_capacity(n * 3),
     };
+    each_binary_triangle(r, count, |a, b, c| {
+        mesh.push_triangle(a, b, c);
+        true
+    })?;
+    Ok(mesh)
+}
+
+/// The triangle count of the binary STL `head` (its first 84 bytes) for a
+/// file of `size` bytes, or `None` when it is ASCII or malformed.
+pub(crate) fn binary_count(head: &[u8; 84], size: u64) -> Option<u64> {
+    let starts_solid = head
+        .iter()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(5)
+        .eq(b"solid".iter());
+    let count = u64::from(u32::from_le_bytes([head[80], head[81], head[82], head[83]]));
+    let expected = HEADER + 4 + count * RECORD as u64;
+    (expected == size || (!starts_solid && expected < size)).then_some(count)
+}
+
+/// Calls `each` with the corners of the `count` triangles of a binary STL
+/// whose header `r` has passed, reading in chunks (nothing is kept), until
+/// `each` returns false.
+pub(crate) fn each_binary_triangle<R: Read>(
+    mut r: R,
+    count: u64,
+    mut each: impl FnMut([f32; 3], [f32; 3], [f32; 3]) -> bool,
+) -> Result<()> {
     let mut buf = vec![0u8; CHUNK_RECORDS * RECORD];
     let mut left = count;
     while left > 0 {
-        let n = left.min(CHUNK_RECORDS);
+        let n = usize::try_from(left.min(CHUNK_RECORDS as u64)).unwrap_or(CHUNK_RECORDS);
         #[expect(
             clippy::indexing_slicing,
             reason = "n <= CHUNK_RECORDS and buf holds CHUNK_RECORDS records"
@@ -89,15 +117,17 @@ fn read_binary<R: Read>(mut r: R, count: u64, limits: Limits) -> Result<Mesh> {
                 continue;
             };
             let f = f32::from_le_bytes;
-            mesh.push_triangle(
+            if !each(
                 [f(ax), f(ay), f(az)],
                 [f(bx), f(by), f(bz)],
                 [f(cx), f(cy), f(cz)],
-            );
+            ) {
+                return Ok(());
+            }
         }
-        left -= n;
+        left -= n as u64;
     }
-    Ok(mesh)
+    Ok(())
 }
 
 fn read_ascii<R: BufRead>(mut r: R, limits: Limits) -> Result<Mesh> {
