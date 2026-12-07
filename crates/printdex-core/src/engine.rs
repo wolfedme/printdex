@@ -66,6 +66,10 @@ pub struct Engine {
     pub(crate) data_dir: PathBuf,
     /// Models whose file action a crash interrupted and opening finished.
     recovered: Arc<Mutex<Vec<String>>>,
+    /// Interrupted file actions whose library was offline, and when that
+    /// was last seen: not probed again for a while, so every file action
+    /// doesn't wait on a hung share (#198).
+    pub(crate) offline_ops: Arc<Mutex<HashMap<i64, std::time::Instant>>>,
     /// Running backup jobs and the open repository.
     pub(crate) backup: Arc<crate::backup::run::BackupState>,
     pub(crate) cache_dir: PathBuf,
@@ -215,7 +219,8 @@ impl Drop for ScanGuard<'_> {
     }
 }
 
-fn lock(m: &Mutex<HashSet<LibraryId>>) -> std::sync::MutexGuard<'_, HashSet<LibraryId>> {
+/// Locks `m`, recovering it from a panic elsewhere.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -320,6 +325,7 @@ impl Engine {
             fs,
             data_dir: data_dir.to_path_buf(),
             recovered: Arc::new(Mutex::new(Vec::new())),
+            offline_ops: Arc::new(Mutex::new(HashMap::new())),
             backup: Arc::new(crate::backup::run::BackupState::default()),
             cache_dir: cache_dir.to_path_buf(),
             secrets: Arc::new(crate::backup::secrets::Store::default()),

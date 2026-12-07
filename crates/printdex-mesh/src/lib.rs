@@ -22,12 +22,14 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
+mod clustered;
 mod decimate;
 mod normals;
 mod obj;
 mod stl;
 mod threemf;
 
+pub use clustered::{CLUSTER_BYTES_PER_TRIANGLE, Reduced, load_stl_reduced};
 pub use decimate::{PREVIEW_TRIANGLES, decimate};
 pub use normals::{CREASE_DEGREES, PackedNormal, corner_normals, pack, unpack};
 pub use threemf::{

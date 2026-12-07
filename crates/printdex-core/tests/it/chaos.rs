@@ -480,6 +480,16 @@ async fn hung_share_does_not_block_other_actions() {
     );
     assert!(other.join("Wall hook/hook.stl").exists());
     assert!(f.place("m1").is_none(), "settled against a hung share");
+    // The next action doesn't probe the hung share again so soon (#198).
+    let bin = find(&f.engine, "Bin").await;
+    let started = std::time::Instant::now();
+    f.engine.rename_model(bin, "Big bin").await.unwrap();
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(1),
+        "the second action waited {took:?} for the hung share"
+    );
+    assert_eq!(last_op_state(&f).await, printdex_core::OpState::Done);
 }
 
 /// A file action on a share that hangs gives up after the reachability
