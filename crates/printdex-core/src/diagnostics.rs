@@ -647,6 +647,42 @@ mod tests {
         assert!(records_with(dir, CRASH_PREFIX, "cpu-rec-x").is_empty());
     }
 
+    /// A flood of recovered panics doesn't push real crashes out of the
+    /// bundle: each kind keeps its 5 newest (#165).
+    #[test]
+    fn recovered_records_have_their_own_bundle_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for ms in 1..=8 {
+            std::fs::write(dir.join(format!("recovered-{}.txt", 100 + ms)), "r").unwrap();
+        }
+        for ms in 1..=2 {
+            std::fs::write(dir.join(format!("{CRASH_PREFIX}{ms}.txt")), "c").unwrap();
+        }
+        let dest = tmp.path().join("bundle.zip");
+        save_bundle(dir, &dest, "s", &Redactor::new(None, &[])).unwrap();
+        let zip = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+        let names: Vec<String> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+        let recovered: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with("recovered-"))
+            .collect();
+        assert_eq!(recovered.len(), 5, "{names:?}");
+        assert!(
+            names.contains(&"recovered-108.txt".to_string()),
+            "newest kept: {names:?}"
+        );
+        assert!(
+            !names.contains(&"recovered-101.txt".to_string()),
+            "oldest dropped: {names:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|n| n.starts_with(CRASH_PREFIX)).count(),
+            2,
+            "{names:?}"
+        );
+    }
+
     #[test]
     fn bundle_includes_recovered_files() {
         let tmp = tempfile::tempdir().unwrap();
