@@ -192,6 +192,53 @@ fn is_busy(e: &std::io::Error) -> bool {
     cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
 }
 
+/// Moves `from` to `to`, finishing a move a crash interrupted: with both
+/// there, `to` partly copied from `from` (a cross-device copy cut short)
+/// is removed and the move redone, and `from` left over from a cut-short
+/// removal after a whole copy is removed. Anything else with both there
+/// is `AlreadyExists`, and nothing is touched (#154).
+fn resume_move(from: &Path, to: &Path) -> std::io::Result<()> {
+    use crate::fsx::CopyState::{Complete, NotACopy, Partial};
+    if !from.exists() {
+        return Ok(());
+    }
+    if !to.exists() {
+        return move_when_free(from, to);
+    }
+    match crate::fsx::copy_state(from, to)? {
+        Complete => remove_any(from),
+        Partial => {
+            // Safe because `to` is provably an unfinished copy of `from`, which is whole.
+            remove_any(to)?;
+            move_when_free(from, to)
+        }
+        NotACopy => match crate::fsx::copy_state(to, from)? {
+            // Safe because `from` is what a removal after a whole copy left.
+            Complete | Partial => remove_any(from),
+            NotACopy => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} is in the way", to.display()),
+            )),
+        },
+    }
+}
+
+/// Whether `to` is a whole or unfinished copy of `from` (both present).
+fn is_copy_of(from: &Path, to: &Path) -> bool {
+    matches!(
+        crate::fsx::copy_state(from, to),
+        Ok(crate::fsx::CopyState::Complete | crate::fsx::CopyState::Partial)
+    )
+}
+
+fn remove_any(p: &Path) -> std::io::Result<()> {
+    if p.is_dir() {
+        std::fs::remove_dir_all(p)
+    } else {
+        std::fs::remove_file(p)
+    }
+}
+
 fn move_any(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
@@ -200,11 +247,7 @@ fn move_any(from: &Path, to: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
             crate::fsx::copy_tree_verified(from, to)?;
             // Safe because the source goes only after its verified copy is complete.
-            if from.is_dir() {
-                std::fs::remove_dir_all(from)
-            } else {
-                std::fs::remove_file(from)
-            }
+            remove_any(from)
         }
         other => other,
     }
@@ -293,9 +336,22 @@ pub(crate) fn apply_staged(data_dir: &Path) -> Result<bool> {
     };
     let old = data_dir.join(folder);
     std::fs::create_dir_all(&old).map_err(|e| io_err(&old, e))?;
+    // The live photos belong to the database being replaced: when the
+    // snapshot has none, they still move aside rather than linger as
+    // orphans next to the restored database (#154). Aside already means
+    // the database was swapped by an interrupted run.
+    let db_restored = staging.join(DB_FILE).exists() || old.join(DB_FILE).exists();
     for name in [DB_FILE, PHOTOS] {
         let staged = staging.join(name);
         if !staged.exists() {
+            let (from, aside) = (data_dir.join(name), old.join(name));
+            if name == PHOTOS
+                && db_restored
+                && from.exists()
+                && (!aside.exists() || is_copy_of(&from, &aside) || is_copy_of(&aside, &from))
+            {
+                resume_move(&from, &aside).map_err(|e| io_err(&from, e))?;
+            }
             continue;
         }
         let mut live = vec![name.to_owned()];
@@ -305,12 +361,18 @@ pub(crate) fn apply_staged(data_dir: &Path) -> Result<bool> {
         }
         for item in live {
             let (from, aside) = (data_dir.join(&item), old.join(&item));
-            if from.exists() && !aside.exists() {
-                move_when_free(&from, &aside).map_err(|e| io_err(&from, e))?;
+            // Both there: either this move was cut short (`aside` a copy
+            // of `from`, or `from` what its removal left), or `from` is a
+            // cut-short move in from staging, which the step below
+            // finishes.
+            if from.exists()
+                && (!aside.exists() || is_copy_of(&from, &aside) || is_copy_of(&aside, &from))
+            {
+                resume_move(&from, &aside).map_err(|e| io_err(&from, e))?;
             }
         }
         let to = data_dir.join(name);
-        move_any(&staged, &to).map_err(|e| io_err(&staged, e))?;
+        resume_move(&staged, &to).map_err(|e| io_err(&staged, e))?;
     }
     // Safe because everything staged has moved in: what is left is SWAP,
     // READY and the snapshot's settings.toml/apps.toml, which the app
@@ -785,5 +847,87 @@ impl Engine {
         }
         self.secrets
             .set(&key("passphrase"), &secrets.passphrase, remember);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn staged(data: &Path, photos: bool) {
+        let staging = data.join(STAGING);
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join(DB_FILE), b"restored").unwrap();
+        if photos {
+            std::fs::create_dir_all(staging.join(PHOTOS)).unwrap();
+            std::fs::write(staging.join(PHOTOS).join("b.jpg"), b"b").unwrap();
+        }
+        std::fs::write(staging.join(READY), b"").unwrap();
+    }
+
+    /// A snapshot without photos: the old photos move aside with the old
+    /// database instead of staying as orphans (#154).
+    #[test]
+    fn photos_move_aside_when_the_snapshot_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::write(data.join(DB_FILE), b"live").unwrap();
+        std::fs::create_dir_all(data.join(PHOTOS)).unwrap();
+        std::fs::write(data.join(PHOTOS).join("a.jpg"), b"a").unwrap();
+        staged(data, false);
+        assert!(apply_staged(data).unwrap());
+        assert_eq!(std::fs::read(data.join(DB_FILE)).unwrap(), b"restored");
+        assert!(!data.join(PHOTOS).exists(), "orphan photos left behind");
+        let aside = std::fs::read_dir(data)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("pre-restore-"))
+            .unwrap()
+            .path();
+        assert!(aside.join(PHOTOS).join("a.jpg").exists());
+        assert!(aside.join(DB_FILE).exists());
+    }
+
+    /// A cross-device move cut short (photos on another disk) leaves a
+    /// partial copy: the next run redoes it instead of failing with
+    /// "already exists" (#154).
+    #[test]
+    fn a_cut_short_move_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("a.jpg"), b"aaaa").unwrap();
+        std::fs::write(from.join("b.jpg"), b"bbbb").unwrap();
+        // Copy cut short: one file, half written.
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("a.jpg"), b"aa").unwrap();
+        resume_move(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(to.join("b.jpg")).unwrap(), b"bbbb");
+        // Removal cut short after a whole copy: the leftover goes.
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("a.jpg"), b"aaaa").unwrap();
+        resume_move(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(to.join("a.jpg")).unwrap(), b"aaaa");
+        // Something unrelated in the way: left alone.
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("c.jpg"), b"c").unwrap();
+        let err = resume_move(&from, &to).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(from.join("c.jpg").exists() && to.join("a.jpg").exists());
+    }
+
+    #[test]
+    fn staged_photos_replace_the_live_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::write(data.join(DB_FILE), b"live").unwrap();
+        std::fs::create_dir_all(data.join(PHOTOS)).unwrap();
+        std::fs::write(data.join(PHOTOS).join("a.jpg"), b"a").unwrap();
+        staged(data, true);
+        assert!(apply_staged(data).unwrap());
+        assert!(data.join(PHOTOS).join("b.jpg").exists());
+        assert!(!data.join(PHOTOS).join("a.jpg").exists());
     }
 }
