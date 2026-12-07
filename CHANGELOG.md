@@ -2,6 +2,123 @@
 
 All notable changes to Printdex. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.2.0 (2026-12-07)
+
+### Features
+
+- **engine:** One running copy per data folder
+- **db:** Rollback journal when the data folder is on a share
+- **scan:** Show skipped files and keep watching around them
+- Read-only libraries and library-root edge cases
+- **app:** What's new after an update (#185)
+- **app:** Own title bar, with a setting to use the system one (#193)
+- 3MF project files are models; one part in several formats is one part (#190, #194)
+- **app:** Opt in to pre-release updates in Settings › Updates
+- **core:** Print queue types and migration
+- **core:** Print queue and favourites API
+- **core:** Successful prints count the queue down
+- **sync:** Sync the print queue and favourites
+- **app:** Queue and favourite from cards
+- **app:** Queue options on the model page and in Log a print
+- **app:** Print queue page
+
+### Fixes
+
+- **engine:** Classify instance-lock setup errors; shared lock helper
+- **app:** Refresh skipped files after watcher rescans
+- **sync:** Compare paths NFC-normalized across installs
+- Full disk is reported once and leaves nothing half-written
+- Full disk review fixes (owed sidecars, one toast, all user writes)
+- **file_ops:** A sidecar a dropped share left apart rejoins its model
+- **file_ops:** Settling interrupted actions never waits on a hung share
+- Write probe is invisible to the watcher and only permission errors flag read-only
+- **monitor:** Ignore the temporary files of durable writes, probe and sidecar alike
+- Clock jumps, missing keyring and missing trash
+- Future change stamps and trash error mapping
+- A vanished item is not a missing trash
+- A file action on a hung share no longer holds the sidecar gate
+- Detect the data folder's storage on its canonical path
+- Name a missing Recycle Bin on Windows as no trash
+- A share that drops while settling leaves the file action Planned
+- Sync fully when the database is not in WAL mode
+- Open and scan without the file lock where the file system can't lock
+- Backup, sync and filament writes report a full disk as DiskFull
+- Say that a rescan re-checks a read-only library
+- **app:** 0.1.0 feedback quick fixes
+- **app:** Clear window background under glass so KDE shows translucency (#192)
+- **mesh:** Bound mesh memory by the shared budget and count 3MF component expansion
+- **mesh:** Share one byte budget across 3MF model files and count vertices
+- **mesh:** Count the flattened 3MF mesh and buffer capacity against the byte budget
+- **thumbs:** Image decodes take memory budget by pixel count
+- **thumbs:** Test image call sites hold budget; read image after acquiring, capped
+- **photos:** Refuse pixel bombs and show bounded display copies
+- **photos:** Gate display-copy decodes and retry failed photos
+- **thumbs:** Don't remember a file that changed while it was read
+- **thumbs:** Guard 3MF embedded thumbnail extraction against files that changed
+- **sidecar:** Validate imported values
+- **mesh:** Bound OBJ lines and faces by the byte budget
+- **thumbs:** Weigh OBJ at twice its size on disk
+- **thumbs:** Count render and decimation memory in the permit
+- **thumbs, photos:** Let the CPU job own its budget permit
+- **photos:** Make display copies inside diagnostics::recovering
+- **photos:** Refuse at import a photo whose decode is over the limit
+- **sidecar:** Clip custom settings and recipe notes to the database limits
+- **sidecar:** Derive a non-UUID attempt id deterministically
+- **sidecar:** Keep attempts printed up to a year ahead
+- **sidecar:** Scope derived attempt ids by the importing model
+- **sync:** Queue ties order the same on every install
+- **app:** Queue page scroll, Open in slicer and Back target
+- **sync:** An unset favourite never beats a real star
+- **queue:** Undo puts back exactly what was there
+- **queue:** "printed from the queue this week" counts prints
+- **app:** A queue row drag never outlives its mouse button
+- **app:** A failed bulk star reads the stars again
+- **app:** Screen fades finish on slow renderers; card pills never wrap
+- **app:** No time filter on an empty queue; queue screenshots
+- **app:** Queue popover and toasts read the way a user means them
+- Bulk Add to queue can be undone; list badges sit after the name
+- **app:** Queue Remove reads its name without indexing; popover progress screenshot
+
+### Performance
+
+- **queue:** Read 3MF grams once, not on every queue change
+
+### Restore
+
+- No orphan photos, finish cut-short moves; bundle quota test (#251)
+
+### App
+
+- Coalesce model-change bursts and refresh everything after lost events
+- Debounce search typing and keep the selection's state off view()
+
+### Bench
+
+- Generate project-shaped 3MFs and count models with the engine's grouping
+- Wait for every watched library's scan before measuring idle CPU
+- Budgets for pass 5
+
+### Core
+
+- Bulk material and tag edits in batches of 1,000 per transaction
+- Name index for blank search; broad prefixes listed by name
+- First scan writes rows in bulk, sets path materials on insert, numbers in one go
+- First-scan test checks rows against the engine's grouping, not a digest
+- Unchanged rescans skip grouping and writing; scans load stored rows once
+- Unchanged rescans check stored models against the grouping
+- Subtree rescans scoped to the model folder
+- No surprise rescan when the watcher starts
+- A scan's own overflow never chains rescans; timer libraries catch up at start
+- Wider walk pool for shares; filter chips read stored part columns
+- Bound the overflow streak; path rescans continue it
+- O(1) part-column triggers; local walks use every core
+- Edits lost past the overflow streak get a full rescan; chip counts read the table
+- Case-insensitive scoped rescans, Windows late modify events, robust in-flight test
+- Monitor tests explain their failures; drop the late-modify filter
+- Ignore Windows folder-modified echoes in the monitor
+- The instance lock also waits out a briefly busy lock
+- Special files, mount listing off the runtime, bounded close (#246)
+
 ## 0.1.0 (2026-12-02)
 
 ### Features
