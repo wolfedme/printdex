@@ -518,7 +518,7 @@ Quick, physical and quiet: things respond the instant you touch them, and the on
 - **Do** read every colour, size and radius from the iced theme module; widgets never hold raw values.
 - **Do** ship each glass token with its solid twin and switch to the solid set on GNOME, software rendering and reduced transparency.
 - **Do** keep the sidebar at 0.82 alpha so text holds over a black or white wallpaper.
-- **Do** draw previews opaque in the material ramp; unknown material uses the ASA neutral ramp.
+- **Do** draw previews opaque in the material ramp; unknown material uses the Natural ramp, never the ASA neutral.
 - **Do** pair every status colour with its icon and word; partial is always the triangle plus "Partial".
 - **Do** use the 2px accent ring outside a 1px gap for focus, on one element at a time.
 - **Do** check a new colour theme's accent against every status and material hue.
