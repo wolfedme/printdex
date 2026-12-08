@@ -22,7 +22,7 @@ concurrency:
 permissions:
   contents: write # push the release/vX.Y.Z branch
   pull-requests: write # open the release PR
-  actions: write # start ci.yml on it (PRs opened with this token start nothing)
+  actions: write # start ci.yml and deny.yml on it (PRs opened with this token start nothing)
 
 jobs:
   prepare:
@@ -80,3 +80,4 @@ jobs:
           # A PR opened with GITHUB_TOKEN triggers no workflows; run the full
           # checks on the release commit so they show on the PR.
           gh workflow run ci.yml --ref "$branch"
+          gh workflow run deny.yml --ref "$branch"

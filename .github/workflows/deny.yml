@@ -1,22 +1,22 @@
 name: cargo-deny
 
-# Advisories, licences, bans and sources. Runs only when dependencies or the
-# policy change, plus daily so newly published advisories still surface.
+# Advisories, licences, bans and sources. About a minute on one Linux
+# runner.
+# - PR into dev: only when dependencies or the policy change.
+# - Push to dev (every merge) and every PR into main (release and hotfix
+#   PRs): always, so an advisory published since the last dependency change
+#   shows up at the merge that would ship it, not first on the release PR
+#   (#253).
+# - Daily on the default branch (dev), for advisories published in between.
 
 on:
+  # Every PR; one into dev skips the check unless it changes dependencies
+  # or the policy (see the first step). A path filter here would apply to
+  # PRs into main too.
   pull_request:
-    paths:
-      - "**/Cargo.toml"
-      - "Cargo.lock"
-      - "deny.toml"
-      - ".github/workflows/deny.yml"
+    branches: [dev, main]
   push:
     branches: [dev]
-    paths:
-      - "**/Cargo.toml"
-      - "Cargo.lock"
-      - "deny.toml"
-      - ".github/workflows/deny.yml"
   schedule:
     - cron: "41 4 * * *" # daily 04:41 UTC
   workflow_dispatch:
@@ -35,4 +35,20 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The PR merge commit and its first parent (the base), to diff.
+          fetch-depth: 2
+      - name: Dependencies or policy changed?
+        id: scope
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || "$GITHUB_BASE_REF" != dev ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only HEAD^1 HEAD |
+            grep -qE '(^|/)Cargo\.toml$|^Cargo\.lock$|^deny\.toml$|^\.github/workflows/deny\.yml$'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No dependency or policy change; cargo-deny runs on the merge into dev." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
+        if: steps.scope.outputs.run == 'true'
