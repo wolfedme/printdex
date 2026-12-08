@@ -80,8 +80,9 @@ pub enum CoreError {
     HasLinks(PathBuf),
     #[error("the destination folder is offline or unreadable")]
     TargetOffline,
+    /// With the library whose folder has no trash, when known.
     #[error("the system trash cannot be used here")]
-    TrashUnavailable,
+    TrashUnavailable(Option<crate::LibraryId>),
     #[error("this action can no longer be undone")]
     UndoUnavailable,
     /// The database was last used by a newer Printdex (it has migrations

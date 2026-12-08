@@ -1194,7 +1194,11 @@ async fn trash_unavailable_is_named_and_leaves_files() {
     ];
     let _g = faults::arm(f.root(), Op::Trash, 0, Action::Fail(ErrorKind::Unsupported));
     let r = f.engine.trash_models(&ids).await;
-    assert!(matches!(r, Err(CoreError::TrashUnavailable)), "{r:?}");
+    // It names the library whose folder has no trash (#198).
+    assert!(
+        matches!(r, Err(CoreError::TrashUnavailable(Some(lib))) if lib == f.lib.id),
+        "{r:?}"
+    );
     for rel in ["Hook/hook.stl", "Plain/plain.stl", "loose.stl"] {
         assert!(f.root().join(rel).exists(), "{rel} is still there");
     }

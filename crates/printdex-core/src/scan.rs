@@ -437,7 +437,7 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
         CoreError::NameTaken(n) => CoreError::NameTaken(n.clone()),
         CoreError::HasLinks(p) => CoreError::HasLinks(p.clone()),
         CoreError::TargetOffline => CoreError::TargetOffline,
-        CoreError::TrashUnavailable => CoreError::TrashUnavailable,
+        CoreError::TrashUnavailable(lib) => CoreError::TrashUnavailable(*lib),
         CoreError::UndoUnavailable => CoreError::UndoUnavailable,
         CoreError::LibraryNameInvalid => CoreError::LibraryNameInvalid,
         CoreError::TagInvalid => CoreError::TagInvalid,
