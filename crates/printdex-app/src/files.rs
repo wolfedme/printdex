@@ -186,7 +186,7 @@ pub fn error_text(e: &CoreError) -> String {
         CoreError::LibraryReadOnly(_) => t("files-error-read-only"),
         CoreError::LibraryOffline(_) => t("files-error-source-offline"),
         CoreError::AlreadyScanning(_) => t("files-error-busy"),
-        CoreError::TrashUnavailable => t("files-error-trash"),
+        CoreError::TrashUnavailable(_) => t("files-error-trash"),
         CoreError::UndoUnavailable => t("files-error-undo"),
         CoreError::ModelNotFound => t("files-error-gone"),
         _ => t("files-error-other"),
@@ -483,11 +483,12 @@ impl App {
             Fx::Done(Err(e)) => {
                 self.files.busy = false;
                 let mut text = error_text(&e);
-                if matches!(e.as_ref(), CoreError::TrashUnavailable)
+                // The library whose folder has no trash; for an older
+                // error without one, the first library in the batch.
+                if let CoreError::TrashUnavailable(failed) = e.as_ref()
                     && let Some(Dialog::Trash { ids, .. }) = &self.files.dialog
-                    && let Some(lib) = ids
-                        .iter()
-                        .find_map(|id| self.lib_of(*id))
+                    && let Some(lib) = failed
+                        .or_else(|| ids.iter().find_map(|id| self.lib_of(*id)))
                         .and_then(|l| self.library(l))
                 {
                     text = no_trash_text(&lib.display_name);

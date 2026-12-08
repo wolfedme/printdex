@@ -1499,6 +1499,17 @@ mod tests {
         assert_eq!(zip_directory_bytes(&mut f), None);
     }
 
+    /// An image the PNG encoder refuses is an invalid thumbnail, not a
+    /// panic (#165).
+    #[test]
+    fn unencodable_image_is_invalid() {
+        assert_eq!(
+            encode(image::RgbaImage::new(0, 0)).unwrap_err(),
+            ThumbFailure::Invalid
+        );
+        assert!(encode(image::RgbaImage::new(2, 2)).is_ok());
+    }
+
     /// A file rewritten in place to the same size is still noticed by its
     /// modified time (#208).
     #[test]

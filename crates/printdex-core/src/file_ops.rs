@@ -878,7 +878,7 @@ impl Engine {
             .collect();
         tokio::task::spawn_blocking(move || restore_with_formats(&paths, &formats))
             .await
-            .map_err(|_| CoreError::TrashUnavailable)??;
+            .map_err(|_| CoreError::TrashUnavailable(None))??;
         let mut by_lib: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
         for s in &row.steps {
             by_lib
@@ -922,7 +922,7 @@ fn restore(paths: &[PathBuf]) -> Result<()> {
 ))]
 fn restore_with_formats(paths: &[PathBuf], files: &[PathBuf]) -> Result<()> {
     // Safe because listing the trash changes nothing.
-    let items = trash::os_limited::list().map_err(|_| CoreError::TrashUnavailable)?;
+    let items = trash::os_limited::list().map_err(|_| CoreError::TrashUnavailable(None))?;
     let newest = |p: &Path| {
         items
             .iter()
@@ -1046,7 +1046,7 @@ fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
     }
     // Only a refused trash step says the system has no trash.
     if s.how == How::Trash && e.kind() == io::ErrorKind::Unsupported {
-        return CoreError::TrashUnavailable;
+        return CoreError::TrashUnavailable(Some(s.from_lib));
     }
     match e.kind() {
         io::ErrorKind::AlreadyExists => CoreError::NameTaken(path.file_name().map_or_else(
@@ -1601,13 +1601,19 @@ mod tests {
             trash_error(fs(K::NotFound), &[]),
             &trash_step(),
         );
-        assert!(matches!(gone, CoreError::TrashUnavailable), "{gone:?}");
+        assert!(
+            matches!(gone, CoreError::TrashUnavailable(Some(_))),
+            "{gone:?}"
+        );
         let other = step_error(
             Path::new("/a/b"),
             trash_error(fs(K::Other), &[]),
             &trash_step(),
         );
-        assert!(!matches!(other, CoreError::TrashUnavailable), "{other:?}");
+        assert!(
+            !matches!(other, CoreError::TrashUnavailable(_)),
+            "{other:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]

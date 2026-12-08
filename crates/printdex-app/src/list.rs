@@ -24,6 +24,24 @@ pub fn scroll_target(row: usize, offset: f32, height: f32) -> Option<f32> {
 mod tests {
     use super::*;
 
+    /// A viewport scrolled far down a long list, then reused for a much
+    /// shorter one (a new search), never indexes past the end (#165).
+    #[test]
+    fn stale_viewport_stays_inside_a_shorter_list() {
+        let far = 10_000.0 * ROW_HEIGHT;
+        for items in [0, 1, 3, 50] {
+            let r = visible_rows(far, 600.0, items);
+            assert!(r.start <= r.end && r.end <= items, "{items}: {r:?}");
+            let hits: Vec<usize> = (0..items).collect();
+            assert!(hits.get(r).is_some());
+        }
+        // Odd viewports from a window mid-resize.
+        for (offset, height) in [(-50.0, 600.0), (f32::NAN, 600.0), (0.0, f32::INFINITY)] {
+            let r = visible_rows(offset, height, 5);
+            assert!(r.end <= 5, "{offset} {height}: {r:?}");
+        }
+    }
+
     #[test]
     fn visible_rows_for_list() {
         // 440px shows rows 0..10; one overscan row below, none above row 0.
