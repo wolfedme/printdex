@@ -821,7 +821,7 @@ async fn import_attempt_never_counts() {
     new.id = AttemptId::new().to_string();
     s.attempts.push(new);
     s.updated_at += 1000;
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     fs::write(&path, s.to_toml().unwrap()).unwrap();
     f.e.rescan(f.lib, CancellationToken::new()).await.unwrap();
 

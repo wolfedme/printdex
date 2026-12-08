@@ -250,10 +250,11 @@ mod tests {
     fn apps_deep_nesting_is_rejected_by_the_depth_limit() {
         use crate::settings::{
             ConfigStatus,
-            fuzz_support::{deep_texts, on_small_stack},
+            fuzz_support::{assert_depth_error, deep_texts, on_small_stack},
         };
         let dir = tempfile::tempdir().unwrap();
         for text in deep_texts("") {
+            assert_depth_error(text.clone());
             std::fs::write(dir.path().join(FILE_NAME), &text).unwrap();
             let p = dir.path().to_path_buf();
             let (apps, status) = on_small_stack(move || Apps::load_with_status_using(&p, |_| None));

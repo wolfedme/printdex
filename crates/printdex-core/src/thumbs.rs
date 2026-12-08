@@ -266,7 +266,13 @@ pub(crate) fn weight_of(format: PrintableFormat, path: &Path, size: u64) -> u32 
 /// Sum of the uncompressed sizes of the `.model` entries of the 3MF at
 /// `path`, as the central directory states them.
 fn threemf_model_bytes(path: &Path) -> Option<u64> {
-    let file = crate::fsx::open_regular(path).ok()?;
+    let mut file = crate::fsx::open_regular(path).ok()?;
+    // Read before any permit is held: a directory too big to list cheaply
+    // falls back to the size estimate, and the load stays bounded by its
+    // own limits (#208).
+    if zip_directory_bytes(&mut file)? > MAX_ZIP_DIRECTORY {
+        return None;
+    }
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
     let models: Vec<usize> = (0..zip.len())
         .filter(|&i| {
@@ -280,6 +286,31 @@ fn threemf_model_bytes(path: &Path) -> Option<u64> {
         total = total.saturating_add(zip.by_index_raw(i).ok()?.size());
     }
     Some(total)
+}
+
+/// Largest zip central directory listed to weigh a 3MF before its permit.
+const MAX_ZIP_DIRECTORY: u64 = 4 << 20;
+
+/// The size of the central directory a zip's end record states, from its
+/// last 64 KiB; `u64::MAX` for a ZIP64 archive (sizes elsewhere). `None`
+/// when there is no end record. Leaves the file position at the start.
+fn zip_directory_bytes(file: &mut std::fs::File) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    let len = file.metadata().ok()?.len();
+    let tail = len.min(22 + u64::from(u16::MAX));
+    file.seek(SeekFrom::Start(len - tail)).ok()?;
+    let mut buf = Vec::new();
+    file.by_ref().take(tail).read_to_end(&mut buf).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let at = buf.windows(4).rposition(|w| w == EOCD)?;
+    let rec = buf.get(at..at + 22)?;
+    let entries = u16::from_le_bytes([*rec.get(10)?, *rec.get(11)?]);
+    let size = u32::from_le_bytes([*rec.get(12)?, *rec.get(13)?, *rec.get(14)?, *rec.get(15)?]);
+    if entries == u16::MAX || size == u32::MAX {
+        return Some(u64::MAX);
+    }
+    Some(u64::from(size))
 }
 
 /// [`weight_of`] off the async threads.
@@ -1439,6 +1470,55 @@ mod tests {
         let limits = budget_limits(permit, u64::MAX, THUMBNAIL);
         let mesh = load_mesh(&path, PrintableFormat::Obj, limits).unwrap();
         assert_eq!(mesh.triangles(), 500_000);
+    }
+
+    /// The zip directory's size is read from the end record alone, so a
+    /// 3MF with a huge directory isn't listed before its permit (#208).
+    #[test]
+    fn zip_directory_size_comes_from_the_end_record() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.3mf");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for i in 0..3 {
+            zip.start_file(
+                format!("3D/{i}.model"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(b"<model/>").unwrap();
+        }
+        zip.finish().unwrap();
+        let mut f = std::fs::File::open(&path).unwrap();
+        let size = zip_directory_bytes(&mut f).unwrap();
+        // Three entries of 46 bytes plus the 10-byte names.
+        assert_eq!(size, 3 * (46 + 10));
+        assert!(threemf_model_bytes(&path).is_some());
+        std::fs::write(dir.path().join("b.3mf"), b"not a zip").unwrap();
+        let mut f = std::fs::File::open(dir.path().join("b.3mf")).unwrap();
+        assert_eq!(zip_directory_bytes(&mut f), None);
+    }
+
+    /// A file rewritten in place to the same size is still noticed by its
+    /// modified time (#208).
+    #[test]
+    fn matches_scan_sees_an_mtime_only_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.stl");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let mtime = crate::time::system_time_to_ns(meta.modified().unwrap());
+        assert!(matches_scan(&path, 10, mtime));
+        assert!(!matches_scan(&path, 11, mtime), "size differs");
+        let later = meta.modified().unwrap() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(!matches_scan(&path, 10, mtime), "same size, new time");
+        assert!(!matches_scan(&dir.path().join("gone.stl"), 10, mtime));
     }
 
     /// A binary STL past the triangle limit is reduced rather than

@@ -406,6 +406,22 @@ pub(crate) mod fuzz_support {
         ]
     }
 
+    /// Asserts that `text` fails to parse because of TOML's nesting limit,
+    /// not some other error, so a rejection proves the limit (#208).
+    pub(crate) fn assert_depth_error(text: String) {
+        let err = on_small_stack(move || {
+            text.parse::<toml::Table>()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_err();
+        let shown: String = err.chars().take(200).collect();
+        assert!(
+            err.contains("recursion") || err.contains("depth"),
+            "not a depth error: {shown}"
+        );
+    }
+
     /// Runs `f` on a thread with a small stack, so unbounded recursion aborts
     /// the test instead of passing by luck.
     pub(crate) fn on_small_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
@@ -598,6 +614,7 @@ mod tests {
     fn settings_deep_nesting_is_rejected_by_the_depth_limit() {
         let dir = tempfile::tempdir().unwrap();
         for text in super::fuzz_support::deep_texts("") {
+            super::fuzz_support::assert_depth_error(text.clone());
             std::fs::write(dir.path().join(FILE_NAME), &text).unwrap();
             let p = dir.path().to_path_buf();
             let (s, status) = super::fuzz_support::on_small_stack(move || {
