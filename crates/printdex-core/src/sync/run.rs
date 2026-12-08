@@ -1555,7 +1555,7 @@ impl Engine {
                     let (_, photos) = self.db.delete_attempt(AttemptId(*aid)).await?;
                     let paths: Vec<_> = photos.into_iter().map(|p| p.path).collect();
                     let _ =
-                        tokio::task::spawn_blocking(move || crate::photos::delete_files(&paths))
+                        tokio::task::spawn_blocking(move || crate::photos::set_aside_files(&paths))
                             .await;
                     out.changed = true;
                 }
@@ -1594,7 +1594,7 @@ impl Engine {
                         if let Ok((_, r)) = self.db.remove_photo_row(PhotoId(*pid)).await {
                             let p = vec![r.path];
                             let _ = tokio::task::spawn_blocking(move || {
-                                crate::photos::delete_files(&p)
+                                crate::photos::set_aside_files(&p)
                             })
                             .await;
                             out.changed = true;
