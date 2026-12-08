@@ -166,6 +166,19 @@ async fn offline_library_is_skipped() {
     assert_eq!(history[1].result, "ok");
 }
 
+/// An empty mount point (the share isn't mounted) is skipped like an
+/// offline library, not backed up as an empty snapshot (#154 F4).
+#[tokio::test]
+async fn empty_mount_point_is_skipped() {
+    let fx = Fx::new(&[("Hook/hook.stl", b"solid a\nendsolid a\n")]).await;
+    std::fs::rename(&fx.root, fx.dir.path().join("unplugged")).unwrap();
+    std::fs::create_dir(&fx.root).unwrap();
+    let runs = fx.engine.backup_now(BackupScope::All).await.unwrap();
+    assert_eq!(runs[1].kind, BackupKind::Models(fx.lib));
+    assert!(runs[1].snapshot.is_none());
+    assert_eq!(fx.engine.backup_runs(5).await.unwrap()[0].result, "skipped");
+}
+
 #[tokio::test]
 async fn estimate_matches_library_size() {
     let fx = Fx::new(&[

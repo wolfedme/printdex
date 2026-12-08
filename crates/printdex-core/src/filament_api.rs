@@ -25,6 +25,25 @@ pub struct PrefillRow {
     pub spool: Option<SpoolId>,
 }
 
+/// Whether the part at `rel_path` is among `parts` (file names or paths;
+/// empty: the whole model).
+pub(crate) fn part_chosen(rel_path: &str, parts: &[String]) -> bool {
+    parts.is_empty()
+        || parts
+            .iter()
+            .any(|n| rel_path.rsplit('/').next() == Some(n.as_str()) || rel_path == n)
+}
+
+/// Grams as a whole number, kept to 0–100 kg.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "rounded, clamped grams"
+)]
+pub(crate) fn round_grams(g: f32) -> u32 {
+    g.round().clamp(0.0, 100_000.0) as u32
+}
+
 /// Picks the spool for filament of `material` and `color`: the recipe's
 /// filament first, then the closest colour, then an opened spool (use up
 /// what's open first), else none.
@@ -117,23 +136,32 @@ impl Engine {
 
     /// Adds or updates a filament.
     pub async fn save_filament(&self, f: &Filament) -> Result<FilamentId> {
-        self.db.save_filament(f).await?;
-        self.drawer_changed();
-        Ok(f.id)
+        self.user_write(async {
+            self.db.save_filament(f).await?;
+            self.drawer_changed();
+            Ok(f.id)
+        })
+        .await
     }
 
     /// Adds `count` new spools of a filament (1 to 50).
     pub async fn add_spools(&self, id: FilamentId, count: u32) -> Result<Vec<Spool>> {
-        let s = self.db.add_spools(id, count).await?;
-        self.drawer_changed();
-        Ok(s)
+        self.user_write(async {
+            let s = self.db.add_spools(id, count).await?;
+            self.drawer_changed();
+            Ok(s)
+        })
+        .await
     }
 
     /// Saves a spool's location, weights, dried date or used-up state.
     pub async fn save_spool(&self, s: &Spool) -> Result<()> {
-        self.db.save_spool(s).await?;
-        self.drawer_changed();
-        Ok(())
+        self.user_write(async {
+            self.db.save_spool(s).await?;
+            self.drawer_changed();
+            Ok(())
+        })
+        .await
     }
 
     /// Marks a spool used up (`true`) or back on hand.
@@ -144,18 +172,21 @@ impl Engine {
     }
 
     async fn event(&self, spool: SpoolId, at: i64, kind: EventKind, note: &str) -> Result<()> {
-        self.db
-            .add_spool_event(&SpoolEvent {
-                id: SpoolEventId::new(),
-                spool,
-                at,
-                kind,
-                note: note.to_owned(),
-                updated_at: now_ms(),
-            })
-            .await?;
-        self.drawer_changed();
-        Ok(())
+        self.user_write(async {
+            self.db
+                .add_spool_event(&SpoolEvent {
+                    id: SpoolEventId::new(),
+                    spool,
+                    at,
+                    kind,
+                    note: note.to_owned(),
+                    updated_at: now_ms(),
+                })
+                .await?;
+            self.drawer_changed();
+            Ok(())
+        })
+        .await
     }
 
     /// The spool was weighed at `at`: `remaining_g` of filament were left.
@@ -183,9 +214,12 @@ impl Engine {
 
     /// Removes a weigh-in, adjustment or drying from a spool's history.
     pub async fn delete_spool_event(&self, id: SpoolEventId) -> Result<()> {
-        self.db.delete_spool_event(id).await?;
-        self.drawer_changed();
-        Ok(())
+        self.user_write(async {
+            self.db.delete_spool_event(id).await?;
+            self.drawer_changed();
+            Ok(())
+        })
+        .await
     }
 
     /// Everything that happened to a spool, newest first.
@@ -196,40 +230,23 @@ impl Engine {
     /// Deletes a spool no print used ([`crate::CoreError::SpoolInUse`]
     /// otherwise: mark it used up instead).
     pub async fn delete_spool(&self, id: SpoolId) -> Result<()> {
-        self.db.delete_spool(id).await?;
-        self.drawer_changed();
-        Ok(())
+        self.user_write(async {
+            self.db.delete_spool(id).await?;
+            self.drawer_changed();
+            Ok(())
+        })
+        .await
     }
 
-    /// Spool rows to start Log a print with, for model `model` printing
-    /// `parts` (file names; empty: the whole model): one row per filament
-    /// its sliced 3MFs use, with grams and a matching spool. Without a
-    /// sliced 3MF, one row for the recipe's filament when it has one.
-    pub async fn usage_prefill(&self, model: ModelId, parts: &[String]) -> Result<Vec<PrefillRow>> {
-        let Some(detail) = self.db.model_detail(model).await? else {
-            return Ok(Vec::new());
-        };
-        let lib = self.db.library(detail.library_id).await?;
-        let recipe = self
-            .db
-            .model_data(model)
-            .await?
-            .and_then(|d| d.recipe)
-            .and_then(|r| r.filament);
-        let files: Vec<std::path::PathBuf> = detail
-            .parts
-            .iter()
-            .filter(|p| p.format == PrintableFormat::ThreeMf)
-            .filter(|p| {
-                parts.is_empty()
-                    || parts.iter().any(|n| {
-                        p.rel_path.rsplit('/').next() == Some(n.as_str()) || p.rel_path == *n
-                    })
-            })
-            .map(|p| lib.path.join(&p.rel_path))
-            .collect();
+    /// What the sliced 3MFs at `files` use, one row per material and
+    /// colour (grams added up across files). Files that can't be read are
+    /// left out. Reads on the blocking pool.
+    pub(crate) async fn threemf_usage(
+        &self,
+        files: Vec<std::path::PathBuf>,
+    ) -> Vec<printdex_mesh::FilamentUse> {
         let fs = self.fs.clone();
-        let uses = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut all: Vec<printdex_mesh::FilamentUse> = Vec::new();
             for path in files {
                 let read = fs
@@ -258,7 +275,31 @@ impl Engine {
             all
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+    }
+
+    /// Spool rows to start Log a print with, for model `model` printing
+    /// `parts` (file names; empty: the whole model): one row per filament
+    /// its sliced 3MFs use, with grams and a matching spool. Without a
+    /// sliced 3MF, one row for the recipe's filament when it has one.
+    pub async fn usage_prefill(&self, model: ModelId, parts: &[String]) -> Result<Vec<PrefillRow>> {
+        let Some(detail) = self.db.model_detail(model).await? else {
+            return Ok(Vec::new());
+        };
+        let lib = self.db.library(detail.library_id).await?;
+        let recipe = self
+            .db
+            .model_data(model)
+            .await?
+            .and_then(|d| d.recipe)
+            .and_then(|r| r.filament);
+        let files: Vec<std::path::PathBuf> = detail
+            .parts
+            .iter()
+            .filter(|p| p.format == PrintableFormat::ThreeMf && part_chosen(&p.rel_path, parts))
+            .map(|p| lib.path.join(&p.rel_path))
+            .collect();
+        let uses = self.threemf_usage(files).await;
         let drawer = self.db.drawer().await?;
         let mut taken = Vec::new();
         let mut rows = Vec::new();
@@ -267,12 +308,7 @@ impl Engine {
             let color = u.color.as_deref().and_then(parse_color);
             let spool = pick_spool(&drawer, material.as_ref(), color, recipe, &taken);
             taken.extend(spool);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "rounded, clamped grams"
-            )]
-            let grams = u.grams.round().clamp(0.0, 100_000.0) as u32;
+            let grams = round_grams(u.grams);
             rows.push(PrefillRow {
                 material,
                 color,
@@ -295,8 +331,11 @@ impl Engine {
 
     /// Deletes a filament and its spools, if no print used them.
     pub async fn delete_filament(&self, id: FilamentId) -> Result<()> {
-        self.db.delete_filament(id).await?;
-        self.drawer_changed();
-        Ok(())
+        self.user_write(async {
+            self.db.delete_filament(id).await?;
+            self.drawer_changed();
+            Ok(())
+        })
+        .await
     }
 }

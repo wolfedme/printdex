@@ -1,6 +1,6 @@
 //! List mode: one pane, a fixed header and virtualized 44px rows.
 
-use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, text};
+use iced::widget::{Space, column, container, mouse_area, row, scrollable, text};
 use iced::{Alignment, Element, Length};
 use printdex_core::{ModelHit, ThumbTarget, format_number};
 
@@ -76,7 +76,7 @@ fn heading<'a>(p: Palette, label: String) -> iced::widget::Text<'a> {
         .color(p.n.ink_3)
 }
 
-fn list_row<'a>(app: &App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
+fn list_row<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
     // Same split as the grid: wash and check for picked rows, the ring
     // alone for the keyboard cursor while several are picked.
     let picking = !app.files.picked.is_empty();
@@ -119,23 +119,36 @@ fn list_row<'a>(app: &App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
     let thumb = container(thumb).width(THUMB_COLUMN - theme::S5);
     let content = row![
         thumb,
-        text(hit.name.clone())
-            .size(theme::SIZE_BODY)
-            .font(theme::FONT_STRONG)
-            .wrapping(text::Wrapping::None)
-            .width(Length::FillPortion(3)),
+        name_cell(app, p, hit),
         text(hit.number.map(format_number).unwrap_or_default())
             .size(theme::SIZE_DATA)
             .font(theme::FONT_DATA)
             .color(p.n.ink_3)
             .wrapping(text::Wrapping::None)
             .width(NUMBER_COLUMN),
-        text(parent_path(&hit.rel_path).to_owned())
-            .size(theme::SIZE_DATA)
-            .font(theme::FONT_DATA)
-            .color(p.n.ink_3)
-            .wrapping(text::Wrapping::None)
-            .width(Length::FillPortion(3)),
+        container({
+            // The folder opens in the library; root models have none.
+            let folder = parent_path(&hit.rel_path);
+            let label = text(folder.to_owned())
+                .size(theme::SIZE_DATA)
+                .font(theme::FONT_DATA)
+                .color(p.n.ink_3)
+                .wrapping(text::Wrapping::None);
+            let cell: iced::Element<'_, Message> = if folder.is_empty() {
+                label.into()
+            } else {
+                mouse_area(label)
+                    .on_press(Message::SelectScope(printdex_core::Scope::Folder(
+                        hit.library_id,
+                        folder.to_owned(),
+                    )))
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .into()
+            };
+            cell
+        })
+        .clip(true)
+        .width(Length::FillPortion(3)),
         text(group(u64::from(hit.part_count)))
             .size(theme::SIZE_BODY)
             .font(theme::FONT_MEDIUM)
@@ -158,14 +171,56 @@ fn list_row<'a>(app: &App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
         .clip(true)
         .style(move |_| p.list_row_look(wash, ring, hovered));
 
-    mouse_area(
-        button(column![cell, super::widgets::hairline(p)])
-            .padding(0)
-            .style(move |_, _| p.bare())
-            .on_press(Message::Select(id)),
-    )
-    .on_double_click(Message::OpenModel(id))
-    .on_enter(Message::Hover(Some(id)))
-    .on_exit(Message::Hover(None))
-    .into()
+    // One mouse area handles both: a button inside would take the press,
+    // and the double click would never arrive.
+    mouse_area(column![cell, super::widgets::hairline(p)])
+        .on_press(Message::Select(id))
+        .on_double_click(Message::OpenModel(id))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .on_enter(Message::Hover(Some(id)))
+        .on_exit(Message::Hover(None))
+        .into()
+}
+
+/// The name, then at rest the queue badge (list icon and place) and a
+/// favourite's star; while hovered or under the cursor the star and
+/// Queue buttons take their place. The badge sits after the name so names
+/// line up whether queued or not.
+fn name_cell<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
+    let mut r = row![
+        container(
+            text(hit.name.clone())
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_STRONG)
+                .wrapping(text::Wrapping::None),
+        )
+        .clip(true)
+        .width(Length::Fill)
+    ]
+    .spacing(theme::S3)
+    .align_y(Alignment::Center);
+    let shown = super::queue_popover::actions_shown(app, hit.id);
+    if shown > 0.0 {
+        return container(r.push(super::queue_popover::actions(app, p.faded(shown), hit)))
+            .width(Length::FillPortion(3))
+            .into();
+    }
+    if let Some(place) = hit.queue_place {
+        r = r.push(
+            row![
+                icons::icon(Icon::List, theme::ICON_DENSE, p.n.ink_2),
+                text(super::queue_popover::place_text(place))
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink_2)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(theme::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+    if hit.favourite {
+        r = r.push(super::queue_popover::rest_star(p, theme::ICON_DENSE));
+    }
+    container(r).width(Length::FillPortion(3)).into()
 }

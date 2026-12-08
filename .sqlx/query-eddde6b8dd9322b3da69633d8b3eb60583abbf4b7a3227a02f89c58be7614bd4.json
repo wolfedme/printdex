@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM queue_entries WHERE done_at IS NOT NULL AND done_at < ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "eddde6b8dd9322b3da69633d8b3eb60583abbf4b7a3227a02f89c58be7614bd4"
+}

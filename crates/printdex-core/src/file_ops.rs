@@ -15,6 +15,7 @@ pub use crate::db::file_ops::{How, OpKind, OpState, Step};
 use crate::engine::{Engine, ScanGuard};
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
+use crate::fs::Fs;
 use crate::fsx::{self, faults, faults::Op};
 use crate::grouping::ModelKind;
 use crate::ids::{LibraryId, ModelId};
@@ -69,6 +70,10 @@ pub const CAN_RESTORE: bool = cfg!(any(
 ));
 
 /// Characters no file name may contain on any of the three systems.
+/// How long an interrupted file action whose library was offline is left
+/// before its library is probed again.
+const OFFLINE_OP_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
 const FORBIDDEN: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
 
 /// Names Windows reserves, whatever the extension.
@@ -119,6 +124,40 @@ fn child(dir: &str, name: &str) -> String {
 
 fn inside(path: &str, dir: &str) -> bool {
     path == dir || (path.starts_with(dir) && path[dir.len()..].starts_with('/'))
+}
+
+/// The other formats of a single-file model at `rel` under `root`: files in
+/// the same folder with the same name (ignoring case) and another printable
+/// extension, as grouping puts them in one model. Paths relative to the
+/// library, sorted. Blocking.
+fn companions(root: &Path, rel: &str) -> Vec<String> {
+    let own = base(rel);
+    let stem = crate::grouping::stem(own).to_lowercase();
+    let Ok(dir) = std::fs::read_dir(join_rel(root, parent_rel(rel))) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = dir
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|name| {
+            name != own
+                && crate::grouping::stem(name).to_lowercase() == stem
+                && matches!(
+                    crate::walk::classify(name),
+                    crate::walk::FileKind::Printable(_)
+                )
+        })
+        .map(|name| child(parent_rel(rel), &name))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Where companion `other` (beside `from_rel`) goes when its model moves to
+/// `to_rel`: next to it, under its name, keeping its own extension.
+fn companion_target(other: &str, to_rel: &str) -> String {
+    let ext = base(other).rsplit_once('.').map_or("", |(_, e)| e);
+    let stem = crate::grouping::stem(base(to_rel));
+    child(parent_rel(to_rel), &format!("{stem}.{ext}"))
 }
 
 /// Model name for a file or folder name: a single file drops its extension.
@@ -292,7 +331,10 @@ impl Engine {
             }
             OpKind::Trash => self.restore_trashed(&row).await?,
         }
-        self.db.set_op_state(row.id, OpState::Undone).await?;
+        self.db
+            .set_op_state(row.id, OpState::Undone)
+            .await
+            .map_err(|e| self.db.classify(e))?;
         let summary = OpSummary {
             state: OpState::Undone,
             undoable: false,
@@ -303,17 +345,76 @@ impl Engine {
         Ok(summary)
     }
 
-    /// Finishes or rolls back file actions a crash interrupted: whatever
-    /// the disk shows happened is written to the database. Returns the
-    /// names of the models whose action was finished. Called on open.
+    /// Finishes or rolls back file actions a crash interrupted, and
+    /// settles those a dropped share left with a model apart from its
+    /// sidecar (the sidecar joins its model): whatever the disk shows
+    /// happened is written to the database. Returns the names of the
+    /// models whose action was finished. An action with a library that
+    /// can't be read now stays as it is, for a later call. Called on open,
+    /// when the monitor sees a library back online, and before each file
+    /// action.
+    pub async fn reconcile_ops(&self) -> Result<Vec<String>> {
+        self.reconcile_ops_with(false).await
+    }
+
+    /// [`Engine::reconcile_ops`]; with `skip_recent` (before a file
+    /// action), an op whose library was offline in the last
+    /// [`OFFLINE_OP_RETRY`] is left without probing it again.
     #[expect(
         clippy::indexing_slicing,
         reason = "roots holds an entry for every library named by the steps, since Engine::roots builds it from those same steps"
     )]
-    pub async fn reconcile_ops(&self) -> Result<Vec<String>> {
+    async fn reconcile_ops_with(&self, skip_recent: bool) -> Result<Vec<String>> {
+        // Probed before taking the sidecar gate, each root with the
+        // reachability timeout: a hung share counts as offline, and the
+        // gate (which every file action and sidecar write needs) is never
+        // held while waiting on it. Settling against an offline share would
+        // read it as "nothing happened" and forget where the files are.
+        let mut ready = Vec::new();
+        let now = std::time::Instant::now();
+        for op in self.db.planned_ops().await? {
+            let recently_offline = skip_recent
+                && crate::engine::lock(&self.offline_ops)
+                    .get(&op.id)
+                    .is_some_and(|seen| now.duration_since(*seen) < OFFLINE_OP_RETRY);
+            if recently_offline {
+                continue;
+            }
+            let roots = match self.roots(&op.steps).await {
+                Ok(roots) => roots,
+                Err(CoreError::LibraryNotFound(lib)) => {
+                    tracing::warn!(op = op.id, %lib, "a file action's library was removed; dropping it");
+                    self.db.set_op_state(op.id, OpState::Failed).await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut reachable = true;
+            for root in roots.into_values() {
+                if crate::engine::folder_status(self.fs.clone(), root).await
+                    == crate::engine::LibraryStatus::Offline
+                {
+                    reachable = false;
+                    break;
+                }
+            }
+            if reachable {
+                crate::engine::lock(&self.offline_ops).remove(&op.id);
+                ready.push(op.id);
+            } else {
+                crate::engine::lock(&self.offline_ops).insert(op.id, now);
+            }
+        }
+        if ready.is_empty() {
+            return Ok(Vec::new());
+        }
         let _writes = self.sidecars.hold().await;
         let mut finished = Vec::new();
+        // Read again under the gate: another call may have settled them.
         for op in self.db.planned_ops().await? {
+            if !ready.contains(&op.id) {
+                continue;
+            }
             let roots = self.roots(&op.steps).await?;
             let mut applied = 0;
             let mut rescans: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
@@ -322,7 +423,9 @@ impl Engine {
                 let to = join_rel(&roots[&s.to_lib], &s.to_rel);
                 match s.how {
                     How::Trash => {
-                        if !from.exists() && roots[&s.from_lib].exists() {
+                        if self.fs.metadata(&from).is_err()
+                            && self.fs.metadata(&roots[&s.from_lib]).is_ok()
+                        {
                             applied += 1;
                             finished.push(s.name.clone());
                             rescans
@@ -338,9 +441,23 @@ impl Engine {
                                 sidecar::path_for(&roots[&s.to_lib], &s.to_rel, s.kind),
                             )
                         });
-                        let how = s.how;
+                        let (how, fs) = (s.how, self.fs.clone());
+                        let single = s.kind == ModelKind::SingleFile;
+                        let (from_root, to_root) =
+                            (roots[&s.from_lib].clone(), roots[&s.to_lib].clone());
+                        let (from_rel, to_rel) = (s.from_rel.clone(), s.to_rel.clone());
                         let at_target = tokio::task::spawn_blocking(move || {
-                            settle_step(&from, &to, how, sides)
+                            let at_target = settle_step(&*fs, &from, &to, how, sides);
+                            if single {
+                                // The part's other formats join the model.
+                                let (src, dst) = if at_target {
+                                    ((&from_root, &from_rel), (&to_root, &to_rel))
+                                } else {
+                                    ((&to_root, &to_rel), (&from_root, &from_rel))
+                                };
+                                settle_formats(src, dst);
+                            }
+                            at_target
                         })
                         .await
                         .unwrap_or(false);
@@ -360,6 +477,27 @@ impl Engine {
                     }
                 }
             }
+            if applied == 0 {
+                // Nothing seen at the target may just be a share that
+                // dropped after the probe: then nothing is decided, and
+                // the op stays Planned for a later call.
+                let mut offline = false;
+                for root in roots.values() {
+                    if crate::engine::folder_status(self.fs.clone(), root.clone()).await
+                        == crate::engine::LibraryStatus::Offline
+                    {
+                        offline = true;
+                        break;
+                    }
+                }
+                if offline {
+                    tracing::info!(
+                        op = op.id,
+                        "a library went offline while settling a file action; left for later"
+                    );
+                    continue;
+                }
+            }
             let state = if applied > 0 {
                 OpState::Done
             } else {
@@ -373,7 +511,10 @@ impl Engine {
             }
         }
         if !finished.is_empty() {
-            tracing::info!(?finished, "finished file actions interrupted by a crash");
+            tracing::info!(
+                ?finished,
+                "finished file actions a crash or a dropped share interrupted"
+            );
         }
         Ok(finished)
     }
@@ -400,17 +541,61 @@ impl Engine {
 
     /// Checks, journals and performs `steps`, then moves the rows. With
     /// `reverse`, the new journal entry is an undo (not undoable itself).
+    /// A full disk, under the models or the database, is
+    /// [`CoreError::DiskFull`].
+    async fn execute(&self, kind: OpKind, steps: Vec<Step>, reverse: bool) -> Result<OpSummary> {
+        // A model a dropped share left apart from its sidecar is settled
+        // first, so this action can't strand the sidecar for good.
+        if !self.db.planned_ops().await?.is_empty()
+            && let Err(e) = self.reconcile_ops_with(true).await
+        {
+            tracing::warn!(error = %e, "could not settle earlier file actions");
+        }
+        self.execute_steps(kind, steps, reverse)
+            .await
+            .map_err(|e| self.db.classify(e))
+    }
+
     #[expect(
         clippy::indexing_slicing,
-        reason = "roots holds an entry for every library named by the steps, since Engine::roots builds it from those same steps; step indexes come from enumerating steps or work (built from steps), and libs is non-empty because steps is"
+        reason = "roots holds an entry for every library named by the steps, since Engine::roots builds it from those same steps; step indexes come from enumerating steps or work (built from steps), libs is non-empty because steps is, and online holds an entry for every library in libs"
     )]
-    async fn execute(&self, kind: OpKind, steps: Vec<Step>, reverse: bool) -> Result<OpSummary> {
+    async fn execute_steps(
+        &self,
+        kind: OpKind,
+        steps: Vec<Step>,
+        reverse: bool,
+    ) -> Result<OpSummary> {
         if steps.is_empty() {
             return Ok(OpSummary::nothing(kind));
         }
         let roots = self.roots(&steps).await?;
         let mut libs: Vec<LibraryId> = roots.keys().copied().collect();
         libs.sort();
+        // A library the last scan found not writable: nothing is touched.
+        for lib in &libs {
+            if self.db.library(*lib).await?.read_only {
+                return Err(CoreError::LibraryReadOnly(*lib));
+            }
+        }
+        // Each root is probed with the reachability timeout before the
+        // sidecar gate is taken: a hung share counts as offline, and the
+        // gate (which every file action and sidecar write needs) is never
+        // held while waiting on it. The synchronous checks below then only
+        // touch roots that were just seen answering.
+        let mut online = HashMap::new();
+        for lib in &libs {
+            let status = crate::engine::folder_status(self.fs.clone(), roots[lib].clone()).await;
+            online.insert(*lib, status != crate::engine::LibraryStatus::Offline);
+        }
+        for s in &steps {
+            if !online[&s.from_lib] {
+                return Err(CoreError::LibraryOffline(roots[&s.from_lib].clone()));
+            }
+            if s.how != How::Trash && !online[&s.to_lib] {
+                return Err(CoreError::TargetOffline);
+            }
+        }
         let mut guards: Vec<ScanGuard<'_>> = Vec::new();
         for lib in &libs {
             guards.push(self.claim(*lib)?);
@@ -453,6 +638,21 @@ impl Engine {
                 if self.fs.metadata(&side_from).is_ok() && self.fs.metadata(&side_to).is_ok() {
                     return Err(CoreError::NameTaken(file_name(&side_to)));
                 }
+                // Nor may its other formats land on anything.
+                let (root, rel) = (from_root.clone(), s.from_rel.clone());
+                let others = tokio::task::spawn_blocking(move || companions(&root, &rel))
+                    .await
+                    .unwrap_or_default();
+                for other in others {
+                    let target = companion_target(&other, &s.to_rel);
+                    if self
+                        .fs
+                        .metadata(&join_rel(&roots[&s.to_lib], &target))
+                        .is_ok()
+                    {
+                        return Err(CoreError::NameTaken(base(&target).to_owned()));
+                    }
+                }
             }
         }
 
@@ -462,31 +662,44 @@ impl Engine {
         let (handle, db) = (tokio::runtime::Handle::current(), self.db.clone());
         let outcome = tokio::task::spawn_blocking(move || {
             let mut done: Vec<How> = Vec::new();
+            // Folders this action made for its targets, removed again
+            // (when still empty) if it rolls back.
+            let mut created: Vec<PathBuf> = Vec::new();
             for (i, s) in work.iter().enumerate() {
                 // Journaled before a copy starts, so that after a crash
                 // `reconcile_ops` knows a copy at the target is ours.
                 let journal_copy = || {
                     handle
                         .block_on(db.set_step_how(op, i, How::Copy))
-                        .map_err(|e| io::Error::other(e.to_string()))
+                        .map_err(|e| match db.classify(e) {
+                            CoreError::DiskFull(path) => {
+                                io::Error::new(io::ErrorKind::StorageFull, DatabaseFull(path))
+                            }
+                            e => io::Error::other(e.to_string()),
+                        })
                 };
                 match do_step(
                     &work_roots[&s.from_lib],
                     &work_roots[&s.to_lib],
                     s,
                     &journal_copy,
+                    &mut created,
                 ) {
                     Ok(how) => done.push(how),
                     Err(f) => {
-                        let mut stuck: Vec<(usize, How)> =
-                            f.stuck.map(|h| (i, h)).into_iter().collect();
+                        // A step stuck in `do_step` itself is a model whose
+                        // sidecar could not follow it: they are apart.
+                        let mut stuck: Vec<(usize, How, bool)> =
+                            f.stuck.map(|h| (i, h, true)).into_iter().collect();
                         // Put back what was already done, newest first.
                         for (j, (s, how)) in work.iter().zip(&done).enumerate().rev() {
-                            if !undo_step(&work_roots[&s.from_lib], &work_roots[&s.to_lib], s, *how)
+                            if let Err(apart) =
+                                undo_step(&work_roots[&s.from_lib], &work_roots[&s.to_lib], s, *how)
                             {
-                                stuck.push((j, *how));
+                                stuck.push((j, *how, apart));
                             }
                         }
+                        remove_empty_dirs(&created);
                         return Err((i, f.path, f.err, stuck));
                     }
                 }
@@ -500,7 +713,7 @@ impl Engine {
             Err((i, path, e, stuck)) => {
                 // Steps that could not be put back stay where they went; the
                 // database follows the disk.
-                for (j, how) in &stuck {
+                for (j, how, _) in &stuck {
                     let s = &steps[*j];
                     if *how != s.how {
                         self.db.set_step_how(op, *j, *how).await?;
@@ -509,10 +722,24 @@ impl Engine {
                         .relocate_model(s.model, &s.from_rel, s.to_lib, &s.to_rel, &s.new_name)
                         .await?;
                 }
-                self.db.set_op_state(op, OpState::Failed).await?;
                 if stuck.is_empty() {
+                    self.db.set_op_state(op, OpState::Failed).await?;
                     tracing::warn!(path = %path.display(), error = %e, "file action failed; undone");
                 } else {
+                    // What could not be put back (say, the share dropped
+                    // mid-move) stays undoable, for when it is back. A model
+                    // apart from its sidecar keeps the action Planned, so
+                    // `reconcile_ops` brings the sidecar to it as soon as the
+                    // library is reachable (on open, when the monitor sees it
+                    // back online, or before the next file action); it then
+                    // becomes Done and undoable.
+                    let seqs: Vec<usize> = stuck.iter().map(|(j, _, _)| *j).collect();
+                    let state = if stuck.iter().any(|(_, _, apart)| *apart) {
+                        OpState::Planned
+                    } else {
+                        OpState::Done
+                    };
+                    self.db.keep_stuck_steps(op, &seqs, state).await?;
                     tracing::error!(
                         path = %path.display(),
                         error = %e,
@@ -520,6 +747,37 @@ impl Engine {
                         "file action failed; some models could not be put back and stay at their new place"
                     );
                     let _ = self.events.send(EngineEvent::OrganizeChanged);
+                }
+                // A trash that stopped halfway may have taken the sidecar
+                // (it goes first) and left the model: write it again from
+                // the database (#154 F2).
+                if steps[i].how == How::Trash
+                    && steps[i].kind == ModelKind::SingleFile
+                    && self.db.library(steps[i].from_lib).await?.sidecar_enabled
+                {
+                    self.sidecars.queue(steps[i].model);
+                }
+                // Trashed files that could not come back from the trash
+                // (macOS has no restore), and whatever of the failed step
+                // went: the scan brings the database to the disk (#154 F3).
+                if steps[i].how == How::Trash {
+                    let mut by_lib: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
+                    for j in stuck.iter().map(|(j, _, _)| *j).chain([i]) {
+                        by_lib
+                            .entry(steps[j].from_lib)
+                            .or_default()
+                            .push(steps[j].from_rel.clone());
+                    }
+                    drop(writes);
+                    drop(guards);
+                    for (lib, paths) in by_lib {
+                        if let Err(err) = self
+                            .rescan_paths(lib, paths, tokio_util::sync::CancellationToken::new())
+                            .await
+                        {
+                            tracing::warn!(error = %err, "could not rescan after a failed trash");
+                        }
+                    }
                 }
                 return Err(step_error(&path, e, &steps[i]));
             }
@@ -611,7 +869,14 @@ impl Engine {
                 v
             })
             .collect();
-        tokio::task::spawn_blocking(move || restore(&paths))
+        // A single file's other formats were trashed with it.
+        let formats: Vec<PathBuf> = row
+            .steps
+            .iter()
+            .filter(|s| s.kind == ModelKind::SingleFile)
+            .map(|s| join_rel(&roots[&s.from_lib], &s.from_rel))
+            .collect();
+        tokio::task::spawn_blocking(move || restore_with_formats(&paths, &formats))
             .await
             .map_err(|_| CoreError::TrashUnavailable)??;
         let mut by_lib: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
@@ -640,16 +905,64 @@ impl Engine {
     )
 ))]
 fn restore(paths: &[PathBuf]) -> Result<()> {
+    restore_with_formats(paths, &[])
+}
+
+/// [`restore`], plus for each of `files` the other formats of its part
+/// (same folder, same name, another printable extension) trashed within a
+/// minute of it.
+#[cfg(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+))]
+fn restore_with_formats(paths: &[PathBuf], files: &[PathBuf]) -> Result<()> {
     // Safe because listing the trash changes nothing.
     let items = trash::os_limited::list().map_err(|_| CoreError::TrashUnavailable)?;
+    let newest = |p: &Path| {
+        items
+            .iter()
+            .filter(|i| i.original_path() == p)
+            .max_by_key(|i| i.time_deleted)
+    };
     let mut pick = Vec::new();
     for p in paths {
-        if let Some(item) = items
-            .iter()
-            .filter(|i| &i.original_path() == p)
-            .max_by_key(|i| i.time_deleted)
-        {
+        if let Some(item) = newest(p) {
             pick.push(item.clone());
+        }
+    }
+    for f in files {
+        let Some(own) = newest(f) else { continue };
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let Some(own_name) = name(f) else { continue };
+        let stem = crate::grouping::stem(&own_name).to_lowercase();
+        let mut others: Vec<PathBuf> = items
+            .iter()
+            .map(trash::TrashItem::original_path)
+            .filter(|p| {
+                p != f
+                    && p.parent() == f.parent()
+                    && name(p).is_some_and(|n| {
+                        crate::grouping::stem(&n).to_lowercase() == stem
+                            && matches!(
+                                crate::walk::classify(&n),
+                                crate::walk::FileKind::Printable(_)
+                            )
+                    })
+            })
+            .collect();
+        others.sort();
+        others.dedup();
+        for p in others {
+            if let Some(item) =
+                newest(&p).filter(|i| (i.time_deleted - own.time_deleted).abs() <= 60)
+            {
+                pick.push(item.clone());
+            }
         }
     }
     if pick.is_empty() {
@@ -679,6 +992,19 @@ fn restore(_paths: &[PathBuf]) -> Result<()> {
     Err(CoreError::UndoUnavailable)
 }
 
+#[cfg(not(any(
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
+)))]
+fn restore_with_formats(_paths: &[PathBuf], _files: &[PathBuf]) -> Result<()> {
+    Err(CoreError::UndoUnavailable)
+}
+
 /// Why a step failed: the path and the error, and, when the model could
 /// not be put back, how it now sits at its target.
 struct StepFailure {
@@ -697,9 +1023,31 @@ impl From<(PathBuf, io::Error)> for StepFailure {
     }
 }
 
+/// The database (this file) could not journal a step: its disk is full.
+#[derive(Debug)]
+struct DatabaseFull(PathBuf);
+
+impl std::fmt::Display for DatabaseFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the disk holding {} is full", self.0.display())
+    }
+}
+
+impl std::error::Error for DatabaseFull {}
+
 /// The error for a failed step: a taken name, links that can't be copied
-/// between drives, or the I/O error.
+/// between drives, a full disk, or the I/O error.
 fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
+    if let Some(DatabaseFull(db)) = e.get_ref().and_then(|r| r.downcast_ref::<DatabaseFull>()) {
+        return CoreError::DiskFull(db.clone());
+    }
+    if fsx::is_storage_full(&e) {
+        return CoreError::DiskFull(path.parent().unwrap_or(path).to_path_buf());
+    }
+    // Only a refused trash step says the system has no trash.
+    if s.how == How::Trash && e.kind() == io::ErrorKind::Unsupported {
+        return CoreError::TrashUnavailable;
+    }
     match e.kind() {
         io::ErrorKind::AlreadyExists => CoreError::NameTaken(path.file_name().map_or_else(
             || base(&s.to_rel).to_owned(),
@@ -708,6 +1056,109 @@ fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
         _ if fsx::is_links_error(&e) => CoreError::HasLinks(path.to_path_buf()),
         _ => io_err(path, e),
     }
+}
+
+/// The I/O error for a failed trash call. Only what positively means "no
+/// trash here" is `Unsupported`, which [`step_error`] turns into
+/// [`CoreError::TrashUnavailable`]:
+/// - `Unknown` from the freedesktop code that finds no usable trash: no
+///   "home trash" folder (or it is not a directory), neither `XDG_DATA_HOME`
+///   nor `HOME` set, or no mount points to look for a trash on;
+/// - `FileSystem` (freedesktop) whose source is `NotFound` on a path that is
+///   not one of `items` (nor inside one): the trash folder could not be
+///   created or reached. On an item, it is a plain `NotFound`: the item
+///   vanished.
+///
+/// The `Unknown` descriptions are matched by substring and pinned to trash
+/// 5.4.0 (freedesktop.rs: `trash_folders`, `eval_trash_folders`,
+/// `home_trash`, `get_mount_points`); they are inline literals there, so
+/// there is nothing to test them against. Recheck them when the crate is
+/// upgraded.
+///
+/// Everything else keeps its own kind: a `FileSystem` source's kind (a full
+/// disk is `StorageFull`, so it becomes [`CoreError::DiskFull`]; a refused
+/// permission stays `PermissionDenied`), a vanished item is `NotFound`, and
+/// Windows shell codes in `Os` are mapped by [`os_error_kind`]; any other
+/// error (other `Os`, other `Unknown`, root, path and string errors) is
+/// `Other`.
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+fn file_system_kind(e: &trash::Error, items: &[PathBuf]) -> Option<io::ErrorKind> {
+    // `FileSystem` exists with the crate's default `freedesktop` feature,
+    // which the workspace keeps on.
+    match e {
+        // trash 5.4.0 reports a vanished item (its `symlink_metadata`, the
+        // move into the trash) as `FileSystem { path: item, NotFound }`:
+        // that is a missing file, not a missing trash.
+        trash::Error::FileSystem { path, source }
+            if source.kind() == io::ErrorKind::NotFound
+                && items.iter().any(|i| path.starts_with(i)) =>
+        {
+            Some(io::ErrorKind::NotFound)
+        }
+        trash::Error::FileSystem { source, .. } => Some(match source.kind() {
+            io::ErrorKind::NotFound => io::ErrorKind::Unsupported,
+            k => k,
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(not(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+)))]
+fn file_system_kind(_: &trash::Error, _: &[PathBuf]) -> Option<io::ErrorKind> {
+    None
+}
+
+/// What a Windows shell HRESULT from trash's `Error::Os` means, for the
+/// ones Printdex tells apart (values from `windows::Win32::UI::Shell`,
+/// reported by trash 5.4.0's `windows.rs` per failed item). A drive or
+/// share without a Recycle Bin is `Unsupported`: with `FOF_WANTNUKEWARNING`
+/// and no UI, Windows skips the item instead of deleting it for good.
+fn os_error_kind(code: i32) -> Option<io::ErrorKind> {
+    const RECYCLE_FORCE_NUKE: u32 = 0x8027_0036;
+    const RECYCLE_BIN_NOT_FOUND: u32 = 0x8027_003A;
+    const DISK_FULL: u32 = 0x8027_0032;
+    const DISK_FULL_CLEAN: u32 = 0x8027_0033;
+    match u32::from_ne_bytes(code.to_ne_bytes()) {
+        RECYCLE_FORCE_NUKE | RECYCLE_BIN_NOT_FOUND => Some(io::ErrorKind::Unsupported),
+        DISK_FULL | DISK_FULL_CLEAN => Some(io::ErrorKind::StorageFull),
+        _ => None,
+    }
+}
+
+fn trash_error(e: trash::Error, items: &[PathBuf]) -> io::Error {
+    if let trash::Error::CouldNotAccess { .. } = e {
+        return io::Error::new(io::ErrorKind::NotFound, e);
+    }
+    if let trash::Error::Os { code, .. } = e
+        && let Some(kind) = os_error_kind(code)
+    {
+        return io::Error::new(kind, e);
+    }
+    if let Some(kind) = file_system_kind(&e, items) {
+        return io::Error::new(kind, e);
+    }
+    if let trash::Error::Unknown { description } = &e {
+        const NO_TRASH: [&str; 4] = [
+            "'home trash'",
+            "XDG_DATA_HOME",
+            "mount point",
+            "/proc/mounts",
+        ];
+        if NO_TRASH.iter().any(|m| description.contains(m)) {
+            return io::Error::new(io::ErrorKind::Unsupported, e);
+        }
+    }
+    io::Error::other(e.to_string())
 }
 
 fn file_name(p: &Path) -> String {
@@ -723,6 +1174,7 @@ fn do_step(
     to_root: &Path,
     s: &Step,
     journal_copy: &dyn Fn() -> io::Result<()>,
+    created: &mut Vec<PathBuf>,
 ) -> Result<How, StepFailure> {
     let from = join_rel(from_root, &s.from_rel);
     let side_from = (s.kind == ModelKind::SingleFile)
@@ -733,6 +1185,12 @@ fn do_step(
         // in place (its data is in the database, and the sidecar in the
         // trash), never the other way round.
         let mut all: Vec<PathBuf> = side_from.into_iter().collect();
+        // Then the part's other formats, the model's own file last.
+        all.extend(
+            companions(from_root, &s.from_rel)
+                .iter()
+                .map(|c| join_rel(from_root, c)),
+        );
         all.push(from.clone());
         // Checked one by one, then trashed together in this order; a
         // test's `Instead` takes a path out of the batch.
@@ -746,15 +1204,35 @@ fn do_step(
         }
         if !real.is_empty() {
             // Safe because the trash keeps them and the step is journaled (undo restores them).
-            trash::delete_all(&real)
-                .map_err(|e| (from.clone(), io::Error::other(e.to_string())))?;
+            trash::delete_all(&real).map_err(|e| (from.clone(), trash_error(e, &real)))?;
         }
         return Ok(How::Trash);
     }
     let to = join_rel(to_root, &s.to_rel);
     if let Some(parent) = to.parent() {
+        // Note which folders are new before making them, deepest last.
+        let mut missing: Vec<PathBuf> = parent
+            .ancestors()
+            .take_while(|a| a.starts_with(to_root) && *a != to_root && !a.exists())
+            .map(Path::to_path_buf)
+            .collect();
+        missing.reverse();
         std::fs::create_dir_all(parent).map_err(|e| (parent.to_path_buf(), e))?;
+        created.extend(missing);
     }
+    let others: Vec<(PathBuf, PathBuf)> = if s.kind == ModelKind::SingleFile {
+        companions(from_root, &s.from_rel)
+            .iter()
+            .map(|c| {
+                (
+                    join_rel(from_root, c),
+                    join_rel(to_root, &companion_target(c, &s.to_rel)),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let how = move_path(&from, &to, journal_copy)?;
     if let Some(side) = side_from {
         let side_to = sidecar::path_for(to_root, &s.to_rel, s.kind);
@@ -769,6 +1247,37 @@ fn do_step(
                 }
             };
             return Err(StepFailure { path, err, stuck });
+        }
+    }
+    // The part's other formats follow; if one can't, everything goes back.
+    let mut moved: Vec<(&PathBuf, &PathBuf, How)> = Vec::new();
+    for (other_from, other_to) in &others {
+        match move_path(other_from, other_to, journal_copy) {
+            Ok(h) => moved.push((other_from, other_to, h)),
+            Err((path, err)) => {
+                let mut stuck = None;
+                for (f, t, h) in moved.iter().rev() {
+                    if let Err(e) = put_back(f, t, *h) {
+                        tracing::error!(from = %t.display(), to = %f.display(), error = %e.1, "could not put a part's other format back");
+                        stuck = Some(how);
+                    }
+                }
+                let side_back = sidecar::path_for(to_root, &s.to_rel, s.kind);
+                if s.kind == ModelKind::SingleFile && side_back.exists() {
+                    let side_home = sidecar::path_for(from_root, &s.from_rel, s.kind);
+                    if let Err(e) = move_path(&side_back, &side_home, &no_journal) {
+                        tracing::error!(path = %side_back.display(), error = %e.1, "could not put a sidecar back");
+                        stuck = Some(how);
+                    }
+                }
+                if stuck.is_none()
+                    && let Err(e) = put_back(&from, &to, how)
+                {
+                    tracing::error!(from = %to.display(), to = %from.display(), error = %e.1, "could not put a model back after its other format failed to move");
+                    stuck = Some(how);
+                }
+                return Err(StepFailure { path, err, stuck });
+            }
         }
     }
     Ok(how)
@@ -836,10 +1345,10 @@ fn put_back(from: &Path, to: &Path, how: How) -> Result<(), (PathBuf, io::Error)
     }
 }
 
-/// Reverses a finished step (rolling back a failed action). Returns false
-/// when the model could not be put back and stays at its target, with its
-/// sidecar.
-fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> bool {
+/// Reverses a finished step (rolling back a failed action). When the model
+/// could not be put back and stays at its target, returns `Err(apart)`:
+/// whether its sidecar could not stay with it (back at the source).
+fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> Result<(), bool> {
     let from = join_rel(from_root, &s.from_rel);
     let to = join_rel(to_root, &s.to_rel);
     let side = (s.kind == ModelKind::SingleFile && how != How::Trash)
@@ -850,12 +1359,22 @@ fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> bool {
             )
         })
         .filter(|(side_to, _)| side_to.exists());
+    // The part's other formats first.
+    if s.kind == ModelKind::SingleFile && how != How::Trash {
+        for other in companions(to_root, &s.to_rel) {
+            let back = join_rel(from_root, &companion_target(&other, &s.from_rel));
+            if let Err(e) = put_back(&back, &join_rel(to_root, &other), how) {
+                tracing::error!(from = %other, to = %back.display(), error = %e.1, "could not roll back a part's other format");
+                return Err(false);
+            }
+        }
+    }
     // The sidecar first: if it can't go back, neither does the model.
     if let Some((side_to, side_from)) = &side
         && let Err(e) = move_path(side_to, side_from, &no_journal)
     {
         tracing::error!(from = %side_to.display(), to = %side_from.display(), error = %e.1, "could not roll back a sidecar");
-        return false;
+        return Err(false);
     }
     if let Err(e) = put_back(&from, &to, how) {
         tracing::error!(from = %to.display(), to = %from.display(), error = %e.1, "could not roll back a file action step");
@@ -863,10 +1382,11 @@ fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> bool {
             && let Err(e) = move_path(side_from, side_to, &no_journal)
         {
             tracing::error!(path = %side_from.display(), error = %e.1, "sidecar left apart from its model");
+            return Err(true);
         }
-        return false;
+        return Err(false);
     }
-    true
+    Ok(())
 }
 
 /// After a crash, settles a rename or copy step from what the disk shows:
@@ -875,8 +1395,17 @@ fn undo_step(from_root: &Path, to_root: &Path, s: &Step, how: How) -> bool {
 /// target) is removed, but only when it is provably a copy of the other;
 /// the only complete copy is never removed. A single file's sidecar is
 /// settled the same way, keeping the one next to the model. Blocking.
-fn settle_step(from: &Path, to: &Path, how: How, sides: Option<(PathBuf, PathBuf)>) -> bool {
-    let at_target = match (from.exists(), to.exists()) {
+fn settle_step(
+    fs: &dyn Fs,
+    from: &Path,
+    to: &Path,
+    how: How,
+    sides: Option<(PathBuf, PathBuf)>,
+) -> bool {
+    // Through `fs`, so a share that drops while settling reads as gone
+    // (tests drop it with `faults`).
+    let exists = |p: &Path| fs.metadata(p).is_ok();
+    let at_target = match (exists(from), exists(to)) {
         (false, true) => true,
         (true, true) if how == How::Copy => drop_copy(from, to) == Some(false),
         _ => false,
@@ -887,7 +1416,7 @@ fn settle_step(from: &Path, to: &Path, how: How, sides: Option<(PathBuf, PathBuf
         } else {
             (side_from, side_to)
         };
-        match (here.exists(), there.exists()) {
+        match (exists(&here), exists(&there)) {
             (true, true) => {
                 drop_copy(&here, &there);
             }
@@ -902,6 +1431,31 @@ fn settle_step(from: &Path, to: &Path, how: How, sides: Option<(PathBuf, PathBuf
         }
     }
     at_target
+}
+
+/// After a crash: other formats of a single file still at `src` (beside
+/// where it was) move to `dst` (beside where it is). Blocking.
+fn settle_formats(
+    (src_root, src_rel): (&PathBuf, &String),
+    (dst_root, dst_rel): (&PathBuf, &String),
+) {
+    if src_root == dst_root && src_rel == dst_rel {
+        return;
+    }
+    for other in companions(src_root, src_rel) {
+        let target = companion_target(&other, dst_rel);
+        if src_root == dst_root && (other == target || base(&other) == base(dst_rel)) {
+            continue;
+        }
+        let (a, b) = (join_rel(src_root, &other), join_rel(dst_root, &target));
+        if b.exists() {
+            drop_copy(&b, &a);
+            continue;
+        }
+        if let Err((path, e)) = move_path(&a, &b, &no_journal) {
+            tracing::warn!(path = %path.display(), error = %e, "after a crash a part's other format stays apart from its model");
+        }
+    }
 }
 
 /// With both `a` and `b` present: removes `b` if it is a whole or partial
@@ -933,6 +1487,18 @@ fn trash_path(p: &Path) -> io::Result<()> {
     })
 }
 
+/// Removes the folders in `dirs` (made in that order, parents first)
+/// that are empty, deepest first. A folder something landed in stays.
+fn remove_empty_dirs(dirs: &[PathBuf]) {
+    for d in dirs.iter().rev() {
+        if let Err(e) = std::fs::remove_dir(d)
+            && d.exists()
+        {
+            tracing::debug!(path = %d.display(), error = %e, "kept a folder a rolled-back action made");
+        }
+    }
+}
+
 fn remove_path(p: &Path) -> io::Result<()> {
     faults::perform(Op::Remove, p, || {
         // Safe because callers remove only our own copies, after checking the other copy is whole.
@@ -947,6 +1513,117 @@ fn remove_path(p: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kind_of(e: trash::Error) -> io::ErrorKind {
+        trash_error(e, &[PathBuf::from("/lib/item")]).kind()
+    }
+
+    #[test]
+    fn trash_errors_map_by_what_they_mean() {
+        use io::ErrorKind as K;
+        let unknown = |d: &str| trash::Error::Unknown {
+            description: d.into(),
+        };
+        // No trash anywhere.
+        for d in [
+            "Could not find a valid 'home trash' nor valid trashes on other mount points",
+            "The 'home trash' either does not exist or is not a directory (or a link pointing to a dir)",
+            "Neither the XDG_DATA_HOME nor the HOME environment variable was found",
+            "Neither '/proc/mounts' nor '/etc/mtab' could be opened.",
+        ] {
+            assert_eq!(kind_of(unknown(d)), K::Unsupported, "{d}");
+        }
+        // Anything else is not "no trash".
+        assert_eq!(kind_of(unknown("something broke")), K::Other);
+        assert_eq!(
+            kind_of(trash::Error::Os {
+                code: 32,
+                description: "in use".into()
+            }),
+            K::Other
+        );
+        assert_eq!(
+            kind_of(trash::Error::CouldNotAccess { target: "x".into() }),
+            K::NotFound
+        );
+        assert_eq!(kind_of(trash::Error::TargetedRoot), K::Other);
+        assert_eq!(
+            kind_of(trash::Error::CanonicalizePath {
+                original: PathBuf::from("x")
+            }),
+            K::Other
+        );
+    }
+
+    /// The Windows shell's HRESULTs (as trash 5.4.0 passes them in
+    /// `Error::Os`): a drive or share without a Recycle Bin is "no trash",
+    /// a full drive is a full disk, anything else stays `Other`.
+    #[test]
+    fn windows_trash_codes_map_by_what_they_mean() {
+        use io::ErrorKind as K;
+        let os = |hresult: u32| trash::Error::Os {
+            code: i32::from_ne_bytes(hresult.to_ne_bytes()),
+            description: "shell".into(),
+        };
+        // COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND
+        assert_eq!(kind_of(os(0x8027_0036)), K::Unsupported);
+        assert_eq!(kind_of(os(0x8027_003A)), K::Unsupported);
+        // COPYENGINE_E_DISK_FULL, COPYENGINE_E_DISK_FULL_CLEAN
+        assert_eq!(kind_of(os(0x8027_0032)), K::StorageFull);
+        assert_eq!(kind_of(os(0x8027_0033)), K::StorageFull);
+        // COPYENGINE_E_RECYCLE_SIZE_TOO_BIG is not "no trash".
+        assert_eq!(kind_of(os(0x8027_0037)), K::Other);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trash_file_system_errors_keep_their_cause() {
+        use io::ErrorKind as K;
+        let fs_at = |p: &str, k: K| trash::Error::FileSystem {
+            path: PathBuf::from(p),
+            source: io::Error::from(k),
+        };
+        let fs = |k: K| fs_at("/home/u/.local/share/Trash", k);
+        // The item itself (or something in it) vanished: not a missing trash.
+        assert_eq!(kind_of(fs_at("/lib/item", K::NotFound)), K::NotFound);
+        assert_eq!(kind_of(fs_at("/lib/item/a.stl", K::NotFound)), K::NotFound);
+        assert_eq!(kind_of(fs(K::NotFound)), K::Unsupported);
+        assert_eq!(kind_of(fs(K::PermissionDenied)), K::PermissionDenied);
+        assert_eq!(kind_of(fs(K::StorageFull)), K::StorageFull);
+        let full = step_error(
+            Path::new("/a/b"),
+            trash_error(fs(K::StorageFull), &[]),
+            &trash_step(),
+        );
+        assert!(matches!(full, CoreError::DiskFull(_)), "{full:?}");
+        let gone = step_error(
+            Path::new("/a/b"),
+            trash_error(fs(K::NotFound), &[]),
+            &trash_step(),
+        );
+        assert!(matches!(gone, CoreError::TrashUnavailable), "{gone:?}");
+        let other = step_error(
+            Path::new("/a/b"),
+            trash_error(fs(K::Other), &[]),
+            &trash_step(),
+        );
+        assert!(!matches!(other, CoreError::TrashUnavailable), "{other:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn trash_step() -> Step {
+        Step {
+            model: crate::ModelId::new(),
+            name: "a".into(),
+            kind: ModelKind::Folder,
+            from_lib: crate::LibraryId::new(),
+            from_rel: "a".into(),
+            to_lib: crate::LibraryId::new(),
+            to_rel: "a".into(),
+            new_name: "a".into(),
+            how: How::Trash,
+        }
+    }
 
     #[test]
     fn names_that_work_everywhere() {
@@ -968,9 +1645,16 @@ mod tests {
             "CON",
             "com1.stl",
             "tab\there",
+            "con.txt",
+            "LPT1",
+            "lpt9.tar.gz",
         ] {
             assert!(!valid_name(bad), "{bad:?}");
         }
+        assert!(valid_name(&"a".repeat(255)));
+        assert!(!valid_name(&"a".repeat(256)));
+        // The limit is in bytes, not characters.
+        assert!(!valid_name(&"ä".repeat(128)));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::time::Duration;
 use iced::Task;
 use iced::keyboard::Modifiers;
 use iced::widget::{Id, operation};
+use indexmap::IndexSet;
 use printdex_core::{
     CoreError, LibraryId, Material, ModelId, OpKind, OpState, OpSummary, PrintableFormat,
 };
@@ -50,8 +51,13 @@ pub enum Dialog {
 #[derive(Default)]
 pub struct FilesUi {
     /// Models picked with Ctrl/Shift-click, in click order. Empty means
-    /// the selection is just `App::selected`.
-    pub picked: Vec<ModelId>,
+    /// the selection is just `App::selected`. Change it only through
+    /// [`App::set_picked`] and friends, which keep `picked_read_only`.
+    pub picked: IndexSet<ModelId>,
+    /// Whether a picked model is in a read-only library. Kept when the
+    /// selection, the results or the libraries change, so drawing the
+    /// selection bar does not walk the selection.
+    pub picked_read_only: bool,
     /// Where a Shift-click range starts.
     pub anchor: Option<ModelId>,
     pub modifiers: Modifiers,
@@ -69,6 +75,16 @@ pub struct FilesUi {
     pub info: Option<String>,
     /// The selection bar's "Set material" menu.
     pub material_menu: bool,
+    /// The selection bar's "Add tag" menu, with the tag being typed.
+    pub tag_menu: bool,
+    pub tag_input: String,
+    /// The selection bar's "Add to collection" menu.
+    pub collection_menu: bool,
+}
+
+/// Id of the selection bar's tag field.
+pub fn bulk_tag_id() -> Id {
+    Id::new("bulk-tag")
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +116,15 @@ pub enum Fx {
     /// Set (or with `None` clear) the recipe material of the selection.
     SetMaterial(Option<Material>),
     MaterialSet(Option<Material>, Result<usize, Arc<CoreError>>),
+    ToggleTagMenu,
+    TagInput(String),
+    /// Tag every selected model.
+    AddTag(String),
+    ToggleCollectionMenu,
+    /// Put every selected model in a collection (its id and name).
+    AddToCollection(printdex_core::CollectionId, String),
+    /// A bulk tag or collection change finished: the note to show.
+    Organized(Result<String, Arc<CoreError>>),
 }
 
 impl From<Fx> for Message {
@@ -140,6 +165,14 @@ pub fn toast_text(op: &OpSummary) -> String {
     }
 }
 
+/// What trashing says when the system has no trash for the library.
+pub fn no_trash_text(library: &str) -> String {
+    t_args(
+        "files-error-no-trash",
+        &[("library", Arg::str(library.to_owned()))],
+    )
+}
+
 /// A file action error for a dialog, or `None` for one the app shows as a
 /// general error.
 pub fn error_text(e: &CoreError) -> String {
@@ -150,6 +183,7 @@ pub fn error_text(e: &CoreError) -> String {
         }
         CoreError::HasLinks(_) => t("files-error-has-links"),
         CoreError::TargetOffline => t("files-error-offline"),
+        CoreError::LibraryReadOnly(_) => t("files-error-read-only"),
         CoreError::LibraryOffline(_) => t("files-error-source-offline"),
         CoreError::AlreadyScanning(_) => t("files-error-busy"),
         CoreError::TrashUnavailable => t("files-error-trash"),
@@ -160,6 +194,18 @@ pub fn error_text(e: &CoreError) -> String {
 }
 
 impl App {
+    /// Whether a library holding any of the action targets was found not
+    /// writable by its last scan: Rename, Move and Trash are off then.
+    pub fn targets_read_only(&self) -> bool {
+        if !matches!(self.screen, Screen::Model(_)) && !self.files.picked.is_empty() {
+            return self.files.picked_read_only;
+        }
+        self.action_targets()
+            .iter()
+            .filter_map(|id| self.lib_of(*id))
+            .any(|l| self.library(l).is_some_and(|l| l.read_only))
+    }
+
     /// The models a file action applies to: the picked set, else the open
     /// model, else the selected card.
     pub fn action_targets(&self) -> Vec<ModelId> {
@@ -167,7 +213,7 @@ impl App {
             return vec![id];
         }
         if !self.files.picked.is_empty() {
-            return self.files.picked.clone();
+            return self.files.picked.iter().copied().collect();
         }
         self.selected.into_iter().collect()
     }
@@ -177,7 +223,31 @@ impl App {
         self.files.picked.contains(&id)
     }
 
-    fn name_of(&self, id: ModelId) -> String {
+    /// Replaces the multi-selection.
+    pub(crate) fn set_picked(&mut self, ids: impl IntoIterator<Item = ModelId>) {
+        self.files.picked = ids.into_iter().collect();
+        self.sync_picked();
+    }
+
+    /// Works out [`FilesUi::picked_read_only`] again: call it when the
+    /// selection, the results or the libraries change.
+    pub(crate) fn sync_picked(&mut self) {
+        let ro: std::collections::HashSet<LibraryId> = self
+            .libraries
+            .iter()
+            .filter(|l| l.read_only)
+            .map(|l| l.id)
+            .collect();
+        self.files.picked_read_only = !ro.is_empty()
+            && !self.files.picked.is_empty()
+            && self
+                .search
+                .hits
+                .iter()
+                .any(|h| ro.contains(&h.library_id) && self.files.picked.contains(&h.id));
+    }
+
+    pub(crate) fn name_of(&self, id: ModelId) -> String {
         if let Some(ModelView::Loaded { detail, .. }) = &self.model
             && detail.id == id
         {
@@ -188,6 +258,7 @@ impl App {
             .iter()
             .find(|h| h.id == id)
             .map(|h| h.name.clone())
+            .or_else(|| self.queue.board.item(id).map(|i| i.hit.name.clone()))
             .unwrap_or_default()
     }
 
@@ -214,14 +285,14 @@ impl App {
                 && let Some(cur) = self.selected
                 && cur != id
             {
-                self.files.picked.push(cur);
+                self.files.picked.insert(cur);
             }
-            if let Some(i) = self.files.picked.iter().position(|p| *p == id) {
-                self.files.picked.remove(i);
-            } else {
-                self.files.picked.push(id);
+            // Removing keeps the click order of the others.
+            if !self.files.picked.shift_remove(&id) {
+                self.files.picked.insert(id);
             }
             self.files.anchor = Some(id);
+            self.sync_picked();
             false
         } else if m.shift() {
             let anchor = self.files.anchor.or(self.selected).unwrap_or(id);
@@ -229,12 +300,13 @@ impl App {
             if let (Some(a), Some(b)) = (pos(anchor), pos(id)) {
                 let (lo, hi) = (a.min(b), a.max(b));
                 if let Some(span) = self.search.hits.get(lo..=hi) {
-                    self.files.picked = span.iter().map(|h| h.id).collect();
+                    let ids: Vec<ModelId> = span.iter().map(|h| h.id).collect();
+                    self.set_picked(ids);
                 }
             }
             false
         } else {
-            self.files.picked.clear();
+            self.set_picked([]);
             self.files.anchor = Some(id);
             true
         }
@@ -249,15 +321,19 @@ impl App {
             }
             Fx::SelectAll => {
                 if self.screen == Screen::Library {
-                    self.files.picked = self.search.hits.iter().map(|h| h.id).collect();
+                    let ids: Vec<ModelId> = self.search.hits.iter().map(|h| h.id).collect();
+                    self.set_picked(ids);
                 }
                 Task::none()
             }
             Fx::ClearSelection => {
-                self.files.picked.clear();
+                self.set_picked([]);
                 Task::none()
             }
             Fx::AskRename => {
+                if self.targets_read_only() {
+                    return Task::none();
+                }
                 let ids = self.action_targets();
                 let [id] = ids.as_slice() else {
                     return Task::none();
@@ -280,6 +356,9 @@ impl App {
                 Task::none()
             }
             Fx::AskMove => {
+                if self.targets_read_only() {
+                    return Task::none();
+                }
                 let ids = self.action_targets();
                 let Some(first) = ids.first() else {
                     return Task::none();
@@ -327,7 +406,9 @@ impl App {
                             )
                         },
                         folder,
-                        error: None,
+                        // A library the last scan found read-only is named
+                        // before Move is pressed, not after (#198).
+                        error: lib.read_only.then(|| t("files-error-read-only")),
                     },
                     None => Dialog::Move {
                         ids,
@@ -341,6 +422,9 @@ impl App {
                 Task::none()
             }
             Fx::AskTrash => {
+                if self.targets_read_only() {
+                    return Task::none();
+                }
                 let ids = self.action_targets();
                 if ids.is_empty() {
                     return Task::none();
@@ -357,6 +441,8 @@ impl App {
                 self.files.dialog = None;
                 self.files.open_menu = false;
                 self.files.material_menu = false;
+                self.files.tag_menu = false;
+                self.files.collection_menu = false;
                 Task::none()
             }
             Fx::Confirm => {
@@ -391,12 +477,21 @@ impl App {
                 // The engine's FileOpDone brings the toast.
                 self.files.busy = false;
                 self.files.dialog = None;
-                self.files.picked.clear();
+                self.set_picked([]);
                 Task::none()
             }
             Fx::Done(Err(e)) => {
                 self.files.busy = false;
-                let text = error_text(&e);
+                let mut text = error_text(&e);
+                if matches!(e.as_ref(), CoreError::TrashUnavailable)
+                    && let Some(Dialog::Trash { ids, .. }) = &self.files.dialog
+                    && let Some(lib) = ids
+                        .iter()
+                        .find_map(|id| self.lib_of(*id))
+                        .and_then(|l| self.library(l))
+                {
+                    text = no_trash_text(&lib.display_name);
+                }
                 match &mut self.files.dialog {
                     Some(
                         Dialog::Rename { error, .. }
@@ -418,6 +513,11 @@ impl App {
                 )
             }
             Fx::UndoLast => {
+                // The queue toast on screen is the newest action: Ctrl+Z
+                // takes that back, never an older file change behind it.
+                if self.visible_queue_toast().is_some_and(|t| t.undo.is_some()) {
+                    return self.update(Message::Queue(crate::queue_ui::Qu::Undo));
+                }
                 if let Some((op, _)) = &self.files.toast
                     && op.undoable
                 {
@@ -450,7 +550,98 @@ impl App {
             }
             Fx::ToggleMaterialMenu => {
                 self.files.material_menu = !self.files.material_menu;
+                self.files.tag_menu = false;
+                self.files.collection_menu = false;
                 Task::none()
+            }
+            Fx::ToggleTagMenu => {
+                self.files.tag_menu = !self.files.tag_menu;
+                self.files.material_menu = false;
+                self.files.collection_menu = false;
+                self.files.tag_input.clear();
+                if self.files.tag_menu {
+                    operation::focus(bulk_tag_id())
+                } else {
+                    Task::none()
+                }
+            }
+            Fx::TagInput(s) => {
+                self.files.tag_input = s;
+                Task::none()
+            }
+            Fx::AddTag(tag) => {
+                let tag = tag.trim().to_owned();
+                if tag.is_empty() {
+                    return Task::none();
+                }
+                self.files.tag_menu = false;
+                self.files.tag_input.clear();
+                let ids = self.action_targets();
+                let Some(engine) = engine.filter(|_| !ids.is_empty()) else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        // Counts the models that gained the tag, not the
+                        // selection (#222).
+                        let n = engine.add_tag_many(&ids, &tag).await?;
+                        Ok(tagged_message(n, tag))
+                    },
+                    |r: Result<String, CoreError>| {
+                        Message::Files(Fx::Organized(r.map_err(Arc::new)))
+                    },
+                )
+            }
+            Fx::ToggleCollectionMenu => {
+                self.files.collection_menu = !self.files.collection_menu;
+                self.files.material_menu = false;
+                self.files.tag_menu = false;
+                Task::none()
+            }
+            Fx::AddToCollection(collection, name) => {
+                self.files.collection_menu = false;
+                let ids = self.action_targets();
+                let Some(engine) = engine.filter(|_| !ids.is_empty()) else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        for id in &ids {
+                            engine.add_to_collection(collection, *id).await?;
+                        }
+                        Ok(t_args(
+                            "files-collected",
+                            &[
+                                ("count", Arg::count(ids.len() as u64)),
+                                ("collection", Arg::str(name)),
+                            ],
+                        ))
+                    },
+                    |r: Result<String, CoreError>| {
+                        Message::Files(Fx::Organized(r.map_err(Arc::new)))
+                    },
+                )
+            }
+            Fx::Organized(result) => {
+                self.files.toast = None;
+                match result {
+                    Ok(text) => {
+                        self.files.note = None;
+                        self.files.info = Some(text);
+                    }
+                    Err(e) => {
+                        self.files.info = None;
+                        self.files.note = Some(error_text(&e));
+                    }
+                }
+                self.files.toast_seq += 1;
+                let seq = self.files.toast_seq;
+                Task::batch([
+                    self.load_lists(),
+                    Task::perform(tokio::time::sleep(TOAST), move |()| {
+                        Message::Files(Fx::HideToast(seq))
+                    }),
+                ])
             }
             Fx::SetMaterial(material) => {
                 self.files.material_menu = false;
@@ -580,19 +771,47 @@ impl App {
         let Some(path) = self.current_part_path() else {
             return Task::none();
         };
-        let Some(app) = self.open_with().map(std::path::Path::to_path_buf) else {
-            return self.update(Message::OpenFile(path));
-        };
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    apps::open_command(&app, &[path]).spawn().map(|_| ())
-                })
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(e)))
-                .map_err(Arc::new)
-            },
-            Message::Launched,
+        let app = self.open_with().map(std::path::Path::to_path_buf);
+        open_files(app, vec![path])
+    }
+}
+
+/// Opens `paths`: all of them in one run of `app` when one is chosen,
+/// else each in the system's default app for it.
+pub(crate) fn open_files(
+    app: Option<std::path::PathBuf>,
+    paths: Vec<std::path::PathBuf>,
+) -> Task<Message> {
+    if paths.is_empty() {
+        return Task::none();
+    }
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || match app {
+                Some(app) => apps::open_command(&app, &paths).spawn().map(|_| ()),
+                None => paths
+                    .iter()
+                    .try_for_each(|p| opener::open(p).map_err(std::io::Error::other)),
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            .map_err(Arc::new)
+        },
+        Message::Launched,
+    )
+}
+
+/// The toast after tagging: how many models gained `tag`.
+fn tagged_message(changed: usize, tag: String) -> String {
+    if changed == 0 {
+        t_args("files-tagged-none", &[("tag", Arg::str(tag))])
+    } else {
+        t_args(
+            "files-tagged",
+            &[
+                ("count", Arg::count(changed as u64)),
+                ("tag", Arg::str(tag)),
+            ],
         )
     }
 }
@@ -600,6 +819,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tagged_toast_counts_models_that_changed() {
+        assert_eq!(
+            tagged_message(2, "pla".into()),
+            crate::i18n::t_args(
+                "files-tagged",
+                &[
+                    ("count", crate::i18n::Arg::count(2)),
+                    ("tag", crate::i18n::Arg::str("pla"))
+                ]
+            )
+        );
+        assert!(tagged_message(0, "pla".into()).contains("already"));
+    }
+
+    #[test]
+    fn missing_trash_names_the_library() {
+        assert_eq!(
+            no_trash_text("Prints"),
+            "This system has no trash for Prints. Nothing was deleted."
+        );
+    }
 
     #[test]
     fn links_across_drives_have_their_own_text() {

@@ -61,6 +61,26 @@ impl Db {
         Ok(())
     }
 
+    /// Flags (or unflags) model `id`'s sidecar as owed: a write found the
+    /// disk full. Flagged models are queued again when the engine opens.
+    pub(crate) async fn set_sidecar_pending(&self, id: ModelId, pending: bool) -> Result<()> {
+        sqlx::query("UPDATE models SET sidecar_pending = ? WHERE id = ?")
+            .bind(pending)
+            .bind(id)
+            .execute(self.writer())
+            .await?;
+        Ok(())
+    }
+
+    /// Models whose sidecar write is owed (see [`Db::set_sidecar_pending`]).
+    pub(crate) async fn sidecar_pending_models(&self) -> Result<Vec<ModelId>> {
+        let rows: Vec<(ModelId,)> =
+            sqlx::query_as("SELECT id FROM models WHERE sidecar_pending = 1")
+                .fetch_all(self.writer())
+                .await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
     /// Present models of `lib` with their sidecar mtimes.
     pub async fn sidecar_states(&self, lib: LibraryId) -> Result<Vec<SidecarState>> {
         let rows = sqlx::query!(

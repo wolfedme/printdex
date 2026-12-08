@@ -423,7 +423,7 @@ impl Db {
 
     /// Adds `count` new spools of filament `id`, with its net and tare.
     pub async fn add_spools(&self, id: FilamentId, count: u32) -> Result<Vec<Spool>> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let f = sqlx::query!("SELECT net_g, tare_g FROM filaments WHERE id = ?", id)
             .fetch_optional(&mut *tx)
             .await?
@@ -455,7 +455,7 @@ impl Db {
     /// Saves a spool's own fields (not its number).
     pub async fn save_spool(&self, s: &Spool) -> Result<()> {
         s.validate()?;
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         load_spool(&mut tx, s.id).await?;
         write_spool(&mut tx, s, now_ms()).await?;
         tx.commit().await?;
@@ -473,7 +473,7 @@ impl Db {
         if matches!(e.kind, EventKind::Used { .. }) {
             return Err(CoreError::FilamentValueInvalid("event"));
         }
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         load_spool(&mut tx, e.spool).await?;
         insert_event(&mut tx, e, now_ms()).await?;
         tx.commit().await?;
@@ -499,7 +499,7 @@ impl Db {
 
     /// Deletes a spool no print used.
     pub async fn delete_spool(&self, id: SpoolId) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let used = sqlx::query_scalar!(
             "SELECT 1 FROM spool_events WHERE spool_id = ? AND kind = 'used' LIMIT 1",
             id
@@ -521,7 +521,7 @@ impl Db {
 
     /// Deletes a filament whose spools no print used.
     pub async fn delete_filament(&self, id: FilamentId) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let used = sqlx::query_scalar!(
             "SELECT 1 FROM spool_events e JOIN spools s ON s.id = e.spool_id
              WHERE s.filament_id = ? AND e.kind = 'used' LIMIT 1",
@@ -619,7 +619,7 @@ impl Db {
     /// install doesn't have are skipped (`false`). Spool numbers that clash
     /// renumber the spool created later.
     pub(crate) async fn apply_drawer(&self, what: DrawerApply<'_>) -> Result<bool> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let done = match what {
             DrawerApply::Filament(f) => {
                 let material = f.material.label().to_owned();

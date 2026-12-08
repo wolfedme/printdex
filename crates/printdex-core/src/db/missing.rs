@@ -19,12 +19,12 @@ pub struct Purged {
 impl Db {
     /// Forgets rows of `lib` missing since before `now - MISSING_GRACE_MS`.
     /// Models the user wrote anything about (notes, source, tags,
-    /// collections, recipe, attempts) are never forgotten here; they stay
-    /// under the Missing filter until the user forgets them. Run only after
-    /// a scan that reached the library folder.
+    /// collections, recipe, attempts, a star, a queue entry) are never
+    /// forgotten here; they stay under the Missing filter until the user
+    /// forgets them. Run only after a scan that reached the library folder.
     pub async fn purge_missing(&self, lib: LibraryId, now: i64) -> Result<Purged> {
         let cutoff = now - MISSING_GRACE_MS;
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let models = sqlx::query!(
             // Safe because only rows without user data, missing for 30 days after a walk that reached the folder.
             "DELETE FROM models
@@ -33,7 +33,9 @@ impl Db {
                AND NOT EXISTS (SELECT 1 FROM model_tags t WHERE t.model_id = models.id)
                AND NOT EXISTS (SELECT 1 FROM collection_models c WHERE c.model_id = models.id)
                AND NOT EXISTS (SELECT 1 FROM recipes r WHERE r.model_id = models.id)
-               AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.model_id = models.id)",
+               AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.model_id = models.id)
+               AND favourite = 0
+               AND NOT EXISTS (SELECT 1 FROM queue_entries q WHERE q.model_id = models.id)",
             lib,
             cutoff
         )
@@ -75,7 +77,7 @@ impl Db {
     /// Forgets a missing model and everything recorded about it. Present
     /// models cannot be forgotten.
     pub async fn forget_model(&self, id: ModelId) -> Result<()> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let n = sqlx::query!(
             // Safe because the user asked to forget this missing model.
             "DELETE FROM models WHERE id = ? AND missing_since IS NOT NULL",
@@ -119,6 +121,8 @@ mod tests {
             change_mode: crate::db::ChangeMode::Auto,
             sidecar_enabled: true,
             last_full_scan_at: None,
+            read_only: false,
+            folder_count: None,
         };
         db.insert_library(&lib).await.unwrap();
         Fx {

@@ -462,6 +462,26 @@ async fn cross_drive_move_full_target_cleans_up() {
     assert_eq!(f.engine.model(id).await.unwrap().unwrap().rel_path, "Hook");
 }
 
+/// A rolled-back move takes away the folders it made for its targets
+/// (#154 F1), and keeps folders that were already there.
+#[tokio::test]
+async fn rolled_back_move_removes_the_folders_it_made() {
+    let f = Fx::new(&["Hook/hook.stl", "Vase/vase.stl", "Storage/Bin/bin.stl"]).await;
+    let hook = f.find("Hook").await;
+    let vase = f.find("Vase").await;
+    // Vase's move fails; Hook is put back.
+    let _a = faults::arm(f.root(), Op::Rename, 1, Action::Fail(ErrorKind::Other));
+    let r = f
+        .engine
+        .move_models(&[hook, vase], f.lib.id, "Storage/New/Deep")
+        .await;
+    assert!(r.is_err());
+    assert!(f.root().join("Hook/hook.stl").exists());
+    assert!(f.root().join("Vase/vase.stl").exists());
+    assert!(!f.root().join("Storage/New").exists());
+    assert!(f.root().join("Storage/Bin/bin.stl").exists());
+}
+
 #[tokio::test]
 async fn rollback_that_fails_leaves_db_matching_disk() {
     let f = Fx::new(&["Hook/hook.stl", "Vase/vase.stl", "Storage/Bin/bin.stl"]).await;
@@ -884,6 +904,69 @@ async fn partly_failed_trash_keeps_the_model() {
     assert_eq!(last_op_state(&f).await, OpState::Failed);
 }
 
+/// A trash that took the sidecar but not the model writes the sidecar
+/// again from the database (#154 F2).
+#[tokio::test]
+async fn partly_failed_trash_writes_the_sidecar_again() {
+    let f = Fx::new(&["Misc/hook.stl", "Misc/Sub/x.stl"]).await;
+    let hook = f.find("hook").await;
+    f.engine.set_notes(hook, "keep me").await.unwrap();
+    f.engine.flush_sidecars().await;
+    let side = f.root().join("Misc/.hook.stl.printdex.toml");
+    assert!(side.exists());
+    let bin = f.dir.path().join(".test-trash");
+    let _to_bin = {
+        let bin = bin.clone();
+        faults::arm(
+            f.root(),
+            Op::Trash,
+            0,
+            Action::Instead(Box::new(move |p| {
+                fs::create_dir_all(&bin)?;
+                fs::rename(p, bin.join("0"))
+            })),
+        )
+    };
+    let _fail = faults::arm(f.root(), Op::Trash, 1, Action::Fail(ErrorKind::Other));
+    assert!(f.engine.trash_models(&[hook]).await.is_err());
+    f.engine.flush_sidecars().await;
+    assert!(fs::read_to_string(&side).unwrap().contains("keep me"));
+}
+
+/// A trashed model that can't come back from the trash when a later one
+/// fails is rescanned, so the database doesn't still show it (#154 F3).
+#[tokio::test]
+async fn stuck_trash_rollback_rescans_the_model() {
+    let f = Fx::new(&["Hook/hook.stl", "Vase/vase.stl"]).await;
+    let hook = f.find("Hook").await;
+    let vase = f.find("Vase").await;
+    f.engine.set_notes(hook, "keep").await.unwrap();
+    let bin = f.dir.path().join(".test-trash");
+    // Hook goes to the test trash, where the real restore can't find it.
+    let _to_bin = {
+        let bin = bin.clone();
+        faults::arm(
+            f.root(),
+            Op::Trash,
+            0,
+            Action::Instead(Box::new(move |p| {
+                fs::create_dir_all(&bin)?;
+                fs::rename(p, bin.join("0"))
+            })),
+        )
+    };
+    let _fail = faults::arm(f.root(), Op::Trash, 1, Action::Fail(ErrorKind::Other));
+    assert!(f.engine.trash_models(&[hook, vase]).await.is_err());
+    assert!(!f.root().join("Hook").exists());
+    let d = f.engine.model(hook).await.unwrap().unwrap();
+    assert!(
+        d.missing_since.is_some(),
+        "Hook is in the trash, so it's missing"
+    );
+    let v = f.engine.model(vase).await.unwrap().unwrap();
+    assert!(v.missing_since.is_none());
+}
+
 /// Sends what the fixture's actions trash to a `.test-trash` folder
 /// instead of the system trash.
 fn test_trash(f: &Fx) -> Vec<FaultGuard> {
@@ -1054,4 +1137,177 @@ async fn fault_at_every_step_of_rename_undo_and_trash() {
         }
     }
     assert!(runs > 30, "only {runs} runs");
+}
+
+/// A target folder chain whose full path is over 260 characters either
+/// takes the model whole, or the action fails with a named error and the
+/// model stays where it was. Never a panic or a half-moved folder.
+#[cfg(windows)]
+#[tokio::test]
+async fn long_paths_move_on_windows() {
+    let f = Fx::new(&["Hook/hook.stl", "Hook/photo.jpg"]).await;
+    let id = f.find("Hook").await;
+    let chain: Vec<String> = (0..6).map(|i| format!("{i}{}", "d".repeat(49))).collect();
+    let folder = chain.join("/");
+    let target = chain
+        .iter()
+        .fold(f.root().to_path_buf(), |p, part| p.join(part));
+    assert!(target.to_string_lossy().len() > 260);
+    // Made with the extended prefix, which dunce-canonical roots avoid.
+    let mut prefixed = std::ffi::OsString::from(r"\\?\");
+    prefixed.push(&target);
+    fs::create_dir_all(Path::new(&prefixed)).unwrap();
+
+    let moved = f.engine.move_models(&[id], f.lib.id, &folder).await;
+    let whole_there = Path::new(&prefixed).join("Hook").join("hook.stl").exists()
+        && Path::new(&prefixed).join("Hook").join("photo.jpg").exists();
+    let whole_here =
+        f.root().join("Hook/hook.stl").exists() && f.root().join("Hook/photo.jpg").exists();
+    match moved {
+        Ok(_) => {
+            assert!(whole_there && !f.root().join("Hook").exists());
+            let d = f.engine.model(id).await.unwrap().unwrap();
+            assert_eq!(d.rel_path, format!("{folder}/Hook"));
+        }
+        Err(e) => {
+            assert!(
+                matches!(e, CoreError::Io { .. } | CoreError::NameInvalid),
+                "{e:?}"
+            );
+            assert!(whole_here && !whole_there, "a half-moved model");
+            let d = f.engine.model(id).await.unwrap().unwrap();
+            assert_eq!(d.rel_path, "Hook");
+        }
+    }
+}
+
+/// A system without a trash (a share, a minimal Linux): the models stay,
+/// the journal has nothing planned or stuck, and the error names the trash.
+/// Printdex never deletes for good instead.
+#[tokio::test]
+async fn trash_unavailable_is_named_and_leaves_files() {
+    let f = Fx::new(&["Hook/hook.stl", "Plain/plain.stl", "loose.stl"]).await;
+    let ids = [
+        f.find("Hook").await,
+        f.find("Plain").await,
+        f.find("loose").await,
+    ];
+    let _g = faults::arm(f.root(), Op::Trash, 0, Action::Fail(ErrorKind::Unsupported));
+    let r = f.engine.trash_models(&ids).await;
+    assert!(matches!(r, Err(CoreError::TrashUnavailable)), "{r:?}");
+    for rel in ["Hook/hook.stl", "Plain/plain.stl", "loose.stl"] {
+        assert!(f.root().join(rel).exists(), "{rel} is still there");
+    }
+    assert_eq!(last_op_state(&f).await, OpState::Failed);
+    let db = Db::open(&f.dir.path().join("data/printdex.db"))
+        .await
+        .unwrap();
+    assert!(db.planned_ops().await.unwrap().is_empty());
+    for id in ids {
+        assert!(f.engine.model(id).await.unwrap().is_some());
+    }
+}
+
+/// A 3MF with an STL of the same part beside it is one model; file
+/// actions carry both files.
+#[tokio::test]
+async fn project_file_actions_carry_other_formats() {
+    let f = Fx::new(&[
+        "Benchy/benchy.3mf",
+        "Benchy/Benchy.stl",
+        "Benchy/flag.stl",
+        "Storage/Bin/bin.stl",
+    ])
+    .await;
+    let id = f.find("benchy").await;
+    let hit = f
+        .engine
+        .search("benchy", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.id == id)
+        .unwrap();
+    assert_eq!(hit.part_count, 1, "one part in two formats");
+    assert_eq!(f.engine.model(id).await.unwrap().unwrap().parts.len(), 2);
+
+    // Rename: both files take the new name, each keeps its extension.
+    f.engine.rename_model(id, "Boat").await.unwrap();
+    assert!(f.root().join("Benchy/Boat.3mf").exists());
+    assert!(f.root().join("Benchy/Boat.stl").exists());
+    assert!(!f.root().join("Benchy/Benchy.stl").exists());
+    assert!(f.root().join("Benchy/flag.stl").exists());
+    let mut parts: Vec<String> = f
+        .engine
+        .model(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .parts
+        .into_iter()
+        .map(|p| p.rel_path)
+        .collect();
+    parts.sort();
+    assert_eq!(parts, ["Benchy/Boat.3mf", "Benchy/Boat.stl"]);
+    // A rescan finds the same single model.
+    f.engine
+        .rescan(f.lib.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(f.find("Boat").await, id);
+    assert_eq!(f.engine.model(id).await.unwrap().unwrap().parts.len(), 2);
+
+    // Move: both go.
+    let op = f
+        .engine
+        .move_models(&[id], f.lib.id, "Storage")
+        .await
+        .unwrap();
+    assert!(f.root().join("Storage/Boat.3mf").exists());
+    assert!(f.root().join("Storage/Boat.stl").exists());
+    assert!(!f.root().join("Benchy/Boat.stl").exists());
+    // Undo: both come back.
+    f.engine.undo(op.id).await.unwrap();
+    assert!(f.root().join("Benchy/Boat.3mf").exists());
+    assert!(f.root().join("Benchy/Boat.stl").exists());
+    assert!(!f.root().join("Storage/Boat.stl").exists());
+}
+
+#[tokio::test]
+async fn project_move_refused_when_another_format_would_collide() {
+    let f = Fx::new(&[
+        "benchy.3mf",
+        "benchy.stl",
+        "Storage/benchy.stl",
+        "Storage/Bin/bin.stl",
+    ])
+    .await;
+    let id = f.find("benchy").await;
+    let r = f.engine.move_models(&[id], f.lib.id, "Storage").await;
+    assert!(
+        matches!(r, Err(CoreError::NameTaken(ref n)) if n == "benchy.stl"),
+        "{r:?}"
+    );
+    assert!(f.root().join("benchy.3mf").exists());
+    assert!(f.root().join("benchy.stl").exists());
+    assert_eq!(
+        fs::read_to_string(f.root().join("Storage/benchy.stl")).unwrap(),
+        "Storage/benchy.stl"
+    );
+}
+
+#[tokio::test]
+async fn project_trash_and_undo_take_all_formats() {
+    let f = Fx::new(&["Kit/arm.3mf", "Kit/arm.obj", "Other/x.stl"]).await;
+    let id = f.find("arm").await;
+    f.engine.add_tag(id, "keeper").await.unwrap();
+    let op = f.engine.trash_models(&[id]).await.unwrap();
+    assert!(!f.root().join("Kit/arm.3mf").exists());
+    assert!(!f.root().join("Kit/arm.obj").exists());
+    if !printdex_core::file_ops::CAN_RESTORE {
+        return;
+    }
+    f.engine.undo(op.id).await.unwrap();
+    assert!(f.root().join("Kit/arm.3mf").exists());
+    assert!(f.root().join("Kit/arm.obj").exists());
 }

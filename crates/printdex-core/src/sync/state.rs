@@ -8,13 +8,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::log::{
-    AttemptField, CollectionField, FilamentField, Hlc, Key, ModelField, RecipeField,
+    AttemptField, CollectionField, FilamentField, Hlc, Key, ModelField, QueueField, RecipeField,
     SpoolEventField, SpoolField, Stamp,
 };
 use crate::db::FieldRow;
 use crate::filament::{EventKind, FilamentView, SpoolEvent, format_color};
 use crate::ids::{CollectionId, PhotoId};
 use crate::model_data::{ModelData, name_key};
+use crate::queue::QueueEntry;
 
 /// Hash of a value's canonical JSON (object keys are sorted).
 pub fn value_hash(v: &Value) -> u64 {
@@ -90,6 +91,15 @@ pub fn model_state(
     put(field(ModelField::Notes), json!(data.notes), at);
     put(field(ModelField::Source), json!(data.source), at);
     put(field(ModelField::Number), json!(number), at);
+    // Unstarred carries no authority the first time it is published: an
+    // install that synced before favourites existed has no Favourite row,
+    // and its first capture must not beat a real star from elsewhere. An
+    // unstar after a published star is a change, stamped by the clock.
+    put(
+        field(ModelField::Favourite),
+        json!(data.favourite),
+        if data.favourite { at } else { 0 },
+    );
     for t in &data.tags {
         put(
             Key::Tag {
@@ -163,6 +173,74 @@ pub fn model_state(
         }
     }
     s
+}
+
+/// A model's print queue entry and its counted attempts as sync keys;
+/// nothing when it isn't queued. `counted` gives each counted attempt with
+/// its change time.
+pub fn queue_state(
+    lib: Uuid,
+    model: Uuid,
+    entry: Option<&QueueEntry>,
+    counted: &[(Uuid, i64)],
+) -> ModelState {
+    let mut s = ModelState::new();
+    let Some(e) = entry else {
+        return s;
+    };
+    let at = e.updated_at.max(0);
+    let mut put = |field, value: Value| {
+        s.insert(
+            Key::Queue { lib, model, field },
+            Current {
+                value,
+                changed_at: at,
+            },
+        );
+    };
+    put(QueueField::Deleted, json!(false));
+    put(QueueField::Wanted, json!(e.wanted));
+    put(QueueField::Position, json!(e.position));
+    put(QueueField::Parts, json!(e.parts));
+    put(QueueField::Note, json!(e.note));
+    put(QueueField::AddedAt, json!(e.added_at));
+    put(QueueField::DoneAt, json!(e.done_at));
+    for &(attempt, changed_at) in counted {
+        s.insert(
+            Key::QueueCount {
+                lib,
+                model,
+                attempt,
+            },
+            Current {
+                value: json!(true),
+                changed_at: changed_at.max(0),
+            },
+        );
+    }
+    s
+}
+
+/// Whether `rows` hold a queue entry that was done before `cutoff`: one
+/// every install deletes on its own, so it is neither published as removed
+/// nor brought back.
+pub fn queue_expired<'a>(rows: impl IntoIterator<Item = &'a FieldRow>, cutoff: i64) -> bool {
+    let mut done_at = None;
+    let mut deleted = false;
+    for r in rows {
+        match Key::parse(&r.key) {
+            Some(Key::Queue {
+                field: QueueField::DoneAt,
+                ..
+            }) => done_at = r.value.as_i64(),
+            Some(Key::Queue {
+                field: QueueField::Deleted,
+                ..
+            }) => deleted = r.value == json!(true),
+            _ => {}
+        }
+    }
+    !deleted && done_at.is_some_and(|d| d < cutoff)
 }
 
 /// The keys of collections themselves (name, deleted), for every local
@@ -321,15 +399,21 @@ pub fn diff(published: &[FieldRow], current: &ModelState) -> Vec<Change> {
             continue;
         }
         let gone = match &key {
-            Key::Tag { .. } | Key::Member { .. } | Key::Photo { .. } => {
-                (!row.value.is_null()).then_some(Value::Null)
-            }
+            Key::Tag { .. }
+            | Key::Member { .. }
+            | Key::Photo { .. }
+            | Key::QueueCount { .. }
+            | Key::Device { .. } => (!row.value.is_null()).then_some(Value::Null),
             Key::Attempt {
                 field: AttemptField::Deleted,
                 ..
             }
             | Key::Collection {
                 field: CollectionField::Deleted,
+                ..
+            }
+            | Key::Queue {
+                field: QueueField::Deleted,
                 ..
             }
             | Key::Filament {
@@ -434,6 +518,7 @@ mod tests {
             photos: vec![],
             number: 1,
             updated_at: 60,
+            queue_count: false,
         }
     }
 
@@ -570,6 +655,51 @@ mod tests {
             lib: LIB,
             model: MODEL
         }));
+    }
+
+    fn entry(done_at: Option<i64>) -> QueueEntry {
+        QueueEntry {
+            model: crate::ids::ModelId(MODEL),
+            wanted: 2,
+            position: 1.5,
+            parts: vec![],
+            note: String::new(),
+            added_at: 10,
+            done_at,
+            updated_at: 20,
+        }
+    }
+
+    #[test]
+    fn removed_entry_and_count_tombstones() {
+        let a = Uuid::from_u128(9);
+        let before = queue_state(LIB, MODEL, Some(&entry(None)), &[(a, 30)]);
+        assert_eq!(diff(&[], &before).len(), 8);
+        // Uncounted: the link goes to null, the entry stays.
+        let after = queue_state(LIB, MODEL, Some(&entry(None)), &[]);
+        let changes = diff(&published(&before), &after);
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(changes[0].key, Key::QueueCount { attempt, .. } if attempt == a));
+        assert!(changes[0].value.is_null());
+        // Removed: Deleted, and the link.
+        let changes = diff(&published(&before), &ModelState::new());
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().any(|c| matches!(
+            c.key,
+            Key::Queue {
+                field: QueueField::Deleted,
+                ..
+            }
+        ) && c.value == json!(true)));
+    }
+
+    #[test]
+    fn expired_done_entry() {
+        let rows = published(&queue_state(LIB, MODEL, Some(&entry(Some(100))), &[]));
+        assert!(queue_expired(&rows, 101));
+        assert!(!queue_expired(&rows, 100));
+        let active = published(&queue_state(LIB, MODEL, Some(&entry(None)), &[]));
+        assert!(!queue_expired(&active, 101));
     }
 
     #[test]

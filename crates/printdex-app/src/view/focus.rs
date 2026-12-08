@@ -79,6 +79,10 @@ impl Focusable for State {
     }
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
+)]
 impl Widget<Message, iced::Theme, iced::Renderer> for Focus<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -104,10 +108,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Focus<'_> {
         self.content.as_widget().size_hint()
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn layout(
         &mut self,
         tree: &mut Tree,
@@ -119,10 +119,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Focus<'_> {
             .layout(&mut tree.children[0], renderer, limits)
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn operate(
         &mut self,
         tree: &mut Tree,
@@ -137,10 +133,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Focus<'_> {
             .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -188,10 +180,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Focus<'_> {
         );
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn mouse_interaction(
         &self,
         tree: &Tree,
@@ -209,10 +197,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Focus<'_> {
         )
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn draw(
         &self,
         tree: &Tree,
@@ -257,10 +241,6 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Focus<'_> {
         }
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut Tree,
@@ -279,12 +259,12 @@ impl Widget<Message, iced::Theme, iced::Renderer> for Focus<'_> {
     }
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
+)]
 impl Focus<'_> {
     /// Presses the control as a click at its centre would.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
-    )]
     fn press(
         &mut self,
         tree: &mut Tree,
@@ -408,30 +388,28 @@ impl<'a> From<Button<'a>> for Element<'a, Message> {
     }
 }
 
-/// `iced::widget::toggler` that Tab can reach; Space or Enter flips it.
+/// A switch ([`super::anim::Switch`]: the knob springs across) that Tab
+/// can reach; Space or Enter flips it.
+#[track_caller]
 pub fn toggler<'a>(on: bool) -> Toggler<'a> {
     Toggler {
-        inner: iced::widget::toggler(on),
-        enabled: false,
+        inner: super::anim::Switch::new(on),
     }
 }
 
 pub struct Toggler<'a> {
-    inner: iced::widget::Toggler<'a, Message>,
-    enabled: bool,
+    inner: super::anim::Switch<'a>,
 }
 
 impl<'a> Toggler<'a> {
     pub fn on_toggle(self, f: impl Fn(bool) -> Message + 'a) -> Self {
         Self {
             inner: self.inner.on_toggle(f),
-            enabled: true,
         }
     }
 
     pub fn on_toggle_maybe(self, f: Option<impl Fn(bool) -> Message + 'a>) -> Self {
         Self {
-            enabled: f.is_some(),
             inner: self.inner.on_toggle_maybe(f),
         }
     }
@@ -439,28 +417,6 @@ impl<'a> Toggler<'a> {
     pub fn size(self, size: impl Into<iced::Pixels>) -> Self {
         Self {
             inner: self.inner.size(size),
-            ..self
-        }
-    }
-
-    pub fn label(self, label: impl iced::widget::text::IntoFragment<'a>) -> Self {
-        Self {
-            inner: self.inner.label(label),
-            ..self
-        }
-    }
-
-    pub fn text_size(self, size: impl Into<iced::Pixels>) -> Self {
-        Self {
-            inner: self.inner.text_size(size),
-            ..self
-        }
-    }
-
-    pub fn spacing(self, spacing: impl Into<iced::Pixels>) -> Self {
-        Self {
-            inner: self.inner.spacing(spacing),
-            ..self
         }
     }
 
@@ -470,14 +426,13 @@ impl<'a> Toggler<'a> {
     ) -> Self {
         Self {
             inner: self.inner.style(style),
-            ..self
         }
     }
 }
 
 impl<'a> From<Toggler<'a>> for Element<'a, Message> {
     fn from(t: Toggler<'a>) -> Self {
-        if t.enabled {
+        if t.inner.enabled() {
             wrap(t.inner, theme::RADIUS_CHIP)
         } else {
             t.inner.into()

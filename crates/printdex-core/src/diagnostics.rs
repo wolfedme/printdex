@@ -30,6 +30,8 @@ const SEEN_MARKER: &str = ".crash-seen";
 const MAX_LOG_FILES: usize = 7;
 const BUNDLE_LOGS: usize = 3;
 const BUNDLE_CRASHES: usize = 5;
+/// Crash records kept per kind (app, command line, recovered).
+const MAX_CRASH_FILES: usize = 20;
 
 /// The folder holding logs and crash records inside the data directory.
 pub fn log_dir(data_dir: &Path) -> PathBuf {
@@ -52,6 +54,7 @@ fn make_file_writer(dir: &Path) -> io::Result<(NonBlocking, WorkerGuard)> {
 /// written, only stderr is used and `None` is returned. Keep the guard alive
 /// for the life of the process so buffered lines are flushed.
 pub fn init(log_dir: &Path, filter: &str) -> Option<WorkerGuard> {
+    prune_crashes(log_dir);
     let filter = || EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info"));
     let stderr = tracing_subscriber::fmt::layer()
         .with_writer(io::stderr)
@@ -150,7 +153,9 @@ impl Drop for RecoveringGuard {
     }
 }
 
-fn is_recovering() -> bool {
+/// Whether this thread is inside a [`recovering`] scope.
+#[doc(hidden)]
+pub fn is_recovering() -> bool {
     RECOVERING.with(|d| d.get() > 0)
 }
 
@@ -213,13 +218,19 @@ fn write_panic_record(
     std::fs::create_dir_all(dir)?;
     let at = unix_ms();
     let backtrace = std::backtrace::Backtrace::force_capture();
-    let (prefix, flag) = if recovered {
-        (RECOVERED_PREFIX, "recovered: yes\n")
+    // A recovered panic was caught and the task restarted: the record
+    // says so, since it goes into Save diagnostics next to real crashes.
+    let (prefix, flag, what) = if recovered {
+        (
+            RECOVERED_PREFIX,
+            "recovered: yes\n",
+            "recovered from a panic",
+        )
     } else {
-        (source.prefix(), "")
+        (source.prefix(), "", "crashed")
     };
     let body = format!(
-        "Printdex {version} crashed\ntime: {at}\n{flag}os: {} {}\nthread: {thread}\nmessage: {}\nlocation: {location}\nbacktrace:\n{backtrace}\n",
+        "Printdex {version} {what}\ntime: {at}\n{flag}os: {} {}\nthread: {thread}\nmessage: {}\nlocation: {location}\nbacktrace:\n{backtrace}\n",
         std::env::consts::OS,
         std::env::consts::ARCH,
         message.replace(['\r', '\n'], " "),
@@ -275,6 +286,22 @@ pub struct CrashReport {
 /// The `<prefix><ms>[-<n>].txt` files in `dir` with their time, newest
 /// first (within a millisecond, the highest `n` first).
 fn crash_files(dir: &Path, prefix: &str) -> Vec<(i64, PathBuf)> {
+    crash_entries(dir, prefix)
+        .into_iter()
+        .map(|((ms, _), p)| (ms, p))
+        .collect()
+}
+
+/// `(ms, n)` of a `<ms>[-<n>]` crash file stem.
+fn crash_key(stem: &str) -> Option<(i64, u32)> {
+    match stem.split_once('-') {
+        Some((ms, n)) => Some((ms.parse().ok()?, n.parse().ok()?)),
+        None => Some((stem.parse().ok()?, 0)),
+    }
+}
+
+/// [`crash_files`] with the full `(ms, n)` key.
+fn crash_entries(dir: &Path, prefix: &str) -> Vec<((i64, u32), PathBuf)> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -283,29 +310,38 @@ fn crash_files(dir: &Path, prefix: &str) -> Vec<(i64, PathBuf)> {
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let stem = name.strip_prefix(prefix)?.strip_suffix(CRASH_SUFFIX)?;
-            let (ms, n) = match stem.split_once('-') {
-                Some((ms, n)) => (ms.parse().ok()?, n.parse().ok()?),
-                None => (stem.parse().ok()?, 0),
-            };
-            Some(((ms, n), e.path()))
+            Some((crash_key(stem)?, e.path()))
         })
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.into_iter().map(|((ms, _), p)| (ms, p)).collect()
+    files
+}
+
+/// Deletes all but the newest [`MAX_CRASH_FILES`] crash records of each
+/// kind. Failures are ignored (the next start tries again).
+pub fn prune_crashes(log_dir: &Path) {
+    for prefix in [CRASH_PREFIX, CLI_CRASH_PREFIX, RECOVERED_PREFIX] {
+        for (_, path) in crash_entries(log_dir, prefix)
+            .into_iter()
+            .skip(MAX_CRASH_FILES)
+        {
+            // Safe because these are our own crash records, past the newest few.
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// The newest app crash file (`crash-*`, not the command line's) written
 /// after the last [`mark_crashes_seen`].
 pub fn unseen_crash(log_dir: &Path) -> Option<CrashReport> {
-    let seen = std::fs::metadata(log_dir.join(SEEN_MARKER))
-        .and_then(|m| m.modified())
-        .ok();
-    let (at_ms, path) = crash_files(log_dir, CRASH_PREFIX).into_iter().next()?;
-    if let Some(seen) = seen {
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-        if modified <= seen {
-            return None;
-        }
+    // The marker names the newest crash seen (`<ms>-<n>`), so a clock
+    // change or a copied folder can't hide or revive one (file times can).
+    let seen = std::fs::read_to_string(log_dir.join(SEEN_MARKER))
+        .ok()
+        .and_then(|t| crash_key(t.trim()));
+    let ((at_ms, n), path) = crash_entries(log_dir, CRASH_PREFIX).into_iter().next()?;
+    if seen.is_some_and(|seen| (at_ms, n) <= seen) {
+        return None;
     }
     let text = std::fs::read_to_string(&path).ok()?;
     let field = |key: &str| {
@@ -325,7 +361,14 @@ pub fn unseen_crash(log_dir: &Path) -> Option<CrashReport> {
 /// Hides the crashes written so far from [`unseen_crash`].
 pub fn mark_crashes_seen(log_dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(log_dir)?;
-    std::fs::write(log_dir.join(SEEN_MARKER), b"")
+    let newest = crash_entries(log_dir, CRASH_PREFIX)
+        .into_iter()
+        .next()
+        .map_or((0, 0), |(key, _)| key);
+    std::fs::write(
+        log_dir.join(SEEN_MARKER),
+        format!("{}-{}", newest.0, newest.1),
+    )
 }
 
 /// Replaces library folders with `<library N>` and the home folder with `~`.
@@ -531,6 +574,10 @@ mod tests {
         assert_eq!(found.len(), 1);
         let text = std::fs::read_to_string(&found[0]).unwrap();
         assert!(text.contains("recovered: yes"), "{text}");
+        assert!(
+            text.contains("recovered from a panic") && !text.contains("crashed"),
+            "{text}"
+        );
         assert!(records_with(dir, CRASH_PREFIX, "rec-boom").is_empty());
     }
 
@@ -598,6 +645,42 @@ mod tests {
         assert!(joined.is_err());
         assert_eq!(records_with(dir, "recovered-", "cpu-rec-x").len(), 1);
         assert!(records_with(dir, CRASH_PREFIX, "cpu-rec-x").is_empty());
+    }
+
+    /// A flood of recovered panics doesn't push real crashes out of the
+    /// bundle: each kind keeps its 5 newest (#165).
+    #[test]
+    fn recovered_records_have_their_own_bundle_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for ms in 1..=8 {
+            std::fs::write(dir.join(format!("recovered-{}.txt", 100 + ms)), "r").unwrap();
+        }
+        for ms in 1..=2 {
+            std::fs::write(dir.join(format!("{CRASH_PREFIX}{ms}.txt")), "c").unwrap();
+        }
+        let dest = tmp.path().join("bundle.zip");
+        save_bundle(dir, &dest, "s", &Redactor::new(None, &[])).unwrap();
+        let zip = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+        let names: Vec<String> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+        let recovered: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with("recovered-"))
+            .collect();
+        assert_eq!(recovered.len(), 5, "{names:?}");
+        assert!(
+            names.contains(&"recovered-108.txt".to_string()),
+            "newest kept: {names:?}"
+        );
+        assert!(
+            !names.contains(&"recovered-101.txt".to_string()),
+            "oldest dropped: {names:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|n| n.starts_with(CRASH_PREFIX)).count(),
+            2,
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -721,6 +804,33 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         write_crash(dir, CrashSource::App, "1", "second", "a.rs:2:2", "t").unwrap();
         assert_eq!(unseen_crash(dir).unwrap().message, "second");
+        // File times don't matter: a crash written before the marker, with
+        // a newer modification time, stays seen.
+        mark_crashes_seen(dir).unwrap();
+        let newest = crash_files(dir, CRASH_PREFIX).remove(0).1;
+        let later = std::time::SystemTime::now() + Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&newest)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(unseen_crash(dir).is_none());
+    }
+
+    #[test]
+    fn old_crash_records_are_pruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for ms in 0..(MAX_CRASH_FILES + 5) {
+            std::fs::write(dir.join(format!("{CRASH_PREFIX}{ms}{CRASH_SUFFIX}")), "x").unwrap();
+        }
+        std::fs::write(dir.join("printdex.log.2026-01-01"), "log").unwrap();
+        prune_crashes(dir);
+        let left = crash_files(dir, CRASH_PREFIX);
+        assert_eq!(left.len(), MAX_CRASH_FILES);
+        assert_eq!(left.last().unwrap().0, 5, "the oldest went");
+        assert!(dir.join("printdex.log.2026-01-01").exists());
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub enum Smart {
     AddedThisWeek,
     /// No longer found in its library (kept while it has user data).
     Missing,
+    /// Starred by the user.
+    Favourites,
 }
 
 /// Length of "this week" for [`Smart::AddedThisWeek`].
@@ -39,6 +41,19 @@ pub enum Scope {
     /// Models with this tag (matched ignoring case).
     Tag(String),
     Smart(Smart),
+    /// Models inside folder `path` of a library, at any depth. `path` is
+    /// relative to the library root, without leading or trailing `/`.
+    Folder(LibraryId, String),
+}
+
+/// A folder holding models, for the sidebar's folder tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderCount {
+    pub library_id: LibraryId,
+    /// Relative to the library root, without leading or trailing `/`.
+    pub path: String,
+    /// Present models inside it, at any depth.
+    pub count: u64,
 }
 
 /// The recipe facts cards show.
@@ -59,7 +74,8 @@ pub struct ModelHit {
     pub kind: ModelKind,
     /// Catalogue number in its library (№ 0412).
     pub number: Option<u32>,
-    /// Parts present on disk.
+    /// Parts present on disk; a single file saved in several formats is
+    /// one part.
     pub part_count: u32,
     pub missing: bool,
     /// When Printdex first saw the model, unix milliseconds.
@@ -72,6 +88,11 @@ pub struct ModelHit {
     pub preview_material: printdex_render::Material,
     pub recipe: Option<RecipeFacts>,
     pub last_print: Option<LastPrint>,
+    /// Starred by the user.
+    pub favourite: bool,
+    /// Its place in the print queue, from 1 (next up); `None` when it
+    /// isn't queued (or its entry is done).
+    pub queue_place: Option<u32>,
 }
 
 /// Row counts across all libraries. `models`, `parts` and `assets` count
@@ -92,6 +113,7 @@ pub struct SmartCounts {
     pub failed_last: u64,
     pub added_this_week: u64,
     pub missing: u64,
+    pub favourites: u64,
 }
 
 /// Structured narrowing of a search. The default narrows nothing.
@@ -125,19 +147,65 @@ pub enum SortOrder {
     Collection,
 }
 
+/// Counts models per ancestor folder of each `rel_path`.
+fn folder_counts(rows: Vec<(LibraryId, String)>) -> Vec<FolderCount> {
+    let mut counts: std::collections::BTreeMap<(LibraryId, String), u64> =
+        std::collections::BTreeMap::new();
+    for (lib, rel) in rows {
+        let mut end = 0;
+        while let Some(i) = rel[end..].find('/') {
+            end += i;
+            *counts.entry((lib, rel[..end].to_owned())).or_default() += 1;
+            end += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .map(|((library_id, path), count)| FolderCount {
+            library_id,
+            path,
+            count,
+        })
+        .collect()
+}
+
 /// Turns what the user typed into a safe FTS5 query: every whitespace-separated
 /// token becomes a quoted prefix term, so FTS5 syntax is searched literally.
 /// `None` when nothing searchable is left.
 pub fn to_fts_query(input: &str) -> Option<String> {
-    let terms: Vec<String> = input
+    let terms: Vec<String> = search_tokens(input).map(|t| format!("\"{t}\"*")).collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+/// The searchable tokens of `input`, without quotes.
+fn search_tokens(input: &str) -> impl Iterator<Item = String> {
+    input
         .split_whitespace()
         .map(|t| t.replace('"', ""))
         // Tokens without a letter or digit ("*", "-", ".") match nothing
         // useful and confuse FTS5; drop them.
         .filter(|t| t.chars().any(char::is_alphanumeric))
-        .map(|t| format!("\"{t}\"*"))
-        .collect();
-    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+/// Above this many text matches a search is listed by name instead of
+/// ranked with bm25: ranking 273k matches of "s" took ~350 ms, a name-index
+/// walk stops at the limit.
+pub(crate) const BROAD_MATCHES: usize = 20_000;
+
+/// Whether a text search with about `match_estimate` matches is ranked by
+/// relevance (else it is listed by name). `broad` is [`BROAD_MATCHES`]
+/// outside tests.
+pub(crate) fn rank_by_bm25(match_estimate: usize, broad: usize) -> bool {
+    match_estimate <= broad
+}
+
+/// Whether `input` is listed by name without counting its matches: every
+/// token is a single character, a prefix of a large share of any library
+/// and one relevance says little about. A longer token in the query (as
+/// in "dragon s") may narrow it to a few models, so that is counted.
+pub(crate) fn broad_without_count(input: &str) -> bool {
+    let mut tokens = search_tokens(input).peekable();
+    tokens.peek().is_some() && tokens.all(|t| t.chars().count() == 1)
 }
 
 /// What a search matches on.
@@ -145,6 +213,9 @@ enum Text {
     /// Blank: everything.
     All,
     Fts(String),
+    /// An FTS query matching more than [`BROAD_MATCHES`] models: listed by
+    /// name, since ranking them all costs more than a keystroke may.
+    Broad(String),
     /// A catalogue number; plain digits also match text.
     Number(NumberQuery, Option<String>),
 }
@@ -165,12 +236,25 @@ fn latest(col: &str) -> String {
     )
 }
 
-/// SQL for a model's preview material key.
+/// SQL for a model's preview material key: the recipe's, else the latest
+/// print's (kept on the row by migration 0017's triggers).
 fn material_sql() -> String {
-    "coalesce((SELECT r.material FROM recipes r WHERE r.model_id = m.id), \
-     (SELECT a.material FROM attempts a WHERE a.model_id = m.id AND a.material IS NOT NULL \
-      ORDER BY a.printed_at DESC, a.id DESC LIMIT 1))"
-        .to_owned()
+    "m.own_material".to_owned()
+}
+
+/// A known material's bit in `models.part_materials` (migration 0017);
+/// `None` for one only the parts table can answer.
+fn part_material_bit(m: &Material) -> Option<i64> {
+    Some(match m {
+        Material::Pla => 1,
+        Material::Petg => 2,
+        Material::Abs => 4,
+        Material::Asa => 8,
+        Material::Tpu => 16,
+        Material::Pa => 32,
+        Material::Pc => 64,
+        Material::Other(_) => return None,
+    })
 }
 
 /// Pushes `FROM … WHERE …` for a search: present models in `scope`,
@@ -181,8 +265,20 @@ fn push_from_where(
     text: &Text,
     filter: &SearchFilter,
 ) {
+    push_from_where_with(q, scope, text, filter, false);
+}
+
+/// [`push_from_where`]; `scan` reads `models` without its indexes.
+fn push_from_where_with(
+    q: &mut QueryBuilder<Sqlite>,
+    scope: &Scope,
+    text: &Text,
+    filter: &SearchFilter,
+    scan: bool,
+) {
     match text {
         Text::Fts(_) => q.push(" FROM models_fts f JOIN models m ON m.rowid = f.rowid"),
+        _ if scan => q.push(" FROM models m NOT INDEXED"),
         _ => q.push(" FROM models m"),
     };
     if let Scope::Collection(c) = scope {
@@ -198,6 +294,14 @@ fn push_from_where(
         Text::All => {}
         Text::Fts(fts) => {
             q.push(" AND models_fts MATCH ").push_bind(fts.clone());
+        }
+        Text::Broad(fts) => {
+            // `+` keeps the planner from driving the query by the matches
+            // (then sorting them all): it walks the name index instead,
+            // probing the matches, and stops at the limit.
+            q.push(" AND +m.rowid IN (SELECT rowid FROM models_fts WHERE models_fts MATCH ")
+                .push_bind(fts.clone())
+                .push(")");
         }
         Text::Number(n, None) => {
             q.push(" AND m.number = ").push_bind(i64::from(n.number));
@@ -233,18 +337,28 @@ fn push_from_where(
                 .push_bind(now_ms() - WEEK_MS);
         }
         Scope::Smart(Smart::Missing) => {}
-    }
-    if !filter.formats.is_empty() {
-        q.push(" AND EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL AND p.format IN (");
-        let mut sep = q.separated(", ");
-        for f in &filter.formats {
-            sep.push_bind(f.as_str());
+        Scope::Smart(Smart::Favourites) => {
+            q.push(" AND m.favourite = 1");
         }
-        q.push("))");
+        Scope::Folder(id, path) => {
+            // '0' sorts right after '/', so the range is everything under
+            // `path/` and uses the (library_id, rel_path) index.
+            q.push(" AND m.library_id = ")
+                .push_bind(*id)
+                .push(" AND m.rel_path >= ")
+                .push_bind(format!("{path}/"))
+                .push(" AND m.rel_path < ")
+                .push_bind(format!("{path}0"));
+        }
+    }
+    // Both read the model row: its present parts and their formats are
+    // kept there (migration 0014's triggers).
+    if !filter.formats.is_empty() {
+        let mask = filter.formats.iter().fold(0, |m, f| m | i64::from(f.bit()));
+        q.push(" AND m.formats & ").push_bind(mask).push(" <> 0");
     }
     if let Some(multi) = filter.multi_part {
-        q.push(" AND ((SELECT count(*) FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL) >= 2) = ")
-            .push_bind(multi);
+        q.push(" AND (m.part_count >= 2) = ").push_bind(multi);
     }
     if !filter.materials.is_empty() {
         // The recipe's (else latest print's) material decides; a model
@@ -254,6 +368,16 @@ fn push_from_where(
         let mut sep = q.separated(", ");
         for m in &filter.materials {
             sep.push_bind(m.key());
+        }
+        // Known materials read the row's part bits; another one (a 3MF
+        // naming something else) still looks at the parts.
+        let bits: Option<Vec<i64>> = filter.materials.iter().map(part_material_bit).collect();
+        if let Some(bits) = bits {
+            let mask = bits.iter().fold(0, |a, b| a | b);
+            q.push(") ELSE m.part_materials & ")
+                .push_bind(mask)
+                .push(" <> 0 END");
+            return;
         }
         q.push(
             ") ELSE EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
@@ -265,6 +389,85 @@ fn push_from_where(
         }
         q.push(")) END");
     }
+}
+
+/// Pushes a count query (`SELECT count(*) FROM … WHERE …`) onto `q`.
+///
+/// A chip over the whole library (or a smart filter) counts by reading
+/// every row: given `missing_since IS NULL`, the planner otherwise walks
+/// the partial name index and looks up each row (a PETG count at 42k
+/// models: 72 ms by the index, 54 ms by the table). A blank count keeps
+/// the index (it covers the count); text, collections, tags and folders
+/// narrow through their own indexes. The search query keeps it too: it
+/// stops at the limit along the name order, which a common material
+/// reaches early (PLA: 22 ms by the index, 75 ms by the table).
+fn push_count(q: &mut QueryBuilder<Sqlite>, scope: &Scope, text: &Text, filter: &SearchFilter) {
+    let scan = matches!(text, Text::All)
+        && !filter.is_empty()
+        && matches!(scope, Scope::All | Scope::Smart(_));
+    q.push("SELECT count(*)");
+    push_from_where_with(q, scope, text, filter, scan);
+}
+
+/// Whether `sort` in `scope` ranks text matches by relevance.
+fn ranks(sort: SortOrder, scope: &Scope) -> bool {
+    !matches!(
+        (sort, scope),
+        (SortOrder::RecentlyAdded, _) | (SortOrder::Collection, Scope::Collection(_))
+    )
+}
+
+/// Pushes the columns [`hit_from_row`] reads (`SELECT …`, no `FROM`).
+fn push_select(q: &mut QueryBuilder<Sqlite>) {
+    q.push(format!(
+        "SELECT m.id, m.library_id, m.name, m.rel_path, m.kind, m.created_at, m.number, m.missing_since,
+                CASE WHEN m.kind = 'file' THEN min(m.part_count, 1) ELSE m.part_count END as part_count,
+                (SELECT r.settings FROM recipes r WHERE r.model_id = m.id) as recipe,
+                {} as last_result, {} as last_at,
+                (SELECT count(*) FROM attempts a WHERE a.model_id = m.id AND a.result = 'success') as successes,
+                {} as material,
+                (SELECT p.rel_path FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
+                   ORDER BY p.rel_path LIMIT 1) as cover_path,
+                (SELECT p.file_material FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
+                   ORDER BY p.rel_path LIMIT 1) as cover_material,
+                m.favourite,
+                (SELECT (SELECT count(*) FROM queue_order q2 WHERE q2.done_at IS NULL
+                           AND (q2.position < q.position
+                                OR (q2.position = q.position AND (q2.tie < q.tie
+                                    OR (q2.tie = q.tie AND q2.model_id <= q.model_id)))))
+                   FROM queue_order q WHERE q.model_id = m.id AND q.done_at IS NULL) as queue_place",
+        latest("result"),
+        latest("printed_at"),
+        material_sql()
+    ));
+}
+
+/// Pushes a whole search query (`SELECT … LIMIT limit`) onto `q`.
+fn push_search(
+    q: &mut QueryBuilder<Sqlite>,
+    scope: &Scope,
+    text: &Text,
+    filter: &SearchFilter,
+    sort: SortOrder,
+    limit: u32,
+) {
+    push_select(q);
+    push_from_where(q, scope, text, filter);
+    q.push(" ORDER BY ");
+    if let Text::Number(n, _) = text {
+        // The model with that number first.
+        q.push("(m.number = ")
+            .push_bind(i64::from(n.number))
+            .push(") DESC, ");
+    }
+    match (sort, scope, text) {
+        (SortOrder::Collection, Scope::Collection(_), _) => q.push("cm.position, "),
+        (SortOrder::RecentlyAdded, _, _) => q.push("m.created_at DESC, "),
+        (_, _, Text::Fts(_)) => q.push("bm25(models_fts, 10.0, 1.0, 4.0, 1.0, 1.0), "),
+        _ => q.push(""),
+    };
+    q.push("m.name COLLATE NOCASE, m.rel_path LIMIT ")
+        .push_bind(i64::from(limit));
 }
 
 fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
@@ -327,6 +530,10 @@ fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
         preview_material,
         recipe,
         last_print,
+        favourite: row.try_get("favourite")?,
+        queue_place: row
+            .try_get::<Option<i64>, _>("queue_place")?
+            .and_then(|n| u32::try_from(n).ok()),
     })
 }
 
@@ -347,8 +554,9 @@ impl Db {
     /// Models matching `input` (prefix match on name, path, tags, notes and
     /// recipe text, name ranked highest), or all models when `input` is
     /// blank, in `scope` and narrowed by `filter`. With [`SortOrder::Name`],
-    /// text searches are ranked by relevance and blank searches sorted by
-    /// name; [`SortOrder::RecentlyAdded`] puts the newest first;
+    /// text searches are ranked by relevance (sorted by name when they
+    /// match more than [`BROAD_MATCHES`] models across all libraries) and
+    /// blank searches sorted by name; [`SortOrder::RecentlyAdded`] puts the newest first;
     /// [`SortOrder::Collection`] keeps a collection's order. Missing models
     /// are left out.
     pub async fn search_models_in(
@@ -359,40 +567,88 @@ impl Db {
         sort: SortOrder,
         limit: u32,
     ) -> Result<Vec<ModelHit>> {
-        let text = text_query(input);
-        let mut q = QueryBuilder::<Sqlite>::new(format!(
-            "SELECT m.id, m.library_id, m.name, m.rel_path, m.kind, m.created_at, m.number, m.missing_since,
-                    (SELECT count(*) FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL) as part_count,
-                    (SELECT r.settings FROM recipes r WHERE r.model_id = m.id) as recipe,
-                    {} as last_result, {} as last_at,
-                    (SELECT count(*) FROM attempts a WHERE a.model_id = m.id AND a.result = 'success') as successes,
-                    {} as material,
-                    (SELECT p.rel_path FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
-                       ORDER BY p.rel_path LIMIT 1) as cover_path,
-                    (SELECT p.file_material FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
-                       ORDER BY p.rel_path LIMIT 1) as cover_material",
-            latest("result"),
-            latest("printed_at"),
-            material_sql()
-        ));
-        push_from_where(&mut q, scope, &text, filter);
-        q.push(" ORDER BY ");
-        if let Text::Number(n, _) = &text {
-            // The model with that number first.
-            q.push("(m.number = ")
-                .push_bind(i64::from(n.number))
-                .push(") DESC, ");
+        self.search_models_with(scope, input, filter, sort, limit, BROAD_MATCHES)
+            .await
+    }
+
+    /// [`Db::search_models_in`] with the bm25 threshold as a parameter.
+    pub(crate) async fn search_models_with(
+        &self,
+        scope: &Scope,
+        input: &str,
+        filter: &SearchFilter,
+        sort: SortOrder,
+        limit: u32,
+        broad: usize,
+    ) -> Result<Vec<ModelHit>> {
+        let mut text = text_query(input);
+        if let Text::Fts(fts) = &text
+            && ranks(sort, scope)
+            && broad_without_count(input)
+        {
+            text = Text::Broad(fts.clone());
         }
-        match (sort, scope, &text) {
-            (SortOrder::Collection, Scope::Collection(_), _) => q.push("cm.position, "),
-            (SortOrder::RecentlyAdded, _, _) => q.push("m.created_at DESC, "),
-            (_, _, Text::Fts(_)) => q.push("bm25(models_fts, 10.0, 1.0, 4.0, 1.0, 1.0), "),
-            _ => q.push(""),
-        };
-        q.push("m.name COLLATE NOCASE, m.rel_path LIMIT ")
-            .push_bind(i64::from(limit));
+        if let Text::Fts(fts) = &text
+            && ranks(sort, scope)
+        {
+            // Counts at most `broad + 1` rows. FTS5 still merges every
+            // matching term's doclist first; the table's `prefix='1 2 3'`
+            // index keeps that to one doclist for prefixes up to three
+            // characters (a few ms at 333k), longer prefixes match few terms.
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM (SELECT 1 FROM models_fts WHERE models_fts MATCH ? LIMIT ?)",
+            )
+            .bind(fts)
+            .bind(i64::try_from(broad.saturating_add(1)).unwrap_or(i64::MAX))
+            .fetch_one(self.reader())
+            .await?;
+            if !rank_by_bm25(usize::try_from(n).unwrap_or(0), broad) {
+                text = Text::Broad(fts.clone());
+            }
+        }
+        let mut q = QueryBuilder::<Sqlite>::new("");
+        push_search(&mut q, scope, &text, filter, sort, limit);
         let rows = q.build().fetch_all(self.reader()).await?;
         rows.iter().map(hit_from_row).collect()
+    }
+
+    /// Hits for models `ids`, missing ones included, in no set order.
+    /// Ids of models that don't exist are left out.
+    pub(crate) async fn hits_by_id(&self, ids: &[ModelId]) -> Result<Vec<ModelHit>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let mut q = QueryBuilder::<Sqlite>::new("");
+            push_select(&mut q);
+            q.push(" FROM models m WHERE m.id IN (");
+            super::organize::push_ids(&mut q, chunk);
+            q.push(")");
+            let rows = q.build().fetch_all(self.reader()).await?;
+            for row in &rows {
+                out.push(hit_from_row(row)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Models whose stored material columns (migration 0017) differ from
+    /// what the recipes, prints and parts say.
+    #[cfg(test)]
+    pub(crate) async fn material_columns_drift(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM models m WHERE m.own_material IS NOT coalesce(
+               (SELECT r.material FROM recipes r WHERE r.model_id = m.id),
+               (SELECT a.material FROM attempts a WHERE a.model_id = m.id AND a.material IS NOT NULL
+                ORDER BY a.printed_at DESC, a.id DESC LIMIT 1))
+             OR m.part_materials IS NOT coalesce((
+               SELECT sum(DISTINCT CASE coalesce(p.file_material, nullif(p.path_material, ''))
+                 WHEN 'pla' THEN 1 WHEN 'petg' THEN 2 WHEN 'abs' THEN 4 WHEN 'asa' THEN 8
+                 WHEN 'tpu' THEN 16 WHEN 'pa' THEN 32 WHEN 'pc' THEN 64 ELSE 128 END)
+               FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
+                 AND coalesce(p.file_material, nullif(p.path_material, '')) IS NOT NULL), 0)",
+        )
+        .fetch_one(self.reader())
+        .await
+        .unwrap_or(-1)
     }
 
     /// How many present models match (all of them when `input` is blank),
@@ -404,8 +660,8 @@ impl Db {
         filter: &SearchFilter,
     ) -> Result<u64> {
         let text = text_query(input);
-        let mut q = QueryBuilder::<Sqlite>::new("SELECT count(*)");
-        push_from_where(&mut q, scope, &text, filter);
+        let mut q = QueryBuilder::<Sqlite>::new("");
+        push_count(&mut q, scope, &text, filter);
         let n: i64 = q.build_query_scalar().fetch_one(self.reader()).await?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
@@ -418,12 +674,24 @@ impl Db {
             (Smart::FailedLast, &mut out.failed_last),
             (Smart::AddedThisWeek, &mut out.added_this_week),
             (Smart::Missing, &mut out.missing),
+            (Smart::Favourites, &mut out.favourites),
         ] {
             *slot = self
                 .count_models(&Scope::Smart(smart), "", &SearchFilter::default())
                 .await?;
         }
         Ok(out)
+    }
+
+    /// Every folder that holds present models, with how many it holds at
+    /// any depth, sorted by library and path.
+    pub async fn model_folders(&self) -> Result<Vec<FolderCount>> {
+        let rows = sqlx::query_as::<_, (LibraryId, String)>(
+            "SELECT library_id, rel_path FROM models WHERE missing_since IS NULL",
+        )
+        .fetch_all(self.reader())
+        .await?;
+        Ok(folder_counts(rows))
     }
 
     /// Present-model counts per library. Libraries without models are absent.
@@ -487,6 +755,8 @@ mod tests {
             change_mode: crate::db::ChangeMode::Auto,
             sidecar_enabled: true,
             last_full_scan_at: None,
+            read_only: false,
+            folder_count: None,
         };
         db.insert_library(&lib).await.unwrap();
         Fx {
@@ -825,6 +1095,8 @@ mod tests {
                 change_mode: crate::db::ChangeMode::Auto,
                 sidecar_enabled: true,
                 last_full_scan_at: None,
+                read_only: false,
+                folder_count: None,
             };
             self.db.insert_library(&lib).await.unwrap();
             lib.id
@@ -904,6 +1176,119 @@ mod tests {
         assert_eq!(f.db.count_models(&Scope::All, "", &multi).await.unwrap(), 1);
     }
 
+    /// The triggers keeping `models.part_count` and `models.formats` cost
+    /// O(1) per changed part: a 20k-part model going missing and coming
+    /// back (one statement each, as a scan writes them) stays fast, and
+    /// the columns stay right part by part.
+    #[tokio::test]
+    async fn part_columns_follow_a_big_model_in_constant_time() {
+        let f = fx().await;
+        let m = f.model("M", "M", false).await;
+        let db = f.db.writer();
+        let cols = || async move {
+            sqlx::query_as::<_, (i64, i64)>("SELECT part_count, formats FROM models WHERE id = ?")
+                .bind(m)
+                .fetch_one(db)
+                .await
+                .unwrap()
+        };
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+             INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns, created_at, updated_at)
+             SELECT randomblob(16), ?1, ?2, 'M/p' || i, CASE WHEN i % 1000 = 0 THEN 'obj' ELSE 'stl' END,
+                    1, 1, 1, 1 FROM n",
+        )
+        .bind(m)
+        .bind(f.lib)
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+        assert_eq!(cols().await, (20_000, 1 | 4));
+
+        let started = std::time::Instant::now();
+        let set = |sql: &'static str| async move {
+            sqlx::query(sql).bind(m).execute(db).await.unwrap();
+        };
+        set("UPDATE parts SET missing_since = 9 WHERE model_id = ?").await;
+        assert_eq!(cols().await, (0, 0));
+        set("UPDATE parts SET missing_since = NULL WHERE model_id = ?").await;
+        assert_eq!(cols().await, (20_000, 1 | 4));
+        let took = started.elapsed();
+        // Recounting the model per row took ~50 s here; O(1) is well
+        // under a second even unoptimised.
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+
+        // Part by part: the last obj leaving clears its bit, a format
+        // change moves a part between bits, a delete counts down.
+        set("UPDATE parts SET missing_since = 9 WHERE model_id = ? AND format = 'obj' AND rel_path <> 'M/p1000'").await;
+        assert_eq!(cols().await, (19_981, 1 | 4));
+        set("UPDATE parts SET missing_since = 9 WHERE model_id = ? AND rel_path = 'M/p1000'").await;
+        assert_eq!(cols().await, (19_980, 1));
+        set("UPDATE parts SET format = '3mf' WHERE model_id = ? AND rel_path = 'M/p1'").await;
+        assert_eq!(cols().await, (19_980, 1 | 2));
+        set("DELETE FROM parts WHERE model_id = ? AND rel_path = 'M/p1'").await;
+        assert_eq!(cols().await, (19_979, 1));
+        set("DELETE FROM parts WHERE model_id = ? AND missing_since IS NOT NULL").await;
+        assert_eq!(cols().await, (19_979, 1));
+        let other = f.model("N", "N", false).await;
+        sqlx::query("UPDATE parts SET model_id = ?1 WHERE rel_path = 'M/p2'")
+            .bind(other)
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        assert_eq!(cols().await, (19_978, 1));
+        let n: (i64, i64) = sqlx::query_as("SELECT part_count, formats FROM models WHERE id = ?")
+            .bind(other)
+            .fetch_one(f.db.writer())
+            .await
+            .unwrap();
+        assert_eq!(n, (1, 1));
+    }
+
+    /// The format and multi-part chips read `models.formats` and
+    /// `models.part_count`: no subquery on `parts` per model.
+    #[test]
+    fn format_and_part_chips_read_model_columns() {
+        let filter = SearchFilter {
+            formats: vec![PrintableFormat::Stl, PrintableFormat::ThreeMf],
+            multi_part: Some(true),
+            ..SearchFilter::default()
+        };
+        let mut q = QueryBuilder::new("SELECT m.id");
+        push_from_where(&mut q, &Scope::All, &Text::All, &filter);
+        let sql = q.sql().as_str().to_owned();
+        assert!(!sql.contains("parts p"), "{sql}");
+        assert!(sql.contains("m.formats"), "{sql}");
+        assert!(sql.contains("m.part_count"), "{sql}");
+    }
+
+    /// A chip count over the library reads the table, not the partial
+    /// name index; a blank or narrowed count keeps its indexes.
+    #[test]
+    fn chip_counts_read_the_table() {
+        let petg = SearchFilter {
+            materials: vec![Material::Petg],
+            ..SearchFilter::default()
+        };
+        let sql = |scope: &Scope, text: &Text, filter: &SearchFilter| {
+            let mut q = QueryBuilder::new("");
+            push_count(&mut q, scope, text, filter);
+            q.sql().as_str().to_owned()
+        };
+        assert!(sql(&Scope::All, &Text::All, &petg).contains("NOT INDEXED"));
+        assert!(sql(&Scope::Smart(Smart::NeverPrinted), &Text::All, &petg).contains("NOT INDEXED"));
+        assert!(!sql(&Scope::All, &Text::All, &SearchFilter::default()).contains("NOT INDEXED"));
+        assert!(!sql(&Scope::Tag("x".into()), &Text::All, &petg).contains("NOT INDEXED"));
+        assert!(
+            !sql(
+                &Scope::Folder(LibraryId::new(), "a".into()),
+                &Text::All,
+                &petg
+            )
+            .contains("NOT INDEXED")
+        );
+    }
+
     #[tokio::test]
     async fn sort_by_recently_added() {
         let f = fx().await;
@@ -949,6 +1334,7 @@ mod tests {
             notes: String::new(),
             parts: vec![],
             spools: vec![],
+            queue_count: false,
         }
     }
 
@@ -970,6 +1356,53 @@ mod tests {
             "count matches search for {scope:?}"
         );
         names
+    }
+
+    #[tokio::test]
+    async fn scope_folder_keeps_models_below_it() {
+        let f = fx().await;
+        f.model("Minis/Knight", "Knight", false).await;
+        f.model("Minis/Dragons/Red", "Red", false).await;
+        f.model("Minis-old/Goblin", "Goblin", false).await;
+        f.model("Minis/Gone", "Gone", true).await;
+        f.model("Vase", "Vase", false).await;
+        assert_eq!(
+            scoped(&f, Scope::Folder(f.lib, "Minis".into()), SortOrder::Name).await,
+            ["Knight", "Red"]
+        );
+        assert_eq!(
+            scoped(
+                &f,
+                Scope::Folder(f.lib, "Minis/Dragons".into()),
+                SortOrder::Name
+            )
+            .await,
+            ["Red"]
+        );
+        assert!(
+            scoped(
+                &f,
+                Scope::Folder(LibraryId::new(), "Minis".into()),
+                SortOrder::Name
+            )
+            .await
+            .is_empty()
+        );
+        let folders: Vec<(String, u64)> =
+            f.db.model_folders()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|c| (c.path, c.count))
+                .collect();
+        assert_eq!(
+            folders,
+            [
+                ("Minis".to_owned(), 2),
+                ("Minis-old".to_owned(), 1),
+                ("Minis/Dragons".to_owned(), 1),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1054,7 +1487,8 @@ mod tests {
                 never_printed: 1,
                 failed_last: 1,
                 added_this_week: 1,
-                missing: 0
+                missing: 0,
+                favourites: 0
             }
         );
     }
@@ -1131,5 +1565,130 @@ mod tests {
         };
         assert_eq!(f.hits("", &wood, SortOrder::Name).await, ["B"]);
         assert_eq!(f.db.count_models(&Scope::All, "", &petg).await.unwrap(), 1);
+    }
+
+    /// `EXPLAIN QUERY PLAN` details of the outer query (not its
+    /// subqueries) for a search run as the app runs it.
+    async fn plan(f: &Fx, text: &Text) -> Vec<String> {
+        let mut q = QueryBuilder::<Sqlite>::new("EXPLAIN QUERY PLAN ");
+        push_search(
+            &mut q,
+            &Scope::All,
+            text,
+            &SearchFilter::default(),
+            SortOrder::Name,
+            5_000,
+        );
+        q.build()
+            .fetch_all(f.db.reader())
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.get::<i64, _>("parent") == 0)
+            .map(|r| r.get::<String, _>("detail"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn blank_query_uses_name_index() {
+        let f = fx().await;
+        for n in ["beta", "Alpha", "gamma"] {
+            f.model(n, n, false).await;
+        }
+        let plan = plan(&f, &Text::All).await;
+        assert!(
+            plan.iter().any(|d| d.contains("models_name_nocase")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("TEMP B-TREE FOR ORDER BY")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn rank_by_bm25_up_to_broad_matches() {
+        assert!(rank_by_bm25(0, BROAD_MATCHES));
+        assert!(rank_by_bm25(BROAD_MATCHES, BROAD_MATCHES));
+        assert!(!rank_by_bm25(BROAD_MATCHES + 1, BROAD_MATCHES));
+    }
+
+    async fn broad_names(f: &Fx, broad: usize) -> Vec<String> {
+        f.db.search_models_with(
+            &Scope::All,
+            "st",
+            &SearchFilter::default(),
+            SortOrder::Name,
+            50,
+            broad,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| h.name)
+        .collect()
+    }
+
+    #[test]
+    fn single_letter_queries_are_broad_without_counting() {
+        assert!(broad_without_count("s"));
+        assert!(broad_without_count(" s  t "));
+        assert!(broad_without_count("Ü"));
+        // A longer token narrows enough to be worth counting.
+        assert!(!broad_without_count("st"));
+        assert!(!broad_without_count("dragon s"));
+        assert!(!broad_without_count("s dragon"));
+        // Nothing searchable: not a text search at all.
+        assert!(!broad_without_count(""));
+        assert!(!broad_without_count("* -"));
+    }
+
+    #[tokio::test]
+    async fn fts_table_indexes_short_prefixes() {
+        let f = fx().await;
+        let sql: String =
+            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'models_fts'")
+                .fetch_one(f.db.reader())
+                .await
+                .unwrap();
+        assert!(sql.contains("prefix = '1 2 3'"), "{sql}");
+        assert!(
+            sql.contains("tokenize = \"unicode61 remove_diacritics 2\""),
+            "{sql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_letter_search_lists_by_name() {
+        let f = fx().await;
+        f.model("Stuff/Alpha", "Alpha", false).await;
+        f.model("Misc/Stand", "Stand", false).await;
+        // Under the threshold, yet one letter is listed by name ...
+        assert_eq!(f.names("s", 50).await, ["Alpha", "Stand"]);
+        // ... while two are ranked (the name match first).
+        assert_eq!(f.names("st", 50).await, ["Stand", "Alpha"]);
+    }
+
+    #[tokio::test]
+    async fn broad_prefix_orders_by_name() {
+        let f = fx().await;
+        // Matched by path only, but first by name.
+        f.model("Stuff/Alpha", "Alpha", false).await;
+        f.model("Misc/Stand", "Stand", false).await;
+        f.model("Misc/Other", "Other", false).await;
+        // Few matches: relevance (the name match first).
+        assert_eq!(broad_names(&f, BROAD_MATCHES).await, ["Stand", "Alpha"]);
+        // More than the threshold: name order, no bm25.
+        assert_eq!(broad_names(&f, 1).await, ["Alpha", "Stand"]);
+        // The broad form walks the name index rather than sorting.
+        let plan = plan(&f, &Text::Broad(to_fts_query("st").unwrap())).await;
+        assert!(
+            plan.iter().any(|d| d.contains("models_name_nocase")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("TEMP B-TREE FOR ORDER BY")),
+            "{plan:?}"
+        );
     }
 }

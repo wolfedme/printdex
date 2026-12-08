@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE libraries SET last_full_scan_at = ?, folder_count = ?, updated_at = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "f62c2a3be255b51b5bbb88be7c486f2f802523026934f4ff3af4c58a095bccf1"
+}

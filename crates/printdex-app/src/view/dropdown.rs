@@ -17,6 +17,7 @@ pub struct Dropdown<'a, Message, Theme, Renderer> {
     menu: Option<Element<'a, Message, Theme, Renderer>>,
     width: f32,
     on_dismiss: Option<Message>,
+    drop: f32,
 }
 
 /// `anchor` with `menu` below it while `menu` is `Some`; the menu is laid
@@ -31,6 +32,7 @@ pub fn dropdown<'a, Message, Theme, Renderer>(
         menu,
         width,
         on_dismiss: None,
+        drop: 0.0,
     }
 }
 
@@ -40,8 +42,19 @@ impl<Message, Theme, Renderer> Dropdown<'_, Message, Theme, Renderer> {
         self.on_dismiss = Some(msg);
         self
     }
+
+    /// How far the menu still has to drop into place, in px (it arrives
+    /// from its button: DESIGN.md "Motion").
+    pub fn drop(mut self, px: f32) -> Self {
+        self.drop = px;
+        self
+    }
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "iced builds this widget's tree from `children()`, so child 0 is always the anchor"
+)]
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for Dropdown<'_, Message, Theme, Renderer>
 where
@@ -71,10 +84,6 @@ where
         self.anchor.as_widget().size_hint()
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the anchor"
-    )]
     fn layout(
         &mut self,
         tree: &mut Tree,
@@ -86,10 +95,6 @@ where
             .layout(&mut tree.children[0], renderer, limits)
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the anchor"
-    )]
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -113,10 +118,6 @@ where
         );
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the anchor"
-    )]
     fn mouse_interaction(
         &self,
         tree: &Tree,
@@ -134,10 +135,6 @@ where
         )
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the anchor"
-    )]
     fn draw(
         &self,
         tree: &Tree,
@@ -159,10 +156,6 @@ where
         );
     }
 
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "iced builds this widget's tree from `children()`, so child 0 is always the anchor"
-    )]
     fn operate(
         &mut self,
         tree: &mut Tree,
@@ -193,6 +186,7 @@ where
             button: b + translation,
             width: self.width,
             on_dismiss: self.on_dismiss.clone(),
+            drop: self.drop,
         })))
     }
 }
@@ -206,6 +200,7 @@ struct Menu<'a, 'b, Message, Theme, Renderer> {
     button: Rectangle,
     width: f32,
     on_dismiss: Option<Message>,
+    drop: f32,
 }
 
 impl<Message, Theme, Renderer> overlay::Overlay<Message, Theme, Renderer>
@@ -228,9 +223,9 @@ where
         // No room below (a button near the bottom of the window): open
         // upwards instead.
         let y = if self.anchor.y + h > bounds.height && self.button.y - GAP - h >= 0.0 {
-            self.button.y - GAP - h
+            self.button.y - GAP - h + self.drop
         } else {
-            self.anchor.y
+            self.anchor.y - self.drop
         };
         node.move_to(Point::new(x, y))
     }
@@ -275,8 +270,11 @@ where
         shell: &mut Shell<'_, Message>,
     ) {
         let bounds = layout.bounds();
+        // An unavailable cursor is over a menu opened from this one (the
+        // popover's "After…" list): not a click outside.
         if let Event::Mouse(mouse::Event::ButtonPressed(_)) = event
             && let Some(msg) = &self.on_dismiss
+            && cursor.position().is_some()
             && !cursor.is_over(bounds)
             && !cursor.is_over(self.button)
         {
@@ -285,6 +283,18 @@ where
         self.menu.as_widget_mut().update(
             self.tree, event, layout, cursor, renderer, clipboard, shell, &bounds,
         );
+    }
+
+    /// A dropdown inside the menu opens over it.
+    fn overlay<'c>(
+        &'c mut self,
+        layout: Layout<'c>,
+        renderer: &Renderer,
+    ) -> Option<overlay::Element<'c, Message, Theme, Renderer>> {
+        let bounds = layout.bounds();
+        self.menu
+            .as_widget_mut()
+            .overlay(self.tree, layout, renderer, &bounds, Vector::ZERO)
     }
 
     fn mouse_interaction(

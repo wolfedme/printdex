@@ -13,6 +13,7 @@ name = "printdex"
 path = "src/main.rs"
 
 [dependencies]
+mimalloc.workspace = true
 printdex-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true

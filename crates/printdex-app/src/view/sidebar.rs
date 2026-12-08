@@ -15,9 +15,16 @@ use crate::theme::{self, Palette};
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     // The scope is highlighted only while the library is on screen.
-    let on_library = !matches!(app.screen, Screen::Settings | Screen::Filament);
+    let on_library = !matches!(
+        app.screen,
+        Screen::Settings | Screen::Filament | Screen::Printers | Screen::Queue
+    );
     let scope = &app.search.query.scope;
-    let active = |s: &Scope| on_library && scope == s;
+    let active = |s: &Scope| {
+        let on = on_library && scope == s;
+        // The wash cross-fades from the old row to the new one.
+        (on, app.motion.nav(s, on))
+    };
 
     let mut libraries = column![
         group_label(p, t("sidebar-libraries"), None),
@@ -52,6 +59,34 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             active(&s),
             s,
         ));
+        // The library's folders unfold along the selected path.
+        let selected = match scope {
+            Scope::Library(id) if *id == lib.id && on_library => Some(""),
+            Scope::Folder(id, path) if *id == lib.id && on_library => Some(path.as_str()),
+            _ => None,
+        };
+        if let Some(selected) = selected {
+            for (path, count) in open_folders(app, lib.id, selected) {
+                let depth = path.matches('/').count() + 1;
+                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                let s = Scope::Folder(lib.id, path);
+                libraries = libraries.push(
+                    container(item(
+                        p,
+                        Icon::Folder,
+                        name,
+                        None,
+                        Some(count),
+                        active(&s),
+                        s,
+                    ))
+                    .padding(iced::Padding {
+                        left: FOLDER_INDENT * depth as f32,
+                        ..iced::Padding::ZERO
+                    }),
+                );
+            }
+        }
     }
     let add = button(
         row![
@@ -133,6 +168,12 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             Icon::Recent,
             t("smart-added-week"),
             smart.added_this_week,
+        ),
+        (
+            Smart::Favourites,
+            Icon::Star,
+            t("smart-favourites"),
+            smart.favourites,
         ),
         (
             Smart::Missing,
@@ -223,6 +264,48 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         foot = foot.push(line);
     }
 
+    let on_queue = app.screen == Screen::Queue;
+    let queue = super::widgets::with_tip(
+        p,
+        button(
+            row![
+                icons::icon(
+                    Icon::List,
+                    theme::ICON,
+                    if on_queue {
+                        p.t.accent_ink
+                    } else {
+                        p.n.on_rail_2
+                    }
+                ),
+                text(t("sidebar-queue"))
+                    .size(theme::SIZE_BODY)
+                    .font(if on_queue {
+                        theme::FONT_STRONG
+                    } else {
+                        theme::FONT_BODY
+                    })
+                    .width(Length::Fill),
+                text(group(app.org.lists.queue))
+                    .size(theme::SIZE_CAPTION)
+                    .font(theme::FONT_MEDIUM)
+                    .color(p.n.on_rail_2),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(theme::RAIL_ITEM_HEIGHT)
+        .padding([5, 8])
+        .style(move |_, status| p.rail_item(on_queue, status))
+        .on_press(if on_queue {
+            Message::Back
+        } else {
+            Message::OpenQueue
+        }),
+        t("sidebar-queue-tip"),
+    );
+
     let on_filament = app.screen == Screen::Filament;
     let low = app.filament.low_count();
     let mut filament_row = row![
@@ -279,6 +362,62 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         },
     );
 
+    let on_printers = app.screen == Screen::Printers;
+    let due = app.printers.due_count();
+    let mut printers_row = row![
+        icons::icon(
+            Icon::Printer,
+            theme::ICON,
+            if on_printers {
+                p.t.accent_ink
+            } else {
+                p.n.on_rail_2
+            }
+        ),
+        text(t("sidebar-printers"))
+            .size(theme::SIZE_BODY)
+            .width(Length::Fill),
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center);
+    if due > 0 {
+        printers_row = printers_row.push(
+            container(
+                text(due.to_string())
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.status.fail),
+            )
+            .padding([0.0, theme::S3])
+            .style(move |_| container::Style {
+                background: Some(p.status.fail_soft.into()),
+                border: iced::Border {
+                    radius: theme::RADIUS_CHIP.into(),
+                    ..iced::Border::default()
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+    let printers = super::widgets::with_tip(
+        p,
+        button(printers_row)
+            .width(Length::Fill)
+            .height(theme::RAIL_ITEM_HEIGHT)
+            .padding([5, 8])
+            .style(move |_, status| p.rail_item(on_printers, status))
+            .on_press(if on_printers {
+                Message::Back
+            } else {
+                Message::OpenPrinters
+            }),
+        if due > 0 {
+            t_args("sidebar-printers-due", &[("n", Arg::count(due as u64))])
+        } else {
+            t("sidebar-printers-tip")
+        },
+    );
+
     let on_settings = app.screen == Screen::Settings;
     let settings = button(
         row![
@@ -313,7 +452,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     });
 
     container(
-        column![groups, foot, filament, settings]
+        column![groups, foot, queue, filament, printers, settings]
             .spacing(theme::S4)
             .height(Length::Fill),
     )
@@ -322,6 +461,37 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     .padding(theme::S5)
     .style(move |_| p.rail())
     .into()
+}
+
+/// Indent per folder level in the sidebar tree.
+const FOLDER_INDENT: f32 = 14.0;
+
+/// The folders of library `lib` the sidebar shows when `selected` ("" for
+/// the library root) is the scope: the top level, and the children of
+/// every folder on the way to the selected one, in tree order.
+fn open_folders(app: &App, lib: LibraryId, selected: &str) -> Vec<(String, u64)> {
+    let parent = |path: &str| path.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
+    let open = |dir: &str| {
+        dir.is_empty()
+            || selected == dir
+            || (selected.starts_with(dir) && selected.as_bytes().get(dir.len()) == Some(&b'/'))
+    };
+    let mut out: Vec<(String, u64)> = app
+        .org
+        .lists
+        .folders
+        .iter()
+        .filter(|f| f.library_id == lib && open(&parent(&f.path)))
+        .map(|f| (f.path.clone(), f.count))
+        .collect();
+    // Segment by segment, so "Minis/Dragons" follows "Minis", not
+    // "Minis-old".
+    out.sort_by(|a, b| {
+        a.0.split('/')
+            .map(str::to_lowercase)
+            .cmp(b.0.split('/').map(str::to_lowercase))
+    });
+    out
 }
 
 /// A group heading, with an optional "+" action.
@@ -355,7 +525,7 @@ fn item<'a>(
     label: String,
     detail: Option<String>,
     count: Option<u64>,
-    active: bool,
+    (active, wash): (bool, f32),
     scope: Scope,
 ) -> Element<'a, Message> {
     let name = text(label)
@@ -404,7 +574,7 @@ fn item<'a>(
     button(r)
         .width(Length::Fill)
         .padding([5, 8])
-        .style(move |_, status| p.rail_item(active, status))
+        .style(move |_, status| p.rail_item_wash(wash, status))
         .on_press(Message::SelectScope(scope))
         .into()
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE models SET rel_path = ?, name = ?, kind = ?, missing_since = NULL,\n                                           updated_at = ?\n                         WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "06741ce115e3aa70717c5b37e5b9e74dd5e6aa302e7529035b648bae93774de5"
+}

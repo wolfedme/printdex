@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO queue_counted (model_id, attempt_id) VALUES (?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "870570706ff28947d6a5b53adea32bf9791c8e6950c2f368c58d5e351a1faa8b"
+}

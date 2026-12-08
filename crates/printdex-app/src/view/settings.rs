@@ -6,32 +6,33 @@ use iced::widget::{
     Space, column, container, pick_list, row, scrollable, text, text_input, tooltip,
 };
 use iced::{Alignment, Element, Length};
-use printdex_core::{ChangeMode, Library, LibraryKind, ScanPhase};
+use printdex_core::{ChangeMode, Library, LibraryKind, ScanPhase, WatchMode};
 
 use super::widgets::{self, icon_button, segmented};
 use crate::app::{App, Message, SettingsSection, rename_id};
 use crate::format::{group, size};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::Cue;
 use crate::org::Org;
 use crate::settings::{CACHE_LIMITS_MB, Settings, ThemeMode, Translucency};
 use crate::theme::{self, Badge, ColorTheme, Palette, Surface};
 
 const SECTION_LIST_WIDTH: f32 = 200.0;
 const CONTENT_MAX: f32 = 760.0;
-const LOCATION_WIDTH: f32 = 200.0;
+/// Mono characters of a library's path that fit beside the other columns
+/// at the default window size; the rest is clipped.
+const LOCATION_CHARS: usize = 40;
 const STATUS_WIDTH: f32 = 140.0;
 const MODELS_WIDTH: f32 = 70.0;
 
 pub fn theme_name(theme: ColorTheme) -> String {
     match theme {
-        ColorTheme::GraphiteSignal => t("theme-graphite"),
-        ColorTheme::VioletFrost => t("theme-frost"),
-        ColorTheme::SmokedQuartz => t("theme-quartz"),
-        ColorTheme::SeaGlass => t("theme-seaglass"),
-        ColorTheme::AmberResin => t("theme-resin"),
-        ColorTheme::RosePetg => t("theme-rose"),
-        ColorTheme::Glacier => t("theme-glacier"),
+        ColorTheme::Graphite => t("theme-graphite"),
+        ColorTheme::Cobalt => t("theme-cobalt"),
+        ColorTheme::Iris => t("theme-iris"),
+        ColorTheme::Stone => t("theme-stone"),
+        ColorTheme::Carbon => t("theme-carbon"),
     }
 }
 
@@ -88,7 +89,15 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .width(Length::Fill)
             .height(theme::RAIL_ITEM_HEIGHT + 4.0)
             .padding([6, 8])
-            .style(move |_, status| p.rail_item(active, status))
+            .style(move |_, status| {
+                // The new section's wash fades in with its page.
+                let wash = if active {
+                    app.motion.appear(Cue::Section)
+                } else {
+                    0.0
+                };
+                p.rail_item_wash(wash, status)
+            })
             .on_press(Message::ShowSection(section)),
         );
     }
@@ -110,15 +119,17 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .padding([theme::S6, theme::S4])
             .style(move |_| p.bar()),
         container(Space::new().width(1).height(Length::Fill)).style(move |_| p.hairline()),
-        container(
+        container(super::anim::veil(
             scrollable(
                 container(content)
                     .max_width(CONTENT_MAX + 2.0 * theme::S9)
                     .padding([theme::S8, theme::S9])
             )
             .height(Length::Fill)
-            .style(move |_, status| p.scrollbar(status))
-        )
+            .style(move |_, status| p.scrollbar(status)),
+            p.t.ground,
+            1.0 - app.motion.appear(Cue::Section),
+        ))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| p.ground()),
@@ -150,7 +161,6 @@ fn libraries(app: &App, p: Palette) -> Element<'_, Message> {
         container(
             row![
                 col_label(p, t("settings-col-library")).width(Length::Fill),
-                col_label(p, t("settings-col-location")).width(LOCATION_WIDTH),
                 col_label(p, t("settings-col-status")).width(STATUS_WIDTH),
                 col_label(p, t("settings-col-models"))
                     .width(MODELS_WIDTH)
@@ -165,6 +175,15 @@ fn libraries(app: &App, p: Palette) -> Element<'_, Message> {
     for lib in &app.libraries {
         table = table.push(widgets::hairline(p));
         table = table.push(library_row(app, p, lib));
+        if let Some((total, list)) = app.skips.get(&lib.id) {
+            table = table.push(skips_row(
+                p,
+                lib.id,
+                *total,
+                list,
+                app.skips_open == Some(lib.id),
+            ));
+        }
         if app.confirm_remove == Some(lib.id) {
             table = table.push(confirm_row(p, lib));
         }
@@ -254,6 +273,11 @@ pub fn mode_choices() -> Vec<ModeChoice> {
 /// What Printdex does for `lib` right now ("Network share, checked every
 /// 15 minutes").
 pub fn change_summary(lib: &Library) -> String {
+    summary_for(lib, printdex_core::monitor::library_watch_mode(lib))
+}
+
+/// [`change_summary`] when the monitor's preflight for `lib` says `watch`.
+pub(crate) fn summary_for(lib: &Library, watch: WatchMode) -> String {
     let kind = match lib.kind {
         LibraryKind::Local => t("kind-local"),
         LibraryKind::Network => t("kind-network"),
@@ -268,6 +292,13 @@ pub fn change_summary(lib: &Library) -> String {
             ],
         ),
         ChangeMode::Manual => t_args("change-now-manual", &[("kind", Arg::str(kind))]),
+        _ if watch != WatchMode::Watch => t_args(
+            "change-now-too-many",
+            &[
+                ("kind", Arg::str(kind)),
+                ("minutes", Arg::count(u64::from(ChangeMode::SHARE_MINUTES))),
+            ],
+        ),
         _ => t_args("change-now-watch", &[("kind", Arg::str(kind))]),
     }
 }
@@ -431,17 +462,14 @@ fn library_row<'a>(app: &'a App, p: Palette, lib: &'a Library) -> Element<'a, Me
                     theme::ICON,
                     p.n.ink_2
                 ),
-                container(name).width(Length::Fill),
+                column![name, location(p, lib)]
+                    .spacing(theme::S1)
+                    .width(Length::Fill)
+                    .clip(true),
             ]
             .spacing(theme::S4)
             .align_y(Alignment::Center)
             .width(Length::Fill),
-            text(lib.path.display().to_string())
-                .size(theme::SIZE_DATA)
-                .font(theme::FONT_DATA)
-                .color(p.n.ink_2)
-                .wrapping(text::Wrapping::None)
-                .width(LOCATION_WIDTH),
             container(status).width(STATUS_WIDTH),
             text(group(app.counts.get(&lib.id).copied().unwrap_or(0)))
                 .size(theme::SIZE_BODY)
@@ -456,9 +484,36 @@ fn library_row<'a>(app: &'a App, p: Palette, lib: &'a Library) -> Element<'a, Me
         .align_y(Alignment::Center),
     )
     .padding([theme::S4, theme::S5])
-    .height(48)
+    .height(58)
     .align_y(Alignment::Center)
     .clip(true)
+    .into()
+}
+
+/// The library's folder under its name, shortened in the middle (full path
+/// in a tooltip) so a long path never runs into the status badge.
+fn location<'a>(p: Palette, lib: &Library) -> Element<'a, Message> {
+    let full = lib.path.display().to_string();
+    let shown = crate::format::elide_middle(&full, LOCATION_CHARS);
+    let label = container(
+        text(shown.clone())
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_2)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Length::Fill)
+    .clip(true);
+    if shown == full {
+        return label.into();
+    }
+    tooltip(
+        label,
+        container(text(full).size(theme::SIZE_CAPTION))
+            .padding([3.0, theme::S3])
+            .style(move |_| p.tooltip()),
+        tooltip::Position::Bottom,
+    )
     .into()
 }
 
@@ -518,6 +573,77 @@ pub(super) fn small_button<'a>(p: Palette, label: String, msg: Message) -> Eleme
         .style(move |_, status| p.button_secondary(status))
         .on_press(msg)
         .into()
+}
+
+/// "N files skipped" under a library, opening into the paths and why.
+fn skips_row<'a>(
+    p: Palette,
+    id: printdex_core::LibraryId,
+    total: u64,
+    list: &[printdex_core::SkippedFile],
+    open: bool,
+) -> Element<'a, Message> {
+    let label = t_args(
+        "scan-skipped-library",
+        &[("count", Arg::count(total)), ("n", Arg::str(group(total)))],
+    );
+    let toggle = button(
+        row![
+            icons::icon(
+                if open {
+                    Icon::ChevronDown
+                } else {
+                    Icon::Chevron
+                },
+                theme::ICON_DENSE,
+                p.n.ink_2
+            ),
+            text(label)
+                .size(theme::SIZE_CAPTION)
+                .font(theme::FONT_MEDIUM),
+        ]
+        .spacing(theme::S2)
+        .align_y(Alignment::Center),
+    )
+    .padding([4.0, theme::S3])
+    .style(move |_, status| p.button_ghost(status))
+    .on_press(Message::ToggleSkips(id));
+    let mut col = column![toggle].spacing(theme::S2);
+    if open {
+        for s in list {
+            let why = match s.reason {
+                printdex_core::SkipReason::NonUtf8 => t("scan-skip-non-utf8"),
+                printdex_core::SkipReason::Unreadable => t("scan-skip-unreadable"),
+            };
+            col = col.push(
+                row![
+                    text(s.path.clone())
+                        .size(theme::SIZE_DATA)
+                        .font(theme::FONT_DATA)
+                        .color(p.n.ink)
+                        .wrapping(text::Wrapping::None)
+                        .width(Length::FillPortion(3)),
+                    text(why)
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_2)
+                        .width(Length::FillPortion(2)),
+                ]
+                .spacing(theme::S5),
+            );
+        }
+        let shown = u64::try_from(list.len()).unwrap_or(u64::MAX);
+        if total > shown {
+            col = col.push(
+                text(t_args(
+                    "scan-skipped-more",
+                    &[("n", Arg::str(group(total - shown)))],
+                ))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_2),
+            );
+        }
+    }
+    container(col).padding([theme::S2, theme::S5]).into()
 }
 
 fn confirm_row<'a>(p: Palette, lib: &Library) -> Element<'a, Message> {
@@ -660,6 +786,11 @@ fn appearance(app: &App, p: Palette) -> Element<'_, Message> {
         move |translucency| Message::SettingsChanged(Settings { translucency, ..s }),
     );
 
+    let title_bar = toggler(s.own_title_bar)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(move |own_title_bar| Message::SettingsChanged(Settings { own_title_bar, ..s }));
+
     let motion = toggler(s.reduce_motion)
         .size(20)
         .style(move |_, status| p.toggler(status))
@@ -690,6 +821,12 @@ fn appearance(app: &App, p: Palette) -> Element<'_, Message> {
             t("settings-translucency"),
             translucency_note,
             translucency
+        ),
+        setting(
+            p,
+            t("settings-title-bar"),
+            t("settings-title-bar-body"),
+            title_bar.into()
         ),
         setting(
             p,
@@ -792,23 +929,33 @@ fn storage(app: &App, p: Palette) -> Element<'_, Message> {
             (!app.clearing_cache && app.cache_usage.is_some_and(|b| b > 0))
                 .then_some(Message::ClearCache),
         );
+    let on_share = app.engine.as_ref().is_some_and(|e| e.data_on_share());
+    // Only pushed when there is one, so no empty row adds a second gap.
+    let share_note = on_share.then(|| {
+        text(t("settings-data-on-share"))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_3)
+    });
     column![
         text(t("settings-storage"))
             .size(theme::SIZE_TITLE)
             .font(theme::FONT_BOLD)
             .color(p.n.ink),
-        setting(
-            p,
-            t("settings-cache-limit"),
-            t("settings-cache-limit-body"),
-            limits
-        ),
-        setting(p, t("settings-cache"), usage, clear.into()),
+    ]
+    .push(share_note)
+    .push(setting(
+        p,
+        t("settings-cache-limit"),
+        t("settings-cache-limit-body"),
+        limits,
+    ))
+    .push(setting(p, t("settings-cache"), usage, clear.into()))
+    .push(
         text(folder)
             .size(theme::SIZE_DATA)
             .font(theme::FONT_DATA)
             .color(p.n.ink_3),
-    ]
+    )
     .spacing(theme::S6)
     .into()
 }
@@ -850,11 +997,22 @@ fn about(app: &App, p: Palette) -> Element<'_, Message> {
             .color(p.n.ink),
         container(
             column![
-                line(
-                    t("settings-version"),
-                    env!("CARGO_PKG_VERSION").to_owned(),
-                    true
-                ),
+                row![
+                    line(
+                        t("settings-version"),
+                        env!("CARGO_PKG_VERSION").to_owned(),
+                        true
+                    ),
+                    Space::new().width(Length::Fill),
+                    widgets::icon_button(
+                        p,
+                        Icon::Sparkle,
+                        t("whats-new-button"),
+                        Palette::button_secondary,
+                        Some(Message::WhatsNew(crate::whats_new::Wx::Show)),
+                    ),
+                ]
+                .align_y(Alignment::Center),
                 line(
                     t("settings-data-folder"),
                     app.options.data_dir.display().to_string(),
@@ -898,6 +1056,10 @@ fn updates(app: &App, p: Palette) -> Element<'_, Message> {
         .size(20)
         .style(move |_, status| p.toggler(status))
         .on_toggle(|on| Message::Updates(Ux::Consent(on)));
+    let pre = toggler(s.update_prereleases)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(|on| Message::Updates(Ux::Prereleases(on)));
     let (status, color) = match &app.updates.state {
         UpdateState::Idle => (t("updates-idle"), p.n.ink_2),
         UpdateState::Checking => (t("updates-checking"), p.n.ink_2),
@@ -943,6 +1105,12 @@ fn updates(app: &App, p: Palette) -> Element<'_, Message> {
         title,
         widgets::hairline(p),
         setting(p, t("updates-auto"), t("updates-auto-hint"), auto.into()),
+        setting(
+            p,
+            t("updates-prereleases"),
+            t("updates-prereleases-hint"),
+            pre.into()
+        ),
         row![
             text(status)
                 .size(theme::SIZE_BODY)

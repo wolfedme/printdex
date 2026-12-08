@@ -1,7 +1,11 @@
 //! Groups scanned files into models (v1 design §6).
 //!
 //! A model is either a folder (with all printable parts and assets in its
-//! subtree) or a single printable file. The rule:
+//! subtree) or a single printable file. A folder model that would hold a
+//! 3MF project file is not made: each part in it becomes a single-file
+//! model instead (Max, 2026-12-02). Single-file models take in files in
+//! the same folder with the same name and another extension (`a.3mf` and
+//! `a.stl` are one part in two formats). The rule:
 //!
 //! ```text
 //! "printable dir" = a directory that directly contains ≥1 printable file
@@ -17,7 +21,7 @@
 //!       if C contains any non-part folder:            # container with loose files
 //!           each file in P → SingleFile model; visit each child in C
 //!       else:
-//!           Folder model rooted at dir (whole subtree)
+//!           Folder model rooted at dir (whole subtree)  (*)
 //!   else (P empty):
 //!       if C non-empty and every child in C is a part folder:
 //!           Folder model rooted at dir (whole subtree)
@@ -25,11 +29,15 @@
 //!           visit each child in C
 //! ```
 //!
+//! (*) unless the subtree holds a 3MF: then single-file models for all its
+//! printables, merged by folder and name.
+//!
 //! Non-printable files outside any folder model are ignored.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use crate::walk::{FileEntry, FileKind};
+use crate::walk::{FileEntry, FileKind, PrintableFormat};
 
 /// How a model maps onto the file system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,14 +66,26 @@ impl ModelKind {
 }
 
 /// One model found in a scan. `parts` and `assets` index into the input
-/// slice, ascending.
+/// slice, ascending. The path borrows from an input file's path where it
+/// can, so a large library's groups don't copy every path again.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelGroup {
-    pub rel_path: String,
-    pub name: String,
+pub struct ModelGroup<'a> {
+    pub rel_path: Cow<'a, str>,
     pub kind: ModelKind,
     pub parts: Vec<usize>,
     pub assets: Vec<usize>,
+}
+
+impl ModelGroup<'_> {
+    /// The model's name: a folder's own name, or a file's name without
+    /// its extension.
+    pub fn name(&self) -> &str {
+        let last = self.rel_path.rsplit('/').next().unwrap_or_default();
+        match self.kind {
+            ModelKind::Folder => last,
+            ModelKind::SingleFile => stem(last),
+        }
+    }
 }
 
 /// Folder names that hold a model's parts rather than separate models
@@ -89,7 +109,7 @@ pub const PART_FOLDER_NAMES: &[&str] = &[
 ];
 
 /// Groups `files` into models, sorted by `rel_path`. Pure, no I/O.
-pub fn group_models(files: &[FileEntry]) -> Vec<ModelGroup> {
+pub fn group_models(files: &[FileEntry]) -> Vec<ModelGroup<'_>> {
     group_models_with(files, &[])
 }
 
@@ -106,7 +126,7 @@ pub struct Opaque {
 }
 
 /// [`group_models`] with paths that could not be read this time.
-pub fn group_models_with<'a>(files: &'a [FileEntry], opaque: &'a [Opaque]) -> Vec<ModelGroup> {
+pub fn group_models_with<'a>(files: &'a [FileEntry], opaque: &'a [Opaque]) -> Vec<ModelGroup<'a>> {
     let mut root = DirNode::default();
     for o in opaque.iter().filter(|o| o.had_printables) {
         let dirs = if o.is_file {
@@ -169,10 +189,26 @@ struct DirNode<'a> {
     phantom_printable: bool,
 }
 
-fn is_part_folder(name: &str) -> bool {
+pub(crate) fn is_part_folder(name: &str) -> bool {
     PART_FOLDER_NAMES
         .iter()
         .any(|p| p.eq_ignore_ascii_case(name))
+}
+
+/// The outermost folder at or above `dir` (relative, `/`-joined) whose own
+/// grouping never makes its parent a folder model: `dir` cut short before
+/// its first part folder below the top level. Grouping only the files
+/// under the result gives them the models a whole-library grouping does,
+/// as long as no folder above it is a folder model.
+pub(crate) fn grouping_root(dir: &str) -> &str {
+    let mut end = 0;
+    for (n, seg) in dir.split('/').enumerate() {
+        if n > 0 && is_part_folder(seg) {
+            return &dir[..end];
+        }
+        end += seg.len() + usize::from(n > 0);
+    }
+    dir
 }
 
 fn join(parent: &str, name: &str) -> String {
@@ -183,12 +219,12 @@ fn join(parent: &str, name: &str) -> String {
     }
 }
 
-fn visit(
+fn visit<'a>(
     node: &DirNode<'_>,
     path: &str,
     is_root: bool,
-    files: &[FileEntry],
-    out: &mut Vec<ModelGroup>,
+    files: &'a [FileEntry],
+    out: &mut Vec<ModelGroup<'a>>,
 ) {
     let mut children = node
         .children
@@ -215,9 +251,29 @@ fn visit(
         collect(node, &mut parts, &mut assets);
         parts.sort_unstable();
         assets.sort_unstable();
+        if parts
+            .iter()
+            .any(|&i| format_of(files, i) == Some(PrintableFormat::ThreeMf))
+        {
+            // Project files are the models, not the folder.
+            single_files(&parts, files, out);
+            return;
+        }
+        // The folder's path is the start of each of its files' paths.
+        let rel_path = parts
+            .iter()
+            .chain(&assets)
+            .find_map(|&i| {
+                let p = files.get(i)?.rel_path.as_str();
+                p.as_bytes()
+                    .get(path.len())
+                    .filter(|&&b| b == b'/')
+                    .and_then(|_| p.get(..path.len()))
+                    .filter(|dir| *dir == path)
+            })
+            .map_or_else(|| Cow::Owned(path.to_owned()), Cow::Borrowed);
         out.push(ModelGroup {
-            rel_path: path.to_string(),
-            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            rel_path,
             kind: ModelKind::Folder,
             parts,
             assets,
@@ -225,28 +281,72 @@ fn visit(
         return;
     }
 
-    for &i in &node.printables {
-        let Some(file) = files.get(i) else {
-            continue;
-        };
-        let rel_path = &file.rel_path;
-        let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-        let name = file_name
-            .rsplit_once('.')
-            .map_or(file_name, |(stem, _)| stem);
-        out.push(ModelGroup {
-            rel_path: rel_path.clone(),
-            name: name.to_string(),
-            kind: ModelKind::SingleFile,
-            parts: vec![i],
-            assets: Vec::new(),
-        });
-    }
+    single_files(&node.printables, files, out);
     for (name, child) in children {
         if !child.opaque {
             visit(child, &join(path, name), false, files, out);
         }
     }
+}
+
+fn format_of(files: &[FileEntry], i: usize) -> Option<PrintableFormat> {
+    match files.get(i)?.kind {
+        FileKind::Printable(f) => Some(f),
+        _ => None,
+    }
+}
+
+/// Which file of a part saved in several formats is the model's own file.
+fn format_rank(f: Option<PrintableFormat>) -> u8 {
+    match f {
+        Some(PrintableFormat::ThreeMf) => 0,
+        Some(PrintableFormat::Stl) => 1,
+        Some(PrintableFormat::Obj) => 2,
+        None => 3,
+    }
+}
+
+/// One single-file model per part: files in the same folder with the same
+/// name (ignoring case) and different extensions are one part saved in
+/// several formats, and become one model whose own file is the 3MF, else
+/// the STL, else the OBJ.
+fn single_files<'a>(printables: &[usize], files: &'a [FileEntry], out: &mut Vec<ModelGroup<'a>>) {
+    let mut by_part: BTreeMap<(&str, String), Vec<usize>> = BTreeMap::new();
+    for &i in printables {
+        let Some(file) = files.get(i) else {
+            continue;
+        };
+        let (dir, file_name) = file
+            .rel_path
+            .rsplit_once('/')
+            .unwrap_or(("", file.rel_path.as_str()));
+        by_part
+            .entry((dir, stem(file_name).to_lowercase()))
+            .or_default()
+            .push(i);
+    }
+    let path = |i: usize| files.get(i).map_or("", |f| f.rel_path.as_str());
+    for (_, mut group) in by_part {
+        group.sort_by_key(|&i| (format_rank(format_of(files, i)), path(i)));
+        let Some(primary) = group.first().map(|&i| path(i)) else {
+            continue;
+        };
+        group.sort_unstable();
+        out.push(ModelGroup {
+            rel_path: Cow::Borrowed(primary),
+            kind: ModelKind::SingleFile,
+            parts: group,
+            assets: Vec::new(),
+        });
+    }
+}
+
+/// A file name without its extension.
+pub fn stem(file_name: &str) -> &str {
+    file_name
+        .rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map_or(file_name, |(stem, _)| stem)
 }
 
 fn collect(node: &DirNode<'_>, parts: &mut Vec<usize>, assets: &mut Vec<usize>) {
@@ -261,6 +361,15 @@ fn collect(node: &DirNode<'_>, parts: &mut Vec<usize>, assets: &mut Vec<usize>) 
 mod tests {
     use super::*;
     use crate::walk::classify;
+
+    #[test]
+    fn grouping_root_stops_above_part_folders() {
+        assert_eq!(grouping_root("Minis/Orc"), "Minis/Orc");
+        assert_eq!(grouping_root("Minis/Orc/STLs/sup"), "Minis/Orc");
+        assert_eq!(grouping_root("Minis/stl/Orc/parts"), "Minis");
+        assert_eq!(grouping_root("stl/Orc"), "stl/Orc");
+        assert_eq!(grouping_root("stl"), "stl");
+    }
 
     #[test]
     fn unreadable_subfolder_does_not_reroot_container() {
@@ -318,13 +427,15 @@ mod tests {
         v
     }
 
-    fn summary(groups: &[ModelGroup]) -> Vec<(&str, &str, ModelKind, usize, usize)> {
+    fn summary<'a>(
+        groups: &'a [ModelGroup<'_>],
+    ) -> Vec<(&'a str, &'a str, ModelKind, usize, usize)> {
         groups
             .iter()
             .map(|g| {
                 (
-                    g.rel_path.as_str(),
-                    g.name.as_str(),
+                    g.rel_path.as_ref(),
+                    g.name(),
                     g.kind,
                     g.parts.len(),
                     g.assets.len(),
@@ -337,11 +448,55 @@ mod tests {
 
     #[test]
     fn folder_with_files_is_one_model() {
-        let f = entries(&["Dragon/a.stl", "Dragon/b.3mf", "Dragon/cover.jpg"]);
+        let f = entries(&["Dragon/a.stl", "Dragon/b.obj", "Dragon/cover.jpg"]);
         assert_eq!(
             summary(&group_models(&f)),
             [("Dragon", "Dragon", Folder, 2, 1)]
         );
+    }
+
+    #[test]
+    fn project_files_are_models_not_their_folder() {
+        let f = entries(&[
+            "Benchy/benchy.3mf",
+            "Benchy/Benchy.stl",
+            "Benchy/flag.stl",
+            "Benchy/photo.jpg",
+            "Benchy/stls/hull.stl",
+        ]);
+        assert_eq!(
+            summary(&group_models(&f)),
+            [
+                ("Benchy/benchy.3mf", "benchy", SingleFile, 2, 0),
+                ("Benchy/flag.stl", "flag", SingleFile, 1, 0),
+                ("Benchy/stls/hull.stl", "hull", SingleFile, 1, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn same_part_in_several_formats_is_one_model() {
+        let f = entries(&[
+            "a.obj",
+            "a.stl",
+            "b.STL",
+            "Misc/c.3mf",
+            "Misc/c.obj",
+            "Misc/Orc/orc.stl",
+        ]);
+        let g = group_models(&f);
+        assert_eq!(
+            summary(&g),
+            [
+                ("Misc/Orc", "Orc", Folder, 1, 0),
+                ("Misc/c.3mf", "c", SingleFile, 2, 0),
+                ("a.stl", "a", SingleFile, 2, 0),
+                ("b.STL", "b", SingleFile, 1, 0),
+            ]
+        );
+        // Parts stay in input order.
+        let a = g.iter().find(|m| m.rel_path == "a.stl").unwrap();
+        assert_eq!(a.parts, [3, 4]);
     }
 
     #[test]

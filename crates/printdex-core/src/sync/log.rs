@@ -31,6 +31,25 @@ pub struct Stamp {
     pub install: Uuid,
 }
 
+/// How far ahead of this install's clock another install's stamps may be.
+pub const MAX_CLOCK_LEAD_MS: i64 = 24 * 60 * 60 * 1000;
+
+impl Stamp {
+    /// This stamp, its wall time held to at most `limit_ms`.
+    #[must_use]
+    pub fn clamped(self, limit_ms: i64) -> Stamp {
+        if self.wall_ms > limit_ms {
+            Stamp {
+                wall_ms: limit_ms,
+                counter: 0,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+}
+
 /// A hybrid logical clock: never goes back, even when the wall clock does,
 /// and moves past every stamp it has seen.
 #[derive(Clone, Debug)]
@@ -84,6 +103,8 @@ pub enum ModelField {
     Notes,
     Source,
     Number,
+    /// Starred: `true` or `false`.
+    Favourite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -116,6 +137,22 @@ pub enum AttemptField {
     DurationMin,
     Notes,
     Parts,
+    Deleted,
+}
+
+/// Fields of a model's print queue entry (one per model).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueField {
+    Wanted,
+    /// The global sort key; ties by model.
+    Position,
+    Parts,
+    Note,
+    AddedAt,
+    /// `null` while active.
+    DoneAt,
+    /// `true` when the model isn't queued.
     Deleted,
 }
 
@@ -162,6 +199,16 @@ pub enum SpoolEventField {
     Attempt,
     Note,
     Deleted,
+}
+
+/// Which printer-maintenance row a [`Key::Device`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Printer,
+    Job,
+    Done,
+    Reading,
 }
 
 /// What a record changes. Model keys carry the library's and the model's
@@ -214,6 +261,19 @@ pub enum Key {
         attempt: Uuid,
         photo: Uuid,
     },
+    /// The model's print queue entry.
+    Queue {
+        lib: Uuid,
+        model: Uuid,
+        field: QueueField,
+    },
+    /// An attempt that took one off the model's entry. Value: `true`, or
+    /// `null` once it no longer counts.
+    QueueCount {
+        lib: Uuid,
+        model: Uuid,
+        attempt: Uuid,
+    },
     /// The filament drawer (install-wide, in every space).
     Filament {
         id: Uuid,
@@ -226,6 +286,13 @@ pub enum Key {
     SpoolEvent {
         id: Uuid,
         field: SpoolEventField,
+    },
+    /// A printer, maintenance job, done record or counter reading
+    /// (install-wide, in every space). Value: the whole row, or `null`
+    /// once deleted; the last writer wins per row.
+    Device {
+        kind: DeviceKind,
+        id: Uuid,
     },
 }
 
@@ -252,11 +319,14 @@ impl Key {
             | Key::Member { lib, model, .. }
             | Key::Recipe { lib, model, .. }
             | Key::Attempt { lib, model, .. }
-            | Key::Photo { lib, model, .. } => Some((lib, model)),
+            | Key::Photo { lib, model, .. }
+            | Key::Queue { lib, model, .. }
+            | Key::QueueCount { lib, model, .. } => Some((lib, model)),
             Key::Collection { .. }
             | Key::Filament { .. }
             | Key::Spool { .. }
-            | Key::SpoolEvent { .. } => None,
+            | Key::SpoolEvent { .. }
+            | Key::Device { .. } => None,
         }
     }
 
@@ -270,11 +340,14 @@ impl Key {
             | Key::Member { model, .. }
             | Key::Recipe { model, .. }
             | Key::Attempt { model, .. }
-            | Key::Photo { model, .. } => *model = to,
+            | Key::Photo { model, .. }
+            | Key::Queue { model, .. }
+            | Key::QueueCount { model, .. } => *model = to,
             Key::Collection { .. }
             | Key::Filament { .. }
             | Key::Spool { .. }
-            | Key::SpoolEvent { .. } => {}
+            | Key::SpoolEvent { .. }
+            | Key::Device { .. } => {}
         }
         k
     }
@@ -295,6 +368,11 @@ impl Key {
                 ..
             }
         )
+    }
+
+    /// A printer-maintenance row.
+    pub fn is_device(&self) -> bool {
+        matches!(self, Key::Device { .. })
     }
 
     /// Part of the filament drawer.
@@ -497,6 +575,29 @@ mod tests {
         Uuid::from_u128(1)
     }
 
+    #[test]
+    fn far_future_stamps_are_held_to_the_limit() {
+        let far = Stamp {
+            wall_ms: 9_000_000,
+            counter: 7,
+            install: me(),
+        };
+        let held = far.clamped(1_000);
+        assert_eq!((held.wall_ms, held.counter, held.install), (1_000, 0, me()));
+        let near = Stamp {
+            wall_ms: 900,
+            ..far
+        };
+        assert_eq!(near.clamped(1_000), near);
+        let mut hlc = Hlc::new(Uuid::from_u128(2), None);
+        hlc.observe(far.clamped(1_000));
+        assert_eq!(
+            hlc.tick(500).wall_ms,
+            1_000,
+            "the clock only moved to the limit"
+        );
+    }
+
     fn sample() -> Batch {
         let mut hlc = Hlc::new(me(), None);
         let lib = Uuid::from_u128(10);
@@ -657,5 +758,24 @@ mod tests {
             k.with_model(Uuid::from_u128(9)).model().unwrap().1,
             Uuid::from_u128(9)
         );
+        for k in [
+            Key::Queue {
+                lib: Uuid::from_u128(1),
+                model: Uuid::from_u128(2),
+                field: QueueField::Position,
+            },
+            Key::QueueCount {
+                lib: Uuid::from_u128(1),
+                model: Uuid::from_u128(2),
+                attempt: Uuid::from_u128(3),
+            },
+        ] {
+            assert_eq!(Key::parse(&k.text()), Some(k.clone()));
+            assert!(!k.is_text());
+            assert_eq!(
+                k.with_model(Uuid::from_u128(9)).model(),
+                Some((Uuid::from_u128(1), Uuid::from_u128(9)))
+            );
+        }
     }
 }

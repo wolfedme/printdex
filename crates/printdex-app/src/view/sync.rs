@@ -18,6 +18,7 @@ use crate::app::{App, Message};
 use crate::backup_ui::{Field, Kind, needs_secret, target_kinds};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::{Cue, DROP};
 use crate::sync_ui::{
     AddSpace, LinkDialog, Place, Sx, Tone, ago, can_forget, edit_label, edit_text, sync_status_text,
 };
@@ -67,9 +68,12 @@ pub fn status<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message>> {
     .style(move |_, status| p.rail_item(false, status))
     .on_press(sx(Sx::TogglePopover));
 
-    let menu = s.popover.then(|| popover(app, p, now));
+    let menu = s
+        .popover
+        .then(|| popover(app, p.faded(app.motion.appear(Cue::Menu)), now));
     Some(
         super::dropdown::dropdown(line, menu, POPOVER_WIDTH)
+            .drop(app.motion.travel(Cue::Menu, DROP))
             .on_dismiss(sx(Sx::ClosePopover))
             .into(),
     )

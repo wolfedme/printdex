@@ -11,6 +11,16 @@ use crate::scan::ScanSummary;
 use crate::supervise::TaskName;
 use crate::thumbs::{ThumbFailure, ThumbKind, ThumbTarget};
 
+/// Where a ready thumbnail's PNG is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThumbSource {
+    /// A file in the thumbnail cache.
+    File(PathBuf),
+    /// The encoded PNG itself: the cache could not be written (a full disk
+    /// pauses it), so the thumbnail is only delivered, not kept.
+    Memory(Arc<[u8]>),
+}
+
 /// Stage of a running scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScanPhase {
@@ -42,10 +52,11 @@ pub enum EngineEvent {
         library: LibraryId,
         error: Arc<CoreError>,
     },
-    /// A thumbnail is in the cache at `path` (a PNG).
+    /// A thumbnail is ready: a PNG in the cache, or in memory while the
+    /// cache can't be written (see [`ThumbSource`]).
     ThumbnailReady {
         target: ThumbTarget,
-        path: PathBuf,
+        source: ThumbSource,
         kind: ThumbKind,
         /// Set when the thumbnail was just rendered rather than found in
         /// the cache (the app plays the print-in then): where the model's
@@ -59,6 +70,10 @@ pub enum EngineEvent {
     OrganizeChanged,
     /// The filament drawer changed (filaments, spools, weigh-ins, usage).
     FilamentChanged,
+    /// Printers or their maintenance jobs, done records or readings changed.
+    PrintersChanged,
+    /// The print queue or a favourite changed.
+    QueueChanged,
     /// A missing model was forgotten.
     ModelForgotten(ModelId),
     /// A file action (rename, move, trash) finished or was undone.
@@ -116,6 +131,14 @@ pub enum EngineEvent {
     SyncParked {
         space: i64,
         count: usize,
+    },
+    /// A background writer (sidecars, thumbnail cache) hit a full disk.
+    /// `path` is the folder it writes to (a library root, the thumbnail
+    /// cache, the database file). Sent at most once per 10 minutes per
+    /// folder (not per volume: two folders on one disk can each send it);
+    /// the writer keeps its work and finishes once there is space.
+    DiskFull {
+        path: PathBuf,
     },
     /// A background task panicked repeatedly and was stopped for the rest
     /// of the session.

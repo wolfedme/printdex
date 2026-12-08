@@ -18,7 +18,7 @@ pub const PREVIEW_TRIANGLES: usize = 400_000;
 
 /// Finest grid tried, cells along the longest side. Keys pack three
 /// 21-bit cell coordinates into one `u64`.
-const MAX_CELLS: u32 = (1 << 20) - 1;
+pub(crate) const MAX_CELLS: u32 = (1 << 20) - 1;
 /// Grid passes before giving up on refining (the last one always fits).
 const MAX_PASSES: usize = 8;
 
@@ -87,7 +87,7 @@ pub fn decimate(mesh: Mesh, target: usize) -> Mesh {
 
 /// A float as a `u32`, saturating: negative and NaN give 0, too large
 /// gives `u32::MAX`. Fractions are truncated.
-fn to_u32(v: f64) -> u32 {
+pub(crate) fn to_u32(v: f64) -> u32 {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -215,9 +215,9 @@ fn corners(t: &[u32; 3], clusters: &[u32]) -> Option<[u32; 3]> {
 /// A small multiplicative hasher: the keys are already well mixed grid
 /// coordinates, and SipHash would dominate the pass.
 #[derive(Default)]
-struct FxHasher(u64);
+pub(crate) struct FxHasher(u64);
 
-type Fx = BuildHasherDefault<FxHasher>;
+pub(crate) type Fx = BuildHasherDefault<FxHasher>;
 
 impl Hasher for FxHasher {
     fn finish(&self) -> u64 {

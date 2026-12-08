@@ -1,6 +1,7 @@
 //! Recipe card, print log and the "Log a print" form (DESIGN.md "Recipe
 //! card and print log").
 
+use super::anim::{Indicator, Slide};
 use super::focus::button;
 use iced::widget::{
     Space, column, container, image, mouse_area, row, text, text_editor, text_input,
@@ -365,7 +366,7 @@ pub fn print_log<'a>(app: &'a App, p: Palette, data: &'a ModelData) -> Element<'
         }
         col = col.push(entry(app, p, data, a));
     }
-    let hidden = data.attempts.len() - shown;
+    let hidden = data.attempts.len().saturating_sub(shown);
     if hidden > 0 || app.prints.show_all && data.attempts.len() > SHOWN_ATTEMPTS {
         let (label, all) = if hidden > 0 {
             (
@@ -475,18 +476,9 @@ fn entry<'a>(
         let mut photos = row![].spacing(theme::S3);
         for ph in &a.photos {
             photos = photos.push(
-                mouse_area(
-                    container(
-                        image(image::Handle::from_path(&ph.path))
-                            .width(PHOTO)
-                            .height(PHOTO)
-                            .content_fit(iced::ContentFit::Cover),
-                    )
-                    .clip(true)
-                    .style(move |_| p.well()),
-                )
-                .interaction(iced::mouse::Interaction::Pointer)
-                .on_press(pr(Pr::OpenPhoto(ph.path.clone()))),
+                mouse_area(photo_box(p, app.prints.shown_photo(&ph.path)))
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .on_press(pr(Pr::OpenPhoto(ph.path.clone()))),
             );
         }
         col = col.push(photos.wrap().vertical_spacing(theme::S3));
@@ -575,7 +567,7 @@ fn entry<'a>(
         }
     }
     let fresh = app.prints.fresh == Some(a.id);
-    container(col)
+    let entry = container(col)
         .padding(if fresh { theme::S3 } else { 0.0 })
         .style(move |_| {
             if fresh {
@@ -583,8 +575,14 @@ fn entry<'a>(
             } else {
                 container::Style::default()
             }
-        })
-        .into()
+        });
+    // The new entry slots in: it comes up out of the ground (280ms).
+    let veil = if fresh {
+        1.0 - app.motion.appear(crate::motion::Cue::Entry)
+    } else {
+        0.0
+    };
+    super::anim::veil(entry, p.t.ground, veil)
 }
 
 /// A labelled field.
@@ -721,6 +719,26 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
             AttemptResult::Partial,
             AttemptResult::Failed,
         ];
+        let chosen = f
+            .outcome
+            .and_then(|o| outcomes.iter().position(|x| *x == o));
+        let indicator = match f.outcome {
+            Some(o) => {
+                let (_, _, color) = outcome(p, o);
+                let wash = match o {
+                    AttemptResult::Success => p.status.ok_soft,
+                    AttemptResult::Partial => p.status.partial_soft,
+                    AttemptResult::Failed => p.status.fail_soft,
+                };
+                Indicator {
+                    fill: wash,
+                    edge: color,
+                    edge_width: 1.5,
+                    radius: theme::RADIUS_CONTROL - 3.0,
+                }
+            }
+            None => p.segment_indicator(),
+        };
         let mut seg = row![].spacing(theme::S1);
         for o in outcomes {
             let (icon, word, color) = outcome(p, o);
@@ -737,19 +755,13 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
                 .width(Length::Fill)
                 .padding([4.0, theme::S4])
                 .style(move |_, status| {
-                    // The chosen outcome takes its status wash and colour
-                    // (DESIGN.md "Outcome picker"), never the accent.
+                    // The chosen outcome takes its status colour (DESIGN.md
+                    // "Outcome picker"), never the accent; its wash and
+                    // edge are the indicator sliding underneath.
                     let mut s = p.segment(false, status);
                     if on {
-                        let wash = match o {
-                            AttemptResult::Success => p.status.ok_soft,
-                            AttemptResult::Partial => p.status.partial_soft,
-                            AttemptResult::Failed => p.status.fail_soft,
-                        };
-                        s.background = Some(wash.into());
+                        s.background = None;
                         s.text_color = color;
-                        s.border.color = color;
-                        s.border.width = 1.5;
                     }
                     s
                 })
@@ -771,17 +783,22 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
                         .color(p.n.ink_3),
                 ]
                 .align_y(Alignment::Center),
-                container(seg).padding(2).style(move |_| {
-                    let mut s = p.segmented();
-                    if missing {
-                        s.border.color = p.status.fail;
-                        s.border.width = 1.5;
-                    }
-                    s
-                }),
+                container(Slide::new(seg, chosen, indicator))
+                    .padding(2)
+                    .style(move |_| {
+                        let mut s = p.segmented();
+                        if missing {
+                            s.border.color = p.status.fail;
+                            s.border.width = 1.5;
+                        }
+                        s
+                    }),
             ]
             .spacing(theme::S1),
         );
+        if let Some(line) = f.queue {
+            body = body.push(queue_line(p, f, line));
+        }
         if f.prefilled && !f.settings_folded() {
             body = body.push(
                 row![
@@ -1083,7 +1100,29 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
                 None,
                 has_error(f, Field::Duration)
             )]
-            .push(Space::new().width(Length::FillPortion(1))),
+            .push(
+                container(match f.duration_from {
+                    Some(from) => Element::from(
+                        text(match from {
+                            printdex_core::DurationSource::Slicer => t("form-duration-from-slicer"),
+                            printdex_core::DurationSource::LastPrint => {
+                                t("form-duration-from-last")
+                            }
+                        })
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_3),
+                    ),
+                    None => Space::new().into(),
+                })
+                .width(Length::FillPortion(1))
+                .height(Length::Fill)
+                .align_y(Alignment::End)
+                .padding(iced::Padding {
+                    bottom: 7.0,
+                    ..iced::Padding::ZERO
+                }),
+            )
+            .spacing(theme::S5),
         );
         let label = match f.outcome {
             Some(AttemptResult::Partial | AttemptResult::Failed) => t("form-what-went-wrong"),
@@ -1123,10 +1162,18 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         };
         let mut photos = row![].spacing(theme::S3);
         for ph in existing {
-            photos = photos.push(photo_tile(p, &ph.path, pr(Pr::RemovePhoto(ph.id))));
+            photos = photos.push(photo_tile(
+                p,
+                app.prints.shown_photo(&ph.path),
+                pr(Pr::RemovePhoto(ph.id)),
+            ));
         }
         for (i, path) in f.photos.iter().enumerate() {
-            photos = photos.push(photo_tile(p, path, pr(Pr::RemovePendingPhoto(i))));
+            photos = photos.push(photo_tile(
+                p,
+                app.prints.shown_photo(path),
+                pr(Pr::RemovePendingPhoto(i)),
+            ));
         }
         body = body.push(photos.wrap().vertical_spacing(theme::S3));
         body = body.push(
@@ -1191,16 +1238,32 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
     .into()
 }
 
-fn photo_tile<'a>(p: Palette, path: &std::path::Path, remove: Message) -> Element<'a, Message> {
-    iced::widget::stack![
-        container(
-            image(image::Handle::from_path(path))
-                .width(PHOTO)
-                .height(PHOTO)
-                .content_fit(iced::ContentFit::Cover),
-        )
+/// A photo square: the bounded display file once loaded, an empty well
+/// while it loads or when it can't be shown.
+fn photo_box<'a>(p: Palette, shown: Option<&std::path::Path>) -> Element<'a, Message> {
+    let inner: Element<'a, Message> = match shown {
+        Some(path) => image(image::Handle::from_path(path))
+            .width(PHOTO)
+            .height(PHOTO)
+            .content_fit(iced::ContentFit::Cover)
+            .into(),
+        None => Space::new().into(),
+    };
+    container(inner)
+        .width(PHOTO)
+        .height(PHOTO)
         .clip(true)
-        .style(move |_| p.well()),
+        .style(move |_| p.well())
+        .into()
+}
+
+fn photo_tile<'a>(
+    p: Palette,
+    shown: Option<&std::path::Path>,
+    remove: Message,
+) -> Element<'a, Message> {
+    iced::widget::stack![
+        photo_box(p, shown),
         container(
             button(icons::icon(Icon::Close, theme::ICON_CHIP, p.n.ink))
                 .padding(2)
@@ -1227,7 +1290,8 @@ pub fn toast<'a>(p: Palette, msg: &str) -> Element<'a, Message> {
     .width(Length::Fill)
     .style(move |_| container::Style {
         shadow: iced::Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+            // Fades with the toast (the palette carries its opacity).
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.18 * p.fade),
             offset: iced::Vector::new(0.0, 4.0),
             blur_radius: 16.0,
         },
@@ -1391,4 +1455,43 @@ fn folded_settings<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
     .style(move |_, status| p.button_secondary(status))
     .on_press(pr(Pr::ShowSettings))
     .into()
+}
+
+/// "Takes one off the queue (2 of 4 left)" with its switch: on for a
+/// success that covers the entry, off for the other outcomes (only a
+/// success counts, so the switch only moves then).
+fn queue_line<'a>(p: Palette, f: &LogForm, line: printdex_core::QueueLine) -> Element<'a, Message> {
+    let switchable = f.queue_switchable();
+    let label = t_args(
+        "log-queue-line",
+        &[
+            ("left", Arg::str(line.left.to_string())),
+            ("wanted", Arg::str(line.wanted.to_string())),
+        ],
+    );
+    let switch = super::focus::toggler(f.queue_on)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle_maybe(switchable.then_some(|on| pr(Pr::QueueOn(on))));
+    let mut col = column![
+        row![
+            icons::icon(Icon::List, theme::ICON_DENSE, p.n.ink_2),
+            text(label)
+                .size(theme::SIZE_CAPTION)
+                .color(if switchable { p.n.ink } else { p.n.ink_2 })
+                .width(Length::Fill),
+            switch,
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(theme::S1);
+    if f.outcome.is_some() && !switchable {
+        col = col.push(
+            text(t("log-queue-only-success"))
+                .size(theme::SIZE_DATA)
+                .color(p.n.ink_3),
+        );
+    }
+    col.into()
 }

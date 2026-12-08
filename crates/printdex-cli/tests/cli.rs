@@ -183,3 +183,36 @@ fn bench_run_reports_zero_refingerprint() {
     assert!(out.contains("rescan_fingerprinted: 0"), "{out}");
     assert!(out.contains("search_p95_us: "), "{out}");
 }
+
+#[test]
+fn queue_add_then_list() {
+    let d = tempfile::tempdir().unwrap();
+    let data = d.path().join("data");
+    let root = d.path().join("lib");
+    touch(&root, "Dishwasher wheel/a.stl");
+    touch(&root, "Hook/a.stl");
+    assert!(
+        printdex(&data, &["scan", root.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let ids: Vec<String> = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let e = printdex_core::Engine::open(&data).await.unwrap();
+        let mut hits = e.search("", 10).await.unwrap();
+        hits.sort_by(|a, b| a.name.cmp(&b.name));
+        e.close().await;
+        hits.iter().map(|h| h.id.to_string()).collect()
+    });
+    let o = printdex(&data, &["queue", "add", &ids[1]]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = printdex(&data, &["queue", "add", &ids[0], "--amount", "2", "--next"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = printdex(&data, &["queue", "list"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "1  Dishwasher wheel  2 of 2 left\n2  Hook  1 of 1 left\n"
+    );
+    let o = printdex(&data, &["queue", "add", "not-an-id"]);
+    assert_eq!(o.status.code(), Some(1));
+}

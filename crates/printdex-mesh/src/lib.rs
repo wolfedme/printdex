@@ -22,17 +22,19 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
+mod clustered;
 mod decimate;
 mod normals;
 mod obj;
 mod stl;
 mod threemf;
 
+pub use clustered::{CLUSTER_BYTES_PER_TRIANGLE, Reduced, load_stl_reduced};
 pub use decimate::{PREVIEW_TRIANGLES, decimate};
 pub use normals::{CREASE_DEGREES, PackedNormal, corner_normals, pack, unpack};
 pub use threemf::{
     FilamentUse, filament as threemf_filament, filament_usage as threemf_filament_usage,
-    thumbnail as threemf_thumbnail,
+    print_seconds as threemf_print_seconds, thumbnail as threemf_thumbnail,
 };
 
 /// Buffer size for file reads: large enough that slow network shares see
@@ -115,6 +117,10 @@ impl Mesh {
     }
 }
 
+/// Memory one loaded triangle costs, in bytes: 36 for its positions plus
+/// the parser's working copies.
+pub const BYTES_PER_TRIANGLE: u64 = 48;
+
 /// Safety limits for loading untrusted files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -129,6 +135,34 @@ impl Default for Limits {
         Limits {
             max_triangles: 50_000_000,
             max_entry_bytes: 2 << 30,
+        }
+    }
+}
+
+impl Limits {
+    /// Memory a load may hold, in bytes: [`BYTES_PER_TRIANGLE`] for each
+    /// allowed triangle. Loaders count 12 bytes per vertex they keep and
+    /// 36 per triangle against it.
+    pub fn max_bytes(&self) -> u64 {
+        self.max_triangles.saturating_mul(BYTES_PER_TRIANGLE)
+    }
+
+    /// Limits that keep a load within `budget_bytes` of memory (and never
+    /// above the defaults).
+    pub fn for_bytes(budget_bytes: u64) -> Limits {
+        Limits::for_bytes_with(budget_bytes, BYTES_PER_TRIANGLE)
+    }
+
+    /// [`Limits::for_bytes`] for a use that holds `per_triangle` bytes for
+    /// each triangle (the load's [`BYTES_PER_TRIANGLE`] plus whatever it
+    /// builds from the mesh, such as a render's vertex buffer). Never
+    /// counts less than [`BYTES_PER_TRIANGLE`].
+    pub fn for_bytes_with(budget_bytes: u64, per_triangle: u64) -> Limits {
+        let d = Limits::default();
+        let per = per_triangle.max(BYTES_PER_TRIANGLE);
+        Limits {
+            max_triangles: d.max_triangles.min(budget_bytes / per),
+            max_entry_bytes: d.max_entry_bytes.min(budget_bytes),
         }
     }
 }
@@ -148,6 +182,65 @@ pub type Result<T> = std::result::Result<T, MeshError>;
 
 pub(crate) fn malformed(msg: impl Into<String>) -> MeshError {
     MeshError::Malformed(msg.into())
+}
+
+/// Makes room for `need` more items in `v`, growing by doubling but never
+/// past `max_bytes` less `held` bytes kept elsewhere, so a growing buffer
+/// can't overshoot the budget by half. `TooLarge { triangles }` when
+/// there is no room.
+pub(crate) fn reserve_within<T>(
+    v: &mut Vec<T>,
+    need: usize,
+    held: u64,
+    max_bytes: u64,
+    triangles: u64,
+) -> Result<()> {
+    if v.capacity() - v.len() >= need {
+        return Ok(());
+    }
+    let item = (std::mem::size_of::<T>() as u64).max(1);
+    let room = max_bytes.saturating_sub(held) / item;
+    let (len, need) = (v.len() as u64, need as u64);
+    let too_large = MeshError::TooLarge { triangles };
+    if len.saturating_add(need) > room {
+        return Err(too_large);
+    }
+    let grow = len.max(64).max(need).min(room - len);
+    let grow = usize::try_from(grow).map_err(|_| MeshError::TooLarge { triangles })?;
+    v.try_reserve_exact(grow).map_err(|_| too_large)
+}
+
+/// [`reserve_within`] for `v` while `other` is also held, counting
+/// `other` by its capacity. When there is no room, `other`'s growth slack
+/// is given back first and the reservation tried once more.
+pub(crate) fn reserve_beside<T, U>(
+    v: &mut Vec<T>,
+    need: usize,
+    other: &mut Vec<U>,
+    held: u64,
+    max_bytes: u64,
+    triangles: u64,
+) -> Result<()> {
+    let bytes = |o: &Vec<U>| (o.capacity() as u64).saturating_mul(std::mem::size_of::<U>() as u64);
+    if reserve_within(
+        v,
+        need,
+        held.saturating_add(bytes(other)),
+        max_bytes,
+        triangles,
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    other.shrink_to_fit();
+    reserve_within(
+        v,
+        need,
+        held.saturating_add(bytes(other)),
+        max_bytes,
+        triangles,
+    )
 }
 
 /// Loads the mesh in the file at `path`. Blocking; run it on a worker.
@@ -206,6 +299,27 @@ mod tests {
             positions: vec![[f32::NAN; 3], [f32::INFINITY; 3]],
         };
         assert_eq!(none.bounds(), None);
+    }
+
+    #[test]
+    fn limits_for_bytes_with_a_cost_per_triangle() {
+        // A use that holds 100 bytes per triangle gets fewer triangles.
+        assert_eq!(Limits::for_bytes_with(1 << 20, 100).max_triangles, 10_485);
+        assert_eq!(Limits::for_bytes_with(1 << 20, 80).max_triangles, 13_107);
+        // Never cheaper than loading alone.
+        assert_eq!(
+            Limits::for_bytes_with(1 << 20, 1),
+            Limits::for_bytes(1 << 20)
+        );
+        assert_eq!(Limits::for_bytes_with(u64::MAX, 100), Limits::default());
+    }
+
+    #[test]
+    fn limits_for_bytes() {
+        let l = Limits::for_bytes(768 << 20);
+        assert_eq!(l.max_triangles, (768 << 20) / 48);
+        assert_eq!(l.max_entry_bytes, 768 << 20);
+        assert_eq!(Limits::for_bytes(u64::MAX), Limits::default());
     }
 
     #[test]

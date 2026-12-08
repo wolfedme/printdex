@@ -9,7 +9,7 @@ use iced::futures::{Stream, stream};
 use iced::keyboard::{self, key};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{Id, operation};
-use iced::{Event, Size, Subscription, Task, event, window};
+use iced::{Event, Size, Subscription, Task, event, mouse, window};
 use printdex_core::diagnostics::{self, CrashReport};
 use printdex_core::{
     AttemptResult, CoreError, Engine, EngineEvent, Library, LibraryId, LibraryStatus, ModelDetail,
@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::filters::{self, Chip};
 use crate::grid::{self, GridMetrics};
 use crate::i18n::{Arg, t, t_args};
-use crate::motion::Motion;
+use crate::motion::{Cue, Motion};
 use crate::nav::{self, Move};
 use crate::org::{Org, OrgState};
 use crate::prints::{Pr, PrintsUi};
@@ -131,6 +131,30 @@ pub enum ModelView {
     Missing(ModelId),
 }
 
+/// How long model changes gather before the grid, lists and previews are
+/// refreshed once for all of them (a bulk edit sends one event per model).
+pub const CHANGE_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Model changes waiting for [`CHANGE_WINDOW`] to close.
+#[derive(Debug, Default)]
+pub struct PendingChanges {
+    /// A refresh is scheduled.
+    pub armed: bool,
+    pub ids: std::collections::HashSet<ModelId>,
+    /// Engine events were lost (the app fell behind): refresh everything.
+    pub everything: bool,
+}
+
+/// One refresh [`App::refresh_changes`] did (tests).
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeRefresh {
+    pub models: usize,
+    /// The open model whose data was reloaded.
+    pub reloaded: Option<ModelId>,
+    pub everything: bool,
+}
+
 impl ModelView {
     pub fn id(&self) -> ModelId {
         match self {
@@ -161,6 +185,10 @@ pub enum Screen {
     Model(ModelId),
     Settings,
     Filament,
+    /// Printers and their maintenance.
+    Printers,
+    /// The print queue page.
+    Queue,
 }
 
 /// Startup state.
@@ -186,6 +214,8 @@ pub enum BootFailure {
     ReadOnly,
     /// The disk is full: free space and try again.
     DiskFull,
+    /// Another Printdex has the folder open: close it, then try again.
+    AlreadyRunning,
     Other,
 }
 
@@ -196,6 +226,7 @@ impl BootFailure {
             CoreError::DataCorrupt(_) => BootFailure::Corrupt,
             CoreError::DataReadOnly(_) => BootFailure::ReadOnly,
             CoreError::DiskFull(_) => BootFailure::DiskFull,
+            CoreError::AlreadyRunning(_) => BootFailure::AlreadyRunning,
             _ => BootFailure::Other,
         }
     }
@@ -222,6 +253,10 @@ pub(crate) fn boot_failure_text(reason: BootFailure, dir: &std::path::Path) -> (
         BootFailure::Corrupt => (t("boot-corrupt-title"), t_args("boot-corrupt", &path())),
         BootFailure::ReadOnly => (t("boot-read-only-title"), t_args("boot-read-only", &path())),
         BootFailure::DiskFull => (t("boot-disk-full-title"), t_args("boot-disk-full", &path())),
+        BootFailure::AlreadyRunning => (
+            t("boot-already-running-title"),
+            t_args("boot-already-running", &path()),
+        ),
         BootFailure::Other => (t("boot-other-title"), t_args("app-open-failed", &path())),
     }
 }
@@ -269,6 +304,8 @@ pub struct App {
     /// Multi-select, file action dialogs, undo toast, Open with.
     pub files: crate::files::FilesUi,
     pub updates: crate::updates::Updates,
+    /// Release notes shown over the app ("What's new").
+    pub whats_new: Option<Vec<crate::whats_new::Release>>,
     /// Settings › Backup and the sidebar status line.
     pub backup: crate::backup_ui::BackupUi,
     /// Settings › Sync, the sidebar sync line and the model view's
@@ -276,6 +313,8 @@ pub struct App {
     pub sync: crate::sync_ui::SyncUi,
     /// The Filament screen and its forms.
     pub filament: crate::filament_ui::FilamentUi,
+    /// The Printers screen: maintenance, panels and the Done toast.
+    pub printers: crate::printers_ui::PrintersUi,
     /// Restore wizard, library relinks and single-model restore.
     pub restore: crate::restore_ui::RestoreUi,
     /// Watches libraries for changes and offline shares while the app runs.
@@ -296,6 +335,14 @@ pub struct App {
     pub error: Option<String>,
     pub screen: Screen,
     pub model: Option<ModelView>,
+    /// Model changes not yet shown (see [`CHANGE_WINDOW`]).
+    pub changes: PendingChanges,
+    /// Refreshes done for model changes (tests).
+    #[cfg(test)]
+    pub change_refreshes: Vec<ChangeRefresh>,
+    /// The text of each search run (tests).
+    #[cfg(test)]
+    pub search_runs: Vec<String>,
     /// Active filter chips, in the order they were added.
     pub chips: Vec<Chip>,
     pub filter_menu: bool,
@@ -305,6 +352,10 @@ pub struct App {
     /// Engine tasks that stopped after repeated errors, each with a toast
     /// until dismissed, oldest first.
     pub stopped: Vec<TaskName>,
+    /// The folder on a full disk a background writer reported last: one
+    /// toast until dismissed, whatever the number of folders (a newer
+    /// report replaces the path).
+    pub disk_full: Option<PathBuf>,
     /// A startup note (a config file was set aside), shown once at boot.
     pub config_notice: Option<String>,
     /// Never save over `settings.toml`: it is broken and couldn't be set
@@ -314,6 +365,10 @@ pub struct App {
     pub apps_kept: bool,
     /// The library whose "Remove" asks for confirmation.
     pub confirm_remove: Option<LibraryId>,
+    /// Per library: how many paths its scans skipped, and the first few.
+    pub skips: HashMap<LibraryId, (u64, Vec<printdex_core::SkippedFile>)>,
+    /// The library whose skipped paths are showing in Settings.
+    pub skips_open: Option<LibraryId>,
     /// Libraries whose folder can't be reached, with the time it was
     /// noticed ("14:02"). Their models stay browsable.
     pub offline: HashMap<LibraryId, String>,
@@ -324,6 +379,10 @@ pub struct App {
     /// The OS's light/dark preference, used when the mode is System.
     pub system_mode: Mode,
     pub window: Size,
+    /// Whether the window is maximised (own title bar only).
+    pub maximized: bool,
+    /// The mouse went down on the own title bar and hasn't moved yet.
+    pub bar_pressed: bool,
     pub viewport: Option<GridViewport>,
     pub thumbs: Thumbs,
     /// The model view's 3D preview.
@@ -335,20 +394,162 @@ pub struct App {
     pub org: OrgState,
     /// Recipe editor, print log and the "Log a print" form.
     pub prints: PrintsUi,
+    /// The queue popover and toast.
+    pub queue: crate::queue_ui::QueueUi,
     cancel: CancellationToken,
     started: std::time::Instant,
 }
 
+/// What is on screen, as far as motion cares: `App::update` compares it
+/// before and after each message and cues whatever just appeared
+/// (DESIGN.md "Motion"), so every way of opening a dialog, toast or screen
+/// gets the same entrance without each handler remembering to start it.
+#[derive(PartialEq)]
+struct Seen {
+    screen: Screen,
+    section: SettingsSection,
+    dialog: bool,
+    menu: (bool, bool, bool, bool),
+    toast: (Option<u64>, bool, bool),
+    saved_toast: bool,
+    notes: usize,
+    form: bool,
+    fresh: Option<printdex_core::AttemptId>,
+    filter_bar: bool,
+    selection_bar: bool,
+    error: bool,
+    nav: Option<Scope>,
+    /// The open model's tags.
+    tags: Option<(ModelId, Vec<String>)>,
+}
+
+impl Seen {
+    fn of(app: &App) -> Seen {
+        let on_library = !matches!(
+            app.screen,
+            Screen::Settings | Screen::Filament | Screen::Printers | Screen::Queue
+        );
+        Seen {
+            screen: app.screen,
+            section: app.settings_section,
+            dialog: app.files.dialog.is_some() || app.whats_new.is_some(),
+            menu: (
+                app.files.open_menu,
+                app.files.material_menu,
+                app.sync.popover,
+                app.queue.popover.is_some() || app.queue.board.time_menu,
+            ),
+            toast: (
+                app.files
+                    .toast
+                    .as_ref()
+                    .map(|(_, seq)| *seq)
+                    .or(app.visible_queue_toast().map(|q| q.seq)),
+                app.files.note.is_some(),
+                app.files.info.is_some(),
+            ),
+            saved_toast: app.prints.toast.is_some(),
+            notes: app.stopped.len()
+                + usize::from(app.disk_full.is_some())
+                + usize::from(app.boot_note.is_some()),
+            form: app.prints.form.is_some(),
+            fresh: app.prints.fresh,
+            filter_bar: app.filter_menu,
+            selection_bar: app.files.picked.len() >= 2,
+            error: app.error.is_some(),
+            nav: on_library.then(|| app.search.query.scope.clone()),
+            tags: app.org.data.as_ref().map(|(id, d)| (*id, d.tags.clone())),
+        }
+    }
+
+    /// Cues what is new in `self` compared with `before`.
+    fn cue_changes(&self, before: &Seen, motion: &mut Motion) {
+        if self == before {
+            return;
+        }
+        let now = std::time::Instant::now();
+        // A screen change brings its own fade; what comes with it does
+        // not fade on top.
+        if self.screen != before.screen {
+            motion.cue(Cue::Screen, now);
+        } else if self.section != before.section && self.screen == Screen::Settings {
+            motion.cue(Cue::Section, now);
+        }
+        if self.dialog && !before.dialog {
+            motion.cue(Cue::Dialog, now);
+        }
+        let opened = |now: bool, was: bool| now && !was;
+        if opened(self.menu.0, before.menu.0)
+            || opened(self.menu.1, before.menu.1)
+            || opened(self.menu.2, before.menu.2)
+            || opened(self.menu.3, before.menu.3)
+        {
+            motion.cue(Cue::Menu, now);
+        }
+        let toast_shown = self.toast.0.is_some() || self.toast.1 || self.toast.2;
+        if toast_shown && self.toast != before.toast {
+            motion.cue(Cue::Toast, now);
+        }
+        if self.saved_toast && !before.saved_toast {
+            // After the new entry has slotted in.
+            motion.cue_after(Cue::SavedToast, now, crate::motion::TOAST_DELAY);
+        }
+        if self.notes > before.notes {
+            motion.cue(Cue::Note, now);
+        }
+        if !self.form && before.form && self.screen == before.screen {
+            motion.cue(Cue::PanelOut, now);
+        }
+        if self.fresh.is_some() && self.fresh != before.fresh {
+            motion.cue(Cue::Entry, now);
+        }
+        if self.filter_bar && !before.filter_bar {
+            motion.cue(Cue::FilterBar, now);
+        }
+        if self.selection_bar && !before.selection_bar {
+            motion.cue(Cue::SelectionBar, now);
+        }
+        if self.error && !before.error {
+            motion.cue(Cue::Banner, now);
+        }
+        // A tag added to the model on show pops in.
+        if let (Some((id, tags)), Some((was_id, was))) = (&self.tags, &before.tags)
+            && id == was_id
+            && let Some(new) = tags.iter().find(|t| !was.contains(t))
+        {
+            motion.tag_added(new.clone(), now);
+        }
+        if self.nav != before.nav {
+            motion.nav_changed(before.nav.clone(), self.nav.clone(), now);
+        }
+    }
+}
+
 /// The toast text for an engine task that stopped after repeated errors.
-pub(crate) fn task_stopped_text(task: TaskName) -> String {
-    let label = t(match task {
-        TaskName::SidecarWriter => "task-sidecars",
-        TaskName::Thumbnails => "task-thumbnails",
-        TaskName::Monitor => "task-monitor",
-        TaskName::BackupScheduler => "task-backup",
-        TaskName::Sync => "task-sync",
-    });
+pub(crate) fn task_stopped_text(task: TaskName, libraries: &[Library]) -> String {
+    let label = match task {
+        TaskName::SidecarWriter => t("task-sidecars"),
+        TaskName::Thumbnails => t("task-thumbnails"),
+        TaskName::Monitor => t("task-monitor"),
+        TaskName::LibraryWatcher(id) => {
+            let name = libraries
+                .iter()
+                .find(|l| l.id == id)
+                .map_or_else(|| t("task-library-unknown"), |l| l.display_name.clone());
+            t_args("task-library-watch", &[("library", Arg::str(name))])
+        }
+        TaskName::BackupScheduler => t("task-backup"),
+        TaskName::Sync => t("task-sync"),
+    };
     t_args("task-stopped", &[("task", Arg::str(label))])
+}
+
+/// The toast text for a background writer that found the disk full.
+pub(crate) fn disk_full_text(path: &std::path::Path) -> String {
+    t_args(
+        "disk-full",
+        &[("path", Arg::str(path.display().to_string()))],
+    )
 }
 
 /// Libraries and their present-model counts.
@@ -368,22 +569,42 @@ pub enum Message {
     CrashNotice(CrashUx),
     /// Hide the "stopped after repeated errors" toast of this task.
     DismissTaskStopped(TaskName),
+    /// Hide the "disk is full" toast.
+    DismissDiskFull,
     Report(ReportUx),
     Updates(crate::updates::Ux),
+    WhatsNew(crate::whats_new::Wx),
     Backup(crate::backup_ui::Bx),
     Sync(crate::sync_ui::Sx),
     Filament(crate::filament_ui::Fx),
     OpenFilament,
+    Printers(crate::printers_ui::Px),
+    /// Opens a web link (http or https only) in the browser.
+    OpenUrl(String),
+    OpenPrinters,
+    /// The print queue page.
+    OpenQueue,
     Restore(crate::restore_ui::Rx),
     Libraries(Result<LibrarySnapshot, Arc<CoreError>>),
     Engine(EngineEvent),
+    /// The app fell behind the engine and this many events were lost.
+    EventsLagged(u64),
+    /// [`CHANGE_WINDOW`] closed: show the model changes gathered in it.
+    ChangesSettled,
     SearchChanged(String),
+    /// [`crate::search::SEARCH_DEBOUNCE`] passed after the keystroke that
+    /// started this query run.
+    SearchSettled(u64),
+    /// Escape or "Clear search": clears the text and searches at once.
+    ClearSearch,
     Results(Ticket, Result<(Vec<ModelHit>, u64), Arc<CoreError>>),
     SelectScope(Scope),
     /// A sort picked inside a collection (not saved).
     QuerySort(SortOrder),
     Org(Org),
     Prints(Pr),
+    /// Queue and favourite from cards, keys and the selection bar.
+    Queue(crate::queue_ui::Qu),
     /// Ctrl+Enter: saves whatever is being edited.
     SaveShortcut,
     PickLibrary,
@@ -393,6 +614,7 @@ pub enum Message {
     Rescan,
     Scrolled(GridViewport),
     WindowResized(Size),
+    Window(crate::chrome::Wx),
     Select(ModelId),
     Hover(Option<ModelId>),
     Nav(Move),
@@ -407,7 +629,13 @@ pub enum Message {
     OpenModel(ModelId),
     OpenSettings,
     Back,
+    /// The mouse's back button: out of a model or a screen, else up a
+    /// folder.
+    MouseBack,
     ShowSection(SettingsSection),
+    /// A library's skipped paths, read after a scan.
+    Skips(LibraryId, Box<(u64, Vec<printdex_core::SkippedFile>)>),
+    ToggleSkips(LibraryId),
     AskRemove(LibraryId),
     CancelRemove,
     ConfirmRemove(LibraryId),
@@ -455,19 +683,23 @@ impl App {
             .map(crate::apps::Apps::load_with_status)
             .unwrap_or_default();
         use crate::settings::ConfigStatus as Cs;
-        let settings_kept = options.settings_status == Cs::BrokenKept;
-        let apps_kept = apps_status == Cs::BrokenKept;
-        let config_notice = if settings_kept {
-            Some(t("settings-broken-kept"))
-        } else if apps_kept {
-            Some(t("apps-broken-kept"))
-        } else if matches!(options.settings_status, Cs::SetAside(_)) {
-            Some(t("settings-broken"))
-        } else if matches!(apps_status, Cs::SetAside(_)) {
-            Some(t("apps-broken"))
-        } else {
-            None
+        let settings_kept = options.settings_status.keeps_file();
+        let apps_kept = apps_status.keeps_file();
+        // Both files can be broken at once: say so for each.
+        let notice = |status: &Cs, file: &str| match status {
+            Cs::Ok => None,
+            Cs::SetAside(_) => Some(t(&format!("{file}-broken"))),
+            Cs::BrokenKept => Some(t(&format!("{file}-broken-kept"))),
+            Cs::Unreadable => Some(t(&format!("{file}-unreadable"))),
         };
+        let notices: Vec<String> = [
+            notice(&options.settings_status, "settings"),
+            notice(&apps_status, "apps"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let config_notice = (!notices.is_empty()).then(|| notices.join(". "));
         let settings = options.settings;
         let crash = options.crash.clone();
         let mut search = SearchState::default();
@@ -477,9 +709,11 @@ impl App {
             engine: None,
             monitor: None,
             updates: crate::updates::Updates::default(),
+            whats_new: None,
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
             filament: crate::filament_ui::FilamentUi::default(),
+            printers: crate::printers_ui::PrintersUi::default(),
             restore: crate::restore_ui::RestoreUi::default(),
             files: crate::files::FilesUi {
                 apps,
@@ -497,6 +731,11 @@ impl App {
             error: None,
             screen: Screen::Library,
             model: None,
+            changes: PendingChanges::default(),
+            #[cfg(test)]
+            change_refreshes: Vec::new(),
+            #[cfg(test)]
+            search_runs: Vec::new(),
             motion: {
                 let mut m = Motion::new(std::time::Instant::now());
                 m.reduce = settings.reduce_motion;
@@ -507,15 +746,20 @@ impl App {
             settings_section: SettingsSection::default(),
             crash,
             stopped: Vec::new(),
+            disk_full: None,
             config_notice,
             settings_kept,
             apps_kept,
             confirm_remove: None,
+            skips: HashMap::new(),
+            skips_open: None,
             offline: HashMap::new(),
             renaming: None,
             settings,
             system_mode: Mode::default(),
             window: INITIAL_WINDOW,
+            maximized: false,
+            bar_pressed: false,
             viewport: None,
             thumbs: Thumbs::default(),
             viewer: Viewer::default(),
@@ -523,6 +767,7 @@ impl App {
             clearing_cache: false,
             org: OrgState::default(),
             prints: PrintsUi::default(),
+            queue: crate::queue_ui::QueueUi::default(),
             cancel: CancellationToken::new(),
             started: std::time::Instant::now(),
         }
@@ -536,13 +781,21 @@ impl App {
         ));
         let mode = iced::system::theme().map(Message::SystemMode);
         let mut app = App::new(options);
-        app.updates = crate::updates::Updates::start();
+        app.updates = crate::updates::Updates::start(app.settings.update_prereleases);
         let check = Task::done(Message::Updates(crate::updates::Ux::Tick));
+        // A settings file from an earlier run means this isn't a fresh
+        // install.
+        let existing_install = app
+            .options
+            .config_dir
+            .as_ref()
+            .is_some_and(|d| d.join(crate::settings::FILE_NAME).exists());
+        let whats_new = app.start_whats_new(existing_install);
         let notice = match app.config_notice.take() {
             Some(text) => app.show_info(text),
             None => Task::none(),
         };
-        (app, Task::batch([open, mode, check, notice]))
+        (app, Task::batch([open, mode, check, whats_new, notice]))
     }
 
     /// Light or dark right now: the `--mode` override, else the setting,
@@ -611,6 +864,22 @@ impl App {
         self.palette().iced_theme()
     }
 
+    /// The window's own background. With glass it is clear: every pane
+    /// already draws its translucent tint, and a tinted background under
+    /// them stacked two layers (about 97% opaque), so the desktop never
+    /// showed through.
+    pub fn style(&self, theme: &iced::Theme) -> iced::theme::Style {
+        let base = iced::theme::Base::base(theme);
+        if self.surface() == Surface::Glass {
+            iced::theme::Style {
+                background_color: iced::Color::TRANSPARENT,
+                ..base
+            }
+        } else {
+            base
+        }
+    }
+
     /// Grid layout for the current window width.
     pub fn metrics(&self) -> GridMetrics {
         GridMetrics::for_width(self.window.width - theme::SIDEBAR_WIDTH - 2.0 * GRID_PAD_X)
@@ -644,10 +913,13 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let before = Seen::of(self);
         let task = self.handle(message);
+        Seen::of(self).cue_changes(&before, &mut self.motion);
         self.request_thumbnails();
         let viewer = self.sync_viewer();
-        Task::batch([task, viewer])
+        let photos = self.request_photos();
+        Task::batch([task, viewer, photos])
     }
 
     /// Loads the selected part into the 3D preview, or closes the preview
@@ -689,7 +961,8 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Screen::Settings | Screen::Filament => Vec::new(),
+            Screen::Settings | Screen::Filament | Screen::Printers => Vec::new(),
+            Screen::Queue => self.queue_thumbnails(),
             Screen::Library => {
                 let hits = &self.search.hits;
                 let vp = self.grid_viewport();
@@ -746,14 +1019,32 @@ impl App {
                     self.load_pending(),
                     // The sidebar shows how many filaments to reorder.
                     self.load_filament(),
+                    // The sidebar shows how many jobs are due.
+                    self.load_printers_page(),
                 ])
+            }
+            Message::Prints(Pr::OpenLog) if self.screen == Screen::Queue => {
+                match self.board_cursor() {
+                    Some(id) => self.update(crate::queue_ui::PageMsg::Log(id).into()),
+                    None => Task::none(),
+                }
+            }
+            Message::Files(crate::files::Fx::AskTrash) if self.screen == Screen::Queue => {
+                match self.board_cursor() {
+                    Some(id) => self.update(crate::queue_ui::PageMsg::Remove(id).into()),
+                    None => Task::none(),
+                }
             }
             Message::Files(f) => self.on_files(f),
             Message::Updates(u) => self.on_updates(u),
+            Message::WhatsNew(w) => self.on_whats_new(w),
             Message::Backup(b) => self.on_backup(b),
             Message::Sync(m) => self.on_sync(m),
             Message::Filament(m) => self.on_filament(m),
             Message::OpenFilament => self.open_filament(),
+            Message::Printers(m) => self.on_printers(m),
+            Message::OpenPrinters => self.open_printers(),
+            Message::OpenQueue => self.open_queue(),
             Message::Restore(r) => self.on_restore(r),
             Message::MonitorStarted(monitor) => {
                 self.monitor = Some(monitor);
@@ -790,7 +1081,14 @@ impl App {
                     .filter(|l| self.library(l.id).is_none())
                     .map(|l| self.check_status(l.id, false))
                     .collect();
+                let skips: Vec<_> = libraries
+                    .iter()
+                    .filter(|l| self.library(l.id).is_none())
+                    .map(|l| self.load_skips(l.id))
+                    .collect();
+                let checks: Vec<_> = checks.into_iter().chain(skips).collect();
                 self.libraries = libraries;
+                self.sync_picked();
                 self.counts = counts;
                 self.offline
                     .retain(|id, _| self.libraries.iter().any(|l| l.id == *id));
@@ -801,18 +1099,35 @@ impl App {
                 }
                 Task::batch(checks)
             }
+            // A newer query started: drop these before any other work.
+            Message::Results(ticket, _) if !self.search.is_current(&ticket) => Task::none(),
             Message::Libraries(Err(e)) | Message::Results(_, Err(e)) => {
+                // A quick add's toast waited for these results.
+                self.queue.forget_pending();
                 self.show_error(&e);
                 self.search.loading = false;
                 Task::none()
             }
             Message::Engine(event) => self.on_engine_event(event),
+            Message::EventsLagged(n) => {
+                tracing::debug!(n, "UI lagged behind engine events; refreshing everything");
+                // A lost ScanFinished would leave its progress line up for
+                // good: keep only the scans still running (#222).
+                if let Some(engine) = &self.engine {
+                    let running = engine.scanning_libraries();
+                    self.scans.retain(|id, _| running.contains(id));
+                }
+                self.changes.everything = true;
+                self.arm_changes()
+            }
+            Message::ChangesSettled => self.refresh_changes(),
             Message::QuerySort(sort) => match self.search.update(|q| q.sort = sort) {
                 Some(ticket) => self.run_search(ticket),
                 None => Task::none(),
             },
             Message::Org(msg) => self.handle_org(msg),
             Message::Prints(msg) => self.handle_prints(msg),
+            Message::Queue(msg) => self.on_queue(msg),
             Message::SaveShortcut => {
                 if self.prints.form.is_some() {
                     self.update(Message::Prints(Pr::Save))
@@ -823,6 +1138,15 @@ impl App {
                 }
             }
             Message::SearchChanged(text) => match self.search.update(|q| q.text = text) {
+                Some(ticket) => self.debounce_search(ticket),
+                None => Task::none(),
+            },
+            // A deliberate clear: no typing to wait out.
+            Message::ClearSearch => match self.search.update(|q| q.text.clear()) {
+                Some(ticket) => self.run_search(ticket),
+                None => Task::none(),
+            },
+            Message::SearchSettled(generation) => match self.search.settle(generation) {
                 Some(ticket) => self.run_search(ticket),
                 None => Task::none(),
             },
@@ -834,8 +1158,12 @@ impl App {
                         "library browsable"
                     );
                 }
-                if self.search.accept(&ticket, hits, total) && self.selected_index().is_none() {
-                    self.selected = None;
+                if self.search.accept(&ticket, hits, total) {
+                    if self.selected_index().is_none() {
+                        self.selected = None;
+                    }
+                    self.sync_picked();
+                    return self.queue_results();
                 }
                 Task::none()
             }
@@ -871,6 +1199,7 @@ impl App {
                 let id = lib.id;
                 if self.library(id).is_none() {
                     self.libraries.push(lib);
+                    self.sync_picked();
                 }
                 self.scans.insert(id, scan_starting());
                 self.first_scans.insert(id);
@@ -886,13 +1215,17 @@ impl App {
                 match result {
                     Ok(summary) => {
                         tracing::info!(?summary, "scan finished");
+                        let skips = self.load_skips(id);
                         if summary.partial {
-                            return Task::none();
+                            return skips;
                         }
                         let Some(name) = self.library(id).map(|l| l.display_name.clone()) else {
-                            return Task::none();
+                            return skips;
                         };
-                        self.show_info(scan_summary_text(&name, &summary, first))
+                        Task::batch([
+                            skips,
+                            self.show_info(scan_summary_text(&name, &summary, first)),
+                        ])
                     }
                     Err(e) if matches!(*e, CoreError::Cancelled) => Task::none(),
                     Err(e) if matches!(*e, CoreError::LibraryOffline(_)) => {
@@ -907,7 +1240,7 @@ impl App {
             }
             Message::Rescan => {
                 let ids: Vec<LibraryId> = match self.search.query.scope {
-                    Scope::Library(id) => vec![id],
+                    Scope::Library(id) | Scope::Folder(id, _) => vec![id],
                     _ => self.libraries.iter().map(|l| l.id).collect(),
                 };
                 let tasks: Vec<_> = ids
@@ -923,8 +1256,9 @@ impl App {
             }
             Message::WindowResized(size) => {
                 self.window = size;
-                Task::none()
+                self.query_maximized()
             }
+            Message::Window(wx) => self.on_window(wx),
             Message::Select(id) => {
                 self.motion.pressed(id, std::time::Instant::now());
                 self.click_select(id);
@@ -941,9 +1275,20 @@ impl App {
                 self.step_part(mv);
                 Task::none()
             }
-            Message::Nav(_) if matches!(self.screen, Screen::Settings | Screen::Filament) => {
+            Message::Nav(mv) if self.screen == Screen::Queue => self.board_nav(mv),
+            Message::Nav(_)
+                if matches!(
+                    self.screen,
+                    Screen::Settings | Screen::Filament | Screen::Printers
+                ) =>
+            {
                 Task::none()
             }
+            // The queue page's keys act on its cursor row.
+            Message::OpenSelected if self.screen == Screen::Queue => match self.board_cursor() {
+                Some(id) => self.update(crate::queue_ui::PageMsg::Open(id).into()),
+                None => Task::none(),
+            },
             Message::Nav(mv) => self.navigate(mv),
             Message::FocusMove(forward) => {
                 if forward {
@@ -956,10 +1301,23 @@ impl App {
                 operation::focus(search_id()),
                 operation::select_all(search_id()),
             ]),
+            Message::Escape if self.queue.popover.is_some() => {
+                // The "After…" list first, then the popover.
+                match &mut self.queue.popover {
+                    Some(p) if p.after_open => p.after_open = false,
+                    _ => self.queue.popover = None,
+                }
+                Task::none()
+            }
+            Message::Escape if self.whats_new.is_some() => {
+                self.update(Message::WhatsNew(crate::whats_new::Wx::Close))
+            }
             Message::Escape
                 if self.files.dialog.is_some()
                     || self.files.open_menu
-                    || self.files.material_menu =>
+                    || self.files.material_menu
+                    || self.files.tag_menu
+                    || self.files.collection_menu =>
             {
                 self.update(Message::Files(crate::files::Fx::Cancel))
             }
@@ -968,8 +1326,7 @@ impl App {
             }
             Message::Escape if self.prints.open() => {
                 if self.prints.form.is_some() {
-                    self.prints.form = None;
-                    self.prints.saving = false;
+                    return self.close_log_form();
                 } else {
                     self.prints.confirm_delete = None;
                     self.prints.note_for = None;
@@ -984,12 +1341,29 @@ impl App {
             Message::Escape if self.renaming.is_some() => self.update(Message::CancelRename),
             Message::Escape if self.confirm_remove.is_some() => self.update(Message::CancelRemove),
             Message::Escape
+                if self.screen == Screen::Printers
+                    && (self.printers.panel.is_some() || self.printers.open.is_some()) =>
+            {
+                if self.printers.panel.take().is_none() {
+                    self.printers.open = None;
+                }
+                Task::none()
+            }
+            Message::Escape
                 if self.screen == Screen::Filament
                     && (self.filament.panel.is_some() || self.filament.selected.is_some()) =>
             {
                 if self.filament.panel.take().is_none() {
                     self.filament.selected = None;
                 }
+                Task::none()
+            }
+            Message::Escape
+                if self.screen == Screen::Queue
+                    && (self.queue.board.time_menu || self.queue.board.drag.is_some()) =>
+            {
+                self.queue.board.time_menu = false;
+                self.queue.board.drag = None;
                 Task::none()
             }
             Message::Escape if self.screen != Screen::Library => self.update(Message::Back),
@@ -1002,7 +1376,7 @@ impl App {
                     self.set_selected(None);
                     Task::none()
                 } else {
-                    self.update(Message::SearchChanged(String::new()))
+                    self.update(Message::ClearSearch)
                 }
             }
             Message::SystemMode(mode) => {
@@ -1053,6 +1427,21 @@ impl App {
                 // Thumbnails are rendered again as they come on screen.
                 self.thumbs.clear();
                 self.measure_cache()
+            }
+            Message::Skips(id, list) => {
+                if list.0 == 0 {
+                    self.skips.remove(&id);
+                    if self.skips_open == Some(id) {
+                        self.skips_open = None;
+                    }
+                } else if self.library(id).is_some() {
+                    self.skips.insert(id, *list);
+                }
+                Task::none()
+            }
+            Message::ToggleSkips(id) => {
+                self.skips_open = (self.skips_open != Some(id)).then_some(id);
+                Task::none()
             }
             Message::AskRemove(id) => {
                 self.confirm_remove = Some(id);
@@ -1190,7 +1579,11 @@ impl App {
                 if self.restore.model.model != Some(id) {
                     self.restore.model = crate::restore_ui::ModelRestore::default();
                 }
-                Task::batch([self.load_model(id), self.load_data(id)])
+                Task::batch([
+                    self.load_model(id),
+                    self.load_data(id),
+                    self.load_page_entry(id),
+                ])
             }
             Message::ModelLoaded(id, result) => {
                 // A load for a model that is no longer on screen is stale.
@@ -1230,6 +1623,13 @@ impl App {
             }
             Message::OpenPart if matches!(self.screen, Screen::Model(_)) => self.open_part(),
             Message::OpenPart => Task::none(),
+            Message::OpenUrl(url) => {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    launch(move || opener::open_browser(url))
+                } else {
+                    Task::none()
+                }
+            }
             Message::OpenFile(path) => launch(move || opener::open(&path)),
             Message::ShowInFolder(path) => launch(move || opener::reveal(&path)),
             Message::ShowWhereItWas(path) => launch(move || opener::open(nearest_existing(&path))),
@@ -1266,17 +1666,35 @@ impl App {
                 self.stopped.retain(|t| *t != task);
                 Task::none()
             }
+            Message::DismissDiskFull => {
+                self.disk_full = None;
+                Task::none()
+            }
             Message::Report(ux) => self.on_report(ux),
             Message::OpenSettings => {
                 self.screen = Screen::Settings;
                 Task::none()
             }
+            Message::MouseBack => match &self.search.query.scope {
+                _ if self.screen != Screen::Library => self.update(Message::Escape),
+                Scope::Folder(lib, path) => {
+                    let up = match path.rsplit_once('/') {
+                        Some((parent, _)) => Scope::Folder(*lib, parent.to_owned()),
+                        None => Scope::Library(*lib),
+                    };
+                    self.update(Message::SelectScope(up))
+                }
+                _ => Task::none(),
+            },
             Message::Back => {
-                self.screen = Screen::Library;
-                self.model = None;
-                self.org.cancel_edits();
-                self.prints.reset();
-                Task::none()
+                // A log started from the queue goes back to it.
+                let to = self
+                    .prints
+                    .return_to
+                    .take()
+                    .or(self.prints.back_to.take())
+                    .unwrap_or(Screen::Library);
+                self.leave_model(to)
             }
             Message::SettingsChanged(settings) => {
                 let mut old = self.settings;
@@ -1294,12 +1712,17 @@ impl App {
                         None => Task::none(),
                     }
                 };
+                let title_bar = if old.own_title_bar == settings.own_title_bar {
+                    Task::none()
+                } else {
+                    self.switch_title_bar()
+                };
                 let cache = if old.cache_mb == settings.cache_mb {
                     Task::none()
                 } else {
                     self.apply_cache_limit()
                 };
-                Task::batch([search, cache, self.save_settings()])
+                Task::batch([search, cache, title_bar, self.save_settings()])
             }
             Message::Viewer(msg) => self
                 .viewer
@@ -1372,6 +1795,79 @@ impl App {
         }
     }
 
+    /// Schedules the refresh for gathered model changes, unless one is
+    /// already scheduled.
+    fn arm_changes(&mut self) -> Task<Message> {
+        if self.changes.armed {
+            return Task::none();
+        }
+        self.changes.armed = true;
+        // The timer starts when the task first runs (it needs the runtime).
+        Task::perform(async { tokio::time::sleep(CHANGE_WINDOW).await }, |()| {
+            Message::ChangesSettled
+        })
+    }
+
+    /// Shows the model changes gathered in [`CHANGE_WINDOW`] at once: one
+    /// search (tags and recipes change what cards show and what matches),
+    /// one list load (tag counts, smart filters), previews asked again
+    /// (material), and the open model's data reloaded if it changed. After
+    /// lost events, everything is refreshed.
+    fn refresh_changes(&mut self) -> Task<Message> {
+        let PendingChanges {
+            ids, everything, ..
+        } = std::mem::take(&mut self.changes);
+        if ids.is_empty() && !everything {
+            return Task::none();
+        }
+        let ticket = self.search.refresh();
+        let mut targets: Vec<ThumbTarget> = ids.iter().map(|&id| ThumbTarget::Model(id)).collect();
+        if everything {
+            targets.extend(self.search.hits.iter().map(|h| ThumbTarget::Model(h.id)));
+        }
+        let mut tasks = vec![self.run_search(ticket), self.load_lists()];
+        let open = self.model.as_ref().map(ModelView::id);
+        let reloaded = open.filter(|id| everything || ids.contains(id));
+        if let Some(id) = reloaded {
+            // The preview material may have changed.
+            targets.push(ThumbTarget::Model(id));
+            if let Some(ModelView::Loaded { detail, .. }) = &self.model {
+                targets.extend(detail.parts.iter().map(|p| ThumbTarget::Part(p.id)));
+            }
+            tasks.push(self.load_data(id));
+            if everything {
+                tasks.push(self.load_model(id));
+            }
+        }
+        if everything {
+            tasks.push(self.load_libraries());
+        }
+        self.thumbs.refresh(targets);
+        #[cfg(test)]
+        self.change_refreshes.push(ChangeRefresh {
+            models: ids.len(),
+            reloaded,
+            everything,
+        });
+        Task::batch(tasks)
+    }
+
+    /// Leaves the model view for `to`.
+    pub(crate) fn leave_model(&mut self, to: Screen) -> Task<Message> {
+        self.screen = to;
+        self.model = None;
+        self.org.cancel_edits();
+        self.prints.reset();
+        self.queue.popover = None;
+        // The queue page reads itself again when it comes back, with its
+        // table rebuilt at the top.
+        if to == Screen::Queue {
+            self.queue.board.scroll = (0.0, 0.0);
+            return self.load_board();
+        }
+        Task::none()
+    }
+
     pub(crate) fn load_model(&self, id: ModelId) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
@@ -1437,12 +1933,27 @@ impl App {
                 if let Some(l) = self.libraries.iter_mut().find(|l| l.id == lib.id) {
                     *l = lib;
                 }
+                self.sync_picked();
                 let ticket = self.search.refresh();
                 Task::batch([self.load_libraries(), self.run_search(ticket)])
             }
             EngineEvent::LibraryRemoved(id) => {
+                // A model of that library is gone with it: leave its view
+                // rather than show it as missing (#165).
+                let open_there = matches!(
+                    &self.model,
+                    Some(ModelView::Loaded { detail, .. }) if detail.library_id == id
+                );
+                if open_there && matches!(self.screen, Screen::Model(_)) {
+                    let _ = self.update(Message::Back);
+                }
                 self.libraries.retain(|l| l.id != id);
+                self.sync_picked();
                 self.counts.remove(&id);
+                self.skips.remove(&id);
+                if self.skips_open == Some(id) {
+                    self.skips_open = None;
+                }
                 let selected_there = self.selected_index().and_then(|i| self.search.hits.get(i));
                 if selected_there.is_some_and(|h| h.library_id == id) {
                     self.set_selected(None);
@@ -1479,29 +1990,14 @@ impl App {
                     self.run_search(ticket),
                     model,
                     self.load_lists(),
+                    // A watcher rescan may have fixed or found skipped paths.
+                    self.load_skips(library),
                 ])
             }
             EngineEvent::ModelDataChanged(id) => {
-                // Tags and recipes change what cards show and what matches.
-                let ticket = self.search.refresh();
-                let open = self.model.as_ref().map(ModelView::id) == Some(id);
-                if open {
-                    // The preview material may have changed.
-                    let mut targets = vec![ThumbTarget::Model(id)];
-                    if let Some(ModelView::Loaded { detail, .. }) = &self.model {
-                        targets.extend(detail.parts.iter().map(|p| ThumbTarget::Part(p.id)));
-                    }
-                    self.thumbs.refresh(targets);
-                } else {
-                    self.thumbs.refresh([ThumbTarget::Model(id)]);
-                }
-                let data = if open {
-                    self.load_data(id)
-                } else {
-                    Task::none()
-                };
-                // Smart filter counts follow the print log.
-                Task::batch([self.run_search(ticket), data, self.load_lists()])
+                // A bulk edit sends one per model: gather them.
+                self.changes.ids.insert(id);
+                self.arm_changes()
             }
             EngineEvent::FileOpDone(op) => {
                 let toast = self.file_op_done(op);
@@ -1537,10 +2033,17 @@ impl App {
                     self.selected = None;
                 }
                 let ticket = self.search.refresh();
+                // Its entry went with it.
+                let board = if self.screen == Screen::Queue {
+                    self.load_board()
+                } else {
+                    Task::none()
+                };
                 Task::batch([
                     self.load_libraries(),
                     self.run_search(ticket),
                     self.load_lists(),
+                    board,
                 ])
             }
             EngineEvent::OrganizeChanged => {
@@ -1548,6 +2051,24 @@ impl App {
                 Task::batch([self.load_lists(), self.run_search(ticket)])
             }
             EngineEvent::FilamentChanged => self.load_filament(),
+            EngineEvent::PrintersChanged => {
+                Task::batch([self.load_printers_page(), self.check_newly_due()])
+            }
+            // Badges, stars and the Favourites count follow the queue.
+            EngineEvent::QueueChanged => {
+                let ticket = self.search.refresh();
+                let page = match self.screen {
+                    Screen::Model(id) => self.load_page_entry(id),
+                    Screen::Queue => self.load_board(),
+                    _ => Task::none(),
+                };
+                Task::batch([
+                    self.run_search(ticket),
+                    self.load_lists(),
+                    page,
+                    self.reload_queue_line(),
+                ])
+            }
             EngineEvent::SidecarForeign { library } => {
                 let name = self
                     .library(library)
@@ -1563,18 +2084,24 @@ impl App {
                 if let Some(l) = self.libraries.iter_mut().find(|l| l.id == lib.id) {
                     *l = lib;
                 }
+                self.sync_picked();
                 Task::none()
             }
             EngineEvent::ThumbnailReady {
                 target,
-                path,
+                source,
                 kind,
                 print_in,
             } => {
                 if let Some(top) = print_in {
                     self.motion.print_in(target, top, std::time::Instant::now());
                 }
-                self.thumbs.ready(target, path, kind);
+                self.thumbs.ready(target, source, kind);
+                Task::none()
+            }
+            EngineEvent::DiskFull { path } => {
+                // One toast at most; the newest folder replaces the path.
+                self.disk_full = Some(path);
                 Task::none()
             }
             EngineEvent::ThumbnailFailed { target, reason } => {
@@ -1774,6 +2301,23 @@ impl App {
         self.error = Some(error_text(e));
     }
 
+    /// Reads the paths scans skipped in library `id`.
+    fn load_skips(&self, id: LibraryId) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { engine.skipped_files(id, SKIPS_SHOWN).await },
+            move |r| match r {
+                Ok(list) => Message::Skips(id, Box::new(list)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not read the skipped files");
+                    Message::Skips(id, Box::new((0, Vec::new())))
+                }
+            },
+        )
+    }
+
     pub(crate) fn load_libraries(&self) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
@@ -1788,7 +2332,21 @@ impl App {
         )
     }
 
-    fn run_search(&self, ticket: Ticket) -> Task<Message> {
+    /// Runs typed text once typing rests for
+    /// [`crate::search::SEARCH_DEBOUNCE`]; a later keystroke supersedes it.
+    fn debounce_search(&mut self, ticket: Ticket) -> Task<Message> {
+        let generation = ticket.generation;
+        self.search.debounce(ticket);
+        // The timer starts when the task first runs (it needs the runtime).
+        Task::perform(
+            async { tokio::time::sleep(crate::search::SEARCH_DEBOUNCE).await },
+            move |()| Message::SearchSettled(generation),
+        )
+    }
+
+    pub(crate) fn run_search(&mut self, ticket: Ticket) -> Task<Message> {
+        #[cfg(test)]
+        self.search_runs.push(ticket.query.text.clone());
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
@@ -1835,8 +2393,19 @@ impl App {
                     .map(|_| Message::Updates(crate::updates::Ux::Tick)),
             );
         }
-        if self.motion.animating(std::time::Instant::now()) {
+        // Judged at the last frame drawn, not the wall clock: on a slow
+        // renderer the clock can pass a cue's end before a frame shows it,
+        // and the screen would stay part-faded until the next event.
+        if self.motion.animating(self.motion.now) {
             subs.push(window::frames().map(Message::Frame));
+        }
+        // A row drag ends however the button goes up, even off the page.
+        if let Some(d) = self.queue.board.drag {
+            subs.push(
+                event::listen_with(crate::queue_ui::drag_event)
+                    .with(d.token)
+                    .map(|(token, p)| crate::queue_ui::PageMsg::DragPointer(token, p).into()),
+            );
         }
         if let Some(engine) = &self.engine {
             subs.push(Subscription::run_with(
@@ -1871,6 +2440,9 @@ pub(crate) fn launch(
     )
 }
 
+/// How many skipped paths Settings lists per library.
+pub const SKIPS_SHOWN: u32 = 50;
+
 /// How long the scan summary stays.
 const SCAN_NOTE: std::time::Duration = std::time::Duration::from_secs(6);
 
@@ -1878,6 +2450,21 @@ const SCAN_NOTE: std::time::Duration = std::time::Duration::from_secs(6);
 /// changed: "Workshop rescanned in 0.4 s: 3 new, 2 moved with everything
 /// you wrote". Real numbers only; speed is the feature, so the time shows.
 pub fn scan_summary_text(library: &str, s: &ScanSummary, first: bool) -> String {
+    let text = scan_summary_base(library, s, first);
+    if s.skipped == 0 {
+        return text;
+    }
+    let skipped = t_args(
+        "scan-skipped",
+        &[
+            ("count", Arg::count(s.skipped)),
+            ("n", Arg::str(crate::format::group(s.skipped))),
+        ],
+    );
+    format!("{text} {skipped}")
+}
+
+fn scan_summary_base(library: &str, s: &ScanSummary, first: bool) -> String {
     let time = scan_time(s.duration_ms);
     let lib = || Arg::str(library.to_owned());
     if first {
@@ -1966,6 +2553,13 @@ pub fn error_text(e: &CoreError) -> String {
         CoreError::CollectionExists => t("error-collection-exists"),
         CoreError::CollectionNameInvalid => t("error-collection-name"),
         CoreError::TextTooLong => t("error-text-too-long"),
+        e @ CoreError::PhotoTooLarge { .. } => {
+            crate::log_form::error_message(e).map_or_else(|| t("error-other"), |(_, text)| text)
+        }
+        CoreError::DiskFull(path) => t_args(
+            "error-disk-full",
+            &[("path", Arg::str(path.display().to_string()))],
+        ),
         CoreError::Backup(b) => crate::backup_ui::backup_error_text(b),
         CoreError::Sync(s) => crate::sync_ui::sync_error_text(s),
         _ => t("error-other"),
@@ -1979,6 +2573,7 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
         Event::Window(window::Event::FileDropped(path)) => {
             Some(Message::Prints(Pr::FileDropped(path)))
         }
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => Some(Message::MouseBack),
         Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
             Some(Message::Files(crate::files::Fx::Modifiers(m)))
         }
@@ -2022,15 +2617,38 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
                 keyboard::Key::Character("/") if free => Some(Message::FocusSearch),
                 // Log a print: the outcome by its first letter (ignored
                 // when no form is open).
-                keyboard::Key::Character(c @ ("s" | "p" | "f"))
+                keyboard::Key::Character(c @ ("s" | "p"))
                     if free && !modifiers.command() && !modifiers.alt() =>
                 {
                     let o = match c {
                         "s" => AttemptResult::Success,
-                        "p" => AttemptResult::Partial,
-                        _ => AttemptResult::Failed,
+                        _ => AttemptResult::Partial,
                     };
                     Some(Message::Prints(Pr::Outcome(o)))
+                }
+                // F is Failed while the form is open, else favourite
+                // (`App::route_key` decides); Q queues, Shift+Q asks how.
+                keyboard::Key::Character(c @ ("f" | "q"))
+                    if free && !modifiers.command() && !modifiers.alt() =>
+                {
+                    use crate::queue_ui::{QKey, Qu};
+                    let k = match c {
+                        "f" => QKey::Favourite,
+                        _ if modifiers.shift() => QKey::Options,
+                        _ => QKey::Queue,
+                    };
+                    Some(Message::Queue(Qu::Key(k)))
+                }
+                // Alt+↑/↓ reorder the queue page (and move elsewhere).
+                keyboard::Key::Named(k @ (key::Named::ArrowUp | key::Named::ArrowDown))
+                    if free && modifiers.alt() =>
+                {
+                    use crate::queue_ui::{QKey, Qu};
+                    Some(Message::Queue(Qu::Key(if k == key::Named::ArrowUp {
+                        QKey::MoveUp
+                    } else {
+                        QKey::MoveDown
+                    })))
                 }
                 keyboard::Key::Named(named) if free => match named {
                     key::Named::ArrowLeft => Some(Message::Nav(Move::Left)),
@@ -2058,22 +2676,25 @@ impl Hash for EngineSub {
 }
 
 fn engine_events(sub: &EngineSub) -> impl Stream<Item = Message> + use<> {
-    let rx = sub.0.subscribe();
+    event_stream(sub.0.subscribe())
+}
+
+/// Engine events as messages. Events lost because the app fell behind
+/// become [`Message::EventsLagged`], so the app refreshes everything once.
+fn event_stream(rx: tokio::sync::broadcast::Receiver<EngineEvent>) -> impl Stream<Item = Message> {
     stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(event) => return Some((Message::Engine(event), rx)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::debug!(n, "UI lagged behind engine events");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+        match rx.recv().await {
+            Ok(event) => Some((Message::Engine(event), rx)),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                Some((Message::EventsLagged(n), rx))
             }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
         }
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn summary(added: u64, moved: u64, missing: u64, ms: u64) -> ScanSummary {
@@ -2089,6 +2710,18 @@ mod tests {
             duration_ms: ms,
             partial: false,
         }
+    }
+
+    #[test]
+    fn scan_summary_mentions_skipped() {
+        let mut s = summary(0, 0, 0, 380);
+        let plain = scan_summary_text("Workshop", &s, false);
+        s.skipped = 3;
+        let text = scan_summary_text("Workshop", &s, false);
+        assert!(text.starts_with(&plain), "{text}");
+        assert!(text.ends_with("3 files skipped."), "{text}");
+        s.skipped = 1;
+        assert!(scan_summary_text("Workshop", &s, true).ends_with("1 file skipped."));
     }
 
     #[test]
@@ -2147,6 +2780,27 @@ mod tests {
         });
         assert!(!b.settings_kept);
         assert_eq!(b.config_notice, Some(t("settings-broken")));
+        let c = App::new(Options {
+            settings_status: crate::settings::ConfigStatus::Unreadable,
+            ..Options::in_memory(tmp.path().to_path_buf())
+        });
+        assert!(c.settings_kept);
+        assert_eq!(c.config_notice, Some(t("settings-unreadable")));
+    }
+
+    /// Both config files broken at once: the notice names both (#154).
+    #[test]
+    fn two_broken_config_files_are_both_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("apps.toml"), "x = = 1").unwrap();
+        let a = App::new(Options {
+            settings_status: crate::settings::ConfigStatus::SetAside("x".into()),
+            config_dir: Some(tmp.path().to_path_buf()),
+            ..Options::in_memory(tmp.path().to_path_buf())
+        });
+        let notice = a.config_notice.unwrap();
+        assert!(notice.contains(&t("settings-broken")), "{notice}");
+        assert!(notice.contains(&t("apps-broken")), "{notice}");
     }
 
     #[test]
@@ -2188,7 +2842,7 @@ mod tests {
         )));
         assert_eq!(a.stopped, [TaskName::Thumbnails], "one toast per task");
         assert_eq!(
-            task_stopped_text(TaskName::Thumbnails),
+            task_stopped_text(TaskName::Thumbnails, &[]),
             "Thumbnail rendering stopped after repeated errors. Restart Printdex to try again."
         );
         assert!(crate::view::task_stopped(&a, palette()).is_some());
@@ -2199,6 +2853,35 @@ mod tests {
         assert_eq!(a.stopped, [TaskName::Thumbnails]);
         let _ = a.update(Message::DismissTaskStopped(TaskName::Thumbnails));
         assert!(a.stopped.is_empty());
+        assert!(crate::view::task_stopped(&a, palette()).is_none());
+    }
+
+    #[test]
+    fn disk_full_shows_one_persistent_toast() {
+        let mut a = app();
+        let palette = || Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid);
+        let lib = PathBuf::from("/models");
+        let cache = PathBuf::from("/cache/thumbs");
+        for _ in 0..2 {
+            let _ = a.update(Message::Engine(EngineEvent::DiskFull { path: lib.clone() }));
+        }
+        assert_eq!(a.disk_full.as_ref(), Some(&lib));
+        assert_eq!(
+            disk_full_text(&lib),
+            "The disk holding /models is full. Printdex will keep your changes and finish writing once there is space."
+        );
+        // Another folder (the engine throttles per folder) replaces the
+        // path: still one toast.
+        let _ = a.update(Message::Engine(EngineEvent::DiskFull {
+            path: cache.clone(),
+        }));
+        assert_eq!(a.disk_full.as_ref(), Some(&cache), "one toast at most");
+        assert!(crate::view::task_stopped(&a, palette()).is_some());
+        // It stays until dismissed.
+        let _ = a.update(Message::Engine(EngineEvent::OrganizeChanged));
+        assert_eq!(a.disk_full.as_ref(), Some(&cache));
+        let _ = a.update(Message::DismissDiskFull);
+        assert!(a.disk_full.is_none());
         assert!(crate::view::task_stopped(&a, palette()).is_none());
     }
 
@@ -2214,11 +2897,11 @@ mod tests {
         );
     }
 
-    fn app() -> App {
+    pub(crate) fn app() -> App {
         App::new(Options::in_memory(PathBuf::from("/nonexistent")))
     }
 
-    fn hit(name: &str) -> ModelHit {
+    pub(crate) fn hit(name: &str) -> ModelHit {
         ModelHit {
             id: ModelId::new(),
             library_id: LibraryId::new(),
@@ -2233,11 +2916,13 @@ mod tests {
             preview_material: Default::default(),
             recipe: None,
             last_print: None,
+            favourite: false,
+            queue_place: None,
         }
     }
 
     /// Delivers `hits` as the results of a fresh run of the current query.
-    fn deliver(app: &mut App, hits: Vec<ModelHit>) {
+    pub(crate) fn deliver(app: &mut App, hits: Vec<ModelHit>) {
         let ticket = app.search.refresh();
         let total = hits.len() as u64;
         let _ = app.update(Message::Results(ticket, Ok((hits, total))));
@@ -2248,6 +2933,11 @@ mod tests {
         let ids = hits.iter().map(|h| h.id).collect();
         deliver(a, hits);
         ids
+    }
+
+    /// The multi-selection, in click order.
+    fn picked(a: &App) -> Vec<ModelId> {
+        a.files.picked.iter().copied().collect()
     }
 
     fn with_mods(a: &mut App, m: keyboard::Modifiers) {
@@ -2262,9 +2952,9 @@ mod tests {
         assert!(a.files.picked.is_empty(), "a plain click picks one");
         with_mods(&mut a, keyboard::Modifiers::COMMAND);
         let _ = a.update(Message::Select(ids[2]));
-        assert_eq!(a.files.picked, [ids[0], ids[2]]);
+        assert_eq!(picked(&a), [ids[0], ids[2]]);
         let _ = a.update(Message::Select(ids[0]));
-        assert_eq!(a.files.picked, [ids[2]]);
+        assert_eq!(picked(&a), [ids[2]]);
         with_mods(&mut a, keyboard::Modifiers::empty());
         let _ = a.update(Message::Select(ids[3]));
         assert!(a.files.picked.is_empty());
@@ -2278,17 +2968,17 @@ mod tests {
         let _ = a.update(Message::Select(ids[1]));
         with_mods(&mut a, keyboard::Modifiers::SHIFT);
         let _ = a.update(Message::Select(ids[3]));
-        assert_eq!(a.files.picked, &ids[1..=3]);
+        assert_eq!(picked(&a), &ids[1..=3]);
         // Back past the anchor.
         let _ = a.update(Message::Select(ids[0]));
-        assert_eq!(a.files.picked, &ids[0..=1]);
+        assert_eq!(picked(&a), &ids[0..=1]);
         // Enter does not open a multi-selection; Esc clears it.
         let _ = a.update(Message::OpenSelected);
         assert_eq!(a.screen, Screen::Library);
         let _ = a.update(Message::Escape);
         assert!(a.files.picked.is_empty());
         let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
-        assert_eq!(a.files.picked, ids);
+        assert_eq!(picked(&a), ids);
     }
 
     #[test]
@@ -2425,6 +3115,10 @@ mod tests {
             (CoreError::DataCorrupt(db.clone()), BootFailure::Corrupt),
             (CoreError::DataReadOnly(db.clone()), BootFailure::ReadOnly),
             (CoreError::DiskFull(db.clone()), BootFailure::DiskFull),
+            (
+                CoreError::AlreadyRunning(db.clone()),
+                BootFailure::AlreadyRunning,
+            ),
             (CoreError::Cancelled, BootFailure::Other),
         ];
         for (e, reason) in cases {
@@ -2449,6 +3143,7 @@ mod tests {
             BootFailure::Corrupt,
             BootFailure::ReadOnly,
             BootFailure::DiskFull,
+            BootFailure::AlreadyRunning,
             BootFailure::Other,
         ]
         .into_iter()
@@ -2527,11 +3222,117 @@ mod tests {
         assert_eq!(a.boot, Boot::Ready);
     }
 
+    #[tokio::test]
+    async fn already_running_shows_try_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let first = open_engine(data.clone(), data.join("cache")).await;
+        let mut a = App::new(Options::in_memory(data.clone()));
+        let _ = a.update(first);
+        assert_eq!(a.boot, Boot::Ready);
+        let mut b = App::new(Options::in_memory(data.clone()));
+        let msg = open_engine(data.clone(), data.join("cache")).await;
+        let _ = b.update(msg);
+        assert_eq!(
+            b.boot,
+            Boot::Failed {
+                dir: data.clone(),
+                reason: BootFailure::AlreadyRunning,
+            }
+        );
+        let _ = crate::view::view(&b);
+        let _ = b.update(Message::BootAction(BootUx::Retry));
+        assert_eq!(b.boot, Boot::Opening);
+    }
+
     #[test]
     fn search_input_starts_query() {
         let mut a = app();
         let _ = a.update(Message::SearchChanged("dra".into()));
         assert_eq!(a.search.query.text, "dra");
+        assert!(a.search.loading);
+    }
+
+    #[test]
+    fn typing_debounces_search() {
+        let mut a = app();
+        let mut gens = Vec::new();
+        for text in ["d", "dr", "dra"] {
+            let _ = a.update(Message::SearchChanged(text.into()));
+            gens.push(a.search.generation());
+        }
+        // Nothing runs while typing.
+        assert!(a.search_runs.is_empty());
+        assert!(a.search.loading);
+        // The timers of the earlier keystrokes find their ticket superseded.
+        for &g in &gens[..2] {
+            let _ = a.update(Message::SearchSettled(g));
+        }
+        assert!(a.search_runs.is_empty());
+        let _ = a.update(Message::SearchSettled(gens[2]));
+        assert_eq!(a.search_runs, ["dra"]);
+        // A late duplicate timer runs nothing more.
+        let _ = a.update(Message::SearchSettled(gens[2]));
+        assert_eq!(a.search_runs, ["dra"]);
+    }
+
+    #[test]
+    fn debounced_search_yields_to_a_refresh() {
+        let mut a = app();
+        let _ = a.update(Message::SearchChanged("orc".into()));
+        let typed = a.search.generation();
+        // A refresh in the window runs the typed text at once ...
+        let _ = a.update(Message::SelectScope(Scope::Smart(
+            printdex_core::Smart::NeverPrinted,
+        )));
+        assert_eq!(a.search_runs, ["orc"]);
+        // ... so the keystroke's timer has nothing left to run.
+        let _ = a.update(Message::SearchSettled(typed));
+        assert_eq!(a.search_runs, ["orc"]);
+    }
+
+    #[test]
+    fn clearing_search_runs_at_once() {
+        let mut a = app();
+        let _ = a.update(Message::SearchChanged("orc".into()));
+        let _ = a.update(Message::SearchSettled(a.search.generation()));
+        deliver(&mut a, vec![]);
+        let typed = a.search.generation();
+        // Escape (and the empty state's "Clear search") don't wait.
+        let _ = a.update(Message::Escape);
+        assert_eq!(a.search.query.text, "");
+        assert_eq!(a.search_runs, ["orc", ""]);
+        let _ = a.update(Message::SearchChanged("x".into()));
+        let _ = a.update(Message::ClearSearch);
+        assert_eq!(a.search_runs, ["orc", "", ""]);
+        // Typing's timers find nothing left to run.
+        let _ = a.update(Message::SearchSettled(typed + 1));
+        let _ = a.update(Message::SearchSettled(a.search.generation()));
+        assert_eq!(a.search_runs, ["orc", "", ""]);
+    }
+
+    #[test]
+    fn superseded_search_results_are_dropped() {
+        let mut a = app();
+        let _ = a.update(Message::SearchChanged("d".into()));
+        let old = Ticket {
+            generation: a.search.generation(),
+            query: a.search.query.clone(),
+        };
+        let _ = a.update(Message::SearchSettled(old.generation));
+        let _ = a.update(Message::SearchChanged("dr".into()));
+        let _ = a.update(Message::Results(
+            old.clone(),
+            Ok((vec![hit("Dog"), hit("Dragon")], 2)),
+        ));
+        assert!(a.search.hits.is_empty());
+        assert!(a.search.loading);
+        // A stale failure neither shows nor stops the newer query.
+        let _ = a.update(Message::Results(
+            old,
+            Err(Arc::new(CoreError::ModelNotFound)),
+        ));
+        assert!(a.error.is_none());
         assert!(a.search.loading);
     }
 
@@ -2550,6 +3351,50 @@ mod tests {
             library: lib,
             summary: ScanSummary::default(),
         }));
+        assert!(a.scans.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_finished_reloads_skipped_files_and_removal_forgets_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.engine = Some(printdex_core::Engine::open(dir.path()).await.unwrap());
+        let lib = LibraryId::new();
+        let finished = || {
+            Message::Engine(EngineEvent::ScanFinished {
+                library: lib,
+                summary: ScanSummary::default(),
+            })
+        };
+        // Everything the arm starts, counted without the skips reload.
+        let ticket = a.search.refresh();
+        let others =
+            a.load_libraries().units() + a.run_search(ticket).units() + a.load_lists().units();
+        let with_skips = a.update(finished()).units();
+        assert_eq!(with_skips, others + a.load_skips(lib).units());
+        let skipped = printdex_core::SkippedFile {
+            path: "x".into(),
+            reason: printdex_core::SkipReason::NonUtf8,
+        };
+        let _ = a.update(Message::Skips(lib, Box::new((1, vec![skipped]))));
+        // Unknown library: nothing stored.
+        assert!(a.skips.is_empty());
+        a.skips.insert(lib, (1, Vec::new()));
+        a.skips_open = Some(lib);
+        let _ = a.update(Message::Engine(EngineEvent::LibraryRemoved(lib)));
+        assert!(a.skips.is_empty() && a.skips_open.is_none());
+    }
+
+    /// A lost ScanFinished doesn't leave the progress line up (#222).
+    #[tokio::test]
+    async fn lag_drops_progress_of_scans_that_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.engine = Some(printdex_core::Engine::open(dir.path()).await.unwrap());
+        let lib = LibraryId::new();
+        let _ = a.update(Message::Engine(EngineEvent::ScanStarted { library: lib }));
+        assert!(a.scans.contains_key(&lib));
+        let _ = a.update(Message::EventsLagged(3));
         assert!(a.scans.is_empty());
     }
 
@@ -2583,6 +3428,22 @@ mod tests {
         assert_eq!(a.selected, Some(y.id));
         deliver(&mut a, vec![x]);
         assert_eq!(a.selected, None);
+    }
+
+    #[test]
+    fn mouse_back_goes_up_a_folder() {
+        let mut a = app();
+        let lib = LibraryId::new();
+        let _ = a.update(Message::SelectScope(Scope::Folder(
+            lib,
+            "Minis/Dragons".into(),
+        )));
+        let _ = a.update(Message::MouseBack);
+        assert_eq!(a.search.query.scope, Scope::Folder(lib, "Minis".into()));
+        let _ = a.update(Message::MouseBack);
+        assert_eq!(a.search.query.scope, Scope::Library(lib));
+        let _ = a.update(Message::MouseBack);
+        assert_eq!(a.search.query.scope, Scope::Library(lib));
     }
 
     #[test]
@@ -2754,14 +3615,116 @@ mod tests {
         let id = open_with_data(&mut a, ModelData::default());
         a.thumbs.ready(
             ThumbTarget::Model(id),
-            "/x/a.png".into(),
+            printdex_core::ThumbSource::File("/x/a.png".into()),
             printdex_core::ThumbKind::Render,
         );
         let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(id)));
+        let _ = a.update(Message::ChangesSettled);
         // Cards rerun (tags match) and the preview is asked again (material).
         assert!(a.search.loading);
         assert!(a.thumbs.pending(ThumbTarget::Model(id)));
         assert!(a.thumbs.get(ThumbTarget::Model(id)).is_some());
+    }
+
+    #[test]
+    fn burst_of_model_changes_refreshes_once() {
+        let mut a = app();
+        deliver(&mut a, vec![]);
+        let ids: Vec<ModelId> = (0..1_000).map(|_| ModelId::new()).collect();
+        for &id in &ids {
+            let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(id)));
+        }
+        // Nothing runs until the window closes.
+        assert!(!a.search.loading);
+        assert!(a.change_refreshes.is_empty());
+        assert!(a.changes.armed);
+        assert_eq!(a.changes.ids.len(), 1_000);
+        let _ = a.update(Message::ChangesSettled);
+        assert!(a.search.loading);
+        assert_eq!(
+            a.change_refreshes,
+            [ChangeRefresh {
+                models: 1_000,
+                reloaded: None,
+                everything: false,
+            }]
+        );
+        assert!(
+            ids.iter()
+                .all(|&id| a.thumbs.pending(ThumbTarget::Model(id)))
+        );
+        // The window is spent: a late timer does nothing, a new change
+        // arms a new one.
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(a.change_refreshes.len(), 1);
+        assert!(!a.changes.armed);
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(ids[0])));
+        assert!(a.changes.armed);
+    }
+
+    #[test]
+    fn open_model_change_in_burst_reloads_detail() {
+        let mut a = app();
+        let open = open_with_data(&mut a, ModelData::default());
+        for _ in 0..500 {
+            let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(
+                ModelId::new(),
+            )));
+        }
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(open)));
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(open)));
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(a.change_refreshes.len(), 1);
+        assert_eq!(a.change_refreshes[0].models, 501);
+        assert_eq!(a.change_refreshes[0].reloaded, Some(open));
+        assert!(a.thumbs.pending(ThumbTarget::Model(open)));
+
+        // A burst without the open model leaves its data alone.
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(
+            ModelId::new(),
+        )));
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(a.change_refreshes[1].reloaded, None);
+    }
+
+    #[test]
+    fn lost_events_refresh_everything_once() {
+        let mut a = app();
+        let open = open_with_data(&mut a, ModelData::default());
+        let _ = a.update(Message::EventsLagged(40));
+        let _ = a.update(Message::EventsLagged(7));
+        let _ = a.update(Message::Engine(EngineEvent::ModelDataChanged(
+            ModelId::new(),
+        )));
+        assert!(a.change_refreshes.is_empty());
+        let _ = a.update(Message::ChangesSettled);
+        assert_eq!(
+            a.change_refreshes,
+            [ChangeRefresh {
+                models: 1,
+                reloaded: Some(open),
+                everything: true,
+            }]
+        );
+        assert!(a.search.loading);
+    }
+
+    #[tokio::test]
+    async fn lagged_subscription_becomes_a_message() {
+        use iced::futures::StreamExt;
+        let (tx, rx) = tokio::sync::broadcast::channel(2);
+        for _ in 0..5 {
+            tx.send(EngineEvent::OrganizeChanged).unwrap();
+        }
+        drop(tx);
+        let got: Vec<Message> = event_stream(rx).collect().await;
+        assert!(matches!(got[0], Message::EventsLagged(3)), "{got:?}");
+        assert_eq!(got.len(), 3);
+        assert!(
+            got[1..]
+                .iter()
+                .all(|m| matches!(m, Message::Engine(EngineEvent::OrganizeChanged)))
+        );
     }
 
     #[test]
@@ -2877,7 +3840,7 @@ mod tests {
         assert_eq!(a.org.collection_edit, None);
     }
 
-    fn detail(id: ModelId, parts: &[&str]) -> ModelDetail {
+    pub(crate) fn detail(id: ModelId, parts: &[&str]) -> ModelDetail {
         ModelDetail {
             id,
             library_id: LibraryId::new(),
@@ -2912,7 +3875,137 @@ mod tests {
             change_mode: printdex_core::ChangeMode::Auto,
             sidecar_enabled: false,
             last_full_scan_at: None,
+            read_only: false,
+            folder_count: None,
         }
+    }
+
+    /// One library's watcher stopping names that library, not the whole
+    /// monitor (#165).
+    #[test]
+    fn library_watcher_stop_names_the_library() {
+        let lib = library("Bins");
+        let text = task_stopped_text(TaskName::LibraryWatcher(lib.id), &[lib]);
+        assert!(
+            text.starts_with("Watching Bins for changes stopped"),
+            "{text}"
+        );
+        let gone = task_stopped_text(TaskName::LibraryWatcher(LibraryId::new()), &[]);
+        assert!(gone.contains("a removed library"), "{gone}");
+    }
+
+    /// Moving into a library the last scan found read-only says so in
+    /// the dialog, with Move off, before anything is tried (#198).
+    #[test]
+    fn move_into_read_only_library_is_refused_in_the_dialog() {
+        use crate::files::{Dialog, Fx};
+        let mut a = app();
+        let lib = Library {
+            read_only: true,
+            ..library("NAS")
+        };
+        a.libraries.push(lib.clone());
+        let h = hit("orc");
+        deliver(&mut a, vec![h.clone()]);
+        let _ = a.update(Message::Select(h.id));
+        let _ = a.update(Message::Files(Fx::MovePicked(Some(lib.path.join("Bins")))));
+        match &a.files.dialog {
+            Some(Dialog::Move { error, folder, .. }) => {
+                assert_eq!(folder, "Bins");
+                assert_eq!(error.as_deref(), Some(t("files-error-read-only").as_str()));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn selection_view_is_linear() {
+        let mut a = app();
+        let hits: Vec<ModelHit> = (0..5_000).map(|i| hit(&format!("m{i:04}"))).collect();
+        deliver(&mut a, hits.clone());
+        let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
+        assert_eq!(a.files.picked.len(), 5_000);
+        // What the grid and the selection bar ask on each frame. With a
+        // linear `picked` this was 20 x 12.5M comparisons.
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            assert!(!a.targets_read_only());
+            assert!(hits.iter().all(|h| a.picked(h.id)));
+        }
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_millis(250), "{took:?}");
+    }
+
+    #[test]
+    fn selection_read_only_is_stored_and_follows_changes() {
+        let mut a = app();
+        let (mut ro, rw) = (library("Locked"), library("Open"));
+        ro.read_only = true;
+        let ro_id = ro.id;
+        let _ = a.update(Message::Libraries(Ok((
+            vec![ro.clone(), rw.clone()],
+            Default::default(),
+        ))));
+        let mut hits: Vec<ModelHit> = ["a", "b", "c"].into_iter().map(hit).collect();
+        for h in &mut hits {
+            h.library_id = rw.id;
+        }
+        hits[2].library_id = ro.id;
+        deliver(&mut a, hits.clone());
+        let _ = a.update(Message::Select(hits[0].id));
+        with_mods(&mut a, keyboard::Modifiers::COMMAND);
+        let _ = a.update(Message::Select(hits[1].id));
+        assert!(!a.files.picked_read_only);
+        // A read-only library's model joins the selection ...
+        let _ = a.update(Message::Select(hits[2].id));
+        assert!(a.files.picked_read_only);
+        assert!(a.targets_read_only());
+        // ... and leaves it.
+        let _ = a.update(Message::Select(hits[2].id));
+        assert!(!a.files.picked_read_only);
+        // The library's state changes under the selection.
+        let mut locked = rw.clone();
+        locked.read_only = true;
+        let _ = a.update(Message::Engine(EngineEvent::LibraryChanged(locked)));
+        assert!(a.files.picked_read_only);
+        let _ = a.update(Message::Engine(EngineEvent::LibraryChanged(rw.clone())));
+        assert!(!a.files.picked_read_only);
+        // New results move a picked model into the read-only library.
+        let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
+        assert!(a.files.picked_read_only);
+        hits[2].library_id = rw.id;
+        deliver(&mut a, hits.clone());
+        assert!(!a.files.picked_read_only);
+        hits[0].library_id = ro_id;
+        deliver(&mut a, hits);
+        assert!(a.files.picked_read_only);
+        let _ = a.update(Message::Files(crate::files::Fx::ClearSelection));
+        assert!(!a.files.picked_read_only);
+    }
+
+    #[test]
+    fn read_only_library_turns_file_actions_off() {
+        let mut a = app();
+        let (mut ro, rw) = (library("Locked"), library("Open"));
+        ro.read_only = true;
+        let (mut in_ro, mut in_rw) = (hit("a"), hit("b"));
+        in_ro.library_id = ro.id;
+        in_rw.library_id = rw.id;
+        a.libraries = vec![ro, rw];
+        a.search.hits = vec![in_ro.clone(), in_rw.clone()];
+        a.selected = Some(in_rw.id);
+        assert!(!a.targets_read_only());
+        a.selected = Some(in_ro.id);
+        assert!(a.targets_read_only());
+        // One model in a read-only library is enough.
+        a.set_picked([in_rw.id, in_ro.id]);
+        assert!(a.targets_read_only());
+        a.set_picked([in_rw.id]);
+        assert!(!a.targets_read_only());
+        // And the actions do nothing there.
+        a.set_picked([in_ro.id]);
+        let _ = a.update(Message::Files(crate::files::Fx::AskTrash));
+        assert!(a.files.dialog.is_none());
     }
 
     #[test]
@@ -3027,14 +4120,14 @@ mod tests {
             ..Options::in_memory(PathBuf::from("/nonexistent"))
         });
         let s = Settings {
-            color_theme: ColorTheme::Glacier,
+            color_theme: ColorTheme::Cobalt,
             ..a.settings
         };
         let task = a.update(Message::SettingsChanged(s));
-        assert_eq!(a.color_theme(), ColorTheme::Glacier);
+        assert_eq!(a.color_theme(), ColorTheme::Cobalt);
         assert_eq!(
             a.target_palette(),
-            Palette::new(ColorTheme::Glacier, a.mode(), Surface::Solid)
+            Palette::new(ColorTheme::Cobalt, a.mode(), Surface::Solid)
         );
         assert!(task.units() > 0, "a save was started");
         // Without a config folder nothing is written.
@@ -3060,6 +4153,29 @@ mod tests {
         assert_eq!(a.mode(), Mode::Light);
         let _ = a.update(Message::SystemMode(iced::theme::Mode::Dark));
         assert_eq!(a.mode(), Mode::Dark);
+    }
+
+    #[test]
+    fn whatever_appears_gets_its_entrance() {
+        use crate::motion::Cue;
+        let mut a = app();
+        let t0 = std::time::Instant::now();
+        let _ = a.update(Message::SelectScope(Scope::Smart(
+            printdex_core::Smart::NeverPrinted,
+        )));
+        assert!(a.motion.animating(t0), "the sidebar wash cross-fades");
+        let _ = a.update(Message::ToggleFilterMenu);
+        assert!(a.filter_menu);
+        assert!(
+            a.motion.appear(Cue::FilterBar) < 1.0,
+            "the filter bar fades in"
+        );
+        let _ = a.update(Message::Frame(t0 + std::time::Duration::from_secs(1)));
+        assert_eq!(a.motion.appear(Cue::FilterBar), 1.0);
+        assert!(
+            !a.motion.animating(a.motion.now),
+            "and then stops asking for frames"
+        );
     }
 
     #[test]
@@ -3095,7 +4211,7 @@ mod tests {
         let mut a = app();
         let before = a.palette();
         let s = Settings {
-            color_theme: ColorTheme::RosePetg,
+            color_theme: ColorTheme::Iris,
             ..a.settings
         };
         let _ = a.update(Message::SettingsChanged(s));
@@ -3155,7 +4271,7 @@ mod tests {
         assert!(a.thumbs.pending(t));
         let _ = a.update(Message::Engine(EngineEvent::ThumbnailReady {
             target: t,
-            path: "/cache/p00.png".into(),
+            source: printdex_core::ThumbSource::File("/cache/p00.png".into()),
             kind: printdex_core::ThumbKind::Render,
             print_in: None,
         }));
@@ -3292,6 +4408,26 @@ mod tests {
         assert_eq!(a.selected, Some(h.id));
     }
 
+    /// Removing the library of the open model leaves the model view
+    /// (#165); removing another one doesn't.
+    #[test]
+    fn removing_the_open_models_library_closes_it() {
+        let mut a = app();
+        a.boot = Boot::Ready;
+        let id = ModelId::new();
+        let d = detail(id, &[]);
+        let lib = d.library_id;
+        let _ = a.update(Message::OpenModel(id));
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(d))));
+        let _ = a.update(Message::Engine(EngineEvent::LibraryRemoved(
+            LibraryId::new(),
+        )));
+        assert!(matches!(a.screen, Screen::Model(_)));
+        let _ = a.update(Message::Engine(EngineEvent::LibraryRemoved(lib)));
+        assert_eq!(a.screen, Screen::Library);
+        assert!(a.model.is_none());
+    }
+
     #[test]
     fn view_builds_for_odd_states() {
         // No libraries at all.
@@ -3367,6 +4503,16 @@ mod tests {
         assert_eq!(
             crate::view::settings::change_summary(&shares),
             "Network share, checked every 15 minutes"
+        );
+        assert_eq!(
+            crate::view::settings::summary_for(
+                &a.libraries[1],
+                printdex_core::WatchMode::TooManyFolders {
+                    folders: 900,
+                    limit: 1000
+                }
+            ),
+            "Local folder, checking every 15 minutes (too many folders to watch)"
         );
         assert_eq!(crate::view::settings::mode_choices().len(), 6);
     }
@@ -3488,7 +4634,7 @@ mod tests {
         assert_eq!(app().surface(), Surface::Solid);
     }
 
-    fn key(c: &str, modifiers: keyboard::Modifiers) -> Option<Message> {
+    pub(crate) fn key(c: &str, modifiers: keyboard::Modifiers) -> Option<Message> {
         let event = Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Character(c.into()),
             modified_key: keyboard::Key::Character(c.into()),
@@ -3501,7 +4647,7 @@ mod tests {
         on_event(event, event::Status::Ignored, window::Id::unique())
     }
 
-    fn petg_data() -> printdex_core::ModelData {
+    pub(crate) fn petg_data() -> printdex_core::ModelData {
         use printdex_core::{Material, PrintSettings, Recipe};
         printdex_core::ModelData {
             recipe: Some(Recipe {
@@ -3518,7 +4664,7 @@ mod tests {
     }
 
     /// An app showing a model whose recipe is PETG at 0.20 mm.
-    fn model_open(a: &mut App) -> ModelId {
+    pub(crate) fn model_open(a: &mut App) -> ModelId {
         let id = ModelId::new();
         let _ = a.update(Message::OpenModel(id));
         let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));
@@ -3626,6 +4772,137 @@ mod tests {
         assert_eq!(a.prints.toast.as_deref(), Some("Attempt 4 saved"));
     }
 
+    #[tokio::test]
+    async fn log_from_another_screen_returns_there_after_save() {
+        let mut a = app();
+        let id = ModelId::new();
+        let _ = a.update(Message::Prints(Pr::LogFrom(id, Screen::Filament)));
+        assert_eq!(a.screen, Screen::Model(id));
+        assert!(a.prints.form.is_none(), "waits for the model's data");
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));
+        let _ = a.update(Message::Org(crate::org::Org::DataLoaded(
+            id,
+            Ok(Some(Box::new(petg_data()))),
+        )));
+        let f = a.prints.form.as_ref().expect("the log opens");
+        assert_eq!(f.material, "PETG", "prefilled from the recipe");
+        let attempt = printdex_core::AttemptId::new();
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            attempt,
+            "Attempt 1 saved".into(),
+        ))))));
+        assert_eq!(a.screen, Screen::Filament, "back where it started");
+        // Logged from the model page itself: it stays.
+        let mut a = app();
+        model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            attempt,
+            "Attempt 1 saved".into(),
+        ))))));
+        assert!(matches!(a.screen, Screen::Model(_)));
+    }
+
+    #[tokio::test]
+    async fn log_from_queue_page_comes_back_with_its_toast() {
+        use crate::queue_ui::{PageData, PageMsg, Qu};
+        let mut a = app();
+        let h = hit("bin");
+        let id = h.id;
+        let _ = a.update(Message::OpenQueue);
+        let seq = a.queue.board.seq;
+        let item = printdex_core::QueueItem {
+            entry: printdex_core::QueueEntry {
+                model: id,
+                wanted: 2,
+                position: 1.0,
+                parts: vec![],
+                note: String::new(),
+                added_at: 0,
+                done_at: None,
+                updated_at: 0,
+            },
+            place: 1,
+            left: 2,
+            counted: 0,
+            hit: h,
+            offline: false,
+            minutes_per_print: Some(15),
+            grams_per_print: None,
+        };
+        let data = PageData {
+            items: vec![item],
+            stock: vec![],
+            done: vec![],
+            printed_week: 0,
+        };
+        let _ = a.update(Qu::Page(PageMsg::Loaded(seq, Ok(data))).into());
+        // L logs the cursor's entry.
+        let _ = a.update(Message::Nav(Move::Down));
+        assert_eq!(a.queue.board.cursor, Some(id));
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        assert_eq!(a.screen, Screen::Model(id));
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));
+        let _ = a.update(Message::Org(crate::org::Org::DataLoaded(
+            id,
+            Ok(Some(Box::new(petg_data()))),
+        )));
+        assert!(a.prints.form.is_some(), "the log opens");
+        let attempt = printdex_core::AttemptId::new();
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            attempt,
+            "Attempt 1 saved".into(),
+        ))))));
+        assert_eq!(a.screen, Screen::Queue, "back on the queue");
+        assert_eq!(a.prints.toast.as_deref(), Some("Attempt 1 saved"));
+        let _ = crate::view::view(&a);
+    }
+
+    #[tokio::test]
+    async fn opened_from_queue_back_returns_but_a_save_stays() {
+        let mut a = app();
+        let id = ModelId::new();
+        let _ = a.update(Message::OpenQueue);
+        let _ = a.update(crate::queue_ui::PageMsg::Open(id).into());
+        assert_eq!(a.screen, Screen::Model(id));
+        let _ = a.update(Message::ModelLoaded(id, Ok(Some(detail(id, &["a.stl"])))));
+        let _ = a.update(Message::Org(crate::org::Org::DataLoaded(
+            id,
+            Ok(Some(Box::new(petg_data()))),
+        )));
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        assert!(a.prints.form.is_some());
+        let _ = a.update(Message::Prints(Pr::Saved(Ok(Some((
+            printdex_core::AttemptId::new(),
+            "Attempt 1 saved".into(),
+        ))))));
+        assert_eq!(a.screen, Screen::Model(id), "a log saved here stays here");
+        let _ = a.update(Message::Back);
+        assert_eq!(a.screen, Screen::Queue, "Back still returns to the queue");
+    }
+
+    #[test]
+    fn alt_arrows_reorder_on_the_queue_page() {
+        use crate::queue_ui::{QKey, Qu};
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key::Named::ArrowUp),
+            modified_key: keyboard::Key::Named(key::Named::ArrowUp),
+            physical_key: key::Physical::Code(key::Code::ArrowUp),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::ALT,
+            text: None,
+            repeat: false,
+        });
+        let msg = on_event(event, event::Status::Ignored, window::Id::unique());
+        assert!(matches!(msg, Some(Message::Queue(Qu::Key(QKey::MoveUp)))));
+        // Elsewhere it moves the cursor as ↑ does.
+        let a = app();
+        assert!(matches!(
+            a.route_key(QKey::MoveUp),
+            Some(Message::Nav(Move::Up))
+        ));
+    }
+
     #[test]
     fn dropped_image_attaches_photo() {
         let mut a = app();
@@ -3636,9 +4913,29 @@ mod tests {
         let _ = a.update(Message::Prints(Pr::OpenLog));
         let _ = a.update(Message::Prints(Pr::FileDropped("/tmp/a.png".into())));
         let _ = a.update(Message::Prints(Pr::FileDropped("/tmp/model.stl".into())));
+        // The pick is checked off the UI thread; what passes is attached.
+        let _ = a.update(Message::Prints(Pr::PhotosChecked(
+            vec![PathBuf::from("/tmp/a.png")],
+            None,
+        )));
         assert_eq!(
             a.prints.form.as_ref().unwrap().photos,
             vec![PathBuf::from("/tmp/a.png")]
+        );
+        // A refused photo is named at once (#208).
+        let _ = a.update(Message::Prints(Pr::PhotosChecked(
+            Vec::new(),
+            Some(Arc::new(printdex_core::CoreError::PhotoTooLarge {
+                width: 30_000,
+                height: 30_000,
+            })),
+        )));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.photos.len(), 1);
+        assert!(
+            f.error.as_ref().unwrap().1.contains("30000"),
+            "{:?}",
+            f.error
         );
     }
 

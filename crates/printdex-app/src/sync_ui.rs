@@ -958,6 +958,8 @@ mod tests {
             change_mode: printdex_core::ChangeMode::Auto,
             sidecar_enabled: false,
             last_full_scan_at: None,
+            read_only: false,
+            folder_count: None,
         }
     }
 

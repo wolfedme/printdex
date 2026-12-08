@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use printdex_core::{CoreError, Engine, EngineEvent, ScanPhase};
+use printdex_core::{CoreError, Engine, EngineEvent, ModelId, Place, QueueOptions, ScanPhase};
 use tokio_util::sync::CancellationToken;
 
 /// Printdex: organize your 3D-print model library.
@@ -54,6 +54,9 @@ enum Command {
     /// Spools in the filament drawer and grams left.
     #[command(subcommand)]
     Filament(FilamentCommand),
+    /// The print queue: what to print next.
+    #[command(subcommand)]
+    Queue(QueueCommand),
     /// Synthetic libraries and benchmarks.
     #[command(subcommand)]
     Bench(BenchCommand),
@@ -66,6 +69,23 @@ enum FilamentCommand {
         /// Only filaments their stock rule says to reorder.
         #[arg(long)]
         low: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum QueueCommand {
+    /// List the queue, next up first: place, model, prints left.
+    List,
+    /// Queue a model (or update its entry when it is queued).
+    Add {
+        /// The model's id.
+        model: String,
+        /// How many to print (1 to 99).
+        #[arg(long, default_value_t = 1)]
+        amount: u32,
+        /// Put it first instead of at the end.
+        #[arg(long)]
+        next: bool,
     },
 }
 
@@ -113,6 +133,11 @@ const EXIT_BENCH_REFINGERPRINTED: u8 = 2;
 
 /// Exit code for a scan stopped with Ctrl-C (128 + SIGINT).
 const EXIT_CANCELLED: u8 = 130;
+
+/// mimalloc returns memory freed after a scan to the OS; glibc kept it in
+/// per-thread arenas (#222). Safe: the crate implements `GlobalAlloc`.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -195,6 +220,30 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             }
         }
+        Command::Queue(QueueCommand::List) => {
+            // No grams or time printed: the cheap read, no 3MF opened.
+            for q in engine.queue_order().await? {
+                println!(
+                    "{}  {}  {} of {} left",
+                    q.place, q.hit.name, q.left, q.entry.wanted
+                );
+            }
+        }
+        Command::Queue(QueueCommand::Add {
+            model,
+            amount,
+            next,
+        }) => {
+            let id = printdex_core::ids::Uuid::parse_str(model.trim())
+                .map(ModelId)
+                .map_err(|_| anyhow::anyhow!("not a model id: {model}"))?;
+            let opts = QueueOptions {
+                wanted: amount,
+                place: if next { Place::Next } else { Place::End },
+                ..QueueOptions::default()
+            };
+            engine.queue_add(id, &opts).await?;
+        }
         Command::Bench(_) => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
@@ -205,6 +254,7 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
         BenchCommand::Gen { dir, parts, seed } => {
             let r = bench::r#gen::generate(&dir, &bench::r#gen::GenSpec { parts, seed })?;
             println!("models: {}", r.models);
+            println!("model_folders: {}", r.model_dirs);
             println!("parts: {}", r.parts);
             println!("assets: {}", r.assets);
             println!("bytes: {}", r.bytes);
@@ -236,9 +286,16 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
             println!("search_p95_us: {}", r.search_p95_us);
             println!("search_max_us: {}", r.search_max_us);
             println!("queries: {}", r.queries);
+            println!("search_broad_p95_us: {}", r.search_broad_p95_us);
+            println!("search_specific_p95_us: {}", r.search_specific_p95_us);
+            println!("chip_ms: {}", r.chip_ms);
             if idle_secs > 0 {
+                println!("settle_ms: {}", r.settle_ms);
                 println!("idle_cpu_pct: {:.2}", r.idle_cpu_pct);
             }
+            println!("rss_scan_mb: {}", r.rss_scan_mb);
+            println!("rss_scan_peak_mb: {}", r.rss_scan_peak_mb);
+            println!("rss_rescan_peak_mb: {}", r.rss_rescan_peak_mb);
             println!("rss_mb: {}", r.rss_mb);
             if let Some(path) = report {
                 std::fs::write(&path, serde_json::to_string_pretty(&r)?)?;

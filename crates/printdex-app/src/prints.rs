@@ -2,7 +2,8 @@
 //! print" form and attempt photos. The engine stores everything; this keeps
 //! the form and what is expanded or being confirmed.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use iced::Task;
 use iced::widget::{operation, text_editor};
 use printdex_core::{
     Adhesion, AttemptId, AttemptResult, CoreError, Engine, FilamentId, ModelId, PhotoId,
-    PrefillRow, SpoolId, Supports,
+    PrefillRow, QueueLine, SpoolId, Supports,
 };
 
 use crate::app::{App, Message, Screen};
@@ -87,6 +88,11 @@ pub enum Input {
 #[derive(Debug, Default)]
 pub struct PrintsUi {
     pub form: Option<LogForm>,
+    /// The model the open form is for.
+    form_for: Option<ModelId>,
+    /// A new log closed with something in it, per model: Log a print on
+    /// that model picks it up again.
+    pub draft: Option<(ModelId, LogForm)>,
     /// The form is saving.
     pub saving: bool,
     /// Every attempt is shown, not just the latest ones.
@@ -101,16 +107,90 @@ pub struct PrintsUi {
     toast_seq: u64,
     /// The attempt just saved, marked for a moment.
     pub fresh: Option<AttemptId>,
+    /// The file shown for each photo: a bounded display copy, or the photo
+    /// itself when small.
+    pub photo_display: HashMap<PathBuf, PathBuf>,
+    /// Photos whose display file was asked for (loading, done or failed).
+    photo_requested: HashSet<PathBuf>,
+    /// Photos whose display file failed: asked for again when the view
+    /// changes (another model, or the form opens or closes).
+    photo_failed: HashSet<PathBuf>,
+    /// The view the photos were last asked for in: open model, form open.
+    photo_view: Option<(Option<ModelId>, bool)>,
+    /// Where Save (or Back) goes after a log started on another screen.
+    pub return_to: Option<Screen>,
+    /// Where Back goes from a model opened from another screen (the
+    /// queue page). Unlike `return_to`, Save stays on the model.
+    pub back_to: Option<Screen>,
+    /// The log form opens once this model's data is read.
+    log_pending: Option<ModelId>,
+}
+
+impl PrintsUi {
+    /// Which of the `wanted` photos (on screen in `view`) to ask the
+    /// engine for: those not asked for yet. A failed photo is asked for
+    /// again once the view changes.
+    fn photos_to_request(
+        &mut self,
+        view: (Option<ModelId>, bool),
+        wanted: Vec<PathBuf>,
+    ) -> Vec<PathBuf> {
+        if self.photo_view != Some(view) {
+            self.photo_view = Some(view);
+            for p in self.photo_failed.drain() {
+                self.photo_requested.remove(&p);
+            }
+        }
+        wanted
+            .into_iter()
+            .filter(|p| self.photo_requested.insert(p.clone()))
+            .collect()
+    }
+
+    /// Records the display file for `photo`, or that it failed.
+    fn photo_shown(&mut self, photo: PathBuf, shown: Option<PathBuf>) {
+        match shown {
+            Some(shown) => {
+                self.photo_failed.remove(&photo);
+                self.photo_display.insert(photo, shown);
+            }
+            None => {
+                self.photo_failed.insert(photo);
+            }
+        }
+    }
+
+    /// The file to show for `photo`, once it is ready; `None` while it
+    /// loads or when it can't be shown.
+    pub fn shown_photo(&self, photo: &Path) -> Option<&Path> {
+        self.photo_display.get(photo).map(PathBuf::as_path)
+    }
 }
 
 impl PrintsUi {
     /// Closes the form and inline prompts.
     pub fn reset(&mut self) {
-        self.form = None;
-        self.saving = false;
+        self.close_form();
+        self.return_to = None;
+        self.back_to = None;
+        self.log_pending = None;
         self.confirm_delete = None;
         self.note_for = None;
         self.show_all = false;
+    }
+
+    /// Closes the form. A new log with something in it stays as the
+    /// draft of its model; returns whether it did.
+    pub fn close_form(&mut self) -> bool {
+        self.saving = false;
+        let form = self.form.take();
+        match (form, self.form_for.take()) {
+            (Some(f), Some(id)) if f.mode == FormMode::Log && f.has_input() => {
+                self.draft = Some((id, f));
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Whether Esc has something to close.
@@ -137,6 +217,13 @@ impl PrintsUi {
 #[derive(Clone, Debug)]
 pub enum Pr {
     OpenLog,
+    /// Opens the model with "Log a print" open (once its data is read);
+    /// Save, and Back, return to `Screen` (the print queue).
+    LogFrom(ModelId, Screen),
+    /// The model's queue line for the open form.
+    QueueLine(ModelId, Option<QueueLine>),
+    /// "Takes one off the queue" flipped.
+    QueueOn(bool),
     OpenEdit(AttemptId),
     OpenRecipe,
     /// The recipe editor, showing one part's settings.
@@ -157,6 +244,10 @@ pub enum Pr {
     RemoveRecipeNote(usize),
     PickPhotos,
     PhotosPicked(Vec<PathBuf>),
+    /// The picked photos that can be stored, and the first refusal.
+    PhotosChecked(Vec<PathBuf>, Option<Arc<CoreError>>),
+    /// The display file for a photo, or `None` when it can't be shown.
+    PhotoShown(PathBuf, Option<PathBuf>),
     RemovePendingPhoto(usize),
     /// A file dropped on the window.
     FileDropped(PathBuf),
@@ -179,6 +270,8 @@ pub enum Pr {
     Unmark(AttemptId),
     /// Spool rows worked out from the sliced file and the drawer.
     Prefill(Vec<PrefillRow>),
+    /// The duration to start a new log with, and where it comes from.
+    DurationPrefill(Option<(u32, printdex_core::DurationSource)>),
     SpoolPick(usize, SpoolId),
     SpoolGrams(usize, String),
     AddSpoolRow,
@@ -241,13 +334,132 @@ impl App {
         names
     }
 
+    /// Asks the engine for the display file of every photo on screen (the
+    /// open model's attempts and the form's picked photos) not asked for
+    /// yet.
+    pub fn request_photos(&mut self) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let id = self.open_model_id();
+        let view = (id, self.prints.form.is_some());
+        let mut wanted: Vec<PathBuf> = Vec::new();
+        if let Some((_, data)) = self.org.data.as_ref().filter(|(m, _)| Some(*m) == id) {
+            for a in &data.attempts {
+                wanted.extend(a.photos.iter().map(|p| p.path.clone()));
+            }
+        }
+        if let Some(form) = &self.prints.form {
+            wanted.extend(form.photos.iter().cloned());
+        }
+        let tasks: Vec<_> = self
+            .prints
+            .photos_to_request(view, wanted)
+            .into_iter()
+            .map(|path| {
+                let engine = engine.clone();
+                Task::perform(
+                    async move {
+                        let shown = engine.photo_display(&path).await;
+                        if let Err(e) = &shown {
+                            tracing::debug!(path = %path.display(), error = %e, "photo not shown");
+                        }
+                        (path, shown.ok())
+                    },
+                    |(path, shown)| Message::Prints(Pr::PhotoShown(path, shown)),
+                )
+            })
+            .collect();
+        Task::batch(tasks)
+    }
+
+    /// Closes the form (Esc or ×); a new log with something in it is kept
+    /// as a draft, and a toast says so.
+    pub fn close_log_form(&mut self) -> Task<Message> {
+        if !self.prints.close_form() {
+            return Task::none();
+        }
+        self.prints.toast_seq += 1;
+        let seq = self.prints.toast_seq;
+        self.prints.toast = Some(t("log-draft-kept"));
+        Task::perform(tokio::time::sleep(TOAST), move |()| {
+            Message::Prints(Pr::HideToast(seq))
+        })
+    }
+
+    /// Reads the queue line for a log of `parts` of `id` (empty: the
+    /// whole model).
+    pub fn load_queue_line(&self, id: ModelId, parts: Vec<String>) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                engine.queue_line(id, &parts).await.unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "could not read the queue line");
+                    None
+                })
+            },
+            move |line| Message::Prints(Pr::QueueLine(id, line)),
+        )
+    }
+
+    /// The queue changed: the open form's line follows (its counts).
+    pub fn reload_queue_line(&self) -> Task<Message> {
+        let (Some(id), Some(f)) = (self.prints.form_for, &self.prints.form) else {
+            return Task::none();
+        };
+        let parts = match f.mode {
+            FormMode::Log => Vec::new(),
+            FormMode::Edit(a) => self
+                .org
+                .data_for(id)
+                .and_then(|d| d.attempts.iter().find(|x| x.id == a))
+                .map(|a| a.parts.clone())
+                .unwrap_or_default(),
+            FormMode::Recipe => return Task::none(),
+        };
+        self.load_queue_line(id, parts)
+    }
+
+    /// The model's data arrived: a log asked for from another screen
+    /// opens now.
+    pub fn data_arrived(&mut self, id: ModelId, found: bool) -> Task<Message> {
+        if self.prints.log_pending != Some(id) {
+            return Task::none();
+        }
+        self.prints.log_pending = None;
+        if found {
+            self.update(Message::Prints(Pr::OpenLog))
+        } else {
+            Task::none()
+        }
+    }
+
     /// Loads printer names for suggestions.
     pub fn load_printers(&self) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
         Task::perform(
-            async move { engine.printers().await.unwrap_or_default() },
+            async move {
+                // Added printers first, then names from the print log.
+                let mut names: Vec<String> = engine
+                    .maintenance()
+                    .await
+                    .map(|m| m.printers.into_iter().map(|p| p.printer.name).collect())
+                    .unwrap_or_default();
+                for n in engine.printers().await.unwrap_or_default() {
+                    let key = printdex_core::maintenance::name_key(&n);
+                    if !names
+                        .iter()
+                        .any(|x| printdex_core::maintenance::name_key(x) == key)
+                    {
+                        names.push(n);
+                    }
+                }
+                names
+            },
             |p| Message::Prints(Pr::Printers(p)),
         )
     }
@@ -263,6 +475,12 @@ impl App {
                 let recipe = data.and_then(|d| d.recipe.as_ref());
                 let msg_is_log = matches!(msg, Pr::OpenLog);
                 let form = match msg {
+                    Pr::OpenLog if self.prints.draft.as_ref().is_some_and(|(m, _)| *m == id) => {
+                        let Some((_, draft)) = self.prints.draft.take() else {
+                            return Task::none();
+                        };
+                        draft
+                    }
                     Pr::OpenLog => {
                         let last = data
                             .and_then(|d| d.attempts.first())
@@ -284,29 +502,74 @@ impl App {
                     }
                     _ => LogForm::recipe(recipe, &self.part_names(id)),
                 };
+                let attempt_parts = match form.mode {
+                    FormMode::Edit(a) => data
+                        .and_then(|d| d.attempts.iter().find(|x| x.id == a))
+                        .map(|a| a.parts.clone()),
+                    FormMode::Log => Some(Vec::new()),
+                    FormMode::Recipe => None,
+                };
+                let line = match attempt_parts {
+                    Some(parts) => self.load_queue_line(id, parts),
+                    None => Task::none(),
+                };
                 self.org.cancel_edits();
                 self.prints.confirm_delete = None;
                 self.prints.note_for = None;
+                // Edits and the recipe start in their first field; a new log
+                // starts with nothing focused, so S, P and F pick the outcome.
+                let focus = if form.mode == FormMode::Log {
+                    Task::none()
+                } else {
+                    operation::focus(printer_input_id())
+                };
                 self.prints.form = Some(form);
+                self.prints.form_for = Some(id);
                 self.motion.panel_opened(std::time::Instant::now());
                 let prefill = match (msg_is_log, self.engine.clone()) {
-                    (true, Some(engine)) => Task::perform(
-                        async move { engine.usage_prefill(id, &[]).await.unwrap_or_default() },
-                        |rows| Message::Prints(Pr::Prefill(rows)),
-                    ),
+                    (true, Some(engine)) => {
+                        let e2 = engine.clone();
+                        Task::batch([
+                            Task::perform(
+                                async move { engine.usage_prefill(id, &[]).await.unwrap_or_default() },
+                                |rows| Message::Prints(Pr::Prefill(rows)),
+                            ),
+                            Task::perform(
+                                async move { e2.duration_estimate(id, &[]).await.ok().flatten() },
+                                |d| Message::Prints(Pr::DurationPrefill(d)),
+                            ),
+                        ])
+                    }
                     _ => Task::none(),
                 };
-                Task::batch([
-                    self.load_printers(),
-                    operation::focus(printer_input_id()),
-                    prefill,
-                ])
+                Task::batch([self.load_printers(), focus, prefill, line])
             }
-            Pr::Close => {
-                self.prints.form = None;
-                self.prints.saving = false;
+            Pr::LogFrom(id, back) => {
+                let open = self.update(Message::OpenModel(id));
+                self.prints.return_to = Some(back);
+                if self.org.data_for(id).is_some() {
+                    return Task::batch([open, self.update(Message::Prints(Pr::OpenLog))]);
+                }
+                // The form prefills from the recipe: wait for it.
+                self.prints.log_pending = Some(id);
+                open
+            }
+            Pr::QueueLine(id, line) => {
+                if self.prints.form_for == Some(id)
+                    && let Some(f) = &mut self.prints.form
+                    && f.mode != FormMode::Recipe
+                {
+                    f.set_queue(line);
+                }
                 Task::none()
             }
+            Pr::QueueOn(on) => {
+                if let Some(f) = &mut self.prints.form {
+                    f.toggle_queue(on);
+                }
+                Task::none()
+            }
+            Pr::Close => self.close_log_form(),
             Pr::Scope(scope) => {
                 if let Some(f) = &mut self.prints.form
                     && let Err(e) = f.select_scope(scope)
@@ -325,7 +588,7 @@ impl App {
                 if let Some(f) = &mut self.prints.form
                     && f.mode != FormMode::Recipe
                 {
-                    f.outcome = Some(o);
+                    f.set_outcome(o);
                     if f.error
                         .as_ref()
                         .is_some_and(|(field, _)| *field == Field::Outcome)
@@ -358,6 +621,9 @@ impl App {
                         Input::NewNote => &mut f.new_note,
                     };
                     *slot = value;
+                    if field == Input::Duration {
+                        f.duration_from = None;
+                    }
                     f.error = None;
                 }
                 Task::none()
@@ -365,6 +631,12 @@ impl App {
             Pr::Notes(action) => {
                 if let Some(f) = &mut self.prints.form {
                     f.notes.perform(action);
+                }
+                Task::none()
+            }
+            Pr::DurationPrefill(d) => {
+                if let Some(f) = &mut self.prints.form {
+                    f.apply_duration(d);
                 }
                 Task::none()
             }
@@ -471,10 +743,35 @@ impl App {
                 },
                 |p| Message::Prints(Pr::PhotosPicked(p)),
             ),
-            Pr::PhotosPicked(paths) => {
+            // Checked as soon as they are picked, so a photo that is too
+            // large is refused here, not on Save (#208).
+            Pr::PhotosPicked(paths) => Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let mut ok = Vec::new();
+                        let mut refused = None;
+                        for p in paths {
+                            match printdex_core::photos::check_photo(&p) {
+                                Ok(()) => ok.push(p),
+                                Err(e) => {
+                                    refused.get_or_insert(Arc::new(e));
+                                }
+                            }
+                        }
+                        (ok, refused)
+                    })
+                    .await
+                    .unwrap_or_default()
+                },
+                |(ok, refused)| Message::Prints(Pr::PhotosChecked(ok, refused)),
+            ),
+            Pr::PhotosChecked(paths, refused) => {
                 if let Some(f) = &mut self.prints.form
                     && f.mode != FormMode::Recipe
                 {
+                    if let Some(err) = refused.as_deref().and_then(crate::log_form::error_message) {
+                        f.error = Some(err);
+                    }
                     for p in paths {
                         if !f.photos.contains(&p) && f.photos.len() < printdex_core::db::MAX_PHOTOS
                         {
@@ -502,14 +799,25 @@ impl App {
             Pr::Saved(Ok(saved)) => {
                 self.prints.saving = false;
                 self.prints.form = None;
+                self.prints.form_for = None;
                 let Some((attempt, toast)) = saved else {
                     return Task::none();
+                };
+                // Logged from the queue: back to it (the toast still says
+                // it was saved).
+                let back = match self.prints.return_to.take() {
+                    Some(screen) => self.leave_model(screen),
+                    None => Task::none(),
                 };
                 self.prints.fresh = Some(attempt);
                 self.prints.toast_seq += 1;
                 let seq = self.prints.toast_seq;
                 self.prints.toast = Some(toast);
                 Task::batch([
+                    back,
+                    // The print may have brought maintenance due.
+                    self.load_printers_page(),
+                    self.check_newly_due(),
                     Task::perform(tokio::time::sleep(TOAST), move |()| {
                         Message::Prints(Pr::HideToast(seq))
                     }),
@@ -584,6 +892,10 @@ impl App {
                 })
             }
             Pr::RemovePhoto(p) => run(engine, move |e| async move { e.remove_photo(p).await }),
+            Pr::PhotoShown(path, shown) => {
+                self.prints.photo_shown(path, shown);
+                Task::none()
+            }
             Pr::OpenPhoto(path) => crate::app::launch(move || opener::open(&path)),
             Pr::Printers(p) => {
                 self.prints.printers = p;
@@ -705,6 +1017,55 @@ pub fn has_error(form: &LogForm, field: Field) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_new_log_with_input_stays_as_a_draft() {
+        use crate::log_form::LogForm;
+        let id = ModelId::new();
+        // Nothing typed: closing loses nothing, so no draft.
+        let mut ui = PrintsUi {
+            form: Some(LogForm::log(None, None)),
+            form_for: Some(id),
+            ..PrintsUi::default()
+        };
+        assert!(!ui.close_form());
+        assert!(ui.draft.is_none());
+        // An outcome picked: kept for that model.
+        let mut f = LogForm::log(None, None);
+        f.outcome = Some(AttemptResult::Failed);
+        ui.form = Some(f);
+        ui.form_for = Some(id);
+        assert!(ui.close_form());
+        assert_eq!(ui.draft.as_ref().map(|(m, _)| *m), Some(id));
+        assert!(ui.form.is_none());
+    }
+
+    #[test]
+    fn failed_photo_is_asked_again_when_the_view_changes() {
+        let mut ui = PrintsUi::default();
+        let (a, b) = (PathBuf::from("a.png"), PathBuf::from("b.png"));
+        let m = Some(ModelId::new());
+        let view = (m, false);
+        assert_eq!(
+            ui.photos_to_request(view, vec![a.clone(), b.clone()]),
+            vec![a.clone(), b.clone()]
+        );
+        ui.photo_shown(a.clone(), Some(PathBuf::from("a-shown.jpg")));
+        ui.photo_shown(b.clone(), None);
+        assert_eq!(ui.shown_photo(&a), Some(Path::new("a-shown.jpg")));
+        assert_eq!(ui.shown_photo(&b), None);
+        // Same view: nothing again (no retry loop on every message).
+        assert!(
+            ui.photos_to_request(view, vec![a.clone(), b.clone()])
+                .is_empty()
+        );
+        // The form opens: only the failed one is asked again.
+        assert_eq!(
+            ui.photos_to_request((m, true), vec![a.clone(), b.clone()]),
+            vec![b.clone()]
+        );
+        assert!(ui.photos_to_request((m, true), vec![a, b]).is_empty());
+    }
+
     fn tried(result: AttemptResult) -> printdex_core::Attempt {
         printdex_core::Attempt {
             id: AttemptId::new(),
@@ -718,6 +1079,7 @@ mod tests {
             number: 1,
             updated_at: 0,
             spools: vec![],
+            queue_count: false,
         }
     }
 

@@ -1,5 +1,6 @@
 //! Small pieces shared by several views.
 
+use super::anim::Slide;
 use super::focus::button;
 use iced::widget::{Space, container, row, text};
 use iced::{Alignment, Element, Length};
@@ -106,6 +107,8 @@ pub fn hairline<'a>(p: Palette) -> Element<'a, Message> {
 }
 
 /// A segmented control: one button per option, the active one washed.
+/// The wash is one indicator that slides to the picked segment.
+#[track_caller]
 pub fn segmented<'a, T: Copy + PartialEq + 'a>(
     p: Palette,
     options: &[(T, Option<Icon>, Option<String>)],
@@ -113,6 +116,7 @@ pub fn segmented<'a, T: Copy + PartialEq + 'a>(
     on_pick: impl Fn(T) -> Message + 'a,
 ) -> Element<'a, Message> {
     let mut r = row![].spacing(theme::S1);
+    let index = options.iter().position(|(v, _, _)| *v == active);
     for (value, icon, label) in options.iter().cloned() {
         let is_active = value == active;
         let color = if is_active { p.t.accent_ink } else { p.n.ink_2 };
@@ -127,12 +131,12 @@ pub fn segmented<'a, T: Copy + PartialEq + 'a>(
             button(content)
                 .height(theme::CONTROL_HEIGHT - 6.0)
                 .padding([4.0, theme::S4])
-                .style(move |_, status| p.segment(is_active, status))
+                .style(move |_, status| p.segment_over_indicator(is_active, status))
                 .radius(theme::RADIUS_CONTROL - 3.0)
                 .on_press(on_pick(value)),
         );
     }
-    container(r)
+    container(Slide::new(r, index, p.segment_indicator()))
         .padding(2)
         .height(theme::CONTROL_HEIGHT)
         .style(move |_| p.segmented())
@@ -152,4 +156,57 @@ pub fn ghost_icon<'a>(p: Palette, icon: Icon, label: String, msg: Message) -> El
         iced::widget::tooltip::Position::Top,
     )
     .into()
+}
+
+/// "Library › Folder › Folder" with every segment a link to that scope.
+/// `path` is a folder relative to the library root ("" for the root).
+pub fn crumbs<'a>(
+    p: Palette,
+    library: printdex_core::LibraryId,
+    library_name: String,
+    path: &str,
+) -> Element<'a, Message> {
+    use printdex_core::Scope;
+    let link = move |label: String, scope: Scope| {
+        button(text(label).size(theme::SIZE_CAPTION))
+            .padding([1.0, theme::S2])
+            .style(move |_, status| p.button_ghost(status))
+            .on_press(Message::SelectScope(scope))
+    };
+    let mut r = row![
+        icons::icon(Icon::Folder, theme::ICON_DENSE, p.n.ink_3),
+        link(library_name, Scope::Library(library)),
+    ]
+    .spacing(theme::S1)
+    .align_y(Alignment::Center);
+    let mut end = 0;
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        end = path[end..].find(seg).map_or(end, |i| end + i) + seg.len();
+        r = r
+            .push(icons::icon(Icon::Chevron, theme::ICON_CHIP, p.n.ink_3))
+            .push(link(
+                seg.to_owned(),
+                Scope::Folder(library, path[..end].to_owned()),
+            ));
+    }
+    r.into()
+}
+
+/// The way back from a screen above the library: "‹ All models".
+pub fn back_button<'a>(p: Palette, label: String) -> Element<'a, Message> {
+    with_tip(
+        p,
+        button(
+            row![
+                icons::icon(Icon::ChevronLeft, theme::ICON_DENSE, p.n.ink_2),
+                text(label).size(theme::SIZE_CAPTION),
+            ]
+            .spacing(theme::S2)
+            .align_y(Alignment::Center),
+        )
+        .padding([3.0, theme::S3])
+        .style(move |_, status| p.button_ghost(status))
+        .on_press(Message::Back),
+        t("model-back-tip"),
+    )
 }

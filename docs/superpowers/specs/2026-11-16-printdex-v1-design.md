@@ -72,6 +72,7 @@ All entities have a stable UUID (v7) so future sync and import can merge records
 - **Library** — a root folder the user added. Fields: id, path, display name, kind hint (local / removable / network, auto-detected, user-overridable), sidecar mode (on/off), last full scan.
 - **Model** — one folder inside a library, or a loose file that becomes its own model. Fields: id, library id, relative path, name (defaults to folder name), notes (Markdown), source (site + URL, optional), cover (chosen image or part thumbnail), derived print status (never printed / printed OK / failed / mixed), tags, collections.
   - *Model boundary rule:* a folder that directly contains printable files is a model; its subfolders' printable files are parts of the same model (common "STLs/", "supported/", "unsupported/" layouts). A loose printable file in a folder that also contains other model folders becomes a single-file model. The scanner's heuristics should be overridable per folder ("split into separate models" / "merge into parent").
+  - *Project files (Max, 2026-12-02):* a folder that would be a model but holds a 3MF is not one: each 3MF is its own model instead, and so is every other printable file in it. Files in the same folder with the same name (ignoring case) and another printable extension are one part saved in several formats and belong to one single-file model, whose own file is the 3MF, else the STL, else the OBJ. Rename, move and trash take all of its files.
 - **Part** — each printable file (STL, 3MF, OBJ) in a model. *(Claude's call)* One part per file, even for multi-object/multi-plate 3MFs; the objects/plates inside a 3MF are stored as read-only sub-info (name, dimensions) for display, and attempts link to the file. Fields: id, model id, relative path, size, mtime, fingerprint, dimensions (x/y/z mm), triangle count, thumbnail ref.
 - **Asset** — non-printable files in a model (images, PDFs, readmes, licenses). Images are candidates for the cover.
 - **Tag** — flat, free-form, case-insensitive, autocomplete. Many-to-many with Model.
@@ -110,7 +111,7 @@ All entities have a stable UUID (v7) so future sync and import can merge records
 
 **Change detection**: `notify` file watching on local disks; network shares get a periodic incremental rescan (interval configurable) plus a manual Refresh. Removable/network libraries that are offline show as "offline" with data intact.
 
-**Thumbnails**: priority queue fed by what's on screen; order of preference: 3MF embedded thumbnail → image in the model folder (for model cover) → headless wgpu render. Rendered once per fingerprint, cached locally.
+**Thumbnails**: priority queue fed by what's on screen; order of preference: image in the model folder (for model cover) → headless wgpu render (3MF embedded pictures are not used, Max 2026-12-02). Rendered once per fingerprint, cached locally.
 
 **3D preview**: streaming parse on a worker, decimate above a triangle threshold for interaction, orbit/pan/zoom, show dimensions. Full-resolution optional.
 
@@ -142,7 +143,7 @@ Keyboard-first: global search shortcut, arrow-key grid navigation, quick tag ent
   - License: **GPL-3.0** (set by Max in the repo). Dependencies must be GPL-3.0-compatible (MIT/Apache-2.0/BSD/Zlib/MPL-2.0/LGPL/GPL ok), enforced with `cargo-deny` in CI. *(Claude's note)* Since closed-source later isn't ruled out, Max should stay able to relicense: either keep copyright of outside contributions covered (e.g. a CLA/DCO-with-relicense clause) or accept that relicensing needs every contributor's consent; prefer permissive dependencies where a choice exists.
   - *(Claude's call)* Milestones, each shippable to Max for daily use:
     1. Libraries, scanner, fingerprinting, SQLite + FTS search, plain virtualized grid, model view with file list.
-    2. Thumbnails (embedded → folder image → wgpu render) and 3D preview.
+    2. Thumbnails (folder image → wgpu render) and 3D preview.
     3. Tags, collections, notes, source, recipe, print log, sidecars.
     4. NAS hardening (offline libraries, periodic rescan, move detection), file actions with trash + undo, performance pass against §7 targets.
     5. Backup & restore (added 2026-11-16; see the backup design). MVP ships after milestone 5.

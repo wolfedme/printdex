@@ -61,6 +61,7 @@ icon_files! {
     Undo => "undo-2.svg",
     App => "app-window.svg",
     ChevronDown => "chevron-down.svg",
+    ChevronLeft => "chevron-left.svg",
     Backup => "archive.svg",
     Sync => "arrow-left-right.svg",
     Lock => "lock.svg",
@@ -71,6 +72,19 @@ icon_files! {
     UsedUp => "circle-slash.svg",
     OnHand => "archive-restore.svg",
     Adjust => "diff.svg",
+    Minimize => "minus.svg",
+    Maximize => "square.svg",
+    Restore => "copy.svg",
+    Star => "star.svg",
+    StarFilled => "star-filled.svg",
+    ListPlus => "list-plus.svg",
+    Grip => "grip-vertical.svg",
+    Clock => "clock.svg",
+    ArrowUp => "arrow-up.svg",
+    ArrowDown => "arrow-down.svg",
+    Skip => "skip-forward.svg",
+    Printer => "printer.svg",
+    Wrench => "wrench.svg",
 }
 
 /// `icon` at `size` px, tinted `color`.
@@ -78,7 +92,12 @@ pub fn icon<'a>(icon: Icon, size: f32, color: Color) -> Svg<'a> {
     Svg::new(svg::Handle::from_memory(icon.bytes()))
         .width(size)
         .height(size)
-        .style(move |_theme, _status| svg::Style { color: Some(color) })
+        // The tint is drawn opaque and the colour's alpha becomes the
+        // icon's opacity, so icons fade with what they sit in.
+        .opacity(color.a)
+        .style(move |_theme, _status| svg::Style {
+            color: Some(Color { a: 1.0, ..color }),
+        })
 }
 
 /// The neutral-ramp placeholder model shown until previews exist (milestone 2).

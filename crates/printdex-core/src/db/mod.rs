@@ -5,13 +5,16 @@ pub(crate) mod filament;
 pub mod file_ops;
 mod files;
 mod libraries;
+pub mod maintenance;
 mod missing;
 mod models;
 pub(crate) mod numbers;
 pub(crate) mod organize;
 mod prints;
+pub(crate) mod queue;
 mod search;
 mod sidecars;
+mod skips;
 pub(crate) mod sync;
 mod thumbs;
 
@@ -43,6 +46,7 @@ pub(crate) fn index_to_db(v: usize) -> i64 {
 }
 
 pub use files::KnownFile;
+pub(crate) use files::KnownModel;
 pub use libraries::{ChangeMode, Library, LibraryKind};
 pub use missing::{MISSING_GRACE_MS, Purged};
 pub use models::{AssetInfo, ModelDetail, PartInfo};
@@ -50,10 +54,11 @@ pub use numbers::{NumberQuery, format_number, parse_number_query};
 pub use organize::Organize;
 pub use prints::MAX_PHOTOS;
 pub use search::{
-    ModelHit, RecipeFacts, Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats, WEEK_MS,
-    to_fts_query,
+    FolderCount, ModelHit, RecipeFacts, Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats,
+    WEEK_MS, to_fts_query,
 };
 pub use sidecars::{SidecarState, SidecarTarget};
+pub use skips::SkippedFile;
 pub use sync::{DeviceRow, EditEntry, FieldRow, SpaceKind, SpaceRow};
 pub use thumbs::{
     IMAGE_EXTENSIONS, ImageSource, ModelSources, PartSource, ramp as preview_ramp, render_material,
@@ -66,6 +71,20 @@ pub struct Db {
     reader: SqlitePool,
     /// Where attempt photos live: `photos/` next to the database.
     photo_dir: PathBuf,
+    /// The database file, which a full-disk error names.
+    path: PathBuf,
+    /// Write transactions begun so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    write_txs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Statements the scan's write path ran so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    write_stmts: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Rows scans loaded so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    scan_rows: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Times `apply_scan` was entered (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    scan_applies: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Db {
@@ -78,12 +97,27 @@ impl Db {
     /// the pools are closed again on failure, so their closing can't
     /// checkpoint either (only the last connection to close does).
     pub async fn open(path: &Path) -> Result<Db> {
-        let guard = if path.exists() {
+        Db::open_with(path, SqliteJournalMode::Wal).await
+    }
+
+    /// Like [`Db::open`], with the journal `mode` chosen by the caller (see
+    /// [`journal_mode_for`]). Switching a WAL database to another mode
+    /// needs every other connection closed, so the pre-check connection is
+    /// released first when `mode` isn't WAL (the pre-check has passed by
+    /// then, and the switch itself runs on the writer connection).
+    pub async fn open_with(path: &Path, mode: SqliteJournalMode) -> Result<Db> {
+        let mut guard = if path.exists() {
             Some(check_existing(path).await?)
         } else {
             None
         };
-        let opened = Db::open_pools(path).await;
+        if mode != SqliteJournalMode::Wal
+            && let Some(g) = guard.take()
+        {
+            use sqlx::Connection;
+            let _ = g.close().await;
+        }
+        let opened = Db::open_pools(path, mode).await;
         if let Some(guard) = guard {
             use sqlx::Connection;
             let _ = guard.close().await;
@@ -91,11 +125,17 @@ impl Db {
         opened
     }
 
-    async fn open_pools(path: &Path) -> Result<Db> {
+    async fn open_pools(path: &Path, mode: SqliteJournalMode) -> Result<Db> {
         let base = SqliteConnectOptions::from_str("sqlite://")?
             .filename(path)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
+            .journal_mode(mode)
+            // NORMAL is safe only with WAL; in rollback-journal mode (a
+            // share) a commit cut off at the wrong moment can corrupt.
+            .synchronous(if mode == SqliteJournalMode::Wal {
+                SqliteSynchronous::Normal
+            } else {
+                SqliteSynchronous::Full
+            })
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5));
 
@@ -125,6 +165,15 @@ impl Db {
             writer,
             reader,
             photo_dir,
+            path: path.to_path_buf(),
+            #[cfg(any(test, feature = "test-support"))]
+            write_txs: std::sync::Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            write_stmts: std::sync::Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            scan_rows: std::sync::Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            scan_applies: std::sync::Arc::default(),
         };
         let ready = async {
             // Parts from before path materials were stored (migration 0009).
@@ -146,14 +195,102 @@ impl Db {
         &self.writer
     }
 
+    /// Begins a transaction on the writer. Every write transaction starts
+    /// here.
+    pub(crate) async fn begin_write(
+        &self,
+    ) -> std::result::Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.write_txs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.writer.begin().await
+    }
+
+    /// Write transactions begun on this database so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_transactions(&self) -> u64 {
+        self.write_txs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Notes `n` statements run by the scan's write path (counted in tests).
+    #[inline]
+    pub(crate) fn note_statements(&self, n: u64) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.write_stmts
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = n;
+    }
+
+    /// Statements the scan's write path ran on this database so far (tests).
+    /// Counted: `apply_scan`'s row writes, `fill_path_materials` and
+    /// `assign_numbers`; nothing else (not sidecar imports or skips).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_statements(&self) -> u64 {
+        self.write_stmts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Notes `n` rows a scan loaded (counted in tests).
+    #[inline]
+    pub(crate) fn note_rows(&self, n: usize) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.scan_rows
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = n;
+    }
+
+    /// Rows scans loaded from the database so far (tests). Counted: the
+    /// stored parts and assets, the models `apply_scan` loads and the
+    /// rows of the unchanged-rescan checks.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn rows_loaded(&self) -> u64 {
+        self.scan_rows.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Notes that `apply_scan` was entered (counted in tests).
+    #[inline]
+    pub(crate) fn note_apply(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.scan_applies
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Times `apply_scan` was entered so far (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scan_applies(&self) -> u64 {
+        self.scan_applies.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The folder attempt photos are stored in.
     pub fn photo_dir(&self) -> &Path {
         &self.photo_dir
     }
 
+    /// The database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `e` as [`classify_query_error`] sees it for this database: a full
+    /// disk becomes [`CoreError::DiskFull`] with the database file.
+    pub(crate) fn classify(&self, e: CoreError) -> CoreError {
+        classify_query_error(e, &self.path)
+    }
+
     /// The reader pool, so searches never wait behind a scan's writes.
     pub(crate) fn reader(&self) -> &SqlitePool {
         &self.reader
+    }
+}
+
+/// The journal mode for a data folder on `kind` of storage. WAL needs
+/// shared memory that SMB and NFS don't provide, so a network share gets
+/// the rollback journal; everything else keeps WAL.
+pub fn journal_mode_for(kind: LibraryKind) -> SqliteJournalMode {
+    match kind {
+        LibraryKind::Network => SqliteJournalMode::Delete,
+        LibraryKind::Local | LibraryKind::Removable => SqliteJournalMode::Wal,
     }
 }
 
@@ -240,7 +377,33 @@ fn sqlx_failure(e: &sqlx::Error, db: &Path) -> Option<fn(PathBuf) -> CoreError> 
 }
 
 fn io_failure(e: &std::io::Error) -> Option<fn(PathBuf) -> CoreError> {
-    (e.kind() == std::io::ErrorKind::StorageFull).then_some(CoreError::DiskFull)
+    match e.kind() {
+        std::io::ErrorKind::StorageFull => Some(CoreError::DiskFull),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            Some(CoreError::DataReadOnly)
+        }
+        _ => None,
+    }
+}
+
+/// What a failed query means for the user when the disk is full
+/// (`SQLITE_FULL`, or an I/O error of kind `StorageFull`):
+/// [`CoreError::DiskFull`] with `db`, the database file. Anything else is
+/// returned unchanged.
+pub(crate) fn classify_query_error(e: CoreError, db: &Path) -> CoreError {
+    let full = match &e {
+        CoreError::Db(sqlx::Error::Io(io)) => crate::fsx::is_storage_full(io),
+        CoreError::Db(sqlx::Error::Database(d)) => d
+            .code()
+            .and_then(|c| c.parse::<i32>().ok())
+            .is_some_and(|c| c & 0xff == SQLITE_FULL),
+        _ => false,
+    };
+    if full {
+        CoreError::DiskFull(db.to_path_buf())
+    } else {
+        e
+    }
 }
 
 // SQLite primary result codes (https://www.sqlite.org/rescode.html).
@@ -321,6 +484,26 @@ mod open_error_tests {
 
     fn db() -> PathBuf {
         PathBuf::from("/data/printdex.db")
+    }
+
+    #[test]
+    fn classify_maps_lock_setup_io_errors() {
+        use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, StorageFull};
+        for (kind, full) in [
+            (PermissionDenied, false),
+            (ReadOnlyFilesystem, false),
+            (StorageFull, true),
+        ] {
+            let e = CoreError::Io {
+                path: PathBuf::from("/data/locks"),
+                source: std::io::Error::from(kind),
+            };
+            match classify_open_error(e, &db()) {
+                CoreError::DiskFull(p) if full => assert_eq!(p, db()),
+                CoreError::DataReadOnly(p) if !full => assert_eq!(p, db()),
+                other => panic!("{kind:?} became {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -416,6 +599,47 @@ mod open_error_tests {
         );
     }
 
+    /// A real `SQLITE_FULL` from an insert (not from opening): the
+    /// database may not grow past two pages, like a disk with no room.
+    #[tokio::test]
+    async fn db_write_full_is_disk_full() {
+        use sqlx::{ConnectOptions, Connection};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("printdex.db");
+        let mut conn = SqliteConnectOptions::from_str("sqlite://")
+            .unwrap()
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE t (b BLOB)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA max_page_count = 2")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let err = sqlx::query("INSERT INTO t VALUES (zeroblob(100000))")
+            .execute(&mut conn)
+            .await
+            .unwrap_err();
+        let _ = conn.close().await;
+        let e = classify_query_error(CoreError::from(err), &path);
+        assert!(matches!(&e, CoreError::DiskFull(p) if *p == path), "{e:?}");
+        // Other query errors are left alone.
+        assert!(matches!(
+            classify_query_error(plain(), &path),
+            CoreError::Db(sqlx::Error::Database(_))
+        ));
+        let io = CoreError::Db(sqlx::Error::Io(std::io::ErrorKind::StorageFull.into()));
+        assert!(matches!(
+            classify_query_error(io, &path),
+            CoreError::DiskFull(_)
+        ));
+    }
+
     #[test]
     fn classify_leaves_other_errors() {
         let e = classify_open_error(CoreError::Cancelled, &db());
@@ -465,5 +689,44 @@ mod size_tests {
         assert_eq!(size_to_db(u64::MAX), i64::MAX);
         assert_eq!(size_to_db(7), 7);
         assert_eq!(index_to_db(3), 3);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_kind_uses_rollback_journal() {
+        assert_eq!(
+            journal_mode_for(LibraryKind::Network),
+            SqliteJournalMode::Delete
+        );
+        assert_eq!(journal_mode_for(LibraryKind::Local), SqliteJournalMode::Wal);
+        assert_eq!(
+            journal_mode_for(LibraryKind::Removable),
+            SqliteJournalMode::Wal
+        );
+    }
+
+    /// `synchronous = NORMAL` is safe only with WAL: in rollback-journal
+    /// mode (a share) a commit cut off at the wrong moment can corrupt
+    /// the database, so it is FULL there, on writer and readers alike.
+    #[tokio::test]
+    async fn rollback_journal_syncs_fully() {
+        let dir = tempfile::tempdir().unwrap();
+        for (kind, want) in [(LibraryKind::Network, 2), (LibraryKind::Local, 1)] {
+            let path = dir.path().join(format!("{kind:?}.db"));
+            let db = Db::open_with(&path, journal_mode_for(kind)).await.unwrap();
+            for pool in [&db.writer, &db.reader] {
+                let sync: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                assert_eq!(sync, want, "{kind:?}");
+            }
+            db.reader.close().await;
+            db.writer.close().await;
+        }
     }
 }

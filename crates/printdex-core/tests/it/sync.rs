@@ -9,8 +9,8 @@ use printdex_core::backup::secrets::Store;
 use printdex_core::backup::{Target, TargetSecrets};
 use printdex_core::sync::library_space_dir;
 use printdex_core::{
-    AttemptResult, CoreError, Engine, Library, ModelId, NewAttempt, PrintSettings, Recipe,
-    SyncError,
+    AttemptResult, CoreError, Engine, Library, ModelId, NewAttempt, Place, PrintSettings,
+    QueueOptions, Recipe, SyncError,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -91,14 +91,26 @@ struct OwnCopies {
 
 impl OwnCopies {
     async fn new(passphrase: &str) -> OwnCopies {
+        OwnCopies::staggered(passphrase, [None, None]).await
+    }
+
+    /// Like [`OwnCopies::new`], with one file per install (`late`: A's,
+    /// B's) added by a second scan, so its model gets a later local id.
+    async fn staggered(passphrase: &str, late: [Option<&str>; 2]) -> OwnCopies {
         let dir = tempfile::tempdir().unwrap();
-        for who in ["a", "b"] {
-            for f in FILES {
+        for (who, late) in ["a", "b"].into_iter().zip(late) {
+            for f in FILES.iter().filter(|f| Some(**f) != late) {
                 touch(&dir.path().join(who).join("lib"), f);
             }
         }
         let a = Install::open(&dir.path().join("a/data"), &dir.path().join("a/lib")).await;
         let b = Install::open(&dir.path().join("b/data"), &dir.path().join("b/lib")).await;
+        for ((who, late), i) in ["a", "b"].into_iter().zip(late).zip([&a, &b]) {
+            if let Some(f) = late {
+                touch(&dir.path().join(who).join("lib"), f);
+                i.rescan().await;
+            }
+        }
         let fx = OwnCopies { dir, a, b };
         let target = fx.target();
         let sa =
@@ -160,6 +172,7 @@ fn attempt(notes: &str) -> NewAttempt {
         notes: notes.into(),
         parts: vec![],
         spools: vec![],
+        queue_count: false,
     }
 }
 
@@ -462,6 +475,28 @@ async fn photo_travels() {
 }
 
 #[tokio::test]
+async fn nfd_published_path_matches_nfc_local_folder() {
+    let fx = OwnCopies::new("").await;
+    // B has two folders with identical content, so fingerprints alone
+    // can't tell them apart; the path has to.
+    for rel in ["B\u{fc}cher/a.stl", "Zwilling/a.stl"] {
+        fs::create_dir_all(fx.b.lib.path.join(rel).parent().unwrap()).unwrap();
+        fs::write(fx.b.lib.path.join(rel), "same bytes").unwrap();
+    }
+    fx.b.rescan().await;
+    // A (say, a Mac) spells the same folder decomposed.
+    let nfd = "Bu\u{0308}cher/a.stl";
+    fs::create_dir_all(fx.a.lib.path.join(nfd).parent().unwrap()).unwrap();
+    fs::write(fx.a.lib.path.join(nfd), "same bytes").unwrap();
+    fx.a.rescan().await;
+    let sa = fx.a.model("Bu\u{0308}cher").await;
+    fx.a.engine.set_notes(sa, "from the mac").await.unwrap();
+    fx.round().await;
+    assert_eq!(fx.b.notes("B\u{fc}cher").await, "from the mac");
+    assert_eq!(fx.b.notes("Zwilling").await, "");
+}
+
+#[tokio::test]
 async fn parked_until_scan() {
     let fx = OwnCopies::new("").await;
     // A gets a model B doesn't have yet.
@@ -496,6 +531,10 @@ async fn moved_folder_keeps_data() {
     fx.a.engine.set_notes(da, "bigger print").await.unwrap();
     fx.round().await;
     assert_eq!(fx.b.notes("fort").await, "bigger print");
+    for who in ["a", "b"] {
+        let db = fx.dir.path().join(who).join("data/printdex.db");
+        crate::part_columns::assert_part_columns(&db).await;
+    }
 }
 
 #[tokio::test]
@@ -805,4 +844,445 @@ async fn recipe_filament_travels() {
             .recipe
             .unwrap();
     assert_eq!(got.filament, Some(f));
+}
+
+// The print queue and favourites (#229).
+
+/// Names of the active queue, next up first.
+async fn queue_names(e: &Engine) -> Vec<String> {
+    e.queue()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.hit.name)
+        .collect()
+}
+
+async fn queue_item(e: &Engine, name: &str) -> Option<printdex_core::QueueItem> {
+    let mut all = e.queue().await.unwrap();
+    all.extend(e.queue_done(100).await.unwrap());
+    all.into_iter().find(|i| i.hit.name == name)
+}
+
+fn opts(wanted: u32, note: &str, parts: &[&str]) -> QueueOptions {
+    QueueOptions {
+        wanted,
+        place: Place::End,
+        parts: parts.iter().map(|p| p.to_string()).collect(),
+        note: note.into(),
+    }
+}
+
+#[tokio::test]
+async fn queue_syncs_between_installs() {
+    let fx = OwnCopies::new("").await;
+    let da = fx.a.model("dragon").await;
+    let ca = fx.a.model("castle").await;
+    fx.a.engine
+        .queue_add(da, &opts(3, "red", &["body.stl"]))
+        .await
+        .unwrap();
+    fx.a.engine.queue_add(ca, &opts(1, "", &[])).await.unwrap();
+    fx.round().await;
+    assert_eq!(queue_names(&fx.b.engine).await, ["dragon", "castle"]);
+    let d = queue_item(&fx.b.engine, "dragon").await.unwrap();
+    assert_eq!(d.entry.wanted, 3);
+    assert_eq!(d.entry.note, "red");
+    assert_eq!(d.entry.parts, ["body.stl"]);
+    assert_eq!(d.left, 3);
+    // Edits on B come back to A.
+    let db = fx.b.model("dragon").await;
+    fx.b.engine
+        .queue_update(db, &opts(5, "blue", &[]))
+        .await
+        .unwrap();
+    fx.round().await;
+    let d = queue_item(&fx.a.engine, "dragon").await.unwrap();
+    assert_eq!((d.entry.wanted, d.entry.note.as_str()), (5, "blue"));
+    assert!(d.entry.parts.is_empty());
+    // It went to the end, too.
+    assert_eq!(queue_names(&fx.a.engine).await, ["castle", "dragon"]);
+    // Marking done travels.
+    fx.a.engine.queue_mark_done(da).await.unwrap();
+    fx.round().await;
+    assert_eq!(queue_names(&fx.b.engine).await, ["castle"]);
+    assert!(
+        queue_item(&fx.b.engine, "dragon")
+            .await
+            .unwrap()
+            .entry
+            .done_at
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn reorder_on_both_converges() {
+    // A scans the castle last, B the boat: their local ids order the two
+    // the opposite way.
+    let fx = OwnCopies::staggered("", [Some("castle/keep.stl"), Some("boat.stl")]).await;
+    let (ba, ca) = (fx.a.model("boat").await, fx.a.model("castle").await);
+    let (bb, cb) = (fx.b.model("boat").await, fx.b.model("castle").await);
+    assert_ne!(ba < ca, bb < cb, "local ids disagree");
+    for name in ["dragon", "castle", "boat"] {
+        let id = fx.a.model(name).await;
+        fx.a.engine.queue_add(id, &opts(1, "", &[])).await.unwrap();
+    }
+    fx.round().await;
+    assert_eq!(
+        queue_names(&fx.b.engine).await,
+        ["dragon", "castle", "boat"]
+    );
+    // Both move a different entry to the top while apart: the same
+    // position, a tie.
+    fx.a.engine.queue_move(ba, Place::Next).await.unwrap();
+    fx.b.engine.queue_move(cb, Place::Next).await.unwrap();
+    fx.round().await;
+    fx.b.sync().await;
+    let a = queue_names(&fx.a.engine).await;
+    let b = queue_names(&fx.b.engine).await;
+    assert_eq!(a, b);
+    assert_eq!(a.len(), 3);
+    assert_eq!(a[2], "dragon", "both moves kept: {a:?}");
+    let pos = |q: Vec<printdex_core::QueueItem>| -> Vec<f64> {
+        q.iter().map(|i| i.entry.position).collect()
+    };
+    let pa = pos(fx.a.engine.queue().await.unwrap());
+    assert_eq!(pa[0], pa[1], "a tie: {pa:?}");
+    assert_eq!(pa, pos(fx.b.engine.queue().await.unwrap()));
+    // Place numbers on the grid agree with the page.
+    for (i, names) in [(&fx.a, &a), (&fx.b, &b)] {
+        for (n, name) in names.iter().enumerate() {
+            let hit = i
+                .engine
+                .search(name, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|h| &h.name == name)
+                .unwrap();
+            assert_eq!(hit.queue_place, Some(n as u32 + 1), "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn offline_prints_on_two_installs_both_count() {
+    let fx = OwnCopies::new("").await;
+    let da = fx.a.model("dragon").await;
+    let db = fx.b.model("dragon").await;
+    fx.a.engine.queue_add(da, &opts(2, "", &[])).await.unwrap();
+    fx.round().await;
+    assert_eq!(queue_item(&fx.b.engine, "dragon").await.unwrap().left, 2);
+    // One print each, while apart.
+    let print = NewAttempt {
+        queue_count: true,
+        ..attempt("")
+    };
+    fx.a.engine.log_attempt(da, &print).await.unwrap();
+    fx.b.engine.log_attempt(db, &print).await.unwrap();
+    assert_eq!(queue_item(&fx.a.engine, "dragon").await.unwrap().left, 1);
+    fx.round().await;
+    fx.b.sync().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        let d = queue_item(e, "dragon").await.unwrap();
+        assert_eq!((d.counted, d.left), (2, 0));
+        assert!(d.entry.done_at.is_some(), "done, not at 1 left");
+        assert!(queue_names(e).await.is_empty());
+    }
+    // Losing one on B (result changed) reopens it on both.
+    let data = fx.b.engine.model_data(db).await.unwrap().unwrap();
+    let mut a = data.attempts[0].clone();
+    a.result = AttemptResult::Failed;
+    a.queue_count = false;
+    fx.b.engine.update_attempt(&a).await.unwrap();
+    fx.round().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        let d = queue_item(e, "dragon").await.unwrap();
+        assert_eq!((d.counted, d.left), (1, 1));
+        assert_eq!(d.entry.done_at, None);
+    }
+    // Deleting A's counted print uncounts it everywhere.
+    let mine = fx.a.engine.model_data(da).await.unwrap().unwrap();
+    let counted = mine.attempts.iter().find(|a| a.queue_count).unwrap().id;
+    fx.a.engine.delete_attempt(counted).await.unwrap();
+    fx.round().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        let d = queue_item(e, "dragon").await.unwrap();
+        assert_eq!((d.counted, d.left), (0, 2));
+    }
+}
+
+#[tokio::test]
+async fn same_model_queued_on_both_merges() {
+    let fx = OwnCopies::new("").await;
+    let ba = fx.a.model("boat").await;
+    let bb = fx.b.model("boat").await;
+    fx.a.engine
+        .queue_add(ba, &opts(2, "from A", &[]))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    fx.b.engine
+        .queue_add(bb, &opts(4, "from B", &[]))
+        .await
+        .unwrap();
+    fx.round().await;
+    fx.b.sync().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        assert_eq!(queue_names(e).await, ["boat"], "one entry");
+        let d = queue_item(e, "boat").await.unwrap();
+        assert_eq!((d.entry.wanted, d.entry.note.as_str()), (4, "from B"));
+    }
+    // Then different fields while apart: both kept.
+    fx.a.engine
+        .queue_update(ba, &opts(4, "note A", &[]))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    fx.b.engine
+        .queue_update(bb, &opts(7, "from B", &[]))
+        .await
+        .unwrap();
+    fx.round().await;
+    fx.b.sync().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        let d = queue_item(e, "boat").await.unwrap();
+        assert_eq!((d.entry.wanted, d.entry.note.as_str()), (7, "note A"));
+    }
+}
+
+#[tokio::test]
+async fn remove_syncs() {
+    let fx = OwnCopies::new("").await;
+    let da = fx.a.model("dragon").await;
+    let db = fx.b.model("dragon").await;
+    fx.a.engine.queue_add(da, &opts(2, "", &[])).await.unwrap();
+    let print = NewAttempt {
+        queue_count: true,
+        ..attempt("")
+    };
+    fx.a.engine.log_attempt(da, &print).await.unwrap();
+    fx.round().await;
+    assert_eq!(queue_names(&fx.b.engine).await, ["dragon"]);
+    fx.b.engine.queue_remove(db).await.unwrap();
+    fx.round().await;
+    assert!(queue_item(&fx.a.engine, "dragon").await.is_none());
+    // The attempt stays; queueing again works and travels.
+    assert_eq!(
+        fx.a.engine
+            .model_data(da)
+            .await
+            .unwrap()
+            .unwrap()
+            .attempts
+            .len(),
+        1
+    );
+    fx.a.engine
+        .queue_add(da, &opts(1, "again", &[]))
+        .await
+        .unwrap();
+    fx.round().await;
+    let d = queue_item(&fx.b.engine, "dragon").await.unwrap();
+    assert_eq!((d.entry.note.as_str(), d.counted, d.left), ("again", 0, 1));
+}
+
+#[tokio::test]
+async fn purged_done_entries_stay_local() {
+    use sqlx::Connection;
+    let fx = OwnCopies::new("").await;
+    let da = fx.a.model("dragon").await;
+    fx.a.engine.queue_add(da, &opts(1, "", &[])).await.unwrap();
+    fx.a.engine.queue_mark_done(da).await.unwrap();
+    fx.round().await;
+    // Done long ago (as far as both installs know).
+    let old = printdex_core::time::now_ms() - printdex_core::DONE_KEEP_MS - 1000;
+    let path = fx.dir.path().join("a/data/printdex.db");
+    let mut c = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE queue_entries SET done_at = ?")
+        .bind(old)
+        .execute(&mut c)
+        .await
+        .unwrap();
+    c.close().await.unwrap();
+    fx.a.engine.set_notes(da, "touched").await.unwrap();
+    fx.round().await;
+    assert!(queue_item(&fx.b.engine, "dragon").await.is_some());
+    // A reopens and purges it; it tells no one.
+    let OwnCopies { dir, a, b } = fx;
+    drop(a);
+    let a = Install::open(&dir.path().join("a/data"), &dir.path().join("a/lib")).await;
+    let fx = OwnCopies { dir, a, b };
+    assert!(queue_item(&fx.a.engine, "dragon").await.is_none());
+    let da = fx.a.model("dragon").await;
+    fx.a.engine.set_notes(da, "again").await.unwrap();
+    let db = fx.b.model("dragon").await;
+    fx.b.engine.set_notes(db, "from B").await.unwrap();
+    fx.round().await;
+    assert!(
+        queue_item(&fx.b.engine, "dragon").await.is_some(),
+        "B purges on its own"
+    );
+    assert!(
+        queue_item(&fx.a.engine, "dragon").await.is_none(),
+        "not brought back"
+    );
+}
+
+#[tokio::test]
+async fn favourite_syncs() {
+    let fx = OwnCopies::new("").await;
+    let da = fx.a.model("dragon").await;
+    let db = fx.b.model("dragon").await;
+    let starred = |e: Engine| async move {
+        e.search("dragon", 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|h| h.name == "dragon")
+            .unwrap()
+            .favourite
+    };
+    fx.a.engine.set_favourite(da, true).await.unwrap();
+    fx.round().await;
+    assert!(starred(fx.b.engine.clone()).await);
+    fx.b.engine.set_favourite(db, false).await.unwrap();
+    fx.round().await;
+    assert!(!starred(fx.a.engine.clone()).await);
+}
+
+/// Whether `name` is starred on `e`.
+async fn starred(e: &Engine, name: &str) -> bool {
+    e.search(name, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.name == name)
+        .unwrap()
+        .favourite
+}
+
+/// Forgets every published favourite key on `who`'s install, as an
+/// install that synced before favourites existed.
+async fn forget_favourite_rows(fx: &OwnCopies, who: &str) {
+    use sqlx::Connection;
+    let path = fx.dir.path().join(who).join("data/printdex.db");
+    let mut c = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let n = sqlx::query("DELETE FROM sync_fields WHERE key LIKE '%favourite%'")
+        .execute(&mut c)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert!(n > 0, "favourite rows were published");
+    c.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn star_survives_first_sync_after_upgrade() {
+    let fx = OwnCopies::new("").await;
+    forget_favourite_rows(&fx, "a").await;
+    forget_favourite_rows(&fx, "b").await;
+    let da = fx.a.model("dragon").await;
+    let db = fx.b.model("dragon").await;
+    fx.a.engine.set_favourite(da, true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // A later edit on B: its never-set favourite must not beat A's star.
+    fx.b.engine.set_notes(db, "from B").await.unwrap();
+    fx.round().await;
+    fx.b.sync().await;
+    assert!(starred(&fx.a.engine, "dragon").await, "A keeps its star");
+    assert!(starred(&fx.b.engine, "dragon").await, "B gets the star");
+    assert_eq!(fx.a.notes("dragon").await, "from B");
+}
+
+#[tokio::test]
+async fn unstar_after_star_syncs() {
+    let fx = OwnCopies::new("").await;
+    let da = fx.a.model("dragon").await;
+    let db = fx.b.model("dragon").await;
+    fx.a.engine.set_favourite(da, true).await.unwrap();
+    fx.round().await;
+    assert!(starred(&fx.b.engine, "dragon").await);
+    // Unstarred where it was starred.
+    fx.a.engine.set_favourite(da, false).await.unwrap();
+    fx.round().await;
+    assert!(!starred(&fx.b.engine, "dragon").await);
+    // Starred again on B, then unstarred on A later: the unstar wins.
+    fx.b.engine.set_favourite(db, true).await.unwrap();
+    fx.round().await;
+    assert!(starred(&fx.a.engine, "dragon").await);
+    fx.a.engine.set_favourite(da, false).await.unwrap();
+    fx.round().await;
+    fx.b.sync().await;
+    assert!(!starred(&fx.a.engine, "dragon").await);
+    assert!(!starred(&fx.b.engine, "dragon").await);
+}
+
+#[tokio::test]
+async fn undo_of_remove_syncs() {
+    let fx = OwnCopies::new("").await;
+    let da = fx.a.model("dragon").await;
+    fx.a.engine
+        .queue_add(da, &opts(4, "red", &[]))
+        .await
+        .unwrap();
+    let print = NewAttempt {
+        queue_count: true,
+        ..attempt("")
+    };
+    fx.a.engine.log_attempt(da, &print).await.unwrap();
+    fx.a.engine.log_attempt(da, &print).await.unwrap();
+    fx.round().await;
+    let snap = fx.a.engine.queue_remove(da).await.unwrap().unwrap();
+    fx.round().await;
+    assert!(queue_item(&fx.b.engine, "dragon").await.is_none());
+    fx.a.engine.queue_restore(&snap).await.unwrap();
+    fx.round().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        let d = queue_item(e, "dragon").await.unwrap();
+        assert_eq!((d.counted, d.left, d.entry.note.as_str()), (2, 2, "red"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Printers and maintenance
+
+#[tokio::test]
+async fn printers_and_done_records_sync() {
+    use printdex_core::LastMaintained;
+    let fx = OwnCopies::new("").await;
+    let p =
+        fx.a.engine
+            .add_printer("MK4", Some("prusa-mk4"), LastMaintained::Today)
+            .await
+            .unwrap();
+    fx.round().await;
+    let b = fx.b.engine.maintenance().await.unwrap();
+    assert_eq!(b.printers.len(), 1);
+    assert_eq!(b.printers[0].printer.id, p);
+    let n = b.printers[0].jobs.len();
+    assert!(n > 0);
+    let job = b.printers[0].jobs[0].job.id;
+    // Both tick the job off while apart: both records survive.
+    let t = printdex_core::time::now_ms();
+    fx.a.engine.mark_done(job, t - 1000, "a").await.unwrap();
+    fx.b.engine.mark_done(job, t - 500, "b").await.unwrap();
+    fx.round().await;
+    fx.round().await;
+    for e in [&fx.a.engine, &fx.b.engine] {
+        let h = e.printer_history(p).await.unwrap();
+        assert_eq!(h.len(), 2, "both done records");
+        assert_eq!(e.maintenance().await.unwrap().printers[0].jobs.len(), n);
+    }
+    // Deleting the printer travels and isn't resurrected.
+    fx.b.engine.delete_printer(p).await.unwrap();
+    fx.round().await;
+    assert!(fx.a.engine.maintenance().await.unwrap().printers.is_empty());
+    fx.round().await;
+    assert!(fx.b.engine.maintenance().await.unwrap().printers.is_empty());
 }

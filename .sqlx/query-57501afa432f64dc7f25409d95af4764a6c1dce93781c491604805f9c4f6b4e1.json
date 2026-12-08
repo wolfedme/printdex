@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT done_at IS NOT NULL as \"done!: bool\" FROM queue_entries WHERE model_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "done!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "57501afa432f64dc7f25409d95af4764a6c1dce93781c491604805f9c4f6b4e1"
+}

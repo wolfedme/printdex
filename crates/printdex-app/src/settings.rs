@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use printdex_core::SortOrder;
 
 use crate::theme::ColorTheme;
+use crate::whats_new::Version;
 
 /// File name inside the config folder.
 pub const FILE_NAME: &str = "settings.toml";
@@ -30,6 +31,27 @@ pub enum ViewMode {
     List,
 }
 
+/// How the print queue page lists entries (print queue design §7.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueueSort {
+    /// The order the user set, with Up next.
+    #[default]
+    InOrder,
+    /// Grouped by material, with stock and time.
+    ByMaterial,
+}
+
+impl QueueSort {
+    pub const ALL: [QueueSort; 2] = [QueueSort::InOrder, QueueSort::ByMaterial];
+
+    fn key(self) -> &'static str {
+        match self {
+            QueueSort::InOrder => "in-order",
+            QueueSort::ByMaterial => "by-material",
+        }
+    }
+}
+
 /// Window translucency: glass where the OS can blur, or always solid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Translucency {
@@ -37,6 +59,10 @@ pub enum Translucency {
     Auto,
     Off,
 }
+
+/// The own title bar is the default except on macOS, whose native title
+/// bar (traffic lights) is what people expect there.
+pub const OWN_TITLE_BAR_DEFAULT: bool = !cfg!(target_os = "macos");
 
 /// Thumbnail cache size limits on offer, in megabytes (1,000,000 bytes).
 pub const CACHE_LIMITS_MB: [u32; 5] = [250, 500, 1000, 2000, 5000];
@@ -49,12 +75,20 @@ pub struct Settings {
     pub mode: ThemeMode,
     pub view: ViewMode,
     pub sort: SortOrder,
+    /// The print queue page's In order / By material switch.
+    pub queue_sort: QueueSort,
     pub translucency: Translucency,
+    /// Draw Printdex's own title bar instead of the system one.
+    pub own_title_bar: bool,
     pub reduce_motion: bool,
     /// Thumbnail cache size limit, one of [`CACHE_LIMITS_MB`].
     pub cache_mb: u32,
     /// Check for updates automatically: `None` until the user answered.
     pub update_checks: Option<bool>,
+    /// Also update to pre-releases (opt-in).
+    pub update_prereleases: bool,
+    /// The last version the user ran, for "What's new" after an update.
+    pub last_version: Option<Version>,
 }
 
 impl Default for Settings {
@@ -64,10 +98,14 @@ impl Default for Settings {
             mode: ThemeMode::default(),
             view: ViewMode::default(),
             sort: SortOrder::default(),
+            queue_sort: QueueSort::default(),
             translucency: Translucency::default(),
+            own_title_bar: OWN_TITLE_BAR_DEFAULT,
             reduce_motion: false,
             cache_mb: DEFAULT_CACHE_MB,
             update_checks: None,
+            update_prereleases: false,
+            last_version: None,
         }
     }
 }
@@ -120,8 +158,7 @@ fn translucency_key(t: Translucency) -> &'static str {
 /// What loading a config file found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ConfigStatus {
-    /// Missing, fine, or unreadable for a reason other than its content
-    /// (the file is left alone).
+    /// Missing or fine.
     #[default]
     Ok,
     /// Unusable content (bad TOML, not UTF-8); renamed to this path.
@@ -129,6 +166,17 @@ pub enum ConfigStatus {
     /// Unusable content, and the rename failed. The file is still there and
     /// must not be saved over.
     BrokenKept,
+    /// There, but it can't be read (say, permission denied). Its content
+    /// may be fine, so it must not be saved over either.
+    Unreadable,
+}
+
+impl ConfigStatus {
+    /// Whether the file is still in place with content this run didn't
+    /// load, so saving would overwrite it.
+    pub fn keeps_file(&self) -> bool {
+        matches!(self, ConfigStatus::BrokenKept | ConfigStatus::Unreadable)
+    }
 }
 
 /// Reads a config file as text. `None` for the text means use defaults;
@@ -149,8 +197,8 @@ pub(crate) fn read_config(
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, ConfigStatus::Ok),
         Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "could not read config file; using defaults");
-            (None, ConfigStatus::Ok)
+            tracing::warn!(error = %e, path = %path.display(), "could not read config file; using defaults and not saving over it");
+            (None, ConfigStatus::Unreadable)
         }
     }
 }
@@ -222,12 +270,20 @@ impl Settings {
         }) {
             s.sort = v;
         }
+        if let Some(v) =
+            str_field("queue-sort").and_then(|k| QueueSort::ALL.into_iter().find(|v| v.key() == k))
+        {
+            s.queue_sort = v;
+        }
         if let Some(v) = str_field("translucency").and_then(|k| {
             [Translucency::Auto, Translucency::Off]
                 .into_iter()
                 .find(|v| translucency_key(*v) == k)
         }) {
             s.translucency = v;
+        }
+        if let Some(v) = table.get("own-title-bar").and_then(toml::Value::as_bool) {
+            s.own_title_bar = v;
         }
         if let Some(v) = table.get("reduce-motion").and_then(toml::Value::as_bool) {
             s.reduce_motion = v;
@@ -241,6 +297,11 @@ impl Settings {
             s.cache_mb = v;
         }
         s.update_checks = table.get("update-checks").and_then(toml::Value::as_bool);
+        s.update_prereleases = table
+            .get("update-prereleases")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        s.last_version = str_field("last-version").and_then(Version::parse);
         s
     }
 
@@ -251,14 +312,20 @@ impl Settings {
         t.insert("mode".into(), self.mode.key().into());
         t.insert("view".into(), view_key(self.view).into());
         t.insert("sort".into(), sort_key(self.sort).into());
+        t.insert("queue-sort".into(), self.queue_sort.key().into());
         t.insert(
             "translucency".into(),
             translucency_key(self.translucency).into(),
         );
+        t.insert("own-title-bar".into(), self.own_title_bar.into());
         t.insert("reduce-motion".into(), self.reduce_motion.into());
         t.insert("cache-limit-mb".into(), i64::from(self.cache_mb).into());
         if let Some(v) = self.update_checks {
             t.insert("update-checks".into(), v.into());
+        }
+        t.insert("update-prereleases".into(), self.update_prereleases.into());
+        if let Some(v) = self.last_version {
+            t.insert("last-version".into(), v.to_string().into());
         }
         t.to_string()
     }
@@ -301,20 +368,89 @@ impl Settings {
     }
 }
 
+/// Shared by the config-file harnesses (`settings`, `apps`).
+#[cfg(test)]
+pub(crate) mod fuzz_support {
+
+    /// One random mutant of `good`: a truncation, printable-ASCII flips, or
+    /// structural characters inserted at random places.
+    pub(crate) fn mutate(rng: &mut fastrand::Rng, good: &str, i: usize) -> String {
+        const STRUCTURAL: &[u8] = b"\"[]={}\n.,'#";
+        let mut b = good.as_bytes().to_vec();
+        match i % 3 {
+            0 => b.truncate(rng.usize(..=b.len())),
+            1 => {
+                for _ in 0..rng.usize(1..=6) {
+                    let k = rng.usize(..b.len());
+                    b[k] = rng.u8(0x20..0x7f);
+                }
+            }
+            _ => {
+                for _ in 0..rng.usize(1..=3) {
+                    let k = rng.usize(..=b.len());
+                    b.insert(k, STRUCTURAL[rng.usize(..STRUCTURAL.len())]);
+                }
+            }
+        }
+        String::from_utf8_lossy(&b).into_owned()
+    }
+
+    /// Deeply nested TOML values under key `a`, in four syntaxes.
+    pub(crate) fn deep_texts(prefix: &str) -> Vec<String> {
+        let n = 10_000;
+        vec![
+            format!("{prefix}a = {}{}\n", "[".repeat(n), "]".repeat(n)),
+            format!("{prefix}a = {}1{}\n", "{b = ".repeat(n), "}".repeat(n)),
+            format!("{prefix}[[{}]]\n", vec!["a"; n].join(".")),
+            format!("{prefix}[{}]\nx = 1\n", vec!["a"; n].join(".")),
+        ]
+    }
+
+    /// Asserts that `text` fails to parse because of TOML's nesting limit,
+    /// not some other error, so a rejection proves the limit (#208).
+    pub(crate) fn assert_depth_error(text: String) {
+        let err = on_small_stack(move || {
+            text.parse::<toml::Table>()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_err();
+        let shown: String = err.chars().take(200).collect();
+        assert!(
+            err.contains("recursion") || err.contains("depth"),
+            "not a depth error: {shown}"
+        );
+    }
+
+    /// Runs `f` on a thread with a small stack, so unbounded recursion aborts
+    /// the test instead of passing by luck.
+    pub(crate) fn on_small_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(f)
+            .map_or_else(|e| panic!("spawn: {e}"), |h| h.join())
+            .unwrap_or_else(|_| panic!("parser thread died"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn changed() -> Settings {
         Settings {
-            color_theme: ColorTheme::SeaGlass,
+            color_theme: ColorTheme::Stone,
             mode: ThemeMode::Dark,
             view: ViewMode::List,
             sort: SortOrder::RecentlyAdded,
+            queue_sort: QueueSort::ByMaterial,
             translucency: Translucency::Off,
+            own_title_bar: !OWN_TITLE_BAR_DEFAULT,
             reduce_motion: true,
             cache_mb: 5000,
             update_checks: Some(true),
+            update_prereleases: true,
+            last_version: Version::parse("0.2.1"),
         }
     }
 
@@ -322,7 +458,7 @@ mod tests {
     fn defaults_when_missing() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Settings::load(dir.path()), Settings::default());
-        assert_eq!(Settings::default().color_theme, ColorTheme::GraphiteSignal);
+        assert_eq!(Settings::default().color_theme, ColorTheme::Graphite);
         assert_eq!(Settings::default().mode, ThemeMode::System);
     }
 
@@ -377,7 +513,9 @@ mod tests {
         std::fs::create_dir(dir.path().join(FILE_NAME)).unwrap();
         let (s, status) = Settings::load_with_status(dir.path());
         assert_eq!(s, Settings::default());
-        assert_eq!(status, ConfigStatus::Ok);
+        // Not saved over either (#154).
+        assert_eq!(status, ConfigStatus::Unreadable);
+        assert!(status.keeps_file());
         assert!(dir.path().join(FILE_NAME).is_dir());
     }
 
@@ -425,7 +563,7 @@ mod tests {
             cache-limit-mb = 777
         "#;
         let s = Settings::parse(text);
-        assert_eq!(s.color_theme, ColorTheme::GraphiteSignal);
+        assert_eq!(s.color_theme, ColorTheme::Graphite);
         assert_eq!(s.mode, ThemeMode::System);
         assert_eq!(s.view, ViewMode::List);
         assert!(!s.reduce_motion);
@@ -446,5 +584,44 @@ mod tests {
             .collect();
         assert_eq!(names, vec![FILE_NAME.to_owned()]);
         assert_eq!(Settings::load(dir.path()), changed());
+    }
+
+    #[test]
+    fn settings_parse_never_panics() {
+        use super::fuzz_support::mutate;
+        let mut rng = fastrand::Rng::with_seed(29);
+        let good = changed().to_toml();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut parsed, mut failed) = (0, 0);
+        for i in 0..2000 {
+            let text = mutate(&mut rng, &good, i);
+            std::fs::write(dir.path().join(FILE_NAME), &text).unwrap();
+            let (s, status) = Settings::load_with_status_using(dir.path(), |_| None);
+            if text.parse::<toml::Table>().is_ok() {
+                parsed += 1;
+                assert_eq!(status, ConfigStatus::Ok);
+                assert_eq!(Settings::parse(&s.to_toml()), s);
+            } else {
+                failed += 1;
+                assert_eq!(status, ConfigStatus::BrokenKept);
+                assert_eq!(s, Settings::default());
+            }
+        }
+        assert!(parsed > 0 && failed > 0, "parsed {parsed}, failed {failed}");
+    }
+
+    #[test]
+    fn settings_deep_nesting_is_rejected_by_the_depth_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in super::fuzz_support::deep_texts("") {
+            super::fuzz_support::assert_depth_error(text.clone());
+            std::fs::write(dir.path().join(FILE_NAME), &text).unwrap();
+            let p = dir.path().to_path_buf();
+            let (s, status) = super::fuzz_support::on_small_stack(move || {
+                Settings::load_with_status_using(&p, |_| None)
+            });
+            assert_eq!(status, ConfigStatus::BrokenKept);
+            assert_eq!(s, Settings::default());
+        }
     }
 }

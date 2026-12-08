@@ -20,6 +20,8 @@ pub enum CoreError {
     LibraryNameInvalid,
     #[error("library folder is offline or unreadable: {}", .0.display())]
     LibraryOffline(PathBuf),
+    #[error("library is read-only: {0}")]
+    LibraryReadOnly(LibraryId),
     #[error("library is already being scanned: {0}")]
     AlreadyScanning(LibraryId),
     #[error("tag is empty or too long")]
@@ -45,6 +47,13 @@ pub enum CoreError {
     /// A filament or spool field is empty, too long or out of range.
     #[error("filament {0} is not valid")]
     FilamentValueInvalid(&'static str),
+    #[error("printer not found")]
+    PrinterNotFound,
+    #[error("maintenance job not found")]
+    JobNotFound,
+    /// A printer or job field is empty, too long or out of range.
+    #[error("printer {0} is not valid")]
+    PrinterValueInvalid(&'static str),
     #[error("source link must start with http:// or https://")]
     SourceInvalid,
     #[error("text is too long")]
@@ -57,6 +66,10 @@ pub enum CoreError {
     },
     #[error("photo is not a supported image, too large, or one too many")]
     PhotoInvalid,
+    /// The photo declares more pixels than Printdex will decode
+    /// ([`crate::photos::MAX_PHOTO_PIXELS`]).
+    #[error("photo is too large ({width} × {height} pixels)")]
+    PhotoTooLarge { width: u32, height: u32 },
     #[error("cancelled")]
     Cancelled,
     #[error("not a usable file or folder name")]
@@ -81,6 +94,9 @@ pub enum CoreError {
     /// The database file or its folder can't be written.
     #[error("the database at {} can't be written", .0.display())]
     DataReadOnly(PathBuf),
+    /// Another Printdex already has this data folder open.
+    #[error("Printdex is already open on {}", .0.display())]
+    AlreadyRunning(PathBuf),
     /// The disk holding the database is full.
     #[error("the disk holding {} is full", .0.display())]
     DiskFull(PathBuf),

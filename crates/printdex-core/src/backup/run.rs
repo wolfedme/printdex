@@ -146,7 +146,10 @@ impl Engine {
 
     /// Runs `f` on the open repository (opening or creating it first) on a
     /// blocking thread, with events and a history row for `kind`. `f`
-    /// returns the snapshot it made, if any.
+    /// returns the snapshot it made, if any. When `f` fails with
+    /// [`CoreError::LibraryOffline`] (the library's share dropped mid-run)
+    /// the job counts as skipped, like one whose library was offline from
+    /// the start.
     pub(crate) async fn run_job<F>(&self, kind: BackupKind, f: F) -> Result<RunSummary>
     where
         F: FnOnce(&mut Repo, &CancellationToken, ProgressFn) -> Result<Option<SnapshotInfo>>
@@ -217,6 +220,20 @@ impl Engine {
                     snapshot: snapshot.clone(),
                 });
                 Ok(RunSummary { kind, snapshot })
+            }
+            Err(CoreError::LibraryOffline(path)) => {
+                tracing::info!(path = %path.display(), "library offline; backup skipped");
+                self.db
+                    .finish_backup_run(run, "skipped", 0, Some("offline"))
+                    .await?;
+                let _ = self.events.send(EngineEvent::BackupFinished {
+                    kind,
+                    snapshot: None,
+                });
+                Ok(RunSummary {
+                    kind,
+                    snapshot: None,
+                })
             }
             Err(e) => Err(self.job_failed(kind, Some(run), e).await),
         }
@@ -322,9 +339,22 @@ impl Engine {
     async fn backup_models(&self, library: LibraryId) -> Result<RunSummary> {
         let lib = self.db.library(library).await?;
         let kind = BackupKind::Models(library);
-        if crate::engine::folder_status(self.fs.clone(), lib.path.clone()).await
-            == crate::engine::LibraryStatus::Offline
+        // An unmounted share often leaves an empty mount-point folder: a
+        // library with models that now shows nothing at all is offline,
+        // as the scan treats it, not backed up as empty (#154 F4).
+        let Some(empty) = crate::engine::folder_is_empty(self.fs.clone(), lib.path.clone()).await
+        else {
+            return self.job_skipped(kind).await;
+        };
+        if empty
+            && self
+                .db
+                .library_model_counts()
+                .await?
+                .get(&library)
+                .is_some_and(|n| *n > 0)
         {
+            tracing::info!(path = %lib.path.display(), "library folder is empty; treating it as offline");
             return self.job_skipped(kind).await;
         }
         let (root, host, tag) = (
@@ -333,8 +363,9 @@ impl Engine {
             models_tag(library),
         );
         let as_path = format!("/models/{library}");
+        let fs = self.fs.clone();
         self.run_job(kind, move |repo, cancel, progress| {
-            let snap = repo.backup(
+            let made = repo.backup(
                 &BackupJob {
                     source: &root,
                     as_path: &as_path,
@@ -344,7 +375,31 @@ impl Engine {
                 },
                 cancel,
                 Some(progress),
-            )?;
+            );
+            // A share that dropped mid-run makes rustic fail, or leave out
+            // what it could not read: that is an offline library, and an
+            // incomplete snapshot is not kept.
+            let dropped = || !crate::walk::root_readable(&*fs, &root);
+            let snap = match made {
+                Ok(snap) if snap.errors > 0 && dropped() => {
+                    if let Err(e) = repo.delete_snapshot(&snap.id) {
+                        tracing::warn!(error = %e, "could not delete an incomplete snapshot");
+                    }
+                    return Err(CoreError::LibraryOffline(root));
+                }
+                Err(e) if !matches!(e, CoreError::Cancelled) && dropped() => {
+                    tracing::info!(error = %e, "library went offline during its backup");
+                    return Err(CoreError::LibraryOffline(root));
+                }
+                other => other?,
+            };
+            if snap.errors > 0 {
+                tracing::warn!(
+                    errors = snap.errors,
+                    snapshot = %snap.id,
+                    "model backup left out files it could not read"
+                );
+            }
             thin(repo, &host, &tag);
             Ok(Some(snap))
         })

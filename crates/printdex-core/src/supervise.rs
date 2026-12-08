@@ -36,6 +36,8 @@ pub enum TaskName {
     Thumbnails,
     /// Watches libraries for changes and offline shares.
     Monitor,
+    /// Watches one library; the others keep being watched when it stops.
+    LibraryWatcher(crate::LibraryId),
     /// Runs unattended backups.
     BackupScheduler,
     /// Syncs on changes and on a timer.

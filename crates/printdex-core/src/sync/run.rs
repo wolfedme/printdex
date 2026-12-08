@@ -12,8 +12,8 @@ use uuid::Uuid;
 use super::crypto::{self, KdfParams, SpaceKey};
 use super::identity::LocalIndex;
 use super::log::{
-    self, AttemptField, Batch, CollectionField, FORMAT, Hlc, Key, ModelField, RecipeField, Record,
-    Stamp,
+    self, AttemptField, Batch, CollectionField, FORMAT, Hlc, Key, ModelField, QueueField,
+    RecipeField, Record, Stamp,
 };
 use super::merge::{self, NumberOutcome, Outcome};
 use super::state::{self, Identity};
@@ -24,6 +24,7 @@ use crate::error::{CoreError, Result, SyncError};
 use crate::events::EngineEvent;
 use crate::ids::{AttemptId, CollectionId, LibraryId, ModelId, PhotoId};
 use crate::model_data::{Attempt, AttemptResult, PrintSettings, Recipe};
+use crate::queue::{DONE_KEEP_MS, QueueEntry};
 use crate::time::now_ms;
 
 /// Most records in one batch file.
@@ -536,6 +537,29 @@ impl Engine {
         {
             out.push(None, &ch, hlc, now);
         }
+        // Printers and maintenance: install-wide, in every space.
+        let devices = self.db.maintenance_data().await?;
+        let dev_tombs = self.db.printer_tombstones().await?;
+        let dev_now = super::printers::device_state(&devices);
+        let dev_rows: Vec<FieldRow> = self
+            .db
+            .space_fields(space)
+            .await?
+            .into_iter()
+            .filter(|r| Key::parse(&r.key).is_some_and(|k| k.is_device()))
+            .collect();
+        let dev_deleted = super::printers::deleted_here(&dev_rows, &dev_tombs);
+        for ch in state::diff(&dev_rows, &dev_now)
+            .into_iter()
+            .filter(|c| dev_now.contains_key(&c.key))
+            .chain(
+                state::diff(&dev_deleted, &state::ModelState::new())
+                    .into_iter()
+                    .filter(|c| !dev_now.contains_key(&c.key)),
+            )
+        {
+            out.push(None, &ch, hlc, now);
+        }
         let local_coll_sids: HashSet<Uuid> = coll_ids.values().copied().collect();
 
         for &id in dirty {
@@ -597,7 +621,7 @@ impl Engine {
                 Some(json!({ "hash": hash, "ext": ext, "name": name }))
             };
             let identity = Identity { path, fps };
-            let cur = state::model_state(
+            let mut cur = state::model_state(
                 lib_sync,
                 sid,
                 &data,
@@ -609,7 +633,48 @@ impl Engine {
                 now,
             );
             out.uploads.extend(uploads);
+            let queued = self.db.queue_entry(id).await?;
+            if let Some((e, links)) = &queued {
+                // Attempts this install has, or has deleted (their links
+                // went with them).
+                let mut known: HashSet<Uuid> = data.attempts.iter().map(|a| a.id.0).collect();
+                known.extend(published.iter().filter_map(|r| match Key::parse(&r.key) {
+                    Some(Key::Attempt {
+                        attempt,
+                        field: AttemptField::Deleted,
+                        ..
+                    }) if r.value == json!(true) => Some(attempt),
+                    _ => None,
+                }));
+                let mut counted: Vec<(Uuid, i64)> = links
+                    .iter()
+                    .map(|l| {
+                        let at = data
+                            .attempts
+                            .iter()
+                            .find(|a| a.id == *l)
+                            .map_or(e.updated_at, |a| a.updated_at);
+                        (l.0, at)
+                    })
+                    .collect();
+                // Counted on an attempt this install doesn't have yet: it
+                // waits for the attempt, it isn't uncounted.
+                for r in &published {
+                    if let Some(Key::QueueCount { attempt, .. }) = Key::parse(&r.key)
+                        && r.value == json!(true)
+                        && !known.contains(&attempt)
+                    {
+                        counted.push((attempt, r.stamp.wall_ms));
+                    }
+                }
+                cur.extend(state::queue_state(lib_sync, sid, Some(e), &counted));
+            }
+            // A done entry purged at open: every install purges its own.
+            let expired = queued.is_none() && state::queue_expired(&published, now - DONE_KEEP_MS);
             for ch in state::diff(&published, &cur) {
+                if expired && matches!(ch.key, Key::Queue { .. } | Key::QueueCount { .. }) {
+                    continue;
+                }
                 out.push(Some(sid), &ch, hlc, now);
             }
         }
@@ -667,6 +732,15 @@ impl Engine {
                     r.seq = seq;
                 }
                 self.db.put_fields(space, stamped).await?;
+            } else {
+                // Can't happen (the chunks come from `rows`); if it did, the
+                // rows would be published again next time, so say so.
+                tracing::warn!(
+                    start,
+                    end,
+                    rows = rows.len(),
+                    "sync batch rows out of range; not stamped"
+                );
             }
             since += chunk.len() as u64;
             seq += 1;
@@ -806,7 +880,24 @@ impl Engine {
         let space = open.row.id;
         // Records by (model sync id) so each model's rows load once.
         let mut groups: BTreeMap<Option<(Uuid, Uuid)>, Vec<&Record>> = BTreeMap::new();
-        for r in &batch.records {
+        // An install whose clock runs far ahead would win every concurrent
+        // edit and drag this clock along with it: its stamps are held to at
+        // most a day ahead of ours (#154 F7).
+        let limit = crate::time::now_ms().saturating_add(crate::sync::log::MAX_CLOCK_LEAD_MS);
+        let records: Vec<Record> = batch
+            .records
+            .iter()
+            .map(|r| {
+                if r.stamp.wall_ms > limit {
+                    tracing::warn!(install = %r.stamp.install, "a change from another install is stamped far in the future; holding it to a day ahead");
+                }
+                Record {
+                    stamp: r.stamp.clamped(limit),
+                    ..r.clone()
+                }
+            })
+            .collect();
+        for r in &records {
             hlc.observe(r.stamp);
             if r.stamp.install != batch.install && !snapshot {
                 // A batch only carries its writer's own changes.
@@ -863,6 +954,7 @@ impl Engine {
                     }
                     (Key::Collection { .. }, _) => touched.collections = true,
                     (k, _) if k.is_drawer() => touched.drawer = true,
+                    (k, _) if k.is_device() => touched.devices = true,
                     (_, Some((lib, _))) => {
                         touched.models.insert((lib, sid.unwrap_or_default()));
                     }
@@ -895,6 +987,9 @@ impl Engine {
         // Before models, so recipes can link the filaments.
         if touched.drawer {
             self.apply_drawer(space).await?;
+        }
+        if touched.devices {
+            self.apply_devices(space).await?;
         }
         // Matching: new identities, plus parked ones when asked (first
         // sync, a link, a scan).
@@ -940,6 +1035,7 @@ impl Engine {
         }
         let mut lists = touched.collections;
         let mut models_changed = false;
+        let mut queue_changed = false;
         for (lib_sync, sid) in touched.models {
             if !links.contains_key(&lib_sync) {
                 continue;
@@ -949,6 +1045,12 @@ impl Engine {
             };
             match self.rebuild(open, lib_sync, sid, model).await {
                 Ok(r) => {
+                    if r.queue {
+                        queue_changed = true;
+                        if !r.changed {
+                            let _ = self.events.send(EngineEvent::ModelDataChanged(model));
+                        }
+                    }
                     if r.changed {
                         models_changed = true;
                         self.sidecars.queue(model);
@@ -965,6 +1067,9 @@ impl Engine {
         }
         if lists {
             let _ = self.events.send(EngineEvent::OrganizeChanged);
+        }
+        if queue_changed {
+            let _ = self.events.send(EngineEvent::QueueChanged);
         }
         Ok(())
     }
@@ -1394,6 +1499,7 @@ impl Engine {
                 .unwrap_or_else(|| current.source.clone()),
             tags: want.tags.values().cloned().collect(),
             collections: coll_names,
+            favourite: want.favourite.unwrap_or(current.favourite),
             updated_at: want.organize_at.max(1),
         };
         let cur_tags: BTreeSet<String> = current
@@ -1407,10 +1513,12 @@ impl Engine {
         let want_colls: BTreeSet<String> = org.collections.iter().cloned().collect();
         if org.notes != current.notes
             || org.source != current.source
+            || org.favourite != current.favourite
             || cur_tags != want_tags
             || cur_colls != want_colls
         {
             out.lists |= cur_tags != want_tags || cur_colls != want_colls;
+            out.queue |= org.favourite != current.favourite;
             self.db.import_organize(model, &org).await?;
             out.changed = true;
         }
@@ -1494,6 +1602,35 @@ impl Engine {
                     }
                     _ => {}
                 }
+            }
+        }
+
+        // Print queue: after the attempts, so counted prints find theirs.
+        let have = self.db.queue_entry(model).await?.is_some();
+        let target = match &want.queue.deleted {
+            Some(true) => have.then_some(None),
+            Some(false) => want
+                .queue
+                .entry(model)
+                // A done entry every install has purged stays purged.
+                .filter(|_| have || !state::queue_expired(&rows, now_ms() - DONE_KEEP_MS))
+                .map(Some),
+            None => None,
+        };
+        if let Some(entry) = target {
+            let counted: BTreeMap<AttemptId, bool> = want
+                .queue
+                .counted
+                .iter()
+                .map(|(a, on)| (AttemptId(*a), *on))
+                .collect();
+            let (changed, settled) = self
+                .db
+                .apply_synced_queue(model, entry.as_ref(), &counted)
+                .await?;
+            out.queue |= changed;
+            if settled {
+                self.mark_sync_dirty(model);
             }
         }
 
@@ -1723,6 +1860,7 @@ struct Touched {
     identities: BTreeSet<(Uuid, Uuid)>,
     collections: bool,
     drawer: bool,
+    devices: bool,
     losers: Vec<Loser>,
 }
 
@@ -1737,6 +1875,39 @@ struct Loser {
 struct Rebuilt {
     changed: bool,
     lists: bool,
+    /// The queue entry, its counted prints or the star changed.
+    queue: bool,
+}
+
+/// What a model's rows say about its queue entry.
+#[derive(Debug, Default)]
+struct WantQueue {
+    /// `None` when the rows say nothing about it.
+    deleted: Option<bool>,
+    wanted: Option<u32>,
+    position: Option<f64>,
+    parts: Vec<String>,
+    note: String,
+    added_at: i64,
+    done_at: Option<i64>,
+    /// attempt → counted
+    counted: BTreeMap<Uuid, bool>,
+}
+
+impl WantQueue {
+    /// The entry, when the rows hold a whole one.
+    fn entry(&self, model: ModelId) -> Option<QueueEntry> {
+        Some(QueueEntry {
+            model,
+            wanted: self.wanted?,
+            position: self.position.filter(|p| p.is_finite())?,
+            parts: self.parts.clone(),
+            note: self.note.clone(),
+            added_at: self.added_at,
+            done_at: self.done_at,
+            updated_at: 0,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1780,6 +1951,8 @@ impl WantAttempt {
             photos: Vec::new(),
             number: 0,
             updated_at: self.updated_at.max(1),
+            // Applying a synced attempt never counts the queue down.
+            queue_count: false,
         })
     }
 }
@@ -1792,10 +1965,12 @@ struct Wanted {
     /// name key → as typed
     tags: BTreeMap<String, String>,
     members: BTreeSet<Uuid>,
+    favourite: Option<bool>,
     organize_at: i64,
     number: Option<(u32, Stamp)>,
     recipe: WantRecipe,
     attempts: BTreeMap<Uuid, WantAttempt>,
+    queue: WantQueue,
 }
 
 impl Wanted {
@@ -1826,6 +2001,7 @@ impl Wanted {
                                 w.number = Some((n, r.stamp));
                             }
                         }
+                        ModelField::Favourite => w.favourite = v.as_bool(),
                     }
                 }
                 Key::Tag { tag, .. } => {
@@ -1913,11 +2089,31 @@ impl Wanted {
                         .photos
                         .insert(photo, p);
                 }
+                Key::Queue { field, .. } => {
+                    let q = &mut w.queue;
+                    match field {
+                        QueueField::Deleted => q.deleted = v.as_bool(),
+                        QueueField::Wanted => {
+                            q.wanted = v.as_u64().and_then(|n| u32::try_from(n).ok());
+                        }
+                        QueueField::Position => q.position = v.as_f64(),
+                        QueueField::Parts => {
+                            q.parts = serde_json::from_value(v.clone()).unwrap_or_default();
+                        }
+                        QueueField::Note => q.note = v.as_str().unwrap_or_default().to_owned(),
+                        QueueField::AddedAt => q.added_at = v.as_i64().unwrap_or(r.stamp.wall_ms),
+                        QueueField::DoneAt => q.done_at = v.as_i64(),
+                    }
+                }
+                Key::QueueCount { attempt, .. } => {
+                    w.queue.counted.insert(attempt, v == &json!(true));
+                }
                 Key::Identity { .. }
                 | Key::Collection { .. }
                 | Key::Filament { .. }
                 | Key::Spool { .. }
-                | Key::SpoolEvent { .. } => {}
+                | Key::SpoolEvent { .. }
+                | Key::Device { .. } => {}
             }
         }
         w.recipe = match recipe_deleted {

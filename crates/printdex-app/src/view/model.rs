@@ -19,6 +19,7 @@ use crate::files::Fx;
 use crate::format::{file_name, group, parent_path, size};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::{Cue, DROP, RISE};
 use crate::org::Org;
 use crate::theme::{self, Palette};
 use crate::viewer::Load;
@@ -240,23 +241,22 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         .map(|l| l.display_name.clone())
         .unwrap_or_default();
 
-    // Header: breadcrumb, name, actions.
-    let mut crumbs = row![
-        icons::icon(Icon::Folder, theme::ICON_DENSE, p.n.ink_3),
-        text(lib_name.clone()).size(theme::SIZE_CAPTION),
+    // Header: back, breadcrumb, name, actions. Every crumb opens that
+    // folder in the library.
+    let back = super::toolbar::scope_title(app).0;
+    let crumbs = row![
+        widgets::back_button(p, back),
+        container(Space::new().width(1).height(14)).style(move |_| container::Style {
+            background: Some(p.n.rule.into()),
+            ..container::Style::default()
+        }),
+        widgets::crumbs(p, d.library_id, lib_name.clone(), parent_path(&d.rel_path)),
     ]
-    .spacing(theme::S3)
+    .spacing(theme::S4)
     .align_y(Alignment::Center);
-    for seg in parent_path(&d.rel_path)
-        .split('/')
-        .filter(|s| !s.is_empty())
-    {
-        crumbs = crumbs
-            .push(icons::icon(Icon::Chevron, theme::ICON_CHIP, p.n.ink_3))
-            .push(text(seg.to_owned()).size(theme::SIZE_CAPTION));
-    }
     let current = d.parts.get(part);
     let gone = d.missing_since.is_some();
+    let favourite = app.org.data_for(d.id).is_some_and(|data| data.favourite);
     let compact = app.compact();
     let reveal = app
         .model_path(&d.rel_path)
@@ -283,6 +283,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                             .font(theme::FONT_DATA)
                             .color(p.n.ink_3)
                             .wrapping(text::Wrapping::None),
+                        super::queue_popover::header_star(p, d.id, favourite),
                     ]
                     .spacing(theme::S4)
                     .align_y(Alignment::Center),
@@ -300,9 +301,10 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                         reveal,
                     )
                 },
-                file_actions(p, gone),
+                file_actions(p, gone, app.targets_read_only()),
                 restore_button(app, p, d.id),
                 open_button(app, p, open),
+                super::queue_popover::header_button(app, p, d.id, compact),
                 log_button(p, app.prints.form.is_none()),
             ]
             .spacing(theme::S4)
@@ -394,8 +396,9 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     let n = d.parts.len() as u64;
     let tile_w = tile_width(main_width);
     let mut tiles = row![].spacing(theme::S4);
-    for (i, pt) in d.parts.iter().enumerate() {
-        tiles = tiles.push(tile(app, p, pt, app.motion.part(i, part), i, tile_w));
+    let groups = part_groups(&d.parts);
+    for members in &groups {
+        tiles = tiles.push(tile(app, p, &d.parts, members, part, tile_w));
     }
     // A heading sits close to what it names and apart from the group
     // before it.
@@ -454,7 +457,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     } else {
         parent_path(&d.rel_path).to_owned()
     };
-    let organize = container(organize::side(&app.org, p, d.id))
+    let organize = container(organize::side(&app.org, &app.motion, p, d.id))
         .padding(theme::S6)
         .width(SIDE_WIDTH)
         .style(move |_| p.pane(false, false));
@@ -463,7 +466,12 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             widgets::section(p, t("model-details"), None),
             detail_row(p, t("model-detail-library"), lib_name, false),
             detail_row(p, t("model-detail-folder"), format!("/{folder}"), true),
-            detail_row(p, t("model-detail-parts"), group(n), false),
+            detail_row(
+                p,
+                t("model-detail-parts"),
+                group(groups.len() as u64),
+                false
+            ),
             detail_row(p, t("model-detail-size"), size(d.total_size()), false),
             detail_row(p, t("model-detail-added"), date(d.created_at), false),
             detail_row(p, t("model-detail-kind"), kind, false),
@@ -485,14 +493,22 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         (Some(f), _) => side
             .push(prints::form(app, p, f))
             .push(Space::new().height(FOOT_ROOM)),
-        (None, Some(data)) => side
-            // The core loop first: how to print it, how it went.
-            .push(prints::recipe_card(p, data))
-            .push(prints::print_log(app, p, data))
-            .push(organize)
-            .push(details),
+        (None, Some(data)) => {
+            // What is planned, then the core loop: how to print it, how
+            // it went.
+            if let Some(item) = app.page_entry() {
+                side = side.push(super::queue_popover::side_pane(p, item, SIDE_WIDTH));
+            }
+            side.push(prints::recipe_card(p, data))
+                .push(prints::print_log(app, p, data))
+                .push(organize)
+                .push(details)
+        }
         (None, None) => side.push(organize).push(details),
     };
+    // As the log form leaves, the column it covered fades back (170ms,
+    // faster than the form came in).
+    let side = super::anim::veil(side, p.t.ground, 1.0 - app.motion.appear(Cue::PanelOut));
 
     let body = scrollable(
         row![main.width(Length::Fill), side]
@@ -511,6 +527,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         hint(p, "T", t("status-key-tag")),
         hint(p, "N", t("status-key-notes")),
         hint(p, "L", t("status-key-log")),
+        hint(p, "Q", t("status-key-queue")),
     ]
     .spacing(theme::S6)
     .align_y(Alignment::Center);
@@ -551,11 +568,22 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             },
             // "Attempt 4 saved" floats over the bottom of the side column.
             match app.prints.toast.as_deref() {
-                Some(m) => container(container(prints::toast(p, m)).width(SIDE_WIDTH))
-                    .padding([GROUP_GAP, GUTTER])
-                    .align_bottom(Length::Fill)
-                    .align_right(Length::Fill)
-                    .into(),
+                Some(m) => container(
+                    container(prints::toast(
+                        p.faded(app.motion.appear(Cue::SavedToast)),
+                        m,
+                    ))
+                    .width(SIDE_WIDTH),
+                )
+                .padding(Padding {
+                    top: GROUP_GAP,
+                    bottom: GROUP_GAP - app.motion.travel(Cue::SavedToast, RISE),
+                    left: GUTTER,
+                    right: GUTTER,
+                })
+                .align_bottom(Length::Fill)
+                .align_right(Length::Fill)
+                .into(),
                 None => Element::from(Space::new()),
             },
         ]
@@ -566,17 +594,103 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     .into()
 }
 
+/// Which part files are one part saved in several formats: the same
+/// folder and name (ignoring case), another extension. Indices into
+/// `parts`, each group led by its 3MF, then STL, then OBJ; groups in the
+/// order their first file comes.
+pub(crate) fn part_groups(parts: &[PartInfo]) -> Vec<Vec<usize>> {
+    let key = |pt: &PartInfo| {
+        let name = file_name(&pt.rel_path);
+        let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+        (parent_path(&pt.rel_path).to_owned(), stem.to_lowercase())
+    };
+    let mut groups: Vec<((String, String), Vec<usize>)> = Vec::new();
+    for (i, pt) in parts.iter().enumerate() {
+        let k = key(pt);
+        match groups.iter_mut().find(|(g, _)| *g == k) {
+            Some((_, members)) => members.push(i),
+            None => groups.push((k, vec![i])),
+        }
+    }
+    let rank = |i: &usize| match parts.get(*i).map(|pt| pt.format) {
+        Some(PrintableFormat::ThreeMf) => 0,
+        Some(PrintableFormat::Stl) => 1,
+        _ => 2,
+    };
+    groups
+        .into_iter()
+        .map(|(_, mut members)| {
+            members.sort_by_key(rank);
+            members
+        })
+        .collect()
+}
+
+/// One part: its preview and name, and when it is saved in several
+/// formats, a pill per format (the selected one shows in the preview).
 fn tile<'a>(
     app: &App,
     p: Palette,
-    pt: &PartInfo,
-    selected: f32,
-    index: usize,
+    parts: &[PartInfo],
+    members: &[usize],
+    current: usize,
     width: f32,
 ) -> Element<'a, Message> {
+    let shown = members
+        .iter()
+        .copied()
+        .find(|&i| i == current)
+        .or_else(|| members.first().copied())
+        .unwrap_or(0);
+    let Some(pt) = parts.get(shown) else {
+        return Space::new().into();
+    };
+    let selected = app.motion.part(shown, current);
     let inner = width - 2.0 * theme::S3 - 2.0 * theme::S4;
     let well = (width * TILE_WELL_RATIO).round();
     let tray = part_material(app, pt);
+    let several = members.len() > 1;
+    let name = if several {
+        let n = file_name(&pt.rel_path);
+        n.rsplit_once('.').map_or(n, |(s, _)| s).to_owned()
+    } else {
+        file_name(&pt.rel_path).to_owned()
+    };
+    let meta: Element<'a, Message> = if several {
+        let mut pills = row![].spacing(theme::S1);
+        for &i in members {
+            let Some(m) = parts.get(i) else { continue };
+            let active = i == shown;
+            pills = pills.push(
+                iced::widget::button(
+                    text(format_label(m.format))
+                        .size(theme::SIZE_DATA)
+                        .font(theme::FONT_DATA),
+                )
+                .padding([1.0, theme::S3])
+                .style(move |_, status| p.segment(active, status))
+                .on_press(Message::SelectPart(i)),
+            );
+        }
+        row![
+            pills,
+            Space::new().width(Length::Fill),
+            text(size(pt.size))
+                .size(theme::SIZE_DATA)
+                .font(theme::FONT_DATA)
+                .color(p.n.ink_3)
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        text(size(pt.size))
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_3)
+            .into()
+    };
     let body = column![
         container(preview::preview(
             app,
@@ -589,16 +703,13 @@ fn tile<'a>(
         .height(well)
         .style(move |_| p.material_well(tray)),
         container(
-            text(file_name(&pt.rel_path).to_owned())
+            text(name)
                 .size(theme::SIZE_CAPTION)
                 .font(theme::FONT_MEDIUM)
                 .wrapping(text::Wrapping::None)
         )
         .clip(true),
-        text(size(pt.size))
-            .size(theme::SIZE_DATA)
-            .font(theme::FONT_DATA)
-            .color(p.n.ink_3),
+        meta,
     ]
     .spacing(theme::S2);
     button(
@@ -611,7 +722,7 @@ fn tile<'a>(
     .padding(0)
     .style(move |_, _| p.bare())
     .radius(theme::RADIUS_PANE)
-    .on_press(Message::SelectPart(index))
+    .on_press(Message::SelectPart(shown))
     .into()
 }
 
@@ -678,12 +789,20 @@ fn detail_row<'a>(p: Palette, label: String, value: String, mono: bool) -> Eleme
 }
 
 /// Rename, Move to…, Move to trash: icon buttons with tooltips.
-fn file_actions<'a>(p: Palette, gone: bool) -> Element<'a, Message> {
-    let msg = |f: Fx| (!gone).then_some(Message::Files(f));
+/// In a read-only library they are off, and say why.
+fn file_actions<'a>(p: Palette, gone: bool, read_only: bool) -> Element<'a, Message> {
+    let msg = |f: Fx| (!gone && !read_only).then_some(Message::Files(f));
+    let label = |key: &str| {
+        if read_only {
+            t("files-read-only")
+        } else {
+            t(key)
+        }
+    };
     row![
-        tip(p, Icon::Rename, t("files-rename"), msg(Fx::AskRename)),
-        tip(p, Icon::Move, t("files-move"), msg(Fx::AskMove)),
-        tip(p, Icon::Remove, t("files-trash"), msg(Fx::AskTrash)),
+        tip(p, Icon::Rename, label("files-rename"), msg(Fx::AskRename)),
+        tip(p, Icon::Move, label("files-move"), msg(Fx::AskMove)),
+        tip(p, Icon::Remove, label("files-trash"), msg(Fx::AskTrash)),
     ]
     .spacing(theme::S1)
     .into()
@@ -708,20 +827,50 @@ fn tip<'a>(p: Palette, icon: Icon, label: String, msg: Option<Message>) -> Eleme
 /// Open (in the chosen app: "Open in PrusaSlicer"), with a menu for the
 /// default app and choosing one.
 fn open_button<'a>(app: &'a App, p: Palette, open: Option<Message>) -> Element<'a, Message> {
-    let label = match app.open_with() {
+    let chosen = app.open_with();
+    let label = match chosen {
         Some(a) => t_args(
             "model-open-in",
             &[("app", Arg::str(crate::apps::app_name(a)))],
         ),
         None => t("model-open"),
     };
-    let enabled = open.is_some();
+    open_split(
+        app,
+        p,
+        OpenSplit {
+            label,
+            chosen: chosen.is_some(),
+            format: app.current_part().map(|pt| pt.format),
+            open,
+            open_default: Message::Files(Fx::OpenDefault),
+        },
+    )
+}
+
+/// What the Open split button opens and how.
+pub(super) struct OpenSplit {
+    pub label: String,
+    /// An app is chosen for the format: the menu offers the default app.
+    pub chosen: bool,
+    /// The format "Choose app for …" sets the app of.
+    pub format: Option<PrintableFormat>,
+    /// The main button; `None` disables both halves.
+    pub open: Option<Message>,
+    /// "Open with default app".
+    pub open_default: Message,
+}
+
+/// The Open split button: the main action, and a menu with the default
+/// app (when another is chosen) and choosing an app for the format.
+pub(super) fn open_split<'a>(app: &'a App, p: Palette, o: OpenSplit) -> Element<'a, Message> {
+    let enabled = o.open.is_some();
     let main = icon_button(
         p,
         Icon::ExternalLink,
-        label,
+        o.label,
         Palette::button_secondary,
-        open,
+        o.open,
     );
     let chevron = button(icons::icon(
         Icon::ChevronDown,
@@ -733,18 +882,18 @@ fn open_button<'a>(app: &'a App, p: Palette, open: Option<Message>) -> Element<'
     .style(move |_, status| p.button_secondary(status))
     .on_press_maybe(enabled.then_some(Message::Files(Fx::ToggleOpenMenu)));
     let r = row![main, chevron].spacing(1);
-    let menu = app.files.open_menu.then(|| {
-        let format = app.current_part().map(|pt| pt.format);
+    let menu = (app.files.open_menu && enabled).then(|| {
+        let p = p.faded(app.motion.appear(Cue::Menu));
         let mut menu = column![].spacing(theme::S1);
-        if app.open_with().is_some() {
+        if o.chosen {
             menu = menu.push(menu_item(
                 p,
                 Icon::ExternalLink,
                 t("model-open-default"),
-                Message::Files(Fx::OpenDefault),
+                o.open_default,
             ));
         }
-        if let Some(f) = format {
+        if let Some(f) = o.format {
             menu = menu.push(menu_item(
                 p,
                 Icon::App,
@@ -762,6 +911,7 @@ fn open_button<'a>(app: &'a App, p: Palette, open: Option<Message>) -> Element<'
             .into()
     });
     super::dropdown::dropdown(r, menu, OPEN_MENU_WIDTH)
+        .drop(app.motion.travel(Cue::Menu, DROP))
         .on_dismiss(Message::Files(Fx::CloseOpenMenu))
         .into()
 }
@@ -896,6 +1046,29 @@ fn restore_button<'a>(app: &App, p: Palette, id: printdex_core::ModelId) -> Elem
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_of_one_part_share_a_tile() {
+        let part = |rel: &str, format| PartInfo {
+            id: printdex_core::PartId::new(),
+            rel_path: rel.into(),
+            format,
+            size: 1,
+            dims: None,
+            triangles: None,
+            material: None,
+        };
+        use PrintableFormat::{Obj, Stl, ThreeMf};
+        let parts = [
+            part("Kit/arm.obj", Obj),
+            part("Kit/Arm.STL", Stl),
+            part("Kit/arm.3mf", ThreeMf),
+            part("Kit/base.stl", Stl),
+            part("Kit/supported/arm.stl", Stl),
+        ];
+        // The 3MF leads; another folder is another part.
+        assert_eq!(part_groups(&parts), [vec![2, 1, 0], vec![3], vec![4]]);
+    }
 
     #[test]
     fn part_tiles_fill_the_main_column() {

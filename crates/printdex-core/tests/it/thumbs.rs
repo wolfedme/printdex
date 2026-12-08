@@ -6,7 +6,7 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use printdex_core::{Engine, EngineEvent, ModelId, ThumbFailure, ThumbTarget};
+use printdex_core::{Engine, EngineEvent, ModelId, ThumbFailure, ThumbSource, ThumbTarget};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -65,11 +65,25 @@ impl Fx {
         self.engine.thumbnails().request_visible([target]);
         let wait = async {
             loop {
-                match self.events.recv().await.unwrap() {
+                let event = match self.events.recv().await {
+                    Ok(event) => event,
+                    // Events were dropped while the channel was full, maybe
+                    // this one: ask again (a finished thumbnail is a cache
+                    // hit) and keep waiting.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        self.engine.thumbnails().request_visible([target]);
+                        continue;
+                    }
+                    Err(e) => panic!("event channel: {e}"),
+                };
+                match event {
                     EngineEvent::ThumbnailReady {
-                        target: t, path, ..
+                        target: t, source, ..
                     } if t == target => {
-                        return Ok(path);
+                        return Ok(match source {
+                            ThumbSource::File(path) => path,
+                            ThumbSource::Memory(_) => panic!("not cached"),
+                        });
                     }
                     EngineEvent::ThumbnailFailed { target: t, reason } if t == target => {
                         return Err(reason);
@@ -174,24 +188,25 @@ async fn measurements_stored() {
 }
 
 #[tokio::test]
-async fn cover_prefers_embedded_then_image_then_render() {
+async fn cover_prefers_image_then_render_and_skips_3mf_pictures() {
     let mut f = Fx::new().await;
     f.write("A/a.stl", &cuboid_stl(1.0, 1.0, 1.0));
-    f.write("A/b.3mf", &threemf_with_thumbnail());
-    f.write("A/photo.png", &png(800, 600, [200, 0, 0]));
+    f.write("A/a.3mf", &threemf_with_thumbnail());
     f.write("B/b.stl", &cuboid_stl(1.0, 1.0, 1.0));
     f.write("B/photo.png", &png(800, 600, [200, 0, 0]));
     f.write("C/c.stl", &cuboid_stl(1.0, 1.0, 1.0));
     f.scan().await;
 
+    f.write("D/d.3mf", &threemf_with_thumbnail());
+    f.scan().await;
+
+    // A 3MF with an STL of the same part: the 3MF's own picture is never
+    // used, the part is rendered (from the STL, as the 3MF has no mesh).
     let a = f
-        .thumb(ThumbTarget::Model(f.model("A").await))
+        .thumb(ThumbTarget::Model(f.model("a").await))
         .await
         .unwrap();
-    assert!(file_name(&a).starts_with('e'), "{a:?}");
-    let px = *decode(&a).get_pixel(10, 10);
-    assert_eq!([px[0], px[1], px[2]], [10, 200, 30]);
-    assert!(decode(&a).width() <= 384 && decode(&a).height() <= 288);
+    assert!(file_name(&a).starts_with('p'), "{a:?}");
 
     let b = f
         .thumb(ThumbTarget::Model(f.model("B").await))
@@ -205,6 +220,11 @@ async fn cover_prefers_embedded_then_image_then_render() {
         .await
         .unwrap();
     assert!(file_name(&c).starts_with('p'), "{c:?}");
+
+    // A 3MF holding only a picture gets no thumbnail: its picture is not
+    // used, and there is no mesh to render.
+    let d = f.thumb(ThumbTarget::Model(f.model("d").await)).await;
+    assert!(d.is_err(), "{d:?}");
 }
 
 #[tokio::test]

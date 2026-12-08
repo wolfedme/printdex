@@ -11,33 +11,35 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::cpu::run_cpu;
-use crate::db::{Db, KnownFile, Library};
+use crate::db::{Db, KnownFile, KnownModel, Library, LibraryKind, SkippedFile};
 use crate::error::{CoreError, Result};
 use crate::events::{EngineEvent, ScanPhase};
 use crate::fingerprint::{Fingerprint, fingerprint_with};
 use crate::fs::Fs;
-use crate::grouping::{ModelGroup, Opaque, group_models_with};
+use crate::grouping::{ModelGroup, Opaque, group_models_with, grouping_root, is_part_folder, stem};
 use crate::model_data::Material;
+use crate::paths::fold_key;
 use crate::time::now_ms;
 use crate::walk::PrintableFormat;
-use crate::walk::{FileEntry, FileKind, SkipReason, classify, root_readable, walk_from};
+use crate::walk::{FileEntry, FileKind, SkipReason, WalkOutput, root_readable, walk_from};
 
 /// Files fingerprinted per CPU-pool job (one progress event each).
 const FINGERPRINT_CHUNK: usize = 256;
 
 /// Everything a scan writes to the database.
-pub struct ScanWrite {
-    pub files: Vec<FileEntry>,
+pub struct ScanWrite<'a> {
+    pub files: &'a [FileEntry],
     /// Index into `files`; only new or changed parts.
     pub fingerprints: HashMap<usize, Fingerprint>,
     /// Index into `files`: the material key read from each fingerprinted
     /// 3MF (`None` when it names none).
     pub materials: HashMap<usize, Option<String>>,
-    pub groups: Vec<ModelGroup>,
+    pub groups: Vec<ModelGroup<'a>>,
     /// Relative paths (folders or files) the scan could not read this round.
     /// Existing rows at, under or containing them are not marked missing.
     pub keep: Vec<String>,
-    /// Top-level paths a subtree scan covers; rows outside are left alone.
+    /// The folders (or root files) a subtree scan covers; rows outside are
+    /// left alone.
     /// `None` for a full scan.
     pub scope: Option<Vec<String>>,
 }
@@ -110,6 +112,24 @@ pub struct SidecarCtx<'a> {
     pub install: crate::ids::Uuid,
 }
 
+/// Stored rows by path. A path can have a part row and an asset row (one
+/// of them missing, until the purge): the present one is kept, so an
+/// unchanged library still reads as unchanged (#222).
+fn known_by_path(rows: &[KnownFile]) -> HashMap<&str, &KnownFile> {
+    let mut known: HashMap<&str, &KnownFile> = HashMap::with_capacity(rows.len());
+    for k in rows {
+        known
+            .entry(k.rel_path.as_str())
+            .and_modify(|had| {
+                if k.present && !had.present {
+                    *had = k;
+                }
+            })
+            .or_insert(k);
+    }
+    known
+}
+
 /// Whether `entry` must be read: a printable file that is new, changed in
 /// size or mtime, or has no stored fingerprint.
 pub fn needs_fingerprint(known: &HashMap<&str, &KnownFile>, entry: &FileEntry) -> bool {
@@ -127,6 +147,89 @@ pub fn needs_fingerprint(known: &HashMap<&str, &KnownFile>, entry: &FileEntry) -
                     && k.material_fp != k.fp_hash)
         }
     }
+}
+
+/// Whether every walked printable, and every other walked file with a
+/// present row, matches a present row of the same kind with the size and
+/// mtime stored for it, and no present row is left over. A non-printable
+/// file without a present row may be one no model holds; [`models_match`]
+/// decides.
+fn unchanged_files(files: &[FileEntry], known: &HashMap<&str, &KnownFile>) -> bool {
+    let mut matched = 0;
+    for f in files {
+        let is_part = match f.kind {
+            FileKind::Sidecar => continue,
+            FileKind::Printable(_) => true,
+            FileKind::Other => false,
+        };
+        match known.get(f.rel_path.as_str()) {
+            Some(k)
+                if k.present
+                    && k.is_part == is_part
+                    && k.size == f.size
+                    && k.mtime_ns == f.mtime_ns =>
+            {
+                matched += 1;
+            }
+            // A missing asset row stays missing while no model holds the
+            // file again; [`models_match`] checks that.
+            None if !is_part => {}
+            Some(k) if !is_part && !k.is_part && !k.present => {}
+            _ => return false,
+        }
+    }
+    matched == known.values().filter(|k| k.present).count()
+}
+
+/// Whether the present `models` and the rows' model ids are exactly what
+/// `groups` makes of `files`: one present model per group, at its path,
+/// with its kind and name, holding each of its files' rows and nothing
+/// else. Checked after [`unchanged_files`], so every present row is one
+/// walked file.
+fn models_match(
+    groups: &[ModelGroup<'_>],
+    files: &[FileEntry],
+    known: &HashMap<&str, &KnownFile>,
+    models: &[KnownModel],
+) -> bool {
+    let present: HashMap<crate::ids::ModelId, &KnownModel> = models
+        .iter()
+        .filter(|m| m.missing_since.is_none())
+        .map(|m| (m.id, m))
+        .collect();
+    if present.len() != groups.len() {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(groups.len());
+    let mut rows = 0;
+    for g in groups {
+        let mut owners = g.parts.iter().chain(&g.assets).map(|&i| {
+            files
+                .get(i)
+                .and_then(|f| known.get(f.rel_path.as_str()))
+                .filter(|k| k.present)
+                .map(|k| k.model_id)
+        });
+        let Some(Some(id)) = owners.next() else {
+            return false;
+        };
+        if !owners.all(|o| o == Some(id)) {
+            return false;
+        }
+        let Some(m) = present.get(&id) else {
+            return false;
+        };
+        if m.rel_path != g.rel_path
+            || m.kind != g.kind.as_str()
+            || m.name != g.name()
+            || !seen.insert(id)
+        {
+            return false;
+        }
+        rows += g.parts.len() + g.assets.len();
+    }
+    // A row no group holds any more (an asset outside every folder model).
+    rows == known.values().filter(|k| k.present).count()
 }
 
 /// Fingerprints `files[i]` for each `i` in `which` on the rayon pool, and
@@ -211,6 +314,52 @@ fn threemf_material(fs: &dyn Fs, path: &Path) -> Option<String> {
     }
 }
 
+/// Whether a file can be created in `root`: writes a tiny hidden file and
+/// removes it again. Nothing stays behind either way. `None` when the probe
+/// failed for a reason that says nothing about permissions (full disk, a
+/// flaky share): the flag then keeps what it was.
+fn probe_writable(root: &Path) -> Option<bool> {
+    use std::io::ErrorKind;
+    let probe = root.join(format!(
+        "{}{}",
+        crate::fsx::PROBE_PREFIX,
+        std::process::id()
+    ));
+    // A probe an earlier scan could not remove goes now (#198). Only the
+    // scan holding this library's lock probes it, so none is in use.
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for e in entries.flatten() {
+            if e.file_name()
+                .to_str()
+                .is_some_and(crate::fsx::is_probe_name)
+            {
+                // Safe because it is our own probe file, named by PROBE_PREFIX.
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    match crate::fsx::durable_write(&probe, b"probe", crate::fsx::Durability::Cache) {
+        Ok(()) => {
+            if let Err(e) = std::fs::remove_file(&probe) {
+                tracing::warn!(path = %probe.display(), error = %e, "could not remove the write probe; the next scan tries again");
+            }
+            Some(true)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Some(false)
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "write probe failed for another reason; read-only flag kept");
+            None
+        }
+    }
+}
+
 /// Scans `lib` and writes the result. Emits `ScanStarted`, `ScanProgress`
 /// and `ScanFinished`, or `ScanFailed` on error. Nothing is written when the
 /// scan is cancelled or the library is offline.
@@ -279,6 +428,7 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
             existing: existing.clone(),
         },
         CoreError::LibraryOffline(p) => CoreError::LibraryOffline(p.clone()),
+        CoreError::LibraryReadOnly(id) => CoreError::LibraryReadOnly(*id),
         CoreError::AlreadyScanning(id) => CoreError::AlreadyScanning(*id),
         CoreError::Cancelled => CoreError::Cancelled,
         CoreError::Backup(b) => CoreError::Backup(b.clone()),
@@ -300,6 +450,9 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
         CoreError::SpoolNotFound => CoreError::SpoolNotFound,
         CoreError::SpoolInUse => CoreError::SpoolInUse,
         CoreError::FilamentValueInvalid(w) => CoreError::FilamentValueInvalid(w),
+        CoreError::PrinterNotFound => CoreError::PrinterNotFound,
+        CoreError::JobNotFound => CoreError::JobNotFound,
+        CoreError::PrinterValueInvalid(w) => CoreError::PrinterValueInvalid(w),
         CoreError::SourceInvalid => CoreError::SourceInvalid,
         CoreError::TextTooLong => CoreError::TextTooLong,
         CoreError::SettingOutOfRange { field, min, max } => CoreError::SettingOutOfRange {
@@ -308,9 +461,14 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
             max: *max,
         },
         CoreError::PhotoInvalid => CoreError::PhotoInvalid,
+        CoreError::PhotoTooLarge { width, height } => CoreError::PhotoTooLarge {
+            width: *width,
+            height: *height,
+        },
         CoreError::DataTooNew(p) => CoreError::DataTooNew(p.clone()),
         CoreError::DataCorrupt(p) => CoreError::DataCorrupt(p.clone()),
         CoreError::DataReadOnly(p) => CoreError::DataReadOnly(p.clone()),
+        CoreError::AlreadyRunning(p) => CoreError::AlreadyRunning(p.clone()),
         CoreError::DiskFull(p) => CoreError::DiskFull(p.clone()),
         CoreError::Io { path, source } => CoreError::Io {
             path: path.clone(),
@@ -349,55 +507,30 @@ async fn run_scan_with(
     // Dropping this scan (instead of cancelling it) must stop the walk too.
     let walk_cancel = cancel.child_token();
     let _stop_walk = walk_cancel.clone().drop_guard();
-    let walk_fs = fs.clone();
-    let walk_subtrees: Vec<String> =
-        subtrees.map_or_else(|| vec![String::new()], <[String]>::to_vec);
-    let walked = tokio::task::spawn_blocking(move || {
-        walk_from(&*walk_fs, &root, &walk_subtrees, &walk_cancel)
-    })
-    .await
-    .map_err(|e| CoreError::Io {
-        path: lib.path.clone(),
-        source: std::io::Error::other(e.to_string()),
-    })??;
+    // A subtree scan walks, reads and writes only the folders whose
+    // grouping the changes can affect (see [`scoped_walk`]); the rest of the
+    // library keeps what the database says and stays out of memory.
+    let (scope, walked, known) = match subtrees {
+        Some(paths) if !paths.iter().any(String::is_empty) => {
+            let (scope, walked, known) = scoped_walk(&fs, db, lib, paths, &walk_cancel).await?;
+            (Some(scope), walked, known)
+        }
+        _ => {
+            let walked = walk(&fs, &root, vec![String::new()], lib.kind, &walk_cancel).await?;
+            (None, walked, db.known_files(lib.id, None).await?)
+        }
+    };
+    let folders = walked.dirs;
     let mut files = walked.files;
     let files_seen = files.len();
     after_walk(&files);
     progress(ScanPhase::Walking, files_seen, files_seen);
 
-    // A subtree scan reads and writes only the top-level folders it
-    // touches: grouping a top-level folder never depends on its siblings,
-    // so the rest of the library can stay out of memory.
-    let scope = subtrees.and_then(scope_of);
-    let known = db.known_files(lib.id, scope.as_deref()).await?;
-    // Outside the walked subtrees, the library is what the database says:
-    // the present files go in unchanged, so the diff leaves them alone.
     let walked_sidecars: Vec<(String, i64)> = files
         .iter()
         .filter(|f| f.kind == FileKind::Sidecar)
         .map(|f| (f.rel_path.clone(), f.mtime_ns))
         .collect();
-    if let Some(subtrees) = subtrees {
-        let inside = |p: &str| {
-            subtrees.iter().any(|s| {
-                s.is_empty()
-                    || p == s
-                    || (p.starts_with(s.as_str()) && p[s.len()..].starts_with('/'))
-            })
-        };
-        files.extend(
-            known
-                .iter()
-                .filter(|k| k.present && !inside(&k.rel_path))
-                .map(|k| FileEntry {
-                    rel_path: k.rel_path.clone(),
-                    size: k.size,
-                    mtime_ns: k.mtime_ns,
-                    kind: classify(k.rel_path.rsplit('/').next().unwrap_or_default()),
-                }),
-        );
-        files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    }
     // A library that had files and now yields none is far more likely an
     // unmounted share (empty mount point) or a share failing mid-walk than a
     // deliberately emptied folder. Refuse instead of marking it all missing.
@@ -407,28 +540,36 @@ async fn run_scan_with(
         return Err(CoreError::LibraryOffline(lib.path.clone()));
     }
     let mut keep = Vec::new();
+    let mut skip_rows = Vec::with_capacity(walked.skipped.len());
     for skipped in &walked.skipped {
+        let rel = skipped.path.strip_prefix(&lib.path).ok();
+        if let Some(display) = rel.map(rel_lossy) {
+            skip_rows.push(SkippedFile {
+                path: display,
+                reason: skipped.reason,
+            });
+        }
         if skipped.reason != SkipReason::Unreadable {
             continue;
         }
-        match skipped
-            .path
-            .strip_prefix(&lib.path)
-            .ok()
-            .and_then(rel_string)
-        {
+        match rel.and_then(rel_string) {
             Some(rel) if !rel.is_empty() => keep.push(rel),
             // The root itself (or something outside it) failed.
             _ => return Err(CoreError::LibraryOffline(lib.path.clone())),
         }
     }
-    let known: HashMap<&str, &KnownFile> = known.iter().map(|k| (k.rel_path.as_str(), k)).collect();
+    let known_rows = known;
+    let known = known_by_path(&known_rows);
     let which: Vec<usize> = files
         .iter()
         .enumerate()
         .filter(|(_, f)| needs_fingerprint(&known, f))
         .map(|(i, _)| i)
         .collect();
+    // Nothing to read, nothing unreadable and every file as stored: if the
+    // stored models are also what grouping makes of the files, nothing is
+    // written (checked below, once grouped).
+    let files_unchanged = which.is_empty() && keep.is_empty() && unchanged_files(&files, &known);
 
     let mut fingerprints = HashMap::with_capacity(which.len());
     let mut materials = HashMap::new();
@@ -450,6 +591,15 @@ async fn run_scan_with(
     // Drop files that vanished or changed mid-scan; re-key fingerprints to
     // the new indices.
     if !failed.is_empty() {
+        skip_rows.extend(
+            failed
+                .iter()
+                .filter_map(|&i| files.get(i))
+                .map(|f| SkippedFile {
+                    path: f.rel_path.clone(),
+                    reason: SkipReason::Unreadable,
+                }),
+        );
         keep.extend(
             failed
                 .iter()
@@ -485,6 +635,8 @@ async fn run_scan_with(
     if !root_readable(&*fs, &lib.path) {
         return Err(CoreError::LibraryOffline(lib.path.clone()));
     }
+    let mut sidecar_files = walked_sidecars;
+    sweep_sidecar_folders(&lib.path, &sidecar_files).await;
     // Paths that could not be read this time keep their old shape in the
     // grouping, so a flaky share never re-roots a model.
     let opaque: Vec<Opaque> = keep
@@ -501,24 +653,53 @@ async fn run_scan_with(
         })
         .collect();
     let groups = group_models_with(&files, &opaque);
-    let mut sidecar_files = walked_sidecars;
-    sweep_sidecar_folders(&lib.path, &sidecar_files).await;
-    progress(ScanPhase::Writing, 0, groups.len());
-    let stats = db
-        .apply_scan(
+    let models = db.known_models(lib.id, scope.as_deref()).await?;
+    let unchanged = files_unchanged && models_match(&groups, &files, &known, &models);
+    tracing::debug!(unchanged, files = files.len(), "scan compared");
+    // Skips are replaced under the folders walked.
+    let walked_scope = scope.clone().or_else(|| subtrees.map(<[String]>::to_vec));
+    let stats = if unchanged {
+        // No part was added or moved: no path material to look up.
+        progress(ScanPhase::Writing, 0, 0);
+        ApplyStats::default()
+    } else {
+        progress(ScanPhase::Writing, 0, groups.len());
+        db.apply_scan(
             lib.id,
             ScanWrite {
-                files,
+                files: &files,
                 fingerprints,
                 materials,
                 groups,
                 keep,
                 scope,
             },
+            &known_rows,
+            &models,
         )
-        .await?;
+        .await?
+    };
+    // The scan itself is done; a failed list update must not undo that.
+    if let Err(e) = db
+        .replace_skips(lib.id, walked_scope.as_deref(), &skip_rows)
+        .await
+    {
+        tracing::warn!(error = %e, "could not record the skipped files");
+    }
     if subtrees.is_none() {
-        db.set_last_full_scan(lib.id, now_ms()).await?;
+        db.set_last_full_scan(lib.id, now_ms(), folders).await?;
+        // Only a library that was just read is probed; an offline one never
+        // gets here, so its flag keeps what the last scan found.
+        let root = lib.path.clone();
+        let writable = tokio::task::spawn_blocking(move || probe_writable(&root))
+            .await
+            .ok()
+            .flatten();
+        if let Some(writable) = writable
+            && let Err(e) = db.set_library_read_only(lib.id, !writable).await
+        {
+            tracing::warn!(error = %e, "could not record whether the library is writable");
+        }
         // The scan reached the folder: rows missing longer than the grace
         // period can go. (An offline library never gets here, so its rows
         // never age out.)
@@ -613,20 +794,233 @@ async fn run_scan_with(
     })
 }
 
-/// The top-level folders (or root files) that `subtrees` lie in, or `None`
-/// when one of them is the whole library.
-fn scope_of(subtrees: &[String]) -> Option<Vec<String>> {
-    let mut tops: Vec<String> = Vec::with_capacity(subtrees.len());
-    for s in subtrees {
-        let top = s.split('/').next().unwrap_or_default();
-        if top.is_empty() {
-            return None;
+/// Walks `subtrees` of `root` on the blocking pool.
+async fn walk(
+    fs: &Arc<dyn Fs>,
+    root: &Path,
+    subtrees: Vec<String>,
+    kind: LibraryKind,
+    cancel: &CancellationToken,
+) -> Result<WalkOutput> {
+    let (walk_fs, walk_root, cancel) = (fs.clone(), root.to_path_buf(), cancel.clone());
+    tokio::task::spawn_blocking(move || walk_from(&*walk_fs, &walk_root, &subtrees, kind, &cancel))
+        .await
+        .map_err(|e| CoreError::Io {
+            path: root.to_path_buf(),
+            source: std::io::Error::other(e.to_string()),
+        })?
+}
+
+/// The folder `path` is in (`""` for the root).
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Whether `path` lies strictly inside folder `dir`.
+fn is_under(path: &str, dir: &str) -> bool {
+    path.len() > dir.len() && path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/')
+}
+
+/// `paths` without the ones inside (or equal to) another, sorted.
+fn outermost(mut paths: Vec<String>) -> Vec<String> {
+    paths.sort_unstable();
+    paths.dedup();
+    let mut out: Vec<String> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if !out.iter().any(|o| is_under(&p, o)) {
+            out.push(p);
         }
-        tops.push(top.to_owned());
     }
-    tops.sort_unstable();
-    tops.dedup();
-    Some(tops)
+    out
+}
+
+/// Stored parts looked at per folder by [`stays_container`] before it
+/// gives up.
+const CONTAINER_PROBES: usize = 32;
+
+/// Whether folder `dir` is a container both before and after the changes
+/// at `changed`: a subfolder of it other than `except`, not a part folder
+/// and with no change in or around it, holds a stored printable. Such a
+/// folder keeps its grouping and its printables whatever happens in its
+/// other subfolders. Looks at the first stored part of each subfolder
+/// only.
+async fn stays_container(
+    db: &Db,
+    lib: crate::ids::LibraryId,
+    dir: &str,
+    except: &str,
+    changed: &[String],
+) -> Result<bool> {
+    let to = format!("{dir}0"); // '0' sorts right after '/'
+    let (mut from, mut inclusive) = (format!("{dir}/"), true);
+    for _ in 0..CONTAINER_PROBES {
+        let Some(path) = db.next_present_part(lib, &from, inclusive, &to).await? else {
+            return Ok(false);
+        };
+        let rest = path.get(dir.len() + 1..).unwrap_or_default();
+        let Some((child, _)) = rest.split_once('/') else {
+            // A file right in `dir`.
+            (from, inclusive) = (path, false);
+            continue;
+        };
+        let sub = format!("{dir}/{child}");
+        let touched = changed
+            .iter()
+            .any(|p| *p == sub || is_under(p, &sub) || is_under(&sub, p));
+        if child != except && !is_part_folder(child) && !touched {
+            return Ok(true);
+        }
+        (from, inclusive) = (format!("{sub}0"), true);
+    }
+    Ok(false)
+}
+
+/// The folders a rescan of the changed `paths` walks, reads and writes,
+/// with that walk and the stored rows under them.
+///
+/// Each change starts at its folder (a changed folder itself), raised
+/// above any part folder below the top level, so no folder above it is a
+/// folder model (see [`grouping_root`]). It then rises one folder at a
+/// time until its parent is sure to stay a container (see
+/// [`stays_container`]): then the change cannot turn the parent's
+/// grouping around (a folder gaining or losing its only printables, a
+/// part folder, a 3MF under a folder model), and the files under the
+/// folder group alone as they do in the whole library. The worst case is
+/// the top-level folder, which never affects its siblings. A file at the
+/// root takes in its other formats beside it. A folder that cannot be
+/// read widens every change to its top-level folder, whose grouping keeps
+/// unreadable paths as they were.
+async fn scoped_walk(
+    fs: &Arc<dyn Fs>,
+    db: &Db,
+    lib: &Library,
+    paths: &[String],
+    cancel: &CancellationToken,
+) -> Result<(Vec<String>, WalkOutput, Vec<KnownFile>)> {
+    let (stat_fs, root, changed) = (fs.clone(), lib.path.clone(), paths.to_vec());
+    let (starts, tops, paths) = tokio::task::spawn_blocking(move || {
+        let mut starts = Vec::new();
+        let mut tops = Vec::new();
+        let mut root_list = None;
+        let mut listings = HashMap::new();
+        let changed: Vec<String> = changed
+            .into_iter()
+            .map(|p| on_disk_spelling(&*stat_fs, &root, p, &mut listings))
+            .collect();
+        for p in changed.iter().cloned() {
+            let is_dir = stat_fs.metadata(&root.join(&p)).is_ok_and(|m| m.is_dir);
+            let dir = if is_dir { p.as_str() } else { parent_dir(&p) };
+            if dir.is_empty() {
+                // At the root: a single-file model with its other formats.
+                let want = stem(&p).to_lowercase();
+                let list: &Vec<crate::fs::DirEntry> =
+                    root_list.get_or_insert_with(|| stat_fs.read_dir(&root).unwrap_or_default());
+                tops.extend(
+                    list.iter()
+                        .filter(|e| e.kind == crate::fs::EntryKind::File)
+                        .filter_map(|e| e.name.to_str())
+                        .filter(|name| stem(name).to_lowercase() == want)
+                        .map(str::to_owned),
+                );
+                tops.push(p);
+            } else {
+                starts.push(grouping_root(dir).to_owned());
+            }
+        }
+        (starts, tops, changed)
+    })
+    .await
+    .map_err(|e| CoreError::Io {
+        path: lib.path.clone(),
+        source: std::io::Error::other(e.to_string()),
+    })?;
+
+    let mut dirs = Vec::with_capacity(starts.len());
+    for mut dir in outermost(starts) {
+        while dir.contains('/') {
+            let (parent, name) = dir.rsplit_once('/').unwrap_or_default();
+            if stays_container(db, lib.id, parent, name, &paths).await? {
+                break;
+            }
+            dir.truncate(parent.len());
+        }
+        dirs.push(dir);
+    }
+    let mut scope = outermost(dirs.iter().cloned().chain(tops.iter().cloned()).collect());
+    let mut walked = walk(fs, &lib.path, scope.clone(), lib.kind, cancel).await?;
+    if walked
+        .skipped
+        .iter()
+        .any(|s| s.reason == SkipReason::Unreadable)
+        && dirs.iter().any(|d| d.contains('/'))
+    {
+        let top = |d: &String| d.split('/').next().unwrap_or_default().to_owned();
+        scope = outermost(dirs.iter().map(top).chain(tops).collect());
+        walked = walk(fs, &lib.path, scope.clone(), lib.kind, cancel).await?;
+    }
+    let known = db.known_files(lib.id, Some(&scope)).await?;
+    Ok((scope, walked, known))
+}
+
+/// `rel` spelled the way the folders on disk spell it.
+///
+/// A case-insensitive file system (APFS, NTFS; APFS also ignores
+/// normalization) opens `parts/q.obj` when the folder is `Parts`, but a
+/// walk from `parts` would name everything under it `parts/...`: rows
+/// stored as `Parts/...` would be left as they are and the same files
+/// added again under the other spelling. Each component the folder lists
+/// exactly is kept; one it does not list but that opens anyway takes the
+/// listed name with the same [`fold_key`]. Past a component that does not
+/// open (a deleted path) the rest stays as given. On a case-sensitive file
+/// system a name that is not listed does not open, so nothing changes.
+fn on_disk_spelling(
+    fs: &dyn Fs,
+    root: &Path,
+    rel: String,
+    listings: &mut HashMap<String, Vec<String>>,
+) -> String {
+    let mut spelled = String::with_capacity(rel.len());
+    let mut parts = rel.split('/').filter(|c| !c.is_empty()).peekable();
+    while let Some(name) = parts.next() {
+        let listing = listings.entry(spelled.clone()).or_insert_with(|| {
+            fs.read_dir(&root.join(&spelled))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|e| e.name.into_string().ok())
+                .collect()
+        });
+        let found = if listing.iter().any(|n| n == name) {
+            None
+        } else if fs.metadata(&root.join(&spelled).join(name)).is_ok() {
+            let key = fold_key(name);
+            listing.iter().find(|n| fold_key(n) == key).cloned()
+        } else {
+            // Gone (or never there): keep what was asked for.
+            let mut out = spelled;
+            for rest in std::iter::once(name).chain(parts) {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(rest);
+            }
+            return out;
+        };
+        if !spelled.is_empty() {
+            spelled.push('/');
+        }
+        spelled.push_str(found.as_deref().unwrap_or(name));
+    }
+    spelled
+}
+
+/// `/`-joined relative path for display; a name that is not UTF-8 shows
+/// with replacement characters.
+fn rel_lossy(rel: &Path) -> String {
+    let parts: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    parts.join("/")
 }
 
 /// `/`-joined UTF-8 relative path, or `None` if not representable.
@@ -646,6 +1040,61 @@ mod tests {
     use crate::db::LibraryKind;
     use crate::ids::LibraryId;
     use std::fs;
+
+    /// The real file system opened the way APFS and NTFS open it: a name
+    /// matches whatever spelling of it the folder holds.
+    #[derive(Debug)]
+    struct FoldingFs;
+
+    impl FoldingFs {
+        fn resolve(path: &Path) -> PathBuf {
+            let mut out = PathBuf::new();
+            for c in path.components() {
+                let name = c.as_os_str().to_string_lossy();
+                let listed = fs::read_dir(&out).ok().and_then(|it| {
+                    it.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                        .find(|n| fold_key(n) == fold_key(&name))
+                });
+                out.push(listed.unwrap_or_else(|| name.into_owned()));
+            }
+            out
+        }
+    }
+
+    impl Fs for FoldingFs {
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<crate::fs::DirEntry>> {
+            crate::fs::RealFs.read_dir(&Self::resolve(path))
+        }
+        fn metadata(&self, path: &Path) -> std::io::Result<crate::fs::Meta> {
+            crate::fs::RealFs.metadata(&Self::resolve(path))
+        }
+        fn open(&self, path: &Path) -> std::io::Result<Box<dyn crate::fs::ReadSeek>> {
+            crate::fs::RealFs.open(&Self::resolve(path))
+        }
+    }
+
+    #[test]
+    fn changed_paths_take_the_spelling_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("Parts/box b")).unwrap();
+        fs::write(root.join("Parts/q.obj"), b"q").unwrap();
+        fs::create_dir_all(root.join("B\u{fc}cher")).unwrap();
+        let spell = |fs: &dyn Fs, rel: &str| {
+            on_disk_spelling(fs, root, rel.to_owned(), &mut HashMap::new())
+        };
+        // Case- and normalization-insensitive: the listed names win.
+        assert_eq!(spell(&FoldingFs, "parts/Q.OBJ"), "Parts/q.obj");
+        assert_eq!(spell(&FoldingFs, "PARTS/BOX B"), "Parts/box b");
+        assert_eq!(spell(&FoldingFs, "bu\u{308}cher"), "B\u{fc}cher");
+        // A deleted path keeps the spelling it was given past what opens.
+        assert_eq!(spell(&FoldingFs, "parts/gone/x.stl"), "Parts/gone/x.stl");
+        // Case-sensitive: `parts` is another (missing) folder; untouched.
+        assert_eq!(spell(&crate::fs::RealFs, "Parts/q.obj"), "Parts/q.obj");
+        if !root.join("parts").exists() {
+            assert_eq!(spell(&crate::fs::RealFs, "parts/q.obj"), "parts/q.obj");
+        }
+    }
 
     struct Fixture {
         _dirs: tempfile::TempDir,
@@ -672,6 +1121,8 @@ mod tests {
                 change_mode: crate::db::ChangeMode::Auto,
                 sidecar_enabled: true,
                 last_full_scan_at: None,
+                read_only: false,
+                folder_count: None,
             };
             db.insert_library(&lib).await.unwrap();
             let (tx, _) = broadcast::channel(256);
@@ -743,6 +1194,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn known_files_pages_lose_no_rows() {
+        let f = Fixture::new(&[
+            "A/a.stl",
+            "A/b.stl",
+            "A/cover.jpg",
+            "B/c.stl",
+            "B/d.stl",
+            "B/notes.txt",
+            "Busts-old/e.stl",
+            "Busts/f.stl",
+            "g.stl",
+        ])
+        .await;
+        f.scan().await;
+        let rows = |k: Vec<KnownFile>| {
+            k.into_iter()
+                .map(|k| (k.rel_path, k.is_part, k.present))
+                .collect::<Vec<_>>()
+        };
+        let busts = ["Busts".to_owned(), "g.stl".to_owned()];
+        for scope in [None, Some(&busts[..])] {
+            let all = rows(f.db.known_files(f.lib.id, scope).await.unwrap());
+            assert_eq!(all.len(), if scope.is_none() { 9 } else { 2 });
+            for page in [1, 2, 3] {
+                let paged = f.db.known_files_paged(f.lib.id, scope, page).await.unwrap();
+                assert_eq!(rows(paged), all, "page {page}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn unchanged_rescan_reads_no_contents() {
         let f = Fixture::new(TREE).await;
         f.scan().await;
@@ -782,17 +1264,6 @@ mod tests {
         )
         .await
         .unwrap()
-    }
-
-    #[test]
-    fn scope_is_the_top_level_folders() {
-        let s = |v: &[&str]| scope_of(&v.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>());
-        assert_eq!(
-            s(&["Minis/Orc", "Minis/Elf/stl", "Busts"]),
-            Some(vec!["Busts".into(), "Minis".into()])
-        );
-        assert_eq!(s(&["hook.stl"]), Some(vec!["hook.stl".into()]));
-        assert_eq!(s(&["Minis", ""]), None);
     }
 
     #[tokio::test]
@@ -841,7 +1312,7 @@ mod tests {
         fs::remove_dir_all(f.root.join("Orc")).unwrap();
         let s = f.scan().await;
         assert_eq!(s.models_missing, 1);
-        assert!(f.model("Orc").await.1.is_some());
+        assert!(f.model("Orc/orc.3mf").await.1.is_some());
         assert_eq!(
             f.count("SELECT count(*) FROM parts WHERE rel_path = 'Orc/orc.3mf' AND missing_since IS NOT NULL")
                 .await,
@@ -855,7 +1326,7 @@ mod tests {
     async fn restored_folder_returns() {
         let f = Fixture::new(TREE).await;
         f.scan().await;
-        let id = f.model("Orc").await.0;
+        let id = f.model("Orc/orc.3mf").await.0;
         fs::rename(
             f.root.join("Orc"),
             f.root.parent().unwrap().join("Orc-away"),
@@ -869,7 +1340,7 @@ mod tests {
         .unwrap();
         let s = f.scan().await;
         assert_eq!(s.models_returned, 1);
-        assert_eq!(f.model("Orc").await, (id, None));
+        assert_eq!(f.model("Orc/orc.3mf").await, (id, None));
         assert_eq!(
             f.count("SELECT count(*) FROM parts WHERE missing_since IS NOT NULL")
                 .await,
@@ -1046,6 +1517,25 @@ mod tests {
         );
     }
 
+    /// A probe an earlier scan left behind is removed by the next one.
+    #[tokio::test]
+    async fn leftover_write_probe_is_removed() {
+        let f = Fixture::new(TREE).await;
+        let left = f.root.join(format!("{}1", crate::fsx::PROBE_PREFIX));
+        fs::write(&left, b"probe").unwrap();
+        assert_eq!(probe_writable(&f.root), Some(true));
+        let probes: Vec<_> = fs::read_dir(&f.root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(crate::fsx::is_probe_name)
+            })
+            .collect();
+        assert!(probes.is_empty(), "{probes:?}");
+    }
+
     /// Whether this process can ignore file permissions (root on unix).
     #[cfg(unix)]
     fn permissions_enforced(dir: &Path) -> bool {
@@ -1121,7 +1611,23 @@ mod tests {
             material_fp: None,
             is_part: true,
             present: true,
+            id: crate::ids::Uuid::nil(),
+            model_id: crate::ids::ModelId::new(),
+            format: Some(crate::walk::PrintableFormat::Stl),
         };
+        // A missing asset row beside the present part row at one path:
+        // the present one counts, whichever comes first.
+        let gone = KnownFile {
+            is_part: false,
+            present: false,
+            format: None,
+            ..k.clone()
+        };
+        for rows in [vec![k.clone(), gone.clone()], vec![gone.clone(), k.clone()]] {
+            let by_path = known_by_path(&rows);
+            assert!(by_path["a.stl"].present && by_path["a.stl"].is_part);
+            assert!(unchanged_files(std::slice::from_ref(&e), &by_path));
+        }
         let mut known = HashMap::new();
         assert!(needs_fingerprint(&known, &e));
         known.insert("a.stl", &k);
@@ -1253,21 +1759,49 @@ mod tests {
             }
         };
         assert_eq!(names(vec![Material::Petg]).await, vec!["Clips"]);
-        assert_eq!(names(vec![Material::Asa]).await, vec!["Box"]);
+        assert_eq!(names(vec![Material::Asa]).await, vec!["box"]);
         assert_eq!(
             names(vec![Material::Asa, Material::Petg]).await,
-            vec!["Box", "Clips"]
+            vec!["box", "Clips"]
         );
         assert!(names(vec![Material::Pla]).await.is_empty());
 
         // A recipe's material decides over what the files say.
         let clips = f.model("Clips").await.0;
         sqlx::query("INSERT INTO recipes (model_id, material, created_at, updated_at) VALUES (?, 'pla', 1, 1)")
-            .bind(clips)
+            .bind(clips.clone())
             .execute(f.db.writer())
             .await
             .unwrap();
         assert!(names(vec![Material::Petg]).await.is_empty());
         assert_eq!(names(vec![Material::Pla]).await, vec!["Clips"]);
+        assert_eq!(f.db.material_columns_drift().await, 0);
+
+        // The row's columns follow every change: a print, the recipe gone,
+        // a second part of the same material leaving, one renamed.
+        sqlx::query("INSERT INTO attempts (id, model_id, printed_at, result, material, created_at, updated_at) VALUES (randomblob(16), ?, 5, 'success', 'tpu', 5, 5)")
+            .bind(clips.clone())
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM recipes WHERE model_id = ?")
+            .bind(clips.clone())
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        assert_eq!(names(vec![Material::Tpu]).await, vec!["Clips"]);
+        write(&f.root, "Clips/clip2_PETG.stl", b"solid x\nendsolid x\n");
+        write(&f.root, "Plain/plate_ABS.stl", b"solid x\nendsolid x\n");
+        f.scan().await;
+        assert_eq!(f.db.material_columns_drift().await, 0);
+        std::fs::remove_file(f.root.join("Clips/clip_PETG.stl")).unwrap();
+        std::fs::rename(
+            f.root.join("Plain/plate_ABS.stl"),
+            f.root.join("Plain/plate2.stl"),
+        )
+        .unwrap();
+        f.scan().await;
+        assert_eq!(f.db.material_columns_drift().await, 0);
+        assert!(names(vec![Material::Abs]).await.is_empty());
     }
 }

@@ -1,0 +1,110 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT model_id as \"model_id!: ModelId\", wanted, position, parts, note, added_at,\n                  done_at, updated_at\n           FROM queue_entries WHERE model_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "model_id!: ModelId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "model_id"
+          }
+        }
+      },
+      {
+        "name": "wanted",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "wanted"
+          }
+        }
+      },
+      {
+        "name": "position",
+        "ordinal": 2,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "position"
+          }
+        }
+      },
+      {
+        "name": "parts",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "parts"
+          }
+        }
+      },
+      {
+        "name": "note",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "note"
+          }
+        }
+      },
+      {
+        "name": "added_at",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "added_at"
+          }
+        }
+      },
+      {
+        "name": "done_at",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "done_at"
+          }
+        }
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "35ffc3f0ae28b82651a1b289cbdc9cb954c1fda3c30455d5b7747b4171e37ebd"
+}

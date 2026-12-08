@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT notes, source_url, favourite as \"favourite: bool\", data_updated_at\n               FROM models WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "notes",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "models",
+            "name": "notes"
+          }
+        }
+      },
+      {
+        "name": "source_url",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "models",
+            "name": "source_url"
+          }
+        }
+      },
+      {
+        "name": "favourite: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "models",
+            "name": "favourite"
+          }
+        }
+      },
+      {
+        "name": "data_updated_at",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "models",
+            "name": "data_updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "b1030e2cc6a89de85702450cf6000069780ed321262edc2525c1a7456ccc82ee"
+}

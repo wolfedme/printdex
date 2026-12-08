@@ -1,6 +1,6 @@
 //! The virtualized model grid: only visible rows get widgets.
 
-use iced::widget::{Space, button, column, container, mouse_area, row, scrollable, stack, text};
+use iced::widget::{Space, column, container, mouse_area, row, scrollable, stack, text};
 use iced::{Alignment, Element, Length};
 use printdex_core::{ModelHit, ThumbTarget, format_number};
 
@@ -32,7 +32,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         }
         col = col.push(container(panes).height(stride).align_y(Alignment::Start));
     }
-    let below = (total_rows - visible.end) as f32 * stride;
+    let below = total_rows.saturating_sub(visible.end) as f32 * stride;
     col = col.push(Space::new().height(below - ROW_GAP + GRID_PAD_Y));
 
     scrollable(
@@ -53,7 +53,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     .into()
 }
 
-fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'a, Message> {
+fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'a, Message> {
     let hovered = app.hovered == Some(hit.id);
     let motion = &app.motion;
     // One model selected: wash and ring together. Several picked: the
@@ -102,30 +102,64 @@ fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'
             .padding(theme::S3),
         );
     }
+    // Bottom left: the queue pill, then the parts count.
+    let mut tags = row![].spacing(theme::S2).align_y(Alignment::Center);
+    if let Some(place) = hit.queue_place {
+        tags = tags.push(super::queue_popover::pill(p, place));
+    }
     if hit.part_count > 1 {
         let n = u64::from(hit.part_count);
-        well = well.push(
+        tags = tags.push(
             container(
-                container(
-                    row![
-                        icons::icon(Icon::Layers, theme::ICON_CHIP, p.n.ink_2),
-                        text(t_args(
-                            "pane-parts",
-                            &[("count", Arg::count(n)), ("n", Arg::str(group(n)))],
-                        ))
-                        .size(theme::SIZE_DATA)
-                        .font(theme::FONT_MEDIUM),
-                    ]
-                    .spacing(theme::S2)
-                    .align_y(Alignment::Center),
-                )
-                .padding([1.0, 7.0])
-                .style(move |_| p.chip()),
+                row![
+                    icons::icon(Icon::Layers, theme::ICON_CHIP, p.n.ink_2),
+                    text(t_args(
+                        "pane-parts",
+                        &[("count", Arg::count(n)), ("n", Arg::str(group(n)))],
+                    ))
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_MEDIUM)
+                    .wrapping(text::Wrapping::None),
+                ]
+                .spacing(theme::S2)
+                .align_y(Alignment::Center),
             )
+            .padding([1.0, 7.0])
+            .style(move |_| p.chip()),
+        );
+    }
+    // Every overlay layer is always there (empty or faded out), so the
+    // buttons keep their place in the stack and their widget state.
+    well = well.push(
+        container(tags)
             .padding(theme::S3)
             .height(Length::Fill)
             .align_y(Alignment::End),
-        );
+    );
+    // Top right: a favourite's star at rest; the star and Queue buttons
+    // fade in over it while hovered or under the cursor. The card keeps
+    // its size either way.
+    let shown = super::queue_popover::actions_shown(app, hit.id);
+    let top_right = |e: Element<'a, Message>| {
+        container(e)
+            .padding(theme::S3)
+            .width(Length::Fill)
+            .align_x(Alignment::End)
+    };
+    well = well.push(if hit.favourite {
+        top_right(super::queue_popover::rest_star(
+            p.faded((1.0 - shown).max(0.0)),
+            theme::ICON,
+        ))
+    } else {
+        top_right(Space::new().into())
+    });
+    if shown > 0.0 {
+        well = well.push(top_right(super::queue_popover::actions(
+            app,
+            p.faded(shown),
+            hit,
+        )));
     }
 
     // Name and meta read as one group under the well: the meta follows
@@ -157,15 +191,24 @@ fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'
             if folder.is_empty() {
                 return Space::new().into();
             }
-            row![
-                icons::icon(Icon::Folder, theme::ICON_CHIP, p.n.ink_3),
-                text(folder.to_owned())
-                    .size(theme::SIZE_CAPTION)
-                    .color(p.n.ink_3)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(theme::S2)
-            .align_y(Alignment::Center)
+            // The folder opens in the library: the press goes to it, not
+            // the card.
+            mouse_area(
+                row![
+                    icons::icon(Icon::Folder, theme::ICON_CHIP, p.n.ink_3),
+                    text(folder.to_owned())
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_3)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(theme::S2)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::SelectScope(printdex_core::Scope::Folder(
+                hit.library_id,
+                folder.to_owned(),
+            )))
+            .interaction(iced::mouse::Interaction::Pointer)
             .into()
         }))
         .height(CHIP_LINE)
@@ -191,14 +234,13 @@ fn pane<'a>(app: &App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'
         ..iced::Padding::ZERO
     });
 
-    mouse_area(
-        button(card)
-            .padding(0)
-            .style(move |_, _| p.bare())
-            .on_press(Message::Select(id)),
-    )
-    .on_double_click(Message::OpenModel(id))
-    .on_enter(Message::Hover(Some(id)))
-    .on_exit(Message::Hover(None))
-    .into()
+    // One mouse area handles both: a button inside would take the press,
+    // and the double click would never arrive.
+    mouse_area(card)
+        .on_press(Message::Select(id))
+        .on_double_click(Message::OpenModel(id))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .on_enter(Message::Hover(Some(id)))
+        .on_exit(Message::Hover(None))
+        .into()
 }

@@ -4,13 +4,16 @@ members = ["crates/printdex-core", "crates/printdex-cli", "crates/printdex-app",
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.94"
 repository = "https://github.com/wolfedme/printdex"
 
 [workspace.dependencies]
+# Allocator for the binaries: returns freed memory to the OS after a scan,
+# where glibc kept it in per-thread arenas (#222).
+mimalloc = { version = "0.1.52", default-features = false }
 printdex-core = { path = "crates/printdex-core" }
 printdex-mesh = { path = "crates/printdex-mesh" }
 printdex-render = { path = "crates/printdex-render" }
@@ -18,7 +21,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "si
 tokio-util = "0.7"
 pin-project-lite = "0.2"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
-trash = "5"
+trash = "=5.4.0"
 sysinfo = { version = "0.40", default-features = false, features = ["disk", "system"] }
 rayon = "1.12"
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate", "uuid"] }
@@ -32,7 +35,9 @@ tracing-appender = "0.2"
 directories = "6"
 clap = { version = "4", features = ["derive"] }
 fastrand = "2"
+indexmap = "2"
 dunce = "1"
+unicode-normalization = "0.1"
 tempfile = "3"
 iced = { version = "0.14", features = ["tokio", "svg", "image-without-codecs", "advanced", "markdown"] }
 fluent-bundle = "0.16"

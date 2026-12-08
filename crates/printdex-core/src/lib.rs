@@ -19,6 +19,7 @@ pub mod backup;
 pub mod cpu;
 pub mod db;
 pub mod diagnostics;
+pub mod disk_full;
 pub mod engine;
 pub mod error;
 pub mod events;
@@ -31,9 +32,14 @@ pub mod fsx;
 pub mod grouping;
 pub mod identity;
 pub mod ids;
+pub mod maintenance;
+mod maintenance_api;
 pub mod model_data;
 pub mod monitor;
+pub mod paths;
 pub mod photos;
+pub mod queue;
+mod queue_api;
 pub mod scan;
 pub mod sidecar;
 mod supervise;
@@ -45,12 +51,13 @@ pub mod volume;
 pub mod walk;
 
 pub use db::{
-    AssetInfo, ChangeMode, Library, LibraryKind, ModelDetail, ModelHit, PartInfo, RecipeFacts,
-    Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats, format_number, preview_ramp,
+    AssetInfo, ChangeMode, FolderCount, Library, LibraryKind, ModelDetail, ModelHit, PartInfo,
+    RecipeFacts, Scope, SearchFilter, SkippedFile, Smart, SmartCounts, SortOrder, Stats,
+    format_number, preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
 pub use error::{BackupError, CoreError, Result, SyncError};
-pub use events::{EngineEvent, ScanPhase};
+pub use events::{EngineEvent, ScanPhase, ThumbSource};
 pub use filament::{
     EventKind, Filament, FilamentView, Spool, SpoolEvent, SpoolUse, SpoolView, StockRule,
 };
@@ -58,21 +65,27 @@ pub use filament_api::PrefillRow;
 pub use file_ops::{OpKind, OpState, OpSummary};
 pub use grouping::ModelKind;
 pub use ids::{
-    AssetId, AttemptId, CollectionId, FilamentId, LibraryId, ModelId, PartId, PhotoId,
-    SpoolEventId, SpoolId, TagId,
+    AssetId, AttemptId, CollectionId, DoneId, FilamentId, JobId, LibraryId, ModelId, PartId,
+    PhotoId, PrinterId, ReadingId, SpoolEventId, SpoolId, TagId,
+};
+pub use maintenance_api::{
+    DurationSource, HistoryEntry, JobView, LastMaintained, Maintenance, NewlyDue, PrinterView,
+    UnaddedPrinter,
 };
 pub use model_data::{
     Adhesion, Attempt, AttemptResult, CollectionInfo, LastPrint, Material, ModelData, NewAttempt,
     PartOverride, PhotoRef, PrintSettings, Recipe, RecipeNote, Supports, TagCount,
 };
-pub use monitor::{Monitor, MonitorConfig};
+pub use monitor::{Monitor, MonitorConfig, WatchMode};
+pub use queue::{DONE_KEEP_MS, Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued};
+pub use queue_api::{MaterialStock, QueueItem, QueueLine};
 pub use scan::ScanSummary;
 pub use supervise::TaskName;
 pub use thumbs::{
     DEFAULT_CACHE_LIMIT, Detail, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure, ThumbKind,
     ThumbTarget, ThumbnailService,
 };
-pub use walk::PrintableFormat;
+pub use walk::{PrintableFormat, SkipReason};
 
 /// Version of the engine crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT model_id as \"model_id!: ModelId\", position FROM queue_order\n           WHERE done_at IS NULL ORDER BY position, tie, model_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "model_id!: ModelId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "model_id"
+          }
+        }
+      },
+      {
+        "name": "position",
+        "ordinal": 1,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "position"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "8d2c707c44fa6d34126099b1d911fed73dd1c008bbd6a4d1d7a03878d1e53da7"
+}

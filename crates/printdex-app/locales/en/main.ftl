@@ -3,6 +3,10 @@
 # number already formatted with digit grouping, for display).
 
 app-title = Printdex
+window-minimize = Minimize
+window-maximize = Maximize
+window-restore = Restore
+window-close = Close
 app-opening = Opening your library…
 app-open-failed = Printdex could not open its data folder at { $path }.
 
@@ -15,6 +19,8 @@ boot-read-only-title = The data folder is read-only
 boot-read-only = Printdex can't write to { $path }. Check the folder's permissions.
 boot-disk-full-title = The disk is full
 boot-disk-full = The disk holding { $path } is full. Free some space, then try again.
+boot-already-running-title = Printdex is already open
+boot-already-running = Printdex is already open on { $path }. Close the other window, then try again.
 boot-other-title = Printdex couldn't start
 boot-set-aside = Set it aside and start fresh
 boot-try-again = Try again
@@ -44,6 +50,17 @@ scan-change-moved = { $count ->
 }
 scan-change-back = { $n } back
 scan-change-missing = { $n } missing
+scan-skipped = { $count ->
+    [one] 1 file skipped.
+   *[other] { $n } files skipped.
+}
+scan-skipped-library = { $count ->
+    [one] 1 file skipped
+   *[other] { $n } files skipped
+}
+scan-skipped-more = And { $n } more.
+scan-skip-non-utf8 = The name is not valid text
+scan-skip-unreadable = Printdex could not read it
 
 toolbar-search = Search models
 toolbar-rescan = Rescan
@@ -129,8 +146,10 @@ empty-missing-title = Nothing is missing
 empty-missing-body = Every model is where Printdex last saw it.
 empty-added-week-title = Nothing new this week
 empty-added-week-body = Models first found in the last seven days show up here.
+empty-favourites-title = No favourites yet
+empty-favourites-body = Star a model to find it here.
 empty-collection-title = This collection is empty
-empty-collection-body = Open a model and choose Add to collection to put it here.
+empty-collection-body = Select models in the library and choose Add to collection, or add one from its page.
 empty-tag-title = No models have this tag
 empty-tag-body = Open a model and press T to tag it.
 empty-folder-title = No models in this folder yet
@@ -167,6 +186,12 @@ header-match = { $shown } of { $total } models match
 sidebar-settings = Settings
 sidebar-filament = Filament
 sidebar-filament-tip = Your spools and how much is left
+sidebar-printers = Printers
+sidebar-printers-tip = Your printers and their maintenance
+sidebar-printers-due = { $n ->
+    [one] 1 maintenance job due
+   *[other] { $n } maintenance jobs due
+}
 sidebar-filament-low = { $n ->
     [one] 1 filament to reorder
    *[other] { $n } filaments to reorder
@@ -174,9 +199,8 @@ sidebar-filament-low = { $n ->
 
 settings-title = Settings
 settings-libraries = Libraries
-settings-libraries-body = Folders Printdex catalogues. Model files are only read, never changed.
+settings-libraries-body = Folders Printdex catalogues. Model files change only when you rename, move or trash them, and those can be undone.
 settings-col-library = Library
-settings-col-location = Location
 settings-col-status = Status
 settings-col-models = Models
 settings-status-ok = Up to date
@@ -203,10 +227,13 @@ settings-translucency-unsupported = Your desktop can’t blur windows, so Printd
 settings-translucency-restart = Takes effect the next time Printdex starts.
 settings-translucency-auto = Automatic
 settings-translucency-off = Off
+settings-title-bar = Printdex title bar
+settings-title-bar-body = Use Printdex’s own title bar with its window buttons. Off uses your system’s title bar.
 settings-reduce-motion = Reduce motion
 settings-reduce-motion-body = No lifting or scaling. Colour fades stay.
 settings-about = About
 settings-storage = Storage
+settings-data-on-share = Your Printdex data is on a network share. It works, but it is slower and only one computer should open it at a time.
 settings-apps = Apps
 settings-apps-body = Open models straight in your slicer. Pick an app per file type; Printdex hands it the files and nothing else.
 settings-apps-format = { $format } files
@@ -227,13 +254,11 @@ settings-config-folder = Settings file
 settings-licence = Licence
 settings-licence-value = GPL-3.0. Printdex is free software.
 
-theme-graphite = Graphite signal
-theme-frost = Violet frost
-theme-quartz = Smoked quartz
-theme-seaglass = Sea glass
-theme-resin = Amber resin
-theme-rose = Rose PETG
-theme-glacier = Glacier
+theme-graphite = Graphite
+theme-cobalt = Cobalt
+theme-iris = Iris
+theme-stone = Stone
+theme-carbon = Carbon
 
 sidebar-offline = Offline since { $time }
 toolbar-retry = Retry
@@ -269,6 +294,7 @@ smart-never-printed = Never printed
 smart-failed-last = Failed last time
 smart-added-week = Added this week
 smart-missing = Missing
+smart-favourites = Favourites
 header-tag = Tagged “{ $tag }”
 sort-collection = Collection order
 collection-rename = Rename collection
@@ -298,7 +324,7 @@ notes-key-cancel = Cancel
 status-key-tag = Tag
 status-key-notes = Notes
 settings-sidecars = Sidecar files
-settings-sidecars-body = Printdex can keep a small .printdex.toml file next to each model you tag, note or log. It holds what you wrote, so it travels with the folder and survives reinstalling. Printdex never writes any other file into a library.
+settings-sidecars-body = Printdex can keep a small .printdex.toml file next to each model you tag, note or log. It holds what you wrote, so it travels with the folder and survives reinstalling. Apart from a tiny test file it removes right away (to check the folder can be written), Printdex never writes any other file into a library.
 settings-sidecars-on = Writes .printdex.toml next to models you organize
 settings-sidecars-off = Writes nothing into this library
 settings-changes = Change detection
@@ -313,12 +339,14 @@ kind-removable = Removable drive
 change-now-watch = { $kind }, watched for changes
 change-now-every = { $kind }, checked every { $minutes } minutes
 change-now-manual = { $kind }, checked only when you refresh
+change-now-too-many = { $kind }, checking every { $minutes } minutes (too many folders to watch)
 notice-sidecar-foreign = { $library } has notes and tags from another Printdex install. They were added to this one.
 error-source-invalid = That link can’t be used. Use a web address starting with http:// or https://.
 error-collection-exists = A collection with that name already exists.
 error-collection-name = Collection names can’t be empty or longer than 80 characters.
 error-tag-invalid = Tags can’t be empty or longer than 64 characters.
 error-text-too-long = That text is too long to save.
+error-disk-full = The disk holding { $path } is full. Free some space, then try again.
 action-close = Close
 status-key-log = Log a print
 outcome-success = Success
@@ -382,7 +410,9 @@ form-outcome = Outcome
 form-outcome-keys = S, P or F
 form-settings-folded = Same settings as the recipe
 form-settings-change = Change
-form-duration-hint = 2h 15m
+form-duration-hint = e.g. 2h 15m
+form-duration-from-slicer = From the slicer's estimate
+form-duration-from-last = Same as the last print
 form-prefilled = Filled in from the recipe. Change what you did differently.
 form-printer = Printer
 form-date = Date
@@ -416,6 +446,7 @@ form-error-outcome = Pick how it went: Success, Partial or Failed.
 form-error-duration = Write the print time like 2h 15m, or in minutes.
 form-error-date = Use a date like 2026-11-17, today or earlier.
 form-error-photo = That photo can’t be added. Use PNG, JPEG or WebP.
+form-error-photo-too-large = This photo is too large ({ $width } × { $height } pixels).
 card-supports = Supports
 card-printed = Printed { $n }×
 list-last-print = Last print
@@ -425,6 +456,7 @@ filter-material = Material
 files-rename = Rename
 files-move = Move to…
 files-trash = Move to trash
+files-read-only = This library is read-only
 files-clear = Clear selection
 files-selected = { $count ->
     [one] 1 model selected
@@ -481,8 +513,10 @@ files-error-offline = The destination folder can't be reached right now.
 files-error-source-offline = The model's library can't be reached right now.
 files-error-busy = The library is being scanned. Try again in a moment.
 files-error-trash = The system trash can't be used for this folder.
+files-error-no-trash = This system has no trash for { $library }. Nothing was deleted.
 files-error-undo = There is nothing to undo.
 files-error-gone = The model's files are no longer where Printdex saw them.
+files-error-read-only = This library is read-only, so its files can't be changed from Printdex. Once the folder can be written to, press Rescan to check it again.
 files-error-outside = That folder is not in one of your libraries.
 files-error-other = The files could not be changed. Nothing was lost; see the log for details.
 
@@ -493,6 +527,8 @@ updates-not-now = Not now
 updates-title = Updates
 updates-auto = Check automatically
 updates-auto-hint = Once a day, from Printdex's GitHub releases. Updates install only when you restart.
+updates-prereleases = Include pre-releases
+updates-prereleases-hint = Also update to test versions before they become a normal release. They may have rough edges.
 updates-check-now = Check now
 updates-idle = Not checked yet.
 updates-checking = Checking for updates…
@@ -502,6 +538,16 @@ updates-ready = Printdex { $version } is ready to install.
 updates-restart = Restart to update
 updates-failed = Could not check for updates: { $error }
 updates-unavailable = Updates come with the installed app. This copy wasn't installed with the Printdex installer, so it doesn't update itself.
+
+## What's new
+whats-new-title = What's new in Printdex { $version }
+whats-new-new = New
+whats-new-fixed = Fixed
+whats-new-faster = Faster
+whats-new-none = No release notes for this version.
+whats-new-all = All release notes
+whats-new-close = Got it
+whats-new-button = What's new
 
 ## Report a bug
 report-title = Report a bug
@@ -517,6 +563,8 @@ settings-broken = Settings file was unreadable and was set aside
 apps-broken = Apps file was unreadable and was set aside
 settings-broken-kept = Settings file is unreadable and could not be set aside, so changes won't be saved this time
 apps-broken-kept = Apps file is unreadable and could not be set aside, so changes won't be saved this time
+settings-unreadable = Settings file can't be opened, so changes won't be saved this time
+apps-unreadable = Apps file can't be opened, so changes won't be saved this time
 
 ## Backup (Settings › Backup and the sidebar line)
 settings-backup = Backup
@@ -820,9 +868,12 @@ crash-show = Show file
 crash-report = Report a bug
 crash-dismiss = Dismiss
 task-stopped = { $task } stopped after repeated errors. Restart Printdex to try again.
+disk-full = The disk holding { $path } is full. Printdex will keep your changes and finish writing once there is space.
 task-sidecars = Saving sidecar files
 task-thumbnails = Thumbnail rendering
 task-monitor = Watching for changes
+task-library-watch = Watching { $library } for changes
+task-library-unknown = a removed library
 task-backup = Scheduled backups
 task-sync = Sync
 
@@ -831,7 +882,7 @@ task-sync = Sync
 filament-title = Filament
 filament-search = Search name, #12 or place
 filament-all = All
-filament-new = Filament
+filament-new = Add filament
 filament-new-title = New filament
 filament-edit-title = Edit filament
 filament-add = Add filament
@@ -948,3 +999,288 @@ form-recipe-filament-none = No filament picked
 filament-empty-q = empty?
 filament-weigh-sum-scale = { $g } g on scale − { $tare } g spool = { $left } g left
 filament-weigh-sum-left = { $was } g → { $left } g
+
+## Usability fixes (2026-12)
+model-back-tip = Back (Esc)
+log-draft-kept = Draft kept. Press L to finish it.
+files-add-tag = Add tag
+files-tagged = { $count ->
+    [one] Tagged 1 model “{ $tag }”
+   *[other] Tagged { $count } models “{ $tag }”
+}
+files-tagged-none = Every model already had “{ $tag }”
+files-collected = { $count ->
+    [one] Added 1 model to { $collection }
+   *[other] Added { $count } models to { $collection }
+}
+
+## Print queue: cards, keys and bulk
+queue-button = Queue
+queue-in-queue = In queue
+queue-place = #{ $place }
+queue-pill = In queue ·
+favourite-add = Favourite
+favourite-remove = Remove from favourites
+queue-added = Added to queue · #{ $place }
+queue-added-plain = Added to queue
+queue-already-in = Already in the queue
+queue-added-many = { $count ->
+    [one] Added 1 to queue
+   *[other] Added { $n } to queue
+}
+queue-already = { $count ->
+    [one] 1 was already queued
+   *[other] { $n } were already queued
+}
+queue-added-and-already = { $added } · { $already }
+queue-saved = Queue entry saved
+queue-removed = Removed from queue
+queue-removed-name = Removed { $name } from the queue
+queue-add-many = { $count ->
+    [one] Add 1 to queue
+   *[other] Add { $n } to queue
+}
+queue-pop-title-add = Add to print queue
+queue-pop-title-edit = In the print queue
+queue-pop-amount = How many
+queue-pop-less = One fewer
+queue-pop-more = One more
+# Under How many once prints have counted off the entry.
+queue-pop-printed = { $printed } printed so far · { $left } left
+queue-pop-printed-done = { $printed } printed so far · done when you save
+queue-pop-save = Save
+queue-pop-remove = Remove from queue
+queue-pop-cancel = Cancel
+queue-pop-add = { $count ->
+    [one] Add to queue
+   *[other] Add { $n } prints to queue
+}
+queue-pop-place = Place in queue
+queue-place-next = Next up
+queue-place-end = At the end
+queue-place-after = After…
+queue-pop-after-tip = Choose the model it follows
+queue-pop-parts = Parts
+queue-pop-note = Note
+queue-pop-note-placeholder = Optional
+queue-pop-loading = Reading the queue…
+files-favourite = Favourite
+files-unfavourite = Unfavourite
+status-key-queue = Queue
+status-key-favourite = Favourite
+
+## Print queue: model page and Log a print
+queue-header-add = Add to queue
+queue-header-in = In queue · #{ $place }
+queue-header-options = Queue options
+queue-pane-title = In the queue
+queue-pane-place = Place
+queue-pane-left = { $left } of { $wanted } left
+queue-pane-parts = Parts
+queue-pane-whole = Whole model
+queue-pane-note = Note
+queue-pane-edit = Edit
+log-queue-line = Takes one off the queue ({ $left } of { $wanted } left)
+log-queue-only-success = Only a successful print counts.
+
+## Print queue: the page
+sidebar-queue = Print queue
+sidebar-queue-tip = What to print next
+queue-title = Print queue
+queue-models = { $count ->
+    [one] 1 model
+   *[other] { $n } models
+}
+queue-prints = { $count ->
+    [one] 1 print
+   *[other] { $n } prints
+}
+queue-summary = { $models } · { $prints }
+queue-summary-timed = { $models } · { $prints } · about { $time }
+queue-group-timed = { $models } · { $prints } · { $time }
+queue-sort-order = In order
+queue-sort-material = By material
+queue-up-next = Up next
+queue-each = { $time } each
+queue-open-slicer = Open in slicer
+queue-log = Log a print
+queue-skip = Skip for now
+queue-skip-tip = Move it to second place
+queue-move-up = Move up (Alt+↑)
+queue-move-down = Move down (Alt+↓)
+queue-remove = Remove from queue (Del)
+queue-drag-tip = Drag to reorder
+queue-col-place = #
+queue-col-model = Model
+queue-col-material = Material
+queue-col-left = Left
+queue-col-time = Time
+queue-time-unknown = –
+queue-no-material = No material set
+queue-parts = { $count ->
+    [one] 1 part
+   *[other] { $n } parts
+}
+queue-offline = Offline
+queue-missing = Missing
+queue-files-off = Its files can't be reached right now
+queue-week = { $count ->
+    [one] 1 printed from the queue this week
+   *[other] { $n } printed from the queue this week
+}
+queue-show-done = Show done
+queue-hide-done = Hide done
+queue-done-on = Done { $date }
+queue-again = Queue again
+queue-stock = { $count ->
+    [one] 1 spool in the drawer
+   *[other] { $n } spools in the drawer
+} · { $weight }
+queue-stock-low = Low: { $have } in the drawer, about { $need } needed
+queue-stock-none = No spools in the drawer
+queue-time = Time I have
+queue-time-any = Any
+queue-time-under = Under { $time }
+queue-loading = Reading the queue…
+queue-empty-title = Nothing in the queue yet
+queue-empty-body = Press Q on a model, or its Queue button, to plan what to print next.
+status-key-reorder = Reorder
+status-key-remove = Remove
+
+## Printers and maintenance
+
+printers-title = Printers
+printers-all = All printers
+printers-add = Add printer
+printers-add-named = Add “{ $name }”
+printers-due-count = { $n ->
+    [one] 1 job due
+   *[other] { $n } jobs due
+}
+printers-unadded = “{ $name }” is in your print log { $n ->
+    [one] once
+   *[other] { $n } times
+} but isn't added yet.
+printers-empty-title = Keep your printers in shape
+printers-empty-body = Add a printer and Printdex counts its print hours from your print log, then tells you when the nozzle, belts or bed need care.
+printers-hours = { $h } h
+printers-hours-approx = ≈ { $h } h
+printers-kg-since = { $kg } kg since added
+printers-estimated = { $n ->
+    [one] 1 print estimated
+   *[other] { $n } prints estimated
+}
+printers-from-counter = from the counter on { $date }
+printers-done = Done
+printers-details = Details
+printers-next-by-date = By date: { $jobs }
+printers-rest = { $ok } OK · { $needed } when needed
+printers-state-due = Due
+printers-state-soon = Soon
+printers-state-ok = OK
+printers-state-when-needed = When needed
+printers-left-hours = { $n ->
+    [one] 1 h left
+   *[other] { $n } h left
+}
+printers-over-hours = { $n ->
+    [one] 1 h over
+   *[other] { $n } h over
+}
+printers-left-days = { $n ->
+    [one] 1 day left
+   *[other] { $n } days left
+}
+printers-over-days = { $n ->
+    [one] 1 day over
+   *[other] { $n } days over
+}
+printers-left-kg = { $kg } kg left
+printers-over-kg = { $kg } kg over
+printers-every = Every { $what }
+printers-every-hours = { $n } h
+printers-every-days = { $n ->
+    [one] day
+   *[other] { $n } days
+}
+printers-every-kg = { $kg } kg
+printers-or = {" or "}
+printers-when-needed = When needed
+printers-counter = Set hour counter
+printers-new-job = New job
+printers-rename = Rename
+printers-reset = Reset to maker's list
+printers-archive = Archive
+printers-delete = Delete printer
+printers-no-model = No model picked
+printers-preset-updated = The maker's list for this model changed since you added it. Reset to see the new one.
+printers-no-jobs = No maintenance jobs yet. Add one with New job.
+printers-last-done = Last done { $date }
+printers-never-done = Not done yet
+printers-guide = Maker's guide
+printers-done-earlier = Done on another day
+printers-edit-job = Edit job
+printers-remove-job = Remove job
+printers-history = History
+printers-history-empty = Nothing done yet.
+printers-history-done = { $job }
+printers-history-done-note = { $job }: { $note }
+printers-history-reading = Hour counter set to { $h } h
+printers-history-remove = Remove from history
+printers-archived = Archived:
+printers-unarchive = { $name }
+printers-cancel = Cancel
+printers-save = Save
+printers-add-title = Add a printer
+printers-name = Name
+printers-model = Model
+printers-model-search = Search models
+printers-model-none = No list
+printers-model-jobs = { $n ->
+    [one] 1 job
+   *[other] { $n } jobs
+} from { $source }
+printers-model-suggested = Printdex's suggestions
+printers-model-none-hint = Starts with no jobs. Add your own.
+printers-last-maintained = Last maintained
+printers-last-today = Today
+printers-last-unknown = Don't know
+printers-add-save = Add printer
+printers-new-job-title = New maintenance job
+printers-edit-job-title = Edit maintenance job
+printers-job-title = What to do
+printers-job-title-hint = Clean the nozzle
+printers-job-how = How
+printers-job-how-hint = Optional: a short how-to
+printers-job-kind = Repeat
+printers-job-scheduled = On a schedule
+printers-job-hours = Print hours
+printers-job-days = Days
+printers-job-kg = Filament
+printers-unit-days = days
+printers-job-any = Due when the first of these is reached.
+printers-job-source = Guide link
+printers-done-earlier-title = When did you do “{ $job }”?
+printers-done-date = Date
+printers-done-note = Note
+printers-done-note-hint = Optional
+printers-done-save = Mark done
+printers-counter-title = Set the hour counter
+printers-counter-body = Type the total print hours your printer shows. Printdex counts on from there.
+printers-counter-hours = Total print hours
+printers-rename-title = Rename printer
+printers-rename-rewrite = Also rename “{ $old }” in the print log
+printers-delete-confirm = Delete { $name } and its maintenance history? Prints in the log stay.
+printers-reset-confirm = Replace { $name }'s jobs with the maker's list? Your own jobs and edits go.
+printers-remove-job-confirm = Remove “{ $job }” and its history?
+printers-done-toast = { $job } marked done
+printers-due-toast = { $job } is due on { $printer }
+printers-due-toast-many = { $n } maintenance jobs are due
+printers-error-name = Give the printer a name.
+printers-error-taken = There's already a printer called { $name }.
+printers-error-title = Say what to do.
+printers-error-number = Type a number, or leave it empty.
+printers-error-interval = Give at least one of print hours, days or filament.
+printers-error-link = Links start with http:// or https://.
+printers-error-date = Type a date like 2026-12-05.
+printers-error-hours = Type the hours, like 1086.

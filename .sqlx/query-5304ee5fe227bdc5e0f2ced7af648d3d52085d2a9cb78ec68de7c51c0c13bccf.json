@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM queue_entries WHERE model_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "5304ee5fe227bdc5e0f2ced7af648d3d52085d2a9cb78ec68de7c51c0c13bccf"
+}

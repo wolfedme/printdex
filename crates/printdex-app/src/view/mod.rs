@@ -1,5 +1,6 @@
 //! Views: turn [`App`] state into widgets. No logic beyond layout.
 
+mod anim;
 mod backup;
 mod dropdown;
 mod empty;
@@ -11,16 +12,23 @@ mod list;
 mod model;
 mod organize;
 mod preview;
+mod printers;
 mod prints;
+mod queue;
+mod queue_popover;
 mod restore;
 pub mod settings;
 mod sidebar;
 mod statusbar;
 mod sync;
+mod titlebar;
 mod toolbar;
 mod viewer;
+mod whats_new;
 mod widgets;
 
+pub use anim::Indicator;
+pub(crate) use model::part_groups;
 pub use organize::notes_editor_id;
 
 use focus::button;
@@ -28,17 +36,20 @@ use iced::widget::{Space, column, container, row, stack, text};
 use iced::{Alignment, Element, Length};
 
 use crate::app::{
-    App, Boot, BootFailure, BootUx, CrashUx, Message, Screen, boot_failure_text, task_stopped_text,
+    App, Boot, BootFailure, BootUx, CrashUx, Message, Screen, boot_failure_text, disk_full_text,
+    task_stopped_text,
 };
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::{Cue, RISE};
 use crate::settings::ViewMode;
 use crate::theme::{self, Palette};
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let p = app.palette();
     focus::set_accent(p.t.accent);
-    match &app.boot {
+    anim::set_reduce(app.motion.reduce);
+    let body = match &app.boot {
         Boot::Opening => centered(
             p,
             text(t("app-opening"))
@@ -47,6 +58,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ),
         Boot::Failed { dir, reason } => centered(p, boot_failed(p, dir, *reason)),
         Boot::Ready => shell(app, p),
+    };
+    if !app.settings.own_title_bar {
+        return body;
+    }
+    let framed = column![titlebar::view(app, p), body];
+    match titlebar::resize_edges(app) {
+        Some(edges) => stack![framed, edges].into(),
+        None => framed.into(),
     }
 }
 
@@ -55,8 +74,12 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         Screen::Model(_) => model::view(app, p),
         Screen::Settings => settings::view(app, p),
         Screen::Filament => filament::view(app, p),
+        Screen::Printers => printers::view(app, p),
+        Screen::Queue => queue::view(app, p),
         Screen::Library => library(app, p),
     };
+    // Screens cross-fade: the new one comes up out of the ground.
+    let main = anim::veil(main, p.t.ground, 1.0 - app.motion.appear(Cue::Screen));
     let mut r = row![
         sidebar::view(app, p),
         container(Space::new().width(1).height(Length::Fill)).style(move |_| p.hairline()),
@@ -69,13 +92,17 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         )));
     }
     let mut layers = stack![r];
-    if let Some(toast) = files::toast(app, p) {
+    if let Some(toast) = files::toast(app, p.faded(app.motion.appear(Cue::Toast))) {
         layers = layers.push(toast);
     }
-    if let Some(toasts) = task_stopped(app, p) {
+    if let Some(toasts) = task_stopped(app, p.faded(app.motion.appear(Cue::Note))) {
         layers = layers.push(toasts);
     }
-    if let Some(dialog) = files::dialog(app, p) {
+    let dialog_p = p.faded(app.motion.appear(Cue::Dialog));
+    if let Some(dialog) = files::dialog(app, dialog_p) {
+        layers = layers.push(dialog);
+    }
+    if let Some(dialog) = whats_new::dialog(app, dialog_p) {
         layers = layers.push(dialog);
     }
     layers.into()
@@ -84,7 +111,11 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
 fn library(app: &App, p: Palette) -> Element<'_, Message> {
     let mut content = column![].height(Length::Fill);
     if let Some(error) = &app.error {
-        content = content.push(container(error_line(p, error)).padding([theme::S5, theme::S7]));
+        content = content.push(anim::veil(
+            container(error_line(p, error)).padding([theme::S5, theme::S7]),
+            p.t.ground,
+            1.0 - app.motion.appear(Cue::Banner),
+        ));
     }
     let no_library = app.libraries.is_empty() && app.search.loaded;
     if !no_library {
@@ -115,7 +146,13 @@ fn library(app: &App, p: Palette) -> Element<'_, Message> {
     }
     let mut top = top.push(toolbar::view(app, p)).push(hairline(p));
     if app.filter_menu {
-        top = top.push(toolbar::filter_bar(app, p)).push(hairline(p));
+        top = top
+            .push(anim::veil(
+                toolbar::filter_bar(app, p),
+                p.t.ground,
+                1.0 - app.motion.appear(Cue::FilterBar),
+            ))
+            .push(hairline(p));
     }
     let mut col = column![
         top,
@@ -125,7 +162,13 @@ fn library(app: &App, p: Palette) -> Element<'_, Message> {
         hairline(p),
     ];
     if let Some(bar) = files::selection_bar(app, p) {
-        col = col.push(bar).push(hairline(p));
+        col = col
+            .push(anim::veil(
+                bar,
+                p.t.ground,
+                1.0 - app.motion.appear(Cue::SelectionBar),
+            ))
+            .push(hairline(p));
     }
     col.push(statusbar::view(app, p)).into()
 }
@@ -147,15 +190,19 @@ fn boot_failed<'a>(p: Palette, dir: &std::path::Path, reason: BootFailure) -> El
             .into()
     };
     let actions: Vec<Element<'a, Message>> = match reason {
-        BootFailure::TooNew | BootFailure::ReadOnly => {
-            vec![button_for("boot-show-folder", BootUx::ShowFolder, true)]
-        }
+        BootFailure::TooNew => vec![button_for("boot-show-folder", BootUx::ShowFolder, true)],
+        // Fixed from outside (permissions, a remount): try again in place
+        // instead of restarting Printdex (#165).
+        BootFailure::ReadOnly => vec![
+            button_for("boot-try-again", BootUx::Retry, true),
+            button_for("boot-show-folder", BootUx::ShowFolder, false),
+        ],
         BootFailure::Corrupt => vec![
             button_for("boot-set-aside", BootUx::SetAside, true),
             button_for("boot-show-folder", BootUx::ShowFolder, false),
             button_for("crash-report", BootUx::Report, false),
         ],
-        BootFailure::DiskFull => vec![
+        BootFailure::DiskFull | BootFailure::AlreadyRunning => vec![
             button_for("boot-try-again", BootUx::Retry, true),
             button_for("boot-show-folder", BootUx::ShowFolder, false),
         ],
@@ -280,9 +327,10 @@ fn update_banner(app: &App, p: Palette) -> Option<Element<'_, Message>> {
 
 /// Bottom right, notes that stay until dismissed: one per engine task that
 /// stopped after repeated errors (with the crash notice's "Report a bug"),
-/// and where a damaged database was set aside.
+/// one for a full disk (the last folder reported), and where a damaged database was set
+/// aside.
 pub fn task_stopped(app: &App, p: Palette) -> Option<Element<'_, Message>> {
-    if app.stopped.is_empty() && app.boot_note.is_none() {
+    if app.stopped.is_empty() && app.disk_full.is_none() && app.boot_note.is_none() {
         return None;
     }
     let dismiss = |msg: Message| {
@@ -307,10 +355,19 @@ pub fn task_stopped(app: &App, p: Palette) -> Option<Element<'_, Message>> {
             dismiss(Message::DismissBootNote),
         ]));
     }
+    if let Some(path) = &app.disk_full {
+        cards = cards.push(card(row![
+            icons::icon(Icon::Alert, theme::ICON_DENSE, p.status.fail),
+            text(disk_full_text(path))
+                .size(theme::SIZE_CAPTION)
+                .width(Length::Fill),
+            dismiss(Message::DismissDiskFull),
+        ]));
+    }
     for &task in &app.stopped {
         cards = cards.push(card(row![
             icons::icon(Icon::Alert, theme::ICON_DENSE, p.status.fail),
-            text(task_stopped_text(task))
+            text(task_stopped_text(task, &app.libraries))
                 .size(theme::SIZE_CAPTION)
                 .width(Length::Fill),
             button(text(t("crash-report")).size(theme::SIZE_CAPTION))
@@ -326,7 +383,10 @@ pub fn task_stopped(app: &App, p: Palette) -> Option<Element<'_, Message>> {
             .height(Length::Fill)
             .align_x(Alignment::End)
             .align_y(Alignment::End)
-            .padding(theme::S8)
+            .padding(iced::Padding {
+                bottom: theme::S8 - app.motion.travel(Cue::Note, RISE),
+                ..iced::Padding::new(theme::S8)
+            })
             .into(),
     )
 }

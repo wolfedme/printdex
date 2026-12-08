@@ -120,7 +120,7 @@ pub struct OpRow {
 impl Db {
     /// Writes a planned file action with its steps; returns its id.
     pub async fn insert_op(&self, kind: OpKind, steps: &[Step]) -> Result<i64> {
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO file_ops (kind, state, at) VALUES (?, 'planned', ?) RETURNING id",
         )
@@ -169,6 +169,34 @@ impl Db {
             .bind(id)
             .execute(self.writer())
             .await?;
+        Ok(())
+    }
+
+    /// After a failed action: keeps only steps `seqs` of op `id` (the
+    /// models that could not be put back and stayed at their new place)
+    /// and sets its state: `Done`, so undo can put those back once their
+    /// folder is reachable again, or `Planned` while one of them is apart
+    /// from its sidecar, for `Engine::reconcile_ops` to settle first.
+    pub async fn keep_stuck_steps(&self, id: i64, seqs: &[usize], state: OpState) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        let all: Vec<i64> = sqlx::query_scalar("SELECT seq FROM file_op_steps WHERE op_id = ?")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let keep: Vec<i64> = seqs.iter().map(|s| super::index_to_db(*s)).collect();
+        for seq in all.into_iter().filter(|s| !keep.contains(s)) {
+            sqlx::query("DELETE FROM file_op_steps WHERE op_id = ? AND seq = ?")
+                .bind(id)
+                .bind(seq)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("UPDATE file_ops SET state = ? WHERE id = ?")
+            .bind(state.as_str())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -259,7 +287,7 @@ impl Db {
         name: &str,
     ) -> Result<()> {
         let now = now_ms();
-        let mut tx = self.writer().begin().await?;
+        let mut tx = self.begin_write().await?;
         sqlx::query(
             "UPDATE models SET
                number = CASE WHEN library_id = ?1 THEN number ELSE NULL END,
@@ -288,6 +316,29 @@ impl Db {
             .bind(from_rel)
             .bind(now)
             .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // A single file's other formats (`a.3mf` with `a.stl` beside it)
+        // follow its new name and folder, keeping their own extension.
+        if let (Some((from_stem, _)), Some((to_stem, _))) =
+            (from_rel.rsplit_once('.'), to_rel.rsplit_once('.'))
+        {
+            let (from_prefix, to_prefix) = (format!("{from_stem}."), format!("{to_stem}."));
+            sqlx::query(
+                "UPDATE parts SET
+                   library_id = ?1, rel_path = ?2 || substr(rel_path, length(?3) + 1),
+                   updated_at = ?4, path_material = NULL
+                 WHERE model_id = ?5 AND rel_path != ?6
+                   AND lower(substr(rel_path, 1, length(?3))) = lower(?3)
+                   AND instr(substr(rel_path, length(?3) + 1), '/') = 0",
+            )
+            .bind(to_lib)
+            .bind(&to_prefix)
+            .bind(&from_prefix)
+            .bind(now)
+            .bind(id)
+            .bind(to_rel)
             .execute(&mut *tx)
             .await?;
         }

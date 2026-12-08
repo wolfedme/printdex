@@ -13,6 +13,7 @@ name = "printdex-app"
 path = "src/main.rs"
 
 [dependencies]
+mimalloc.workspace = true
 dunce.workspace = true
 printdex-core.workspace = true
 printdex-mesh.workspace = true
@@ -22,9 +23,15 @@ clap.workspace = true
 directories.workspace = true
 fluent-bundle.workspace = true
 iced.workspace = true
+# The multi-selection: click order with O(1) membership.
+indexmap.workspace = true
 minisign-verify.workspace = true
 serde_json.workspace = true
 velopack.workspace = true
+# Pre-release order for the update channel; same major velopack uses.
+semver = "1"
+# Only to read velopack's HTTP status errors; same version velopack uses.
+ureq = { version = "3", default-features = false }
 # Codecs for thumbnails (PNG) through iced's image widget.
 image.workspace = true
 jiff.workspace = true
@@ -39,6 +46,7 @@ unic-langid.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+fastrand.workspace = true
 tempfile.workspace = true
 
 [lints]
