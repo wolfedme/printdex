@@ -673,69 +673,15 @@ impl Db {
             q.build().execute(w.conn(chunk.len()).await?).await?;
         }
 
-        for update in &updates {
-            let conn = w.conn(1).await?;
-            match *update {
-                Update::Model {
-                    id,
-                    rel_path,
-                    name,
-                    kind,
-                } => {
-                    sqlx::query!(
-                        "UPDATE models SET rel_path = ?, name = ?, kind = ?, missing_since = NULL,
-                                           updated_at = ?
-                         WHERE id = ?",
-                        rel_path,
-                        name,
-                        kind,
-                        now,
-                        id
-                    )
-                    .execute(conn)
-                    .await?;
-                }
-                Update::Part {
-                    id,
-                    model,
-                    rel_path,
-                    format,
-                    size,
-                    mtime_ns,
-                    fp_hash,
-                    material,
-                } => {
-                    // Unread this scan: keep what was read before.
-                    let (read, file_material) = (material.is_some(), material.flatten());
-                    let path_material = path_material(rel_path);
-                    sqlx::query!(
-                        "UPDATE parts SET model_id = ?1, rel_path = ?2, format = ?3, size = ?4,
-                                          mtime_ns = ?5, fp_hash = ?6, missing_since = NULL,
-                                          updated_at = ?7,
-                                          file_material = CASE WHEN ?8 THEN ?9 ELSE file_material END,
-                                          material_fp = CASE WHEN ?8 THEN ?6 ELSE material_fp END,
-                                          path_material = ?10
-                         WHERE id = ?11",
-                        model, rel_path, format, size, mtime_ns, fp_hash, now, read,
-                        file_material, path_material, id
-                    )
-                    .execute(conn)
-                    .await?;
-                }
-                Update::Asset {
-                    id,
-                    model,
-                    size,
-                    mtime_ns,
-                } => {
-                    sqlx::query!(
-                        "UPDATE assets SET model_id = ?, size = ?, mtime_ns = ?, missing_since = NULL,
-                                           updated_at = ?
-                         WHERE id = ?",
-                        model, size, mtime_ns, now, id
-                    )
-                    .execute(conn)
-                    .await?;
+        // Changed rows go many to a statement as well (a moved library
+        // changes every row). A batch that trips a uniqueness check (a
+        // path handed from one row to another inside it) is redone row by
+        // row, in order, as before.
+        for chunk in updates.chunks(ROWS_PER_STATEMENT) {
+            if let Err(e) = update_batch(w.conn(chunk.len()).await?, chunk, now).await {
+                tracing::debug!(error = %e, "batched row updates failed; one by one");
+                for update in chunk {
+                    update_row(w.conn(1).await?, update, now).await?;
                 }
             }
         }
@@ -792,6 +738,190 @@ impl Db {
             tx.commit().await?;
         }
     }
+}
+
+/// One changed row, alone.
+async fn update_row(conn: &mut SqliteConnection, update: &Update<'_>, now: i64) -> Result<()> {
+    match *update {
+        Update::Model {
+            id,
+            rel_path,
+            name,
+            kind,
+        } => {
+            sqlx::query!(
+                "UPDATE models SET rel_path = ?, name = ?, kind = ?, missing_since = NULL,
+                                           updated_at = ?
+                         WHERE id = ?",
+                rel_path,
+                name,
+                kind,
+                now,
+                id
+            )
+            .execute(conn)
+            .await?;
+        }
+        Update::Part {
+            id,
+            model,
+            rel_path,
+            format,
+            size,
+            mtime_ns,
+            fp_hash,
+            material,
+        } => {
+            // Unread this scan: keep what was read before.
+            let (read, file_material) = (material.is_some(), material.flatten());
+            let path_material = path_material(rel_path);
+            sqlx::query!(
+                "UPDATE parts SET model_id = ?1, rel_path = ?2, format = ?3, size = ?4,
+                                          mtime_ns = ?5, fp_hash = ?6, missing_since = NULL,
+                                          updated_at = ?7,
+                                          file_material = CASE WHEN ?8 THEN ?9 ELSE file_material END,
+                                          material_fp = CASE WHEN ?8 THEN ?6 ELSE material_fp END,
+                                          path_material = ?10
+                         WHERE id = ?11",
+                model, rel_path, format, size, mtime_ns, fp_hash, now, read,
+                file_material, path_material, id
+            )
+            .execute(conn)
+            .await?;
+        }
+        Update::Asset {
+            id,
+            model,
+            size,
+            mtime_ns,
+        } => {
+            sqlx::query!(
+                "UPDATE assets SET model_id = ?, size = ?, mtime_ns = ?, missing_since = NULL,
+                                           updated_at = ?
+                         WHERE id = ?",
+                model,
+                size,
+                mtime_ns,
+                now,
+                id
+            )
+            .execute(conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Changed rows of one kind at a time, each kind in one statement.
+async fn update_batch(conn: &mut SqliteConnection, chunk: &[Update<'_>], now: i64) -> Result<()> {
+    let models: Vec<_> = chunk
+        .iter()
+        .filter_map(|u| match *u {
+            Update::Model {
+                id,
+                rel_path,
+                name,
+                kind,
+            } => Some((id, rel_path, name, kind)),
+            _ => None,
+        })
+        .collect();
+    if !models.is_empty() {
+        let mut q = QueryBuilder::new("WITH v(id, rel_path, name, kind) AS (");
+        q.push_values(&models, |mut b, (id, rel_path, name, kind)| {
+            b.push_bind(*id)
+                .push_bind(*rel_path)
+                .push_bind(*name)
+                .push_bind(*kind);
+        });
+        q.push(
+            ") UPDATE models SET rel_path = v.rel_path, name = v.name, kind = v.kind,
+                                 missing_since = NULL, updated_at = ",
+        );
+        q.push_bind(now);
+        q.push(" FROM v WHERE models.id = v.id");
+        q.build().execute(&mut *conn).await?;
+    }
+    let parts: Vec<_> = chunk
+        .iter()
+        .filter_map(|u| match *u {
+            Update::Part {
+                id,
+                model,
+                rel_path,
+                format,
+                size,
+                mtime_ns,
+                fp_hash,
+                material,
+            } => Some((
+                id, model, rel_path, format, size, mtime_ns, fp_hash, material,
+            )),
+            _ => None,
+        })
+        .collect();
+    if !parts.is_empty() {
+        let mut q = QueryBuilder::new(
+            "WITH v(id, model_id, rel_path, format, size, mtime_ns, fp_hash, rd, fm, pm) AS (",
+        );
+        q.push_values(
+            &parts,
+            |mut b, (id, model, rel_path, format, size, mtime_ns, fp_hash, material)| {
+                // Unread this scan: keep what was read before.
+                let (read, file_material) = (material.is_some(), material.flatten());
+                b.push_bind(*id)
+                    .push_bind(*model)
+                    .push_bind(*rel_path)
+                    .push_bind(*format)
+                    .push_bind(*size)
+                    .push_bind(*mtime_ns)
+                    .push_bind(*fp_hash)
+                    .push_bind(read)
+                    .push_bind(file_material)
+                    .push_bind(path_material(rel_path));
+            },
+        );
+        q.push(
+            ") UPDATE parts SET model_id = v.model_id, rel_path = v.rel_path, format = v.format,
+                                size = v.size, mtime_ns = v.mtime_ns, fp_hash = v.fp_hash,
+                                missing_since = NULL,
+                                file_material = CASE WHEN v.rd THEN v.fm ELSE parts.file_material END,
+                                material_fp = CASE WHEN v.rd THEN v.fp_hash ELSE parts.material_fp END,
+                                path_material = v.pm, updated_at = ",
+        );
+        q.push_bind(now);
+        q.push(" FROM v WHERE parts.id = v.id");
+        q.build().execute(&mut *conn).await?;
+    }
+    let assets: Vec<_> = chunk
+        .iter()
+        .filter_map(|u| match *u {
+            Update::Asset {
+                id,
+                model,
+                size,
+                mtime_ns,
+            } => Some((id, model, size, mtime_ns)),
+            _ => None,
+        })
+        .collect();
+    if !assets.is_empty() {
+        let mut q = QueryBuilder::new("WITH v(id, model_id, size, mtime_ns) AS (");
+        q.push_values(&assets, |mut b, (id, model, size, mtime_ns)| {
+            b.push_bind(*id)
+                .push_bind(*model)
+                .push_bind(*size)
+                .push_bind(*mtime_ns);
+        });
+        q.push(
+            ") UPDATE assets SET model_id = v.model_id, size = v.size, mtime_ns = v.mtime_ns,
+                                 missing_since = NULL, updated_at = ",
+        );
+        q.push_bind(now);
+        q.push(" FROM v WHERE assets.id = v.id");
+        q.build().execute(&mut *conn).await?;
+    }
+    Ok(())
 }
 
 /// `path_material` for a part at `rel_path`: the material word in its path,
