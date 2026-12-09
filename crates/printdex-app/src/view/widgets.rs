@@ -210,3 +210,12 @@ pub fn back_button<'a>(p: Palette, label: String) -> Element<'a, Message> {
         t("model-back-tip"),
     )
 }
+
+/// An empty state alone on a screen: centred both ways in the content
+/// pane under the toolbar, with room at the sides on narrow windows.
+pub fn centered_empty<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+    container(content)
+        .padding([theme::S7, theme::S8])
+        .center(Length::Fill)
+        .into()
+}
