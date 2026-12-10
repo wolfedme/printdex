@@ -192,6 +192,7 @@ pub(super) fn kind_label(k: Kind) -> String {
         Kind::S3 => t("backup-kind-s3"),
         Kind::WebDav => t("backup-kind-webdav"),
         Kind::Sftp => t("backup-kind-sftp"),
+        Kind::Ftps => t("backup-kind-ftps"),
     }
 }
 
@@ -424,8 +425,8 @@ fn setup<'a>(app: &'a App, p: Palette, f: &'a Form) -> Element<'a, Message> {
         .into()
 }
 
-/// The fields of a folder, S3, WebDAV or SFTP place (backup targets and
-/// sync spaces share them).
+/// The fields of a folder, S3, WebDAV, SFTP or FTPS place (backup targets,
+/// sync spaces and restore share them).
 pub(super) fn target_fields<'a>(
     p: Palette,
     f: &'a Form,
@@ -529,8 +530,143 @@ pub(super) fn target_fields<'a>(
                 .spacing(theme::S3)
                 .align_y(Alignment::Center),
             ),
+        Kind::Ftps => place
+            .push(field(
+                t("backup-field-host"),
+                "ftp.example.com",
+                &f.host,
+                Field::Host,
+            ))
+            .push(ftps_fields(p, f, input)),
     }
     .into()
+}
+
+/// FTPS: TLS mode, port, login and folder, then the certificate to trust
+/// (shown once a test met one the system doesn't trust).
+pub(super) fn ftps_fields<'a>(
+    p: Palette,
+    f: &'a Form,
+    input: fn(Field, String) -> Message,
+) -> Element<'a, Message> {
+    let field = |label: String, placeholder: &str, value: &'a str, fld: Field| {
+        field_with(p, label, placeholder, value, fld, input)
+    };
+    let modes = [
+        (false, None, Some(t("backup-ftps-explicit"))),
+        (true, None, Some(t("backup-ftps-implicit"))),
+    ];
+    let mode = column![
+        row![
+            text(t("backup-ftps-tls"))
+                .size(theme::SIZE_BODY)
+                .color(p.n.ink_2)
+                .width(LABEL_WIDTH),
+            segmented(p, &modes, f.implicit, move |imp| {
+                input(
+                    Field::FtpsMode,
+                    if imp { "implicit" } else { "explicit" }.into(),
+                )
+            }),
+        ]
+        .spacing(theme::S4)
+        .align_y(Alignment::Center),
+        row![
+            Space::new().width(LABEL_WIDTH),
+            text(t("backup-ftps-tls-hint"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        ]
+        .spacing(theme::S4),
+    ]
+    .spacing(theme::S2);
+    let port_hint = if f.implicit {
+        crate::backup_ui::FTPS_IMPLICIT_PORT
+    } else {
+        crate::backup_ui::FTPS_PORT
+    };
+    let mut col = column![
+        mode,
+        field(t("backup-field-port"), port_hint, &f.port, Field::Port),
+        field(t("backup-field-user"), "", &f.user, Field::User),
+        field(t("backup-field-password"), "", &f.secret, Field::Secret),
+        field(
+            t("backup-field-remote-folder"),
+            &t("backup-ftps-folder-hint"),
+            &f.sftp_path,
+            Field::SftpPath,
+        ),
+    ]
+    .spacing(theme::S4);
+    // 32 hex pairs don't fit one line: break after the 16th.
+    let fp_text = |fp: &str| {
+        let pairs: Vec<&str> = fp.split(':').collect();
+        let shown = match (pairs.get(..16), pairs.get(16..)) {
+            (Some(a), Some(b)) if !b.is_empty() => format!("{}\n{}", a.join(":"), b.join(":")),
+            _ => fp.to_owned(),
+        };
+        text(shown)
+            .size(theme::SIZE_CAPTION)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink)
+    };
+    if let Some(fp) = f
+        .untrusted
+        .as_ref()
+        .filter(|fp| f.trusted_cert.as_ref() != Some(*fp))
+    {
+        col = col.push(
+            row![
+                Space::new().width(LABEL_WIDTH),
+                column![
+                    row![
+                        icons::icon(Icon::Alert, theme::ICON_DENSE, p.status.partial),
+                        text(t("backup-ftps-untrusted"))
+                            .size(theme::SIZE_CAPTION)
+                            .color(p.n.ink_2)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(theme::S3),
+                    fp_text(fp),
+                    small_button(
+                        p,
+                        t("backup-ftps-trust"),
+                        input(Field::TrustedCert, fp.clone())
+                    ),
+                ]
+                .spacing(theme::S3)
+                .width(Length::Fill),
+            ]
+            .spacing(theme::S4),
+        );
+    } else if let Some(fp) = &f.trusted_cert {
+        col = col.push(
+            row![
+                Space::new().width(LABEL_WIDTH),
+                column![
+                    row![
+                        icons::icon(Icon::Check, theme::ICON_DENSE, p.status.ok),
+                        text(t("backup-ftps-trusted"))
+                            .size(theme::SIZE_CAPTION)
+                            .color(p.n.ink_2)
+                            .width(Length::Fill),
+                        small_button(
+                            p,
+                            t("backup-ftps-forget"),
+                            input(Field::TrustedCert, String::new())
+                        ),
+                    ]
+                    .spacing(theme::S3)
+                    .align_y(Alignment::Center),
+                    fp_text(fp),
+                ]
+                .spacing(theme::S2)
+                .width(Length::Fill),
+            ]
+            .spacing(theme::S4),
+        );
+    }
+    col.into()
 }
 
 fn field_with<'a>(
@@ -576,6 +712,16 @@ fn target_summary(t_: &Target) -> (String, String) {
             path,
             ..
         } => (t("backup-kind-sftp"), format!("{user}@{host}:{port}{path}")),
+        Target::Ftps {
+            host,
+            port,
+            user,
+            path,
+            ..
+        } => (
+            t("backup-kind-ftps"),
+            format!("{user}@{host}:{port}/{}", path.trim_start_matches('/')),
+        ),
     }
 }
 

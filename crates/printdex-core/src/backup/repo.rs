@@ -23,6 +23,7 @@ use rustic_core::{
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use super::ftps::{Ftps, FtpsConfig, FtpsError};
 use super::remote::{RemoteBackend, Throttle, layered_operator};
 use crate::error::{BackupError, CoreError, Result};
 use crate::paths::path_key;
@@ -103,6 +104,24 @@ pub enum Target {
         /// Private key; the ssh agent and config are used when absent.
         key_file: Option<PathBuf>,
     },
+    /// FTP over TLS with a user name and password (all systems). Plain,
+    /// unencrypted FTP is not offered.
+    Ftps {
+        host: String,
+        port: u16,
+        user: String,
+        /// Folder on the server ("" for the login folder).
+        #[serde(default)]
+        path: String,
+        /// TLS from the first byte (implicit FTPS, usually port 990)
+        /// instead of `AUTH TLS` (explicit, usually port 21).
+        #[serde(default)]
+        implicit: bool,
+        /// SHA-256 fingerprint of a certificate the user trusted although
+        /// the system doesn't (self-signed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trusted_cert: Option<String>,
+    },
 }
 
 impl Target {
@@ -113,7 +132,7 @@ impl Target {
     }
 }
 
-/// The secrets a target needs: the S3 secret key or WebDAV password, and
+/// The secrets a target needs: the S3 secret key or WebDAV/FTPS password, and
 /// the repository passphrase ("" when encryption is off).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct TargetSecrets {
@@ -440,8 +459,54 @@ fn remote_backend(
     secrets: &TargetSecrets,
     opts: &RepoOptions,
 ) -> Result<RemoteBackend> {
+    if let Some(ftps) = ftps_client(target, secrets, opts.throttle)? {
+        return Ok(RemoteBackend::from_ftps(ftps));
+    }
     let (op, location) = operator(target, secrets, opts.throttle.map(Throttle))?;
     RemoteBackend::from_operator(op, location).map_err(classify)
+}
+
+/// The FTPS client for an FTPS target (shared by backup and sync);
+/// `None` for other kinds.
+pub(crate) fn ftps_client(
+    target: &Target,
+    secrets: &TargetSecrets,
+    throttle: Option<u32>,
+) -> Result<Option<std::sync::Arc<Ftps>>> {
+    let Target::Ftps {
+        host,
+        port,
+        user,
+        path,
+        implicit,
+        trusted_cert,
+    } = target
+    else {
+        return Ok(None);
+    };
+    let cfg = FtpsConfig {
+        host: host.clone(),
+        port: *port,
+        user: user.clone(),
+        password: secrets.secret.clone().unwrap_or_default(),
+        root: path.clone(),
+        implicit: *implicit,
+        trusted_cert: trusted_cert.clone(),
+    };
+    let client = Ftps::new(cfg, throttle).map_err(ftps_error)?;
+    Ok(Some(std::sync::Arc::new(client)))
+}
+
+/// The backup error for an FTPS failure.
+pub(crate) fn ftps_error(e: FtpsError) -> crate::CoreError {
+    match e {
+        FtpsError::Untrusted(fp) => BackupError::UntrustedCertificate(fp),
+        FtpsError::Credentials => BackupError::Credentials,
+        FtpsError::Unreachable(m) => BackupError::Unreachable(m),
+        FtpsError::Full => BackupError::Full,
+        FtpsError::Refused(m) | FtpsError::Other(m) => BackupError::Repository(m),
+    }
+    .into()
 }
 
 /// The async OpenDAL operator for a remote target and its display
@@ -514,6 +579,8 @@ pub(crate) fn operator(
         }
         #[cfg(not(unix))]
         Target::Sftp { .. } => return Err(BackupError::Unsupported.into()),
+        // Not an OpenDAL service: see `ftps_client`.
+        Target::Ftps { .. } => return Err(BackupError::TargetInvalid.into()),
     };
     Ok(out)
 }
@@ -946,6 +1013,9 @@ pub(crate) fn classify(e: Box<RusticError>) -> CoreError {
     while let Some(err) = src {
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
             return classify_io(io);
+        }
+        if let Some(f) = err.downcast_ref::<FtpsError>() {
+            return ftps_error(f.clone());
         }
         if let Some(dal) = err.downcast_ref::<opendal::Error>() {
             use opendal::ErrorKind as K;

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::backup::Target;
 use crate::backup::TargetSecrets;
+use crate::backup::ftps::{Ftps, FtpsError};
 use crate::error::{Result, SyncError};
 
 /// A boxed future returned by [`SpaceStore`] methods.
@@ -211,7 +212,7 @@ impl SpaceStore for FolderStore {
     }
 }
 
-/// A space on an S3, WebDAV or SFTP target.
+/// A space on an S3, WebDAV or SFTP target (FTPS: [`FtpsStore`]).
 #[derive(Clone, Debug)]
 pub struct RemoteStore {
     op: opendal::Operator,
@@ -306,6 +307,104 @@ impl SpaceStore for RemoteStore {
 
     fn location(&self) -> String {
         self.location.clone()
+    }
+}
+
+/// A space on an FTPS server. The client is blocking, so every call runs on
+/// a blocking thread.
+#[derive(Clone, Debug)]
+pub struct FtpsStore {
+    ftps: Arc<Ftps>,
+}
+
+/// Turns an FTPS error into a sync error.
+fn ftps_error(e: FtpsError) -> SyncError {
+    match e {
+        FtpsError::Untrusted(fp) => SyncError::UntrustedCertificate(fp),
+        FtpsError::Credentials => SyncError::Credentials,
+        FtpsError::Unreachable(m) => SyncError::Unreachable(m),
+        FtpsError::Full => SyncError::Full,
+        FtpsError::Refused(m) | FtpsError::Other(m) => SyncError::Storage(m),
+    }
+}
+
+impl FtpsStore {
+    pub fn new(ftps: Arc<Ftps>) -> FtpsStore {
+        FtpsStore { ftps }
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Ftps) -> std::result::Result<T, FtpsError> + Send + 'static,
+    ) -> Result<T> {
+        let ftps = self.ftps.clone();
+        tokio::task::spawn_blocking(move || f(&ftps))
+            .await
+            .map_err(|e| SyncError::Storage(e.to_string()))?
+            .map_err(|e| ftps_error(e).into())
+    }
+
+    async fn names(&self, dir: &str, want_dirs: bool) -> Result<Vec<String>> {
+        let dir = dir_ok(dir)?.to_owned();
+        let mut out: Vec<String> = self
+            .run(move |f| f.list(&dir))
+            .await?
+            .into_iter()
+            .filter(|e| e.is_dir == want_dirs && !e.name.starts_with(".printdex-upload-"))
+            .map(|e| e.name)
+            .collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+}
+
+impl SpaceStore for FtpsStore {
+    fn list<'a>(&'a self, dir: &'a str) -> StoreFuture<'a, Vec<String>> {
+        Box::pin(self.names(dir, false))
+    }
+
+    fn list_dirs<'a>(&'a self, dir: &'a str) -> StoreFuture<'a, Vec<String>> {
+        Box::pin(self.names(dir, true))
+    }
+
+    fn read<'a>(&'a self, path: &'a str) -> StoreFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            let path = checked(path)?.to_owned();
+            self.run(move |f| f.read(&path)).await
+        })
+    }
+
+    fn write<'a>(&'a self, path: &'a str, bytes: Vec<u8>) -> StoreFuture<'a, ()> {
+        // Uploaded under a temporary name, then renamed into place.
+        Box::pin(async move {
+            let path = checked(path)?.to_owned();
+            self.run(move |f| f.write(&path, &bytes)).await
+        })
+    }
+
+    fn write_once<'a>(&'a self, path: &'a str, bytes: Vec<u8>) -> StoreFuture<'a, bool> {
+        Box::pin(async move {
+            let path = checked(path)?.to_owned();
+            self.run(move |f| {
+                if f.size(&path)?.is_some() {
+                    return Ok(false);
+                }
+                f.write(&path, &bytes).map(|()| true)
+            })
+            .await
+        })
+    }
+
+    fn delete<'a>(&'a self, path: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            let path = checked(path)?.to_owned();
+            self.run(move |f| f.delete(&path)).await
+        })
+    }
+
+    fn location(&self) -> String {
+        self.ftps.location()
     }
 }
 
@@ -426,7 +525,11 @@ pub fn open_store(
     if let Target::Folder { path } = target {
         return Ok(Arc::new(FolderStore::new(path.clone())));
     }
-    let throttle = throttle_kib.map(|k| crate::backup::remote::Throttle(k.saturating_mul(1024)));
+    let bps = throttle_kib.map(|k| k.saturating_mul(1024));
+    if let Some(ftps) = crate::backup::repo::ftps_client(target, secrets, bps)? {
+        return Ok(Arc::new(FtpsStore { ftps }));
+    }
+    let throttle = bps.map(crate::backup::remote::Throttle);
     let (op, location) = crate::backup::repo::operator(target, secrets, throttle)?;
     Ok(Arc::new(RemoteStore::new(op, location)))
 }

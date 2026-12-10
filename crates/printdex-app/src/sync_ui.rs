@@ -313,6 +313,7 @@ pub fn sync_error_text(e: &SyncError) -> String {
         SyncError::PassphraseNeeded => t("sync-error-passphrase-needed"),
         SyncError::Credentials => t("backup-error-credentials"),
         SyncError::Unreachable(_) => t("sync-error-unreachable"),
+        SyncError::UntrustedCertificate(_) => t("backup-error-untrusted-cert"),
         SyncError::Full => t("backup-error-full"),
         SyncError::ReadOnly => t("sync-error-read-only"),
         SyncError::NewerFormat(_) => t("sync-error-newer"),
@@ -635,6 +636,10 @@ impl App {
             Sx::Input(f, v) => {
                 if let Some(a) = &mut self.sync.add {
                     a.form.set(f, v);
+                    // The refusal was about the certificate just trusted.
+                    if f == Field::TrustedCert {
+                        a.error = None;
+                    }
                 }
                 Task::none()
             }
@@ -712,6 +717,7 @@ impl App {
                         a.form.encrypted = true;
                         a.joining = true;
                     }
+                    a.form.note_error(&e);
                     a.error = Some(err_text(&e));
                 }
                 Task::none()
