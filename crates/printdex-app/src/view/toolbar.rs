@@ -166,7 +166,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         t("toolbar-rescan")
     };
     let mut content = row![icons::icon(Icon::Refresh, theme::ICON, p.n.ink_2)]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center);
     if !compact {
         content = content.push(text(rescan_label.clone()).size(theme::SIZE_BODY));

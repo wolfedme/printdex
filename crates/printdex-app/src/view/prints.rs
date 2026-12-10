@@ -631,16 +631,18 @@ fn suggestion_row<'a>(
     items: Vec<String>,
     on: impl Fn(String) -> Message,
 ) -> Element<'a, Message> {
-    let mut r = row![].spacing(theme::S2);
+    let mut r = row![].spacing(theme::S3);
     for s in items {
         r = r.push(
-            button(text(s.clone()).size(theme::SIZE_DATA))
-                .padding([2.0, theme::S3])
-                .style(move |_, status| p.button_ghost(status))
+            // Pills like the material quick filters, so they read as
+            // choices to click rather than loose text under the field.
+            button(text(s.clone()).size(theme::SIZE_CAPTION))
+                .padding([2.0, theme::S4])
+                .style(move |_, status| p.quick_filter(false, status))
                 .on_press(on(s)),
         );
     }
-    r.wrap().vertical_spacing(theme::S1).into()
+    r.wrap().vertical_spacing(theme::S3).into()
 }
 
 /// Recipe editor: whether the fields are for the whole model or one part.
@@ -1115,13 +1117,15 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
                     None => Space::new().into(),
                 })
                 .width(Length::FillPortion(1))
-                .height(Length::Fill)
-                .align_y(Alignment::End)
                 .padding(iced::Padding {
                     bottom: 7.0,
                     ..iced::Padding::ZERO
                 }),
             )
+            // Bottom-aligned, so the note sits on the input's line. A
+            // `Fill` height here would stretch the row to the scrollable's
+            // unbounded height and blank the whole form.
+            .align_y(Alignment::End)
             .spacing(theme::S5),
         );
         let label = match f.outcome {

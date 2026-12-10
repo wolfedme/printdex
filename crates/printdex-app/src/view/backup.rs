@@ -76,7 +76,7 @@ pub fn status<'a>(b: &BackupUi, p: Palette) -> Option<Element<'a, Message>> {
                     .color(color)
                     .wrapping(text::Wrapping::None),
             ]
-            .spacing(7)
+            .spacing(theme::ICON_GAP)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
@@ -246,7 +246,7 @@ pub(super) fn check<'a>(
 ) -> Element<'a, Message> {
     let check = checkbox(on)
         .label(label)
-        .size(16)
+        .size(theme::ICON)
         .text_size(theme::SIZE_BODY)
         .spacing(theme::S3)
         .style(move |_, status| p.checkbox(status))

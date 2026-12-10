@@ -19,6 +19,7 @@ use crate::files::Fx;
 use crate::format::{file_name, group, parent_path, size};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::log_form::FormMode;
 use crate::motion::{Cue, DROP, RISE};
 use crate::org::Org;
 use crate::theme::{self, Palette};
@@ -184,18 +185,25 @@ fn preview_well<'a>(
 /// open it shows pressed (Signal Wash, accent border) rather than greyed
 /// out, so it reads as "this is open", not "you can't" (DESIGN.md
 /// "Buttons").
-fn log_button<'a>(p: Palette, enabled: bool) -> Element<'a, Message> {
+fn log_button<'a>(p: Palette, form: Option<FormMode>) -> Element<'a, Message> {
+    // Pressed only while its own panel (a log or an attempt being edited)
+    // is open. With the recipe editor open it is just unavailable, so it
+    // does not claim the recipe editor is the log form.
+    let enabled = form.is_none();
+    let pressed = matches!(form, Some(FormMode::Log | FormMode::Edit(_)));
     let fg = if enabled {
         p.t.on_primary
-    } else {
+    } else if pressed {
         p.t.accent_ink
+    } else {
+        p.n.ink_3
     };
     button(
         row![
             icons::icon(Icon::LogPrint, theme::ICON, fg),
             text(t("log-a-print")).size(theme::SIZE_BODY),
         ]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center),
     )
     .height(theme::CONTROL_HEIGHT)
@@ -203,8 +211,10 @@ fn log_button<'a>(p: Palette, enabled: bool) -> Element<'a, Message> {
     .style(move |_, status| {
         if enabled {
             p.button_primary(status)
-        } else {
+        } else if pressed {
             p.button_secondary(iced::widget::button::Status::Pressed)
+        } else {
+            p.button_primary(iced::widget::button::Status::Disabled)
         }
     })
     .on_press_maybe(enabled.then_some(Message::Prints(crate::prints::Pr::OpenLog)))
@@ -305,7 +315,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                 restore_button(app, p, d.id),
                 open_button(app, p, open),
                 super::queue_popover::header_button(app, p, d.id, compact),
-                log_button(p, app.prints.form.is_none()),
+                log_button(p, app.prints.form.as_ref().map(|f| f.mode)),
             ]
             .spacing(theme::S4)
             .align_y(Alignment::Center),
