@@ -1039,28 +1039,100 @@ fn panel_view<'a>(
     })
 }
 
-fn add_panel<'a>(p: Palette, f: &'a AddForm) -> Element<'a, Message> {
-    let mut models = row![].spacing(theme::S3).align_y(Alignment::Center);
-    let shown: Vec<&presets::Preset> = presets::search(&f.query).into_iter().take(8).collect();
-    for m in &shown {
-        let on = f.model.as_deref() == Some(m.key.as_str());
-        models = models.push(
+/// Width of the Model field and its menu of known printers.
+const MODEL_FIELD_WIDTH: f32 = 300.0;
+
+/// The Model field: it shows the model the name suggests, and typing in
+/// it, or its chevron, drops down the known printers.
+fn model_field<'a>(p: Palette, f: &'a AddForm) -> Element<'a, Message> {
+    let input = text_input(&t("printers-model-search"), &f.query)
+        .on_input(|s| px(Px::AddQuery(s)))
+        .on_submit(px(Px::AddMenuClose))
+        .size(theme::SIZE_BODY)
+        .padding(iced::Padding {
+            top: 6.0,
+            bottom: 6.0,
+            left: theme::S4,
+            right: 34.0,
+        })
+        .style(move |_, status| p.search_field(status));
+    let chevron = button(icons::icon(Icon::ChevronDown, theme::ICON_DENSE, p.n.ink_3))
+        .padding([5.0, 6.0])
+        .style(move |_, s| p.button_ghost(s))
+        .on_press(px(Px::AddMenu));
+    // The chevron sits inside the field's right edge.
+    let anchor = stack![
+        input,
+        container(chevron)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([0.0, 3.0])
+            .align_x(Alignment::End)
+            .align_y(Alignment::Center),
+    ];
+    let menu = f.menu.then(|| {
+        let item = |label: String, on: bool, msg: Px| {
+            let mark: Element<'a, Message> = if on {
+                icons::icon(Icon::Check, theme::ICON_DENSE, p.t.accent).into()
+            } else {
+                Space::new().width(theme::ICON_DENSE).into()
+            };
             button(
-                text(m.name.clone())
-                    .size(theme::SIZE_CAPTION)
-                    .font(theme::FONT_MEDIUM),
+                row![
+                    text(label)
+                        .size(theme::SIZE_BODY)
+                        .color(if on { p.n.ink } else { p.n.ink_2 })
+                        .width(Length::Fill),
+                    mark,
+                ]
+                .spacing(theme::S3)
+                .align_y(Alignment::Center),
             )
-            .padding([3.0, 10.0])
-            .style(move |_, s| p.quick_filter(on, s))
-            .on_press(px(Px::AddModel(Some(m.key.clone())))),
-        );
-    }
-    models = models.push(
-        button(text(t("printers-model-none")).size(theme::SIZE_CAPTION))
-            .padding([3.0, 10.0])
-            .style(move |_, s| p.quick_filter(f.model.is_none(), s))
-            .on_press(px(Px::AddModel(None))),
-    );
+            .width(Length::Fill)
+            .padding([4.0, theme::S4])
+            .style(move |_, status| p.button_ghost(status))
+            .on_press(px(msg))
+        };
+        let mut list = column![].spacing(theme::S1);
+        let hits = f.suggestions();
+        if hits.is_empty() {
+            list = list.push(
+                container(
+                    text(t("printers-model-no-match"))
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_3),
+                )
+                .padding([4.0, theme::S4]),
+            );
+        }
+        for m in hits {
+            let on = f.model.as_deref() == Some(m.key.as_str());
+            list = list.push(item(m.name.clone(), on, Px::AddModel(Some(m.key.clone()))));
+        }
+        list = list.push(widgets::hairline(p)).push(item(
+            t("printers-model-none"),
+            f.model.is_none(),
+            Px::AddModel(None),
+        ));
+        container(list)
+            .padding(theme::S2)
+            .width(Length::Fill)
+            .style(move |_| p.dialog())
+            .into()
+    });
+    let field =
+        super::dropdown::dropdown(anchor, menu, MODEL_FIELD_WIDTH).on_dismiss(px(Px::AddMenuClose));
+    column![
+        text(t("printers-model"))
+            .size(theme::SIZE_DATA)
+            .color(p.n.ink_2),
+        field
+    ]
+    .spacing(theme::S1)
+    .into()
+}
+
+fn add_panel<'a>(p: Palette, f: &'a AddForm) -> Element<'a, Message> {
     let jobs_hint = match f.model.as_deref().and_then(presets::get) {
         Some(m) => t_args(
             "printers-model-jobs",
@@ -1092,21 +1164,10 @@ fn add_panel<'a>(p: Palette, f: &'a AddForm) -> Element<'a, Message> {
                 |s| px(Px::AddName(s)),
             ))
             .width(220),
-            container(field(
-                p,
-                t("printers-model"),
-                &f.query,
-                &t("printers-model-search"),
-                None,
-                false,
-                false,
-                |s| px(Px::AddQuery(s)),
-            ))
-            .width(220),
+            container(model_field(p, f)).width(MODEL_FIELD_WIDTH),
         ]
         .spacing(theme::S5)
         .align_y(Alignment::End),
-        models.wrap().vertical_spacing(theme::S3),
         text(jobs_hint).size(theme::SIZE_CAPTION).color(p.n.ink_3),
         row![
             text(t("printers-last-maintained"))

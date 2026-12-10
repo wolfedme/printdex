@@ -1,0 +1,38 @@
+key = "bambu-p2s"
+name = "Bambu Lab P2S"
+maker = "Bambu Lab"
+aliases = ["p2s", "p2", "bambu p2s", "bambulab p2s"]
+revision = 1
+source = "https://wiki.bambulab.com/en/p2s/maintenance/period-maintenance"
+
+[[job]]
+key = "xy-axes"
+title = "Clean and oil the X and Y axes"
+how_to = "Wipe the rails and rods, then apply lubricant oil. Bambu's interval follows use: every 3 months under 1 h a day, every 2 months at 1–5 h a day, monthly at 5 h a day or more."
+source = "https://wiki.bambulab.com/en/p2s/maintenance/lubricate-x-y-z-axis"
+every_days = 60
+
+[[job]]
+key = "z-axis"
+title = "Clean and grease the Z axis"
+how_to = "Clean the Z rods and lead screws; grease the lead screws. Bambu's interval follows use: every 5 months under 1 h a day, every 4 months at 1–5 h a day, every 3 months at 5 h a day or more."
+source = "https://wiki.bambulab.com/en/p2s/maintenance/lubricate-x-y-z-axis"
+every_days = 120
+
+[[job]]
+key = "cutter"
+title = "Check the filament cutter blade"
+how_to = "When cuts start to fail. Replace a dull blade."
+as_needed = true
+
+[[job]]
+key = "wiper"
+title = "Replace the nozzle wiper"
+how_to = "When it is damaged or deformed."
+as_needed = true
+
+[[job]]
+key = "sock"
+title = "Replace the silicone sock"
+how_to = "When it is worn or no longer stays on."
+as_needed = true

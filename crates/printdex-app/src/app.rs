@@ -1344,8 +1344,11 @@ impl App {
                 if self.screen == Screen::Printers
                     && (self.printers.panel.is_some() || self.printers.open.is_some()) =>
             {
-                if self.printers.panel.take().is_none() {
-                    self.printers.open = None;
+                match &mut self.printers.panel {
+                    // The Model menu closes before the form.
+                    Some(crate::printers_ui::Panel::Add(f)) if f.menu => f.close_menu(),
+                    Some(_) => self.printers.panel = None,
+                    None => self.printers.open = None,
                 }
                 Task::none()
             }
