@@ -9,14 +9,12 @@ source = "https://wiki.bambulab.com/en/x2d/maintenance/periodic-maintenance"
 key = "xy-axes"
 title = "Clean and oil the X and Y axes"
 how_to = "Wipe the rails and rods, then apply lubricant oil. Bambu's interval follows use: every 3 months under 1 h a day, every 2 months at 1–5 h a day, monthly at 5 h a day or more."
-source = "https://wiki.bambulab.com/en/p2s/maintenance/lubricate-x-y-z-axis"
 every_days = 60
 
 [[job]]
 key = "z-axis"
 title = "Clean and grease the Z axis"
 how_to = "Clean the Z rods and lead screws; grease the lead screws. Bambu's interval follows use: every 5 months under 1 h a day, every 4 months at 1–5 h a day, every 3 months at 5 h a day or more."
-source = "https://wiki.bambulab.com/en/p2s/maintenance/lubricate-x-y-z-axis"
 every_days = 120
 
 [[job]]

@@ -8,7 +8,7 @@ source = "https://wiki.bambulab.com/en/p2s/maintenance/period-maintenance"
 [[job]]
 key = "xy-axes"
 title = "Clean and oil the X and Y axes"
-how_to = "Wipe the rails and rods, then apply lubricant oil. Bambu's interval follows use: every 3 months under 1 h a day, every 2 months at 1–5 h a day, monthly at 5 h a day or more."
+how_to = "Wipe the rods, then apply lubricant oil. Bambu's interval follows use: every 3 months under 1 h a day, every 2 months at 1–5 h a day, monthly at 5 h a day or more."
 source = "https://wiki.bambulab.com/en/p2s/maintenance/lubricate-x-y-z-axis"
 every_days = 60
 
@@ -22,17 +22,29 @@ every_days = 120
 [[job]]
 key = "cutter"
 title = "Check the filament cutter blade"
-how_to = "When cuts start to fail. Replace a dull blade."
+how_to = "Bambu says every 8–12 spools of PLA, PETG, ABS or PC, and every 4–10 spools of PA-CF, PA-GF or PPA-CF. Replace a dull blade. This uses 8 kg."
+every_grams = 8000
+
+[[job]]
+key = "camera"
+title = "Clean the live view camera"
+how_to = "Wipe the lens; fumes leave a film that blurs the view."
+every_days = 180
+
+[[job]]
+key = "carbon-filter"
+title = "Replace the activated carbon filter"
+how_to = "When it is badly dirty."
+as_needed = true
+
+[[job]]
+key = "fans"
+title = "Clean the toolhead fans"
+how_to = "Check the part cooling and hotend fans for dust and debris."
 as_needed = true
 
 [[job]]
 key = "wiper"
-title = "Replace the nozzle wiper"
+title = "Replace the nozzle wiping pad"
 how_to = "When it is damaged or deformed."
-as_needed = true
-
-[[job]]
-key = "sock"
-title = "Replace the silicone sock"
-how_to = "When it is worn or no longer stays on."
 as_needed = true

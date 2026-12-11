@@ -20,6 +20,10 @@ const FILES: &[&str] = &[
     include_str!("../../presets/maintenance/bambu-p2s.toml"),
     include_str!("../../presets/maintenance/bambu-h2d.toml"),
     include_str!("../../presets/maintenance/bambu-h2s.toml"),
+    include_str!("../../presets/maintenance/bambu-h2c.toml"),
+    include_str!("../../presets/maintenance/bambu-a2l.toml"),
+    include_str!("../../presets/maintenance/bambu-h3c.toml"),
+    include_str!("../../presets/maintenance/bambu-p3c.toml"),
     include_str!("../../presets/maintenance/generic.toml"),
 ];
 
@@ -204,7 +208,7 @@ mod tests {
             search("mk4s").first().map(|p| p.key.as_str()),
             Some("prusa-mk4")
         );
-        assert_eq!(search("bambu").len(), 8);
+        assert_eq!(search("bambu").len(), 12);
         assert_eq!(
             search("x2d").first().map(|p| p.key.as_str()),
             Some("bambu-x2d")

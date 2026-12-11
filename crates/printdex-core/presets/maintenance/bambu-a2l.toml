@@ -1,0 +1,60 @@
+key = "bambu-a2l"
+name = "Bambu Lab A2L"
+maker = "Bambu Lab"
+aliases = ["a2l", "a2", "bambu a2l", "bambulab a2l"]
+revision = 1
+source = "https://wiki.bambulab.com/en/a2l/maintenance/period-maintenance"
+
+[[job]]
+key = "x-rail"
+title = "Clean and oil the X rail"
+how_to = "Wipe the linear rail and apply lubricant oil."
+every_days = 30
+
+[[job]]
+key = "y-axis"
+title = "Clean and oil the Y axis"
+how_to = "Once after setup, then every 200 print hours. The printer reminds you too."
+every_hours = 200
+
+[[job]]
+key = "fans"
+title = "Clean the fans"
+how_to = "Hotend cooling fan and part cooling fan."
+every_days = 30
+
+[[job]]
+key = "extruder-gear"
+title = "Clean the extruder gear"
+how_to = "Bambu says every 5 spools of PLA or PETG, every 2 spools of carbon fibre filament. This uses 5 kg."
+every_grams = 5000
+
+[[job]]
+key = "cutter"
+title = "Check the filament cutter blade"
+how_to = "Every 3 spools of PLA, ABS or PETG. Replace it when it no longer cuts cleanly. This uses 3 kg."
+every_grams = 3000
+
+[[job]]
+key = "ptfe"
+title = "Check the PTFE tubes"
+how_to = "Every 6 spools of PLA-like filament, every 2 of carbon fibre or wood fill. Replace worn tubes. This uses 6 kg."
+every_grams = 6000
+
+[[job]]
+key = "idlers"
+title = "Lubricate the idler pulleys"
+how_to = "When they squeak."
+as_needed = true
+
+[[job]]
+key = "sock"
+title = "Replace the silicone sock"
+how_to = "When it is worn or no longer stays on."
+as_needed = true
+
+[[job]]
+key = "wiper"
+title = "Clean the purge wiper"
+how_to = "When it is clogged with filament."
+as_needed = true
