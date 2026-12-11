@@ -1,9 +1,10 @@
 //! Backup and restore (milestone 5): snapshots of Printdex's own data and,
 //! per library, of model files, in a restic-format repository on a folder,
-//! S3, WebDAV or SFTP target.
+//! S3, WebDAV, SFTP or FTPS target.
 
 pub mod config;
 mod data;
+pub mod ftps;
 pub(crate) mod remote;
 pub mod repo;
 pub mod restore;

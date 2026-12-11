@@ -219,6 +219,17 @@ fn target_step<'a>(
                 &f.key_file,
                 Field::KeyFile,
             )),
+        Kind::Ftps => place
+            .push(rx_field(
+                p,
+                t("backup-field-host"),
+                "",
+                &f.host,
+                Field::Host,
+            ))
+            .push(super::backup::ftps_fields(p, f, |f, v| {
+                msg(Rx::Input(f, v))
+            })),
     };
     let encrypted = toggler(f.encrypted)
         .size(20)
