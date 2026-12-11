@@ -66,21 +66,34 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             }
         }
     }
+    // No printers and nothing else to show: centre the empty state in
+    // the pane, like the library's empty states.
+    let lone = open.is_none()
+        && ui.loaded
+        && ui.error.is_none()
+        && ui.panel.is_none()
+        && ui.page.printers.is_empty()
+        && ui.page.unadded.is_empty()
+        && ui.page.archived.is_empty();
+    let content: Element<'_, Message> = if lone {
+        widgets::centered_empty(empty(p, false))
+    } else {
+        scrollable(
+            container(body)
+                .max_width(CONTENT_MAX + 2.0 * theme::S8)
+                .padding([theme::S7, theme::S8]),
+        )
+        .height(Length::Fill)
+        .style(move |_, s| p.scrollbar(s))
+        .into()
+    };
     column![
         toolbar(ui, p),
         widgets::hairline(p),
-        container(
-            scrollable(
-                container(body)
-                    .max_width(CONTENT_MAX + 2.0 * theme::S8)
-                    .padding([theme::S7, theme::S8]),
-            )
+        container(content)
+            .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_, s| p.scrollbar(s)),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| p.ground()),
+            .style(move |_| p.ground()),
     ]
     .into()
 }
@@ -216,7 +229,7 @@ fn empty<'a>(p: Palette, from_log: bool) -> Element<'a, Message> {
         );
     }
     container(col)
-        .padding([theme::S9 * 2.0, theme::S8])
+        .padding([theme::S9, theme::S8])
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .into()

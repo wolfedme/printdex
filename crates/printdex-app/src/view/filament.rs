@@ -58,6 +58,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         _ => {}
     }
     let shown = ui.shown();
+    let nothing_shown = shown.is_empty();
     if ui.loaded && ui.drawer.is_empty() {
         if !matches!(ui.panel, Some(Panel::Filament(_))) {
             body = body.push(empty_drawer(p));
@@ -93,21 +94,31 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         }
     }
 
+    // A screen whose only content is an empty state centres it in the
+    // pane, like the library's empty states; anything else scrolls.
+    let lone = ui.loaded && ui.error.is_none() && ui.panel.is_none();
+    let content: Element<'_, Message> = if lone && ui.drawer.is_empty() {
+        widgets::centered_empty(empty_drawer(p))
+    } else if lone && nothing_shown && ui.low_count() == 0 && ui.used_up_count() == 0 {
+        widgets::centered_empty(no_match(p))
+    } else {
+        scrollable(
+            container(body)
+                .max_width(CONTENT_MAX + 2.0 * theme::S8)
+                .padding([theme::S7, theme::S8]),
+        )
+        .height(Length::Fill)
+        .style(move |_, s| p.scrollbar(s))
+        .into()
+    };
+
     column![
         toolbar(ui, p),
         widgets::hairline(p),
-        container(
-            scrollable(
-                container(body)
-                    .max_width(CONTENT_MAX + 2.0 * theme::S8)
-                    .padding([theme::S7, theme::S8]),
-            )
+        container(content)
+            .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_, s| p.scrollbar(s)),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| p.ground()),
+            .style(move |_| p.ground()),
     ]
     .into()
 }
@@ -1492,7 +1503,7 @@ fn empty_drawer<'a>(p: Palette) -> Element<'a, Message> {
     )
     .width(Length::Fill)
     .center_x(Length::Fill)
-    .padding([theme::S9 * 2.0, 0.0])
+    .padding([theme::S9, 0.0])
     .into()
 }
 
