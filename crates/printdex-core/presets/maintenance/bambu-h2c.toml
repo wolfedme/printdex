@@ -1,0 +1,84 @@
+key = "bambu-h2c"
+name = "Bambu Lab H2C"
+maker = "Bambu Lab"
+aliases = ["h2c", "bambu h2c", "bambulab h2c"]
+revision = 1
+source = "https://wiki.bambulab.com/en/h2c/maintenance/period-maintenance"
+
+[[job]]
+key = "x-axis"
+title = "Clean and oil the X axis rail"
+how_to = "Wipe the rail, then apply lubricant oil. Bambu's times are for printing: long runs of high-temperature or engineering filament make every job monthly."
+every_days = 30
+
+[[job]]
+key = "nozzle-lift"
+title = "Clean and oil the left nozzle lift rail"
+how_to = "Wipe the rail, then apply lubricant oil."
+every_days = 30
+
+[[job]]
+key = "hotend-rack"
+title = "Clean the induction hotend rack"
+how_to = "Clear filament debris from the rack that holds the spare hotends."
+every_days = 30
+
+[[job]]
+key = "y-axis"
+title = "Clean and oil the Y rods"
+how_to = "Wipe both rods, then apply lubricant oil."
+every_days = 90
+
+[[job]]
+key = "z-axis"
+title = "Clean the Z rods and grease the lead screws"
+how_to = "Oil on the rods, grease on the lead screws."
+every_days = 90
+
+[[job]]
+key = "clean"
+title = "Clean the printer inside and out"
+how_to = "Exterior and screen, top cover, heatbed, toolhead, side panels and linings."
+every_days = 90
+
+[[job]]
+key = "cameras"
+title = "Clean the cameras and flame sensor"
+how_to = "Nozzle, toolhead, birdseye and live view cameras, and the flame sensor."
+every_days = 90
+
+[[job]]
+key = "fans"
+title = "Clean the fans and exhaust"
+how_to = "Auxiliary cooling fan, external exhaust fan, exhaust grille and the activated carbon filter cover."
+every_days = 90
+
+[[job]]
+key = "extruder-gear"
+title = "Clean the extruder gears"
+how_to = "Check and brush out filament dust. Replace worn gears."
+every_days = 7
+
+[[job]]
+key = "cutter"
+title = "Check the filament cutter blade"
+how_to = "Bambu says every 3–5 rolls of PLA, PETG, ABS or PC, and every 1–2 rolls of PA-CF or PA-GF. This uses 3 kg."
+every_grams = 3000
+
+[[job]]
+key = "hotend"
+title = "Clean the left hotend"
+how_to = "Bambu says every 5 rolls of PLA or PETG, every 2 rolls of carbon fibre filament. Replace a hotend that leaks after cleaning. This uses 5 kg."
+every_grams = 5000
+
+[[job]]
+key = "wiper"
+title = "Replace the nozzle wiping pad"
+how_to = "When it is damaged or deformed."
+as_needed = true
+
+[[job]]
+key = "sleeve"
+title = "Replace the hotend silicone sleeve"
+how_to = "When it is worn or no longer stays on."
+as_needed = true

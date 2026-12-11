@@ -1,0 +1,79 @@
+key = "bambu-h2d"
+name = "Bambu Lab H2D / H2D Pro"
+maker = "Bambu Lab"
+aliases = ["h2d", "h2d pro", "bambu h2d", "bambulab h2d"]
+revision = 1
+source = "https://wiki.bambulab.com/en/h2/maintenance/period-maintenance"
+
+[[job]]
+key = "x-axis"
+title = "Clean and oil the X axis"
+how_to = "Wipe the rail and belt, then oil the top and bottom of the rail. Bambu's times are for printing only: laser work and long runs of high-temperature or engineering filament need it more often."
+source = "https://wiki.bambulab.com/en/h2/maintenance/x-axis-lubrication"
+every_days = 30
+
+[[job]]
+key = "nozzle-lift"
+title = "Clean and oil the left nozzle lift rail"
+how_to = "Wipe the rail, then apply lubricant oil."
+every_days = 30
+
+[[job]]
+key = "y-axis"
+title = "Clean and oil the Y rods"
+how_to = "Wipe both rods with a cloth dampened with alcohol, then apply lubricant oil. Monthly when printing high-temperature or engineering filament for long periods."
+every_days = 90
+
+[[job]]
+key = "z-axis"
+title = "Clean the Z rods and grease the lead screws"
+how_to = "Oil on the rods, grease on the lead screws: don't mix them up. Monthly when printing high-temperature or engineering filament for long periods."
+every_days = 90
+
+[[job]]
+key = "clean"
+title = "Clean the printer inside and out"
+how_to = "Exterior and screen, heatbed, toolhead, side panels, inner linings and the enclosure's top frame."
+every_days = 90
+
+[[job]]
+key = "cameras"
+title = "Clean the cameras and flame sensor"
+how_to = "Nozzle, birdseye, live view and toolhead cameras, and the flame sensor. Use a cloth lightly dampened with alcohol, wrung out well."
+every_days = 90
+
+[[job]]
+key = "fans"
+title = "Clean the fans and exhaust"
+how_to = "Auxiliary part cooling fan, chamber exhaust fan, exhaust and the activated carbon filter cover."
+every_days = 90
+
+[[job]]
+key = "extruder-gear"
+title = "Clean the extruder gears"
+how_to = "Check and brush out filament dust. Replace worn gears."
+every_days = 7
+
+[[job]]
+key = "cutter"
+title = "Check the filament cutter blade"
+how_to = "Bambu says every 3–5 rolls of PLA, PETG, ABS or PC, and every 1–2 rolls of PA-CF or PA-GF. This uses 3 kg."
+every_grams = 3000
+
+[[job]]
+key = "hotend"
+title = "Cold pull the hotends"
+how_to = "Bambu says every 5 rolls of PLA or PETG, every 2 rolls of carbon fibre filament. Replace a hotend that leaks after cleaning. This uses 5 kg."
+every_grams = 5000
+
+[[job]]
+key = "wiper"
+title = "Replace the nozzle wiper"
+how_to = "When it is damaged or deformed."
+as_needed = true
+
+[[job]]
+key = "sock"
+title = "Replace the silicone socks"
+how_to = "When one is worn or no longer stays on."
+as_needed = true

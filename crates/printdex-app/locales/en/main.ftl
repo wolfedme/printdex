@@ -1253,6 +1253,7 @@ printers-model-jobs = { $n ->
 } from { $source }
 printers-model-suggested = Printdex's suggestions
 printers-model-none-hint = Starts with no jobs. Add your own.
+printers-model-no-match = No known printer by that name
 printers-last-maintained = Last maintained
 printers-last-today = Today
 printers-last-unknown = Don't know
