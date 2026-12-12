@@ -18,4 +18,4 @@ pub use api::{DEBOUNCE, FORGET_AFTER_MS, INTERVAL};
 pub use api::{ParkedModel, RemoteLibrary, SpaceInfo, SyncAttribution};
 pub use log::{Batch, Hlc, Key, Record, Stamp};
 pub use run::{BATCH_RECORDS, SNAPSHOT_AFTER, SyncReport, library_space_dir};
-pub use store::{FolderStore, MemStore, RemoteStore, SpaceStore, open_store};
+pub use store::{FolderStore, FtpsStore, MemStore, RemoteStore, SpaceStore, open_store};

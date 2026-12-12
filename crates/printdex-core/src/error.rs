@@ -136,6 +136,9 @@ pub enum SyncError {
     Credentials,
     #[error("the sync space cannot be reached: {0}")]
     Unreachable(String),
+    /// The server's TLS certificate isn't trusted (SHA-256 fingerprint).
+    #[error("the sync space's certificate is not trusted (SHA-256 {0})")]
+    UntrustedCertificate(String),
     #[error("the sync space is full")]
     Full,
     #[error("sync space not found")]
@@ -166,6 +169,10 @@ pub enum BackupError {
     ReadOnly,
     #[error("the target settings are not valid")]
     TargetInvalid,
+    /// The server's TLS certificate isn't trusted by the system (and isn't
+    /// the one the user trusted). Carries its SHA-256 fingerprint.
+    #[error("the server's certificate is not trusted (SHA-256 {0})")]
+    UntrustedCertificate(String),
     #[error("this kind of target is not available on this system")]
     Unsupported,
     #[error("no backup target is set up")]

@@ -42,10 +42,17 @@ pub enum Confirm {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AddForm {
     pub name: String,
-    /// Search over the shipped printer lists.
+    /// What the Model field shows: the model's name, or what is being
+    /// typed to find one.
     pub query: String,
     /// Preset key; `None` starts without jobs.
     pub model: Option<String>,
+    /// The model was chosen by hand, so it stops following the name.
+    pub picked: bool,
+    /// The known printers are showing under the Model field.
+    pub menu: bool,
+    /// `query` was typed since the menu opened, so it filters the menu.
+    pub typed: bool,
     pub last: LastMaintained,
     pub error: Option<String>,
 }
@@ -115,6 +122,10 @@ pub enum Px {
     AddName(String),
     AddQuery(String),
     AddModel(Option<String>),
+    /// Open or close the Model field's menu.
+    AddMenu,
+    /// Close the Model field's menu, keeping the model.
+    AddMenuClose,
     AddLast(LastMaintained),
     Added(Result<PrinterId, Arc<CoreError>>),
     // Jobs.
@@ -181,9 +192,13 @@ impl PrintersUi {
 impl AddForm {
     pub fn new(name: Option<String>) -> AddForm {
         let from_log = name.is_some();
+        let model = Some(guess_or_generic(name.as_deref().unwrap_or_default()));
         AddForm {
-            query: String::new(),
-            model: Some(guess_or_generic(name.as_deref().unwrap_or_default())),
+            query: model_label(model.as_deref()),
+            model,
+            picked: false,
+            menu: false,
+            typed: false,
             name: name.unwrap_or_default(),
             // A printer from the log has history worth counting.
             last: if from_log {
@@ -193,6 +208,70 @@ impl AddForm {
             },
             error: None,
         }
+    }
+
+    /// The name changed: the model follows it until one is chosen by hand.
+    pub fn set_name(&mut self, name: String) {
+        if !self.picked {
+            self.model = Some(guess_or_generic(&name));
+            self.query = model_label(self.model.as_deref());
+        }
+        self.name = name;
+        self.error = None;
+    }
+
+    /// Typing in the Model field: the best match is the model straight
+    /// away, the menu shows the rest.
+    pub fn type_model(&mut self, query: String) {
+        if let Some(best) = presets::search(&query).first()
+            && !query.trim().is_empty()
+        {
+            self.model = Some(best.key.clone());
+            self.picked = true;
+        }
+        self.query = query;
+        self.menu = true;
+        self.typed = true;
+    }
+
+    /// A model chosen from the menu; `None` is "No list".
+    pub fn pick(&mut self, model: Option<String>) {
+        self.model = model;
+        self.picked = true;
+        self.close_menu();
+    }
+
+    pub fn toggle_menu(&mut self) {
+        if self.menu {
+            self.close_menu();
+        } else {
+            self.menu = true;
+            self.typed = false;
+        }
+    }
+
+    /// Closing the menu puts the chosen model's name back in the field.
+    pub fn close_menu(&mut self) {
+        self.menu = false;
+        self.typed = false;
+        self.query = model_label(self.model.as_deref());
+    }
+
+    /// What the menu lists: matches for what was typed, else every model.
+    pub fn suggestions(&self) -> Vec<&'static presets::Preset> {
+        if self.typed {
+            presets::search(&self.query)
+        } else {
+            presets::all().iter().collect()
+        }
+    }
+}
+
+/// The Model field's text for a preset key; `None` is "No list".
+pub fn model_label(model: Option<&str>) -> String {
+    match model.and_then(presets::get) {
+        Some(p) => p.name.clone(),
+        None => t("printers-model-none"),
     }
 }
 
@@ -493,24 +572,27 @@ impl App {
             }
             Px::AddName(v) => {
                 if let Some(Panel::Add(f)) = &mut ui.panel {
-                    // Follow the name until a model is picked by hand.
-                    if f.model.as_deref() == Some(presets::GENERIC)
-                        || f.model == presets::guess(&f.name).map(|p| p.key.clone())
-                    {
-                        f.model = Some(guess_or_generic(&v));
-                    }
-                    f.name = v;
-                    f.error = None;
+                    f.set_name(v);
                 }
             }
             Px::AddQuery(v) => {
                 if let Some(Panel::Add(f)) = &mut ui.panel {
-                    f.query = v;
+                    f.type_model(v);
                 }
             }
             Px::AddModel(m) => {
                 if let Some(Panel::Add(f)) = &mut ui.panel {
-                    f.model = m;
+                    f.pick(m);
+                }
+            }
+            Px::AddMenu => {
+                if let Some(Panel::Add(f)) = &mut ui.panel {
+                    f.toggle_menu();
+                }
+            }
+            Px::AddMenuClose => {
+                if let Some(Panel::Add(f)) = &mut ui.panel {
+                    f.close_menu();
                 }
             }
             Px::AddLast(l) => {
@@ -870,5 +952,37 @@ mod tests {
         assert_eq!(f.model.as_deref(), Some(presets::GENERIC));
         assert_eq!(f.last, LastMaintained::Unknown);
         assert_eq!(AddForm::new(None).last, LastMaintained::Today);
+    }
+
+    #[test]
+    fn add_form_model_follows_the_name_until_picked() {
+        let mut f = AddForm::new(None);
+        f.set_name("X2D".into());
+        assert_eq!(f.model.as_deref(), Some("bambu-x2d"));
+        assert_eq!(f.query, "Bambu Lab X2D");
+        // Typing in the Model field takes the best match and filters.
+        f.type_model("h2".into());
+        assert!(f.menu && f.typed);
+        assert_eq!(f.model.as_deref(), Some("bambu-h2d"));
+        assert!(
+            f.suggestions()
+                .iter()
+                .all(|p| p.key.starts_with("bambu-h2"))
+        );
+        f.pick(Some("bambu-h2s".into()));
+        assert!(!f.menu);
+        assert_eq!(f.query, "Bambu Lab H2S");
+        // Picked by hand: the name no longer moves it.
+        f.set_name("MK4".into());
+        assert_eq!(f.model.as_deref(), Some("bambu-h2s"));
+        // The chevron lists every model; closing restores the label.
+        f.type_model("zzz".into());
+        assert!(f.suggestions().is_empty());
+        f.close_menu();
+        assert_eq!(f.query, "Bambu Lab H2S");
+        f.toggle_menu();
+        assert_eq!(f.suggestions().len(), presets::all().len());
+        f.pick(None);
+        assert_eq!(f.query, t("printers-model-none"));
     }
 }

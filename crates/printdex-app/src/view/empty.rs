@@ -199,7 +199,7 @@ pub fn page<'a>(
     container(col.spacing(theme::S5).align_x(Alignment::Center))
         .width(Length::Fill)
         .center_x(Length::Fill)
-        .padding([theme::S9 * 2.0, 0.0])
+        .padding([theme::S9, 0.0])
         .into()
 }
 

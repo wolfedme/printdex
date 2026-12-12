@@ -310,6 +310,10 @@ impl App {
             Rx::Input(f, v) => {
                 if let Some(w) = self.wizard() {
                     w.form.set(f, v);
+                    // The refusal was about the certificate just trusted.
+                    if f == Field::TrustedCert {
+                        w.error = None;
+                    }
                 }
                 Task::none()
             }
@@ -373,6 +377,7 @@ impl App {
                         }
                         Err(e) => {
                             w.step = Step::Target;
+                            w.form.note_error(&e);
                             w.error = Some(err_text(&e));
                         }
                     }
