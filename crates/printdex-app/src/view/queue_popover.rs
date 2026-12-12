@@ -455,7 +455,7 @@ pub fn header_button<'a>(
         None => (Icon::ListPlus, t("queue-header-add"), p.n.ink_2),
     };
     let mut content = row![icons::icon(icon, theme::ICON, fg)]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center);
     if !compact || place.is_some() {
         content = content.push(text(label.clone()).size(theme::SIZE_BODY));
@@ -527,10 +527,13 @@ pub fn side_pane<'a>(p: Palette, item: &QueueItem, width: f32) -> Element<'a, Me
             .color(p.n.ink)
             .into()
     };
-    let edit = button(text(t("queue-pane-edit")).size(theme::SIZE_CAPTION))
-        .padding([theme::S2, theme::S4])
-        .style(move |_, status| p.button_secondary(status))
-        .on_press(Message::Queue(Qu::Options(item.entry.model)));
+    // A pencil, like the recipe card's edit.
+    let edit = super::widgets::ghost_icon(
+        p,
+        Icon::Rename,
+        t("queue-pane-edit"),
+        Message::Queue(Qu::Options(item.entry.model)),
+    );
     let parts = if item.entry.parts.is_empty() {
         value(t("queue-pane-whole"), false)
     } else {

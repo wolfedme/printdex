@@ -155,11 +155,7 @@ fn header<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
         sort,
         |s| pm(PageMsg::Sort(s)),
     ));
-    container(r)
-        .padding([theme::S5, theme::S7])
-        .width(Length::Fill)
-        .style(move |_| p.bar())
-        .into()
+    super::widgets::page_bar(r, p)
 }
 
 /// "Time I have": Any, under 1, 2, 4 or 8 hours.
@@ -388,7 +384,7 @@ fn up_next<'a>(app: &'a App, p: Palette, item: &'a QueueItem, more: bool) -> Ele
                 ),
                 text(t("queue-log")).size(theme::SIZE_BODY),
             ]
-            .spacing(7)
+            .spacing(theme::ICON_GAP)
             .align_y(Alignment::Center),
         )
         .height(theme::CONTROL_HEIGHT)
@@ -407,7 +403,7 @@ fn up_next<'a>(app: &'a App, p: Palette, item: &'a QueueItem, more: bool) -> Ele
                     icons::icon(Icon::Skip, theme::ICON, p.n.ink_2),
                     text(t("queue-skip")).size(theme::SIZE_BODY),
                 ]
-                .spacing(7)
+                .spacing(theme::ICON_GAP)
                 .align_y(Alignment::Center),
             )
             .height(theme::CONTROL_HEIGHT)

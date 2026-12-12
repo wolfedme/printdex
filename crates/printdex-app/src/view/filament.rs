@@ -104,8 +104,8 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     } else {
         scrollable(
             container(body)
-                .max_width(CONTENT_MAX + 2.0 * theme::S8)
-                .padding([theme::S7, theme::S8]),
+                .max_width(CONTENT_MAX + 2.0 * theme::S7)
+                .padding(theme::S7),
         )
         .height(Length::Fill)
         .style(move |_, s| p.scrollbar(s))
@@ -178,7 +178,7 @@ fn toolbar<'a>(ui: &'a FilamentUi, p: Palette) -> Element<'a, Message> {
         .on_press(fx(Fx::NewFilament))
         .into()
     };
-    container(
+    super::widgets::page_bar(
         row![
             text(t("filament-title"))
                 .size(theme::SIZE_TITLE)
@@ -189,12 +189,9 @@ fn toolbar<'a>(ui: &'a FilamentUi, p: Palette) -> Element<'a, Message> {
             Space::new().width(Length::Fill),
             new_button,
         ]
-        .spacing(theme::S6)
-        .align_y(Alignment::Center),
+        .spacing(theme::S6),
+        p,
     )
-    .padding([theme::S5, theme::S8])
-    .style(move |_| p.bar())
-    .into()
 }
 
 fn material_chip<'a>(
@@ -1474,37 +1471,18 @@ fn filament_form<'a>(p: Palette, form: &'a FilamentForm) -> Element<'a, Message>
 }
 
 fn empty_drawer<'a>(p: Palette) -> Element<'a, Message> {
-    container(
-        column![
-            icons::icon(Icon::Spool, 40.0, p.n.ink_3),
-            text(t("filament-empty-title"))
-                .size(theme::SIZE_SECTION)
-                .font(theme::FONT_BOLD)
-                .color(p.n.ink),
-            text(t("filament-empty-body"))
-                .size(theme::SIZE_BODY)
-                .color(p.n.ink_2)
-                .align_x(Alignment::Center),
-            button(
-                row![
-                    icons::icon(Icon::Plus, theme::ICON, p.t.on_primary),
-                    text(t("filament-new")).size(theme::SIZE_BODY),
-                ]
-                .spacing(theme::S3)
-                .align_y(Alignment::Center),
-            )
-            .padding([7.0, theme::S5])
-            .style(move |_, s| p.button_primary(s))
-            .on_press(fx(Fx::NewFilament)),
-        ]
-        .spacing(theme::S5)
-        .align_x(Alignment::Center)
-        .max_width(420),
+    super::empty::page(
+        p,
+        Icon::Spool,
+        t("filament-empty-title"),
+        t("filament-empty-body"),
+        Some(super::empty::action(
+            p,
+            Icon::Plus,
+            t("filament-new"),
+            fx(Fx::NewFilament),
+        )),
     )
-    .width(Length::Fill)
-    .center_x(Length::Fill)
-    .padding([theme::S9, 0.0])
-    .into()
 }
 
 fn no_match<'a>(p: Palette) -> Element<'a, Message> {

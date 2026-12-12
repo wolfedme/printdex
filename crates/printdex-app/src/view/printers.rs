@@ -56,7 +56,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             }
             if ui.loaded && ui.page.printers.is_empty() && !matches!(ui.panel, Some(Panel::Add(_)))
             {
-                body = body.push(empty(p, !ui.page.unadded.is_empty()));
+                body = body.push(empty(p));
             }
             for pv in &ui.page.printers {
                 body = body.push(printer_pane(p, pv));
@@ -76,12 +76,12 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         && ui.page.unadded.is_empty()
         && ui.page.archived.is_empty();
     let content: Element<'_, Message> = if lone {
-        widgets::centered_empty(empty(p, false))
+        widgets::centered_empty(empty(p))
     } else {
         scrollable(
             container(body)
-                .max_width(CONTENT_MAX + 2.0 * theme::S8)
-                .padding([theme::S7, theme::S8]),
+                .max_width(CONTENT_MAX + 2.0 * theme::S7)
+                .padding(theme::S7),
         )
         .height(Length::Fill)
         .style(move |_, s| p.scrollbar(s))
@@ -150,10 +150,7 @@ fn toolbar<'a>(ui: &'a PrintersUi, p: Palette) -> Element<'a, Message> {
             .on_press(px(Px::Add(None))),
         );
     }
-    container(r)
-        .padding([theme::S5, theme::S8])
-        .style(move |_| p.bar())
-        .into()
+    super::widgets::page_bar(r, p)
 }
 
 /// "“Ender” printed 3 times but isn't added yet."
@@ -198,41 +195,22 @@ fn unadded_band<'a>(p: Palette, u: &'a UnaddedPrinter) -> Element<'a, Message> {
     .into()
 }
 
-fn empty<'a>(p: Palette, from_log: bool) -> Element<'a, Message> {
-    let mut col = column![
-        icons::icon(Icon::Printer, 40.0, p.n.ink_3),
-        text(t("printers-empty-title"))
-            .size(theme::SIZE_SECTION)
-            .font(theme::FONT_BOLD)
-            .color(p.n.ink),
-        text(t("printers-empty-body"))
-            .size(theme::SIZE_BODY)
-            .color(p.n.ink_2)
-            .width(Length::Fixed(460.0))
-            .align_x(Alignment::Center),
-    ]
-    .spacing(theme::S4)
-    .align_x(Alignment::Center);
-    if !from_log {
-        col = col.push(
-            button(
-                row![
-                    icons::icon(Icon::Plus, theme::ICON, p.t.on_primary),
-                    text(t("printers-add")).size(theme::SIZE_BODY),
-                ]
-                .spacing(theme::S3)
-                .align_y(Alignment::Center),
-            )
-            .padding([7.0, theme::S5])
-            .style(move |_, s| p.button_primary(s))
-            .on_press(px(Px::Add(None))),
-        );
-    }
-    container(col)
-        .padding([theme::S9, theme::S8])
-        .width(Length::Fill)
-        .align_x(Alignment::Center)
-        .into()
+/// No printers yet. "Add printer" stays even when the print log names one
+/// (the band above offers that name): it is the only way to add a printer
+/// under another name.
+fn empty<'a>(p: Palette) -> Element<'a, Message> {
+    super::empty::page(
+        p,
+        Icon::Printer,
+        t("printers-empty-title"),
+        t("printers-empty-body"),
+        Some(super::empty::action(
+            p,
+            Icon::Plus,
+            t("printers-add"),
+            px(Px::Add(None)),
+        )),
+    )
 }
 
 /// "≈ 412 h" and "3.1 kg · 6 prints estimated".
@@ -1415,11 +1393,17 @@ fn rename_panel<'a>(ui: &'a PrintersUi, p: Palette, f: &'a RenameForm) -> Elemen
             |s| px(Px::Text(s)),
         ))
         .width(260),
-        iced::widget::checkbox(f.rewrite)
-            .label(t_args("printers-rename-rewrite", &[("old", Arg::str(old))]))
-            .on_toggle(|v| px(Px::RenameRewrite(v)))
-            .text_size(theme::SIZE_BODY)
-            .style(move |_, s| p.checkbox(s)),
+        // Tab-reachable and sized like every other checkbox.
+        super::focus::wrap(
+            iced::widget::checkbox(f.rewrite)
+                .label(t_args("printers-rename-rewrite", &[("old", Arg::str(old))]))
+                .on_toggle(|v| px(Px::RenameRewrite(v)))
+                .size(theme::ICON)
+                .text_size(theme::SIZE_BODY)
+                .spacing(theme::S3)
+                .style(move |_, s| p.checkbox(s)),
+            4.0,
+        ),
     ]
     .spacing(theme::S4);
     if let Some(e) = &f.error {

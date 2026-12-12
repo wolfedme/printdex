@@ -56,7 +56,7 @@ pub fn icon_button<'a>(
             icons::icon(icon, theme::ICON, fg),
             text(label).size(theme::SIZE_BODY),
         ]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center),
     )
     .height(theme::CONTROL_HEIGHT)
@@ -104,6 +104,22 @@ pub fn hairline<'a>(p: Palette) -> Element<'a, Message> {
     container(Space::new().width(Length::Fill).height(1))
         .style(move |_| p.hairline())
         .into()
+}
+
+/// The bar at the top of a page (Print queue, Filament, Printers): the
+/// shared 20px gutter and one control-tall row, so the title sits at the
+/// same place and the bar keeps its height whether or not the page has a
+/// control in it yet.
+pub fn page_bar<'a>(content: iced::widget::Row<'a, Message>, p: Palette) -> Element<'a, Message> {
+    container(
+        content
+            .height(theme::CONTROL_HEIGHT)
+            .align_y(Alignment::Center),
+    )
+    .padding([theme::S5, theme::S7])
+    .width(Length::Fill)
+    .style(move |_| p.bar())
+    .into()
 }
 
 /// A segmented control: one button per option, the active one washed.

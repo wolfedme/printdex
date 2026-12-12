@@ -83,7 +83,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                         theme::FONT_BODY
                     }),
                 ]
-                .spacing(7)
+                .spacing(theme::ICON_GAP)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)

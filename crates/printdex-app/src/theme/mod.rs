@@ -41,6 +41,8 @@ pub const CONTROL_HEIGHT: f32 = 32.0;
 pub const CONTROL_SMALL: f32 = 26.0;
 pub const RAIL_ITEM_HEIGHT: f32 = 28.0;
 pub const ICON: f32 = 16.0;
+/// Gap between a 16px icon and its label in a button or row.
+pub const ICON_GAP: f32 = 7.0;
 #[allow(dead_code)] // DESIGN.md token; first used by the model view (part B).
 pub const ICON_DENSE: f32 = 14.0;
 pub const ICON_CHIP: f32 = 12.0;

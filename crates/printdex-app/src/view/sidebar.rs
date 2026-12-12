@@ -93,7 +93,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             icons::icon(Icon::FolderPlus, theme::ICON, p.n.on_rail_2),
             text(t("sidebar-add-library")).size(theme::SIZE_BODY),
         ]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
@@ -291,7 +291,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                     .font(theme::FONT_MEDIUM)
                     .color(p.n.on_rail_2),
             ]
-            .spacing(7)
+            .spacing(theme::ICON_GAP)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
@@ -322,7 +322,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .size(theme::SIZE_BODY)
             .width(Length::Fill),
     ]
-    .spacing(7)
+    .spacing(theme::ICON_GAP)
     .align_y(Alignment::Center);
     if low > 0 {
         filament_row = filament_row.push(
@@ -378,7 +378,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .size(theme::SIZE_BODY)
             .width(Length::Fill),
     ]
-    .spacing(7)
+    .spacing(theme::ICON_GAP)
     .align_y(Alignment::Center);
     if due > 0 {
         printers_row = printers_row.push(
@@ -438,7 +438,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                 .font(theme::FONT_DATA)
                 .color(p.n.on_rail_2),
         ]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
@@ -561,7 +561,7 @@ fn item<'a>(
         icons::icon(icon, theme::ICON, icon_color),
         container(label).width(Length::Fill).clip(true),
     ]
-    .spacing(7)
+    .spacing(theme::ICON_GAP)
     .align_y(Alignment::Center);
     if let Some(count) = count {
         r = r.push(
