@@ -20,7 +20,10 @@ pub use repo::{
     BackupJob, Globs, KEEP, Keep, ProgressFn, Repo, RepoOptions, SnapshotFilter, SnapshotInfo,
     Target, TargetSecrets,
 };
-pub use restore::{FileChange, FileDiff, ModelRestoreDest, RELINK, RestoredData, SIDECARS_FROM_DB};
+pub use restore::{
+    FileChange, FileDiff, ModelRestoreDest, PRE_RESTORE_KEEP_DAYS, RELINK, ReplacedData,
+    RestoredData, SIDECARS_FROM_DB,
+};
 pub use run::{BackupScope, DATA_TAG, RunSummary, models_tag};
 pub use scheduler::{BackupScheduler, SchedulerConfig};
 

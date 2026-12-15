@@ -383,22 +383,115 @@ pub(crate) fn apply_staged(data_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Deletes the data a restore replaced (once a new backup exists).
-pub(crate) fn remove_pre_restore(data_dir: &Path) {
+/// How long the data a restore replaced is kept before it is removed
+/// automatically. A backup made after the restore holds the restored
+/// state, not the replaced one, so the replaced data is the only copy of
+/// changes made since its last backup (#153).
+pub const PRE_RESTORE_KEEP_DAYS: i64 = 30;
+const DAY_MS: i64 = 24 * 3600 * 1000;
+
+/// The data a restore replaced, kept aside in the data folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplacedData {
+    /// When the newest restore replaced it (ms since the epoch).
+    pub replaced_at_ms: i64,
+    /// When the newest of it is removed automatically.
+    pub removed_at_ms: i64,
+    /// Bytes on disk, all `pre-restore-*` folders together.
+    pub bytes: u64,
+}
+
+/// The `pre-restore-*` folders in `data_dir` with the time each was made:
+/// the time in its name, or its modified time when the name has none.
+fn pre_restore_dirs(data_dir: &Path) -> Vec<(PathBuf, i64)> {
     let Ok(entries) = std::fs::read_dir(data_dir) else {
-        return;
+        return Vec::new();
     };
-    for e in entries.flatten() {
-        if e.file_name().to_string_lossy().starts_with("pre-restore-")
-            // Safe because the user chose to restore, and a backup of the restored data now exists.
-            && let Err(err) = std::fs::remove_dir_all(e.path())
-        {
-            tracing::warn!(error = %err, "could not remove data a restore replaced");
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let stamp = name.strip_prefix("pre-restore-")?;
+            let at = stamp.parse::<i64>().ok().or_else(|| {
+                let modified = e.metadata().ok()?.modified().ok()?;
+                let ms = modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_millis();
+                i64::try_from(ms).ok()
+            })?;
+            Some((e.path(), at))
+        })
+        .collect()
+}
+
+fn tree_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => tree_bytes(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// What a restore replaced and still sits in `data_dir`, if anything.
+pub(crate) fn replaced_data(data_dir: &Path) -> Option<ReplacedData> {
+    let dirs = pre_restore_dirs(data_dir);
+    let newest = dirs.iter().map(|(_, at)| *at).max()?;
+    Some(ReplacedData {
+        replaced_at_ms: newest,
+        removed_at_ms: newest + PRE_RESTORE_KEEP_DAYS * DAY_MS,
+        bytes: dirs.iter().map(|(p, _)| tree_bytes(p)).sum(),
+    })
+}
+
+/// Removes the data restores replaced that is older than
+/// [`PRE_RESTORE_KEEP_DAYS`] at `now_ms`, or all of it when `all`.
+/// Returns how many folders it removed.
+pub(crate) fn remove_pre_restore(data_dir: &Path, now_ms: i64, all: bool) -> usize {
+    let mut removed = 0;
+    for (path, at) in pre_restore_dirs(data_dir) {
+        if !all && now_ms - at < PRE_RESTORE_KEEP_DAYS * DAY_MS {
+            continue;
+        }
+        // Safe because the user confirmed the restore, or the replaced data
+        // is past the 30 days the restore promised to keep it.
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not remove data a restore replaced");
+            }
         }
     }
+    removed
 }
 
 impl Engine {
+    /// The data a restore replaced, kept for [`PRE_RESTORE_KEEP_DAYS`]
+    /// days in case the restored state is missing something; `None` when
+    /// there is none.
+    pub async fn replaced_data(&self) -> Result<Option<ReplacedData>> {
+        let dir = self.data_dir.clone();
+        tokio::task::spawn_blocking(move || replaced_data(&dir))
+            .await
+            .map_err(join_err)
+    }
+
+    /// Removes the data restores replaced now, once the user has checked
+    /// that the restored data looks right. Returns whether anything was
+    /// removed.
+    pub async fn discard_replaced_data(&self) -> Result<bool> {
+        let dir = self.data_dir.clone();
+        tokio::task::spawn_blocking(move || remove_pre_restore(&dir, now_ms(), true) > 0)
+            .await
+            .map_err(join_err)
+    }
+
     async fn open_repo(&self, target: &Target, secrets: &TargetSecrets) -> Result<Repo> {
         let (target, secrets) = (target.clone(), secrets.clone());
         let opts = RepoOptions {
