@@ -16,7 +16,8 @@ use crate::theme::{self, Palette};
 const THUMB_COLUMN: f32 = 64.0;
 const PARTS_COLUMN: f32 = 72.0;
 const NUMBER_COLUMN: f32 = 64.0;
-const ADDED_COLUMN: f32 = 112.0;
+/// Wide enough for the star and Queue buttons that show here on hover.
+const ADDED_COLUMN: f32 = super::queue_popover::ACTIONS_WIDTH;
 const STATUS_COLUMN: f32 = 200.0;
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
@@ -119,7 +120,7 @@ fn list_row<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message
     let thumb = container(thumb).width(THUMB_COLUMN - theme::S5);
     let content = row![
         thumb,
-        name_cell(app, p, hit),
+        name_cell(p, hit),
         text(hit.number.map(format_number).unwrap_or_default())
             .size(theme::SIZE_DATA)
             .font(theme::FONT_DATA)
@@ -156,10 +157,19 @@ fn list_row<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message
         container(super::prints::status_line(p, hit.last_print.as_ref()))
             .width(STATUS_COLUMN)
             .clip(true),
-        text(date(hit.created_at))
-            .size(theme::SIZE_BODY)
-            .color(p.n.ink_2)
-            .width(ADDED_COLUMN),
+        // While hovered or under the cursor: the star and Queue buttons.
+        {
+            let shown = super::queue_popover::actions_shown(app, hit.id);
+            let cell: Element<'a, Message> = if shown > 0.0 {
+                super::queue_popover::actions(app, p.faded(shown), hit)
+            } else {
+                text(date(hit.created_at))
+                    .size(theme::SIZE_BODY)
+                    .color(p.n.ink_2)
+                    .into()
+            };
+            container(cell).width(ADDED_COLUMN)
+        },
     ]
     .spacing(theme::S5)
     .align_y(Alignment::Center);
@@ -182,53 +192,39 @@ fn list_row<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message
         .into()
 }
 
-/// The name, then at rest the queue badge (list icon and place) and a
-/// favourite's star; while hovered or under the cursor the star and
-/// Queue buttons take their place. The badge sits after the name so names
-/// line up whether queued or not.
-fn name_cell<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message> {
-    let name = container(
-        text(hit.name.clone())
-            .size(theme::SIZE_BODY)
-            .font(theme::FONT_STRONG)
-            .wrapping(text::Wrapping::None),
-    )
-    .clip(true)
-    .width(Length::Fill);
-    // The badge and star, or the buttons, sit in room kept for the
-    // buttons either way, so hovering never cuts the name shorter.
-    let shown = super::queue_popover::actions_shown(app, hit.id);
-    let trailing: Element<'a, Message> = if shown > 0.0 {
-        super::queue_popover::actions(app, p.faded(shown), hit)
-    } else {
-        let mut r = row![].spacing(theme::S3).align_y(Alignment::Center);
-        if let Some(place) = hit.queue_place {
-            r = r.push(
-                row![
-                    icons::icon(Icon::List, theme::ICON_DENSE, p.n.ink_2),
-                    text(super::queue_popover::place_text(place))
-                        .size(theme::SIZE_DATA)
-                        .font(theme::FONT_DATA)
-                        .color(p.n.ink_2)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(theme::S2)
-                .align_y(Alignment::Center),
-            );
-        }
-        if hit.favourite {
-            r = r.push(super::queue_popover::rest_star(p, theme::ICON_DENSE));
-        }
-        r.into()
-    };
-    container(
-        row![
-            name,
-            container(trailing).width(super::queue_popover::ACTIONS_WIDTH)
-        ]
-        .spacing(theme::S3)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::FillPortion(3))
-    .into()
+/// The name, then the queue badge (list icon and place) and a favourite's
+/// star. The badge sits after the name so names line up whether queued or
+/// not. The star and Queue buttons show in the Added column instead, so
+/// hovering never cuts the name shorter.
+fn name_cell<'a>(p: Palette, hit: &ModelHit) -> Element<'a, Message> {
+    let mut r = row![
+        container(
+            text(hit.name.clone())
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_STRONG)
+                .wrapping(text::Wrapping::None),
+        )
+        .clip(true)
+        .width(Length::Fill)
+    ]
+    .spacing(theme::S3)
+    .align_y(Alignment::Center);
+    if let Some(place) = hit.queue_place {
+        r = r.push(
+            row![
+                icons::icon(Icon::List, theme::ICON_DENSE, p.n.ink_2),
+                text(super::queue_popover::place_text(place))
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink_2)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(theme::S2)
+            .align_y(Alignment::Center),
+        );
+    }
+    if hit.favourite {
+        r = r.push(super::queue_popover::rest_star(p, theme::ICON_DENSE));
+    }
+    container(r).width(Length::FillPortion(3)).into()
 }
