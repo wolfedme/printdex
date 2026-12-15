@@ -419,6 +419,50 @@ impl Engine {
         .await
     }
 
+    /// Removes display copies no photo row claims, in the background, once
+    /// they are older than [`ORPHAN_GRACE`] (#208). Runs at open: the rows
+    /// are read here, and the files are looked at on the blocking pool,
+    /// which holds nothing of the engine.
+    ///
+    /// [`ORPHAN_GRACE`]: crate::photos::ORPHAN_GRACE
+    pub(crate) async fn sweep_display_copies(&self) {
+        let stored = match self.db.photo_files().await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not sweep unused photo display copies");
+                return;
+            }
+        };
+        let dir = self.db.photo_dir().join(crate::photos::DISPLAY_DIR);
+        drop(tokio::task::spawn_blocking(move || {
+            let removed =
+                crate::photos::sweep_display_copies(&dir, &stored, crate::photos::ORPHAN_GRACE);
+            if removed > 0 {
+                tracing::info!(removed, "removed unused photo display copies");
+            }
+        }));
+    }
+
+    /// [`Engine::sweep_display_copies`] now, with `grace`; returns how many
+    /// copies went (tests).
+    #[doc(hidden)]
+    pub async fn sweep_display_copies_now(&self, grace: std::time::Duration) -> Result<usize> {
+        let stored = self.db.photo_files().await?;
+        let dir = self.db.photo_dir().join(crate::photos::DISPLAY_DIR);
+        let removed = tokio::task::spawn_blocking(move || {
+            crate::photos::sweep_display_copies(&dir, &stored, grace)
+        })
+        .await
+        .map_err(|e| CoreError::Io {
+            path: PathBuf::new(),
+            source: std::io::Error::other(e.to_string()),
+        })?;
+        if removed > 0 {
+            tracing::info!(removed, "removed unused photo display copies");
+        }
+        Ok(removed)
+    }
+
     /// The file the app should show for the photo at `path`: the photo
     /// itself when small, otherwise a copy scaled to [`DISPLAY_EDGE`] on
     /// the long edge, cached under `photos/display/` and made on first

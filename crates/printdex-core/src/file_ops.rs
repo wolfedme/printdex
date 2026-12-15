@@ -29,8 +29,11 @@ pub struct OpSummary {
     pub id: i64,
     pub kind: OpKind,
     pub state: OpState,
-    /// The models' names after the action.
+    /// The models' names after the action: for a [`OpState::Partial`] one,
+    /// only the models that went.
     pub names: Vec<String>,
+    /// How many models the action was asked to change.
+    pub planned: usize,
     /// Whether [`Engine::undo`] can undo it on this system (a trash can
     /// only be restored programmatically on Linux and Windows).
     pub undoable: bool,
@@ -43,7 +46,9 @@ impl OpSummary {
             kind: row.kind,
             state: row.state,
             names: row.steps.iter().map(|s| s.new_name.clone()).collect(),
-            undoable: row.state == OpState::Done && (row.kind != OpKind::Trash || CAN_RESTORE),
+            planned: row.planned,
+            undoable: matches!(row.state, OpState::Done | OpState::Partial)
+                && (row.kind != OpKind::Trash || CAN_RESTORE),
         }
     }
 
@@ -53,6 +58,7 @@ impl OpSummary {
             kind,
             state: OpState::Done,
             names: Vec::new(),
+            planned: 0,
             undoable: false,
         }
     }
@@ -417,8 +423,10 @@ impl Engine {
             }
             let roots = self.roots(&op.steps).await?;
             let mut applied = 0;
+            // Steps whose model is at its target.
+            let mut went: Vec<usize> = Vec::new();
             let mut rescans: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
-            for s in &op.steps {
+            for (seq, s) in op.steps.iter().enumerate() {
                 let from = join_rel(&roots[&s.from_lib], &s.from_rel);
                 let to = join_rel(&roots[&s.to_lib], &s.to_rel);
                 match s.how {
@@ -427,6 +435,7 @@ impl Engine {
                             && self.fs.metadata(&roots[&s.from_lib]).is_ok()
                         {
                             applied += 1;
+                            went.push(seq);
                             finished.push(s.name.clone());
                             rescans
                                 .entry(s.from_lib)
@@ -472,6 +481,7 @@ impl Engine {
                                 )
                                 .await?;
                             applied += 1;
+                            went.push(seq);
                             finished.push(s.new_name.clone());
                         }
                     }
@@ -498,12 +508,17 @@ impl Engine {
                     continue;
                 }
             }
-            let state = if applied > 0 {
-                OpState::Done
+            // Some models went and some didn't: only those that went stay
+            // in the journal, for undo (#198).
+            if applied == 0 {
+                self.db.set_op_state(op.id, OpState::Failed).await?;
+            } else if applied < op.steps.len() || op.steps.len() < op.planned {
+                self.db
+                    .keep_stuck_steps(op.id, &went, OpState::Partial)
+                    .await?;
             } else {
-                OpState::Failed
-            };
-            self.db.set_op_state(op.id, state).await?;
+                self.db.set_op_state(op.id, OpState::Done).await?;
+            }
             for (lib, paths) in rescans {
                 let _ = self
                     .rescan_paths(lib, paths, tokio_util::sync::CancellationToken::new())
@@ -727,19 +742,34 @@ impl Engine {
                     tracing::warn!(path = %path.display(), error = %e, "file action failed; undone");
                 } else {
                     // What could not be put back (say, the share dropped
-                    // mid-move) stays undoable, for when it is back. A model
-                    // apart from its sidecar keeps the action Planned, so
+                    // mid-move) stays where it went: the action is Partial
+                    // and undoable, for when it is back. A model apart from
+                    // its sidecar keeps the action Planned, so
                     // `reconcile_ops` brings the sidecar to it as soon as the
                     // library is reachable (on open, when the monitor sees it
                     // back online, or before the next file action); it then
-                    // becomes Done and undoable.
-                    let seqs: Vec<usize> = stuck.iter().map(|(j, _, _)| *j).collect();
-                    let state = if stuck.iter().any(|(_, _, apart)| *apart) {
+                    // becomes Partial and undoable.
+                    let mut seqs: Vec<usize> = stuck.iter().map(|(j, _, _)| *j).collect();
+                    seqs.sort_unstable();
+                    let planned = stuck.iter().any(|(_, _, apart)| *apart);
+                    let state = if planned {
                         OpState::Planned
                     } else {
-                        OpState::Done
+                        OpState::Partial
                     };
                     self.db.keep_stuck_steps(op, &seqs, state).await?;
+                    if !reverse {
+                        // The error says why it stopped; the toast says
+                        // what went, and offers to put it back (#198).
+                        let _ = self.events.send(EngineEvent::FileOpDone(OpSummary {
+                            id: op,
+                            kind,
+                            state: OpState::Partial,
+                            names: seqs.iter().map(|j| steps[*j].new_name.clone()).collect(),
+                            planned: steps.len(),
+                            undoable: !planned && (kind != OpKind::Trash || CAN_RESTORE),
+                        }));
+                    }
                     tracing::error!(
                         path = %path.display(),
                         error = %e,
@@ -818,6 +848,7 @@ impl Engine {
             kind,
             state: OpState::Done,
             names: steps.iter().map(|s| s.new_name.clone()).collect(),
+            planned: steps.len(),
             undoable: !reverse && (kind != OpKind::Trash || CAN_RESTORE),
         };
         if !reverse {

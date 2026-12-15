@@ -3015,8 +3015,31 @@ pub(crate) mod tests {
             kind: printdex_core::OpKind::Rename,
             state: printdex_core::OpState::Done,
             names: vec!["Wall hook".into()],
+            planned: 1,
             undoable: true,
         }
+    }
+
+    #[tokio::test]
+    async fn partial_action_toast_says_what_went_and_offers_undo() {
+        let mut a = app();
+        let op = printdex_core::OpSummary {
+            id: 9,
+            kind: printdex_core::OpKind::Move,
+            state: printdex_core::OpState::Partial,
+            names: vec!["a".into(), "b".into(), "c".into()],
+            planned: 5,
+            undoable: true,
+        };
+        let _ = a.update(Message::Engine(EngineEvent::FileOpDone(op)));
+        let (op, _) = a.files.toast.clone().unwrap();
+        assert_eq!(
+            crate::files::toast_text(&op),
+            "Moved 3 of 5 models before it stopped. The rest stayed where they were."
+        );
+        assert!(op.undoable);
+        let _ = a.update(Message::Files(crate::files::Fx::Undo(9)));
+        assert!(a.files.toast.is_none());
     }
 
     #[tokio::test]

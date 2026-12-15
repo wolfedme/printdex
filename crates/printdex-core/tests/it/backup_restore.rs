@@ -449,6 +449,47 @@ async fn model_restore_trashes_changed_files_only() {
     assert!(other.join("Bin/b.stl").is_file());
 }
 
+/// A restored sidecar over the size cap is not read into the model's
+/// data, as a scan wouldn't (#208).
+#[tokio::test]
+async fn model_restore_skips_an_oversized_sidecar() {
+    let fx = Fx::new().await;
+    let hook = Fx::model(&fx.engine, "hook").await;
+    let side = fx.root().join(".hook.stl.printdex.toml");
+    // A sidecar of normal size is imported on restore.
+    write(
+        &fx.root(),
+        ".hook.stl.printdex.toml",
+        "schema = 1\nnotes = \"small\"\n",
+    );
+    fx.backup().await;
+    let snaps = fx.engine.model_snapshots(hook).await.unwrap();
+    fx.engine
+        .restore_model(hook, &snaps[0].id, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    let data = fx.engine.model_data(hook).await.unwrap().unwrap();
+    assert_eq!(data.notes, "small");
+    // The import's own sidecar write lands first, not over the next file.
+    fx.engine.flush_sidecars().await;
+    let huge = "x".repeat(2 * 1024 * 1024);
+    write(
+        &fx.root(),
+        ".hook.stl.printdex.toml",
+        &format!("schema = 1\nnotes = \"{huge}\"\n"),
+    );
+    fx.backup().await;
+    let snaps = fx.engine.model_snapshots(hook).await.unwrap();
+    assert!(!snaps.is_empty());
+    fx.engine
+        .restore_model(hook, &snaps[0].id, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    assert!(side.exists());
+    let data = fx.engine.model_data(hook).await.unwrap().unwrap();
+    assert!(data.notes == "small", "an oversized sidecar was imported");
+}
+
 /// Restoring a model's changed file fails while the restored copy is
 /// written (another drive, disk full): the user's file is still there,
 /// untouched and not in the trash, and no temporary file is left.

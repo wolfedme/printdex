@@ -1051,6 +1051,8 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
             .await
             .unwrap();
         for sql in [
+            // The file-action planned count (0019) came later.
+            "ALTER TABLE file_ops DROP COLUMN planned",
             // Printer maintenance (0018) came later.
             "DROP TABLE maintenance_notified",
             "DROP TABLE printer_tombstones",

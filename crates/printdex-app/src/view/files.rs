@@ -172,7 +172,8 @@ pub fn toast(app: &App, p: Palette) -> Option<Element<'_, Message>> {
             if op.undoable {
                 r = r.push(undo_button(p, Message::Files(Fx::Undo(op.id))));
             }
-            (r.into(), true)
+            // Stopped partway: the alert mark, since not everything went.
+            (r.into(), op.state != printdex_core::OpState::Partial)
         }
         (None, None) if app.visible_printers_toast().is_some() => {
             let d = app.visible_printers_toast()?;

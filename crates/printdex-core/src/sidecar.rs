@@ -58,7 +58,7 @@ const FUTURE_SLACK_MS: i64 = 24 * 60 * 60 * 1000;
 /// How far past "now" an attempt's print time may be before the attempt
 /// is dropped: a peer's clock can run ahead, and its prints are kept
 /// rather than lost.
-const ATTEMPT_FUTURE_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+pub(crate) const ATTEMPT_FUTURE_MS: i64 = 365 * 24 * 60 * 60 * 1000;
 
 /// Wait after the last change to a model before its sidecar is written.
 pub const DEBOUNCE: Duration = Duration::from_secs(1);
@@ -231,7 +231,7 @@ fn clean_names(names: Vec<String>) -> Vec<String> {
 
 /// Cuts `text` to `chars` characters and `bytes` bytes, at a character
 /// boundary.
-fn clip_to(text: &mut String, chars: usize, bytes: usize) {
+pub(crate) fn clip_to(text: &mut String, chars: usize, bytes: usize) {
     let end = text
         .char_indices()
         .nth(chars)
@@ -246,7 +246,7 @@ fn clip_to(text: &mut String, chars: usize, bytes: usize) {
 
 /// Free text: the sidecar limit, and the database's byte limit, so one long
 /// note can't fail the whole import.
-fn clip(text: &mut String) {
+pub(crate) fn clip(text: &mut String) {
     clip_to(text, MAX_TEXT_CHARS, TEXT_MAX_BYTES);
 }
 
@@ -256,7 +256,7 @@ fn in_range(range: Range, v: f64) -> bool {
 
 /// Drops values the database would refuse (non-finite, zero, negative or
 /// out of range numbers), so the rest of the record still imports.
-fn clean_settings(s: &mut PrintSettings) {
+pub(crate) fn clean_settings(s: &mut PrintSettings) {
     s.nozzle_mm = s.nozzle_mm.filter(|v| in_range(NOZZLE_MM, f64::from(*v)));
     s.layer_mm = s.layer_mm.filter(|v| in_range(LAYER_MM, f64::from(*v)));
     s.infill_pct = s.infill_pct.filter(|v| in_range(INFILL_PCT, f64::from(*v)));
@@ -566,7 +566,7 @@ fn bytes_too_big(text: &str) -> bool {
 }
 
 /// Reads a sidecar, refusing files over [`MAX_BYTES`]. Blocking.
-fn read_capped(path: &Path) -> std::io::Result<(String, i64)> {
+pub(crate) fn read_capped(path: &Path) -> std::io::Result<(String, i64)> {
     use std::io::Read;
     let f = crate::fsx::open_regular(path)?;
     let meta = f.metadata()?;

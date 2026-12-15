@@ -158,6 +158,20 @@ pub fn toast_text(op: &OpSummary) -> String {
     let args = [("count", Arg::count(n)), ("name", Arg::str(first))];
     match (op.kind, op.state) {
         (_, OpState::Undone) => t("files-undone"),
+        (kind, OpState::Partial) => {
+            let args = [
+                ("done", Arg::count(n)),
+                ("count", Arg::count(op.planned as u64)),
+            ];
+            match kind {
+                OpKind::Rename => t_args("files-renamed-partial", &args),
+                OpKind::Move => t_args("files-moved-partial", &args),
+                OpKind::Trash if printdex_core::CAN_RESTORE => {
+                    t_args("files-trashed-partial", &args)
+                }
+                OpKind::Trash => t_args("files-trashed-partial-finder", &args),
+            }
+        }
         (OpKind::Rename, _) => t_args("files-renamed", &args),
         (OpKind::Move, _) => t_args("files-moved", &args),
         (OpKind::Trash, _) if op.undoable => t_args("files-trashed", &args),

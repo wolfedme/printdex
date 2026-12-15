@@ -42,6 +42,9 @@ pub enum OpState {
     Done,
     Undone,
     Failed,
+    /// Stopped partway: some models went and stayed, the rest didn't. The
+    /// steps hold only the models that went; undo puts those back.
+    Partial,
 }
 
 impl OpState {
@@ -51,6 +54,7 @@ impl OpState {
             OpState::Done => "done",
             OpState::Undone => "undone",
             OpState::Failed => "failed",
+            OpState::Partial => "partial",
         }
     }
 
@@ -59,6 +63,7 @@ impl OpState {
             "planned" => OpState::Planned,
             "done" => OpState::Done,
             "undone" => OpState::Undone,
+            "partial" => OpState::Partial,
             _ => OpState::Failed,
         }
     }
@@ -114,6 +119,9 @@ pub struct OpRow {
     pub kind: OpKind,
     pub state: OpState,
     pub at: i64,
+    /// How many models the action was asked to change (`steps.len()` for
+    /// journal rows from before this was recorded).
+    pub planned: usize,
     pub steps: Vec<Step>,
 }
 
@@ -122,10 +130,11 @@ impl Db {
     pub async fn insert_op(&self, kind: OpKind, steps: &[Step]) -> Result<i64> {
         let mut tx = self.begin_write().await?;
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO file_ops (kind, state, at) VALUES (?, 'planned', ?) RETURNING id",
+            "INSERT INTO file_ops (kind, state, at, planned) VALUES (?, 'planned', ?, ?) RETURNING id",
         )
         .bind(kind.as_str())
         .bind(now_ms())
+        .bind(super::index_to_db(steps.len()))
         .fetch_one(&mut *tx)
         .await?;
         for (seq, s) in steps.iter().enumerate() {
@@ -172,11 +181,12 @@ impl Db {
         Ok(())
     }
 
-    /// After a failed action: keeps only steps `seqs` of op `id` (the
-    /// models that could not be put back and stayed at their new place)
-    /// and sets its state: `Done`, so undo can put those back once their
-    /// folder is reachable again, or `Planned` while one of them is apart
-    /// from its sidecar, for `Engine::reconcile_ops` to settle first.
+    /// After an action stopped partway: keeps only steps `seqs` of op `id`
+    /// (the models that went and stayed at their new place) and sets its
+    /// state: `Partial`, so undo can put those back once their folder is
+    /// reachable again, or `Planned` while one of them is apart from its
+    /// sidecar, for `Engine::reconcile_ops` to settle first. Its planned
+    /// count stays, so it still reads as partial.
     pub async fn keep_stuck_steps(&self, id: i64, seqs: &[usize], state: OpState) -> Result<()> {
         let mut tx = self.begin_write().await?;
         let all: Vec<i64> = sqlx::query_scalar("SELECT seq FROM file_op_steps WHERE op_id = ?")
@@ -230,12 +240,17 @@ impl Db {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let id: i64 = r.try_get("id")?;
+            let steps = self.op_steps(id).await?;
+            let planned: Option<i64> = r.try_get("planned")?;
             out.push(OpRow {
                 id,
                 kind: OpKind::from_db(r.try_get("kind")?),
                 state: OpState::from_db(r.try_get("state")?),
                 at: r.try_get("at")?,
-                steps: self.op_steps(id).await?,
+                planned: planned
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map_or(steps.len(), |n| n.max(steps.len())),
+                steps,
             });
         }
         Ok(out)
@@ -244,7 +259,7 @@ impl Db {
     /// The newest file action, whatever its state.
     pub async fn last_op(&self) -> Result<Option<OpRow>> {
         Ok(self
-            .ops_where("SELECT id, kind, state, at FROM file_ops ORDER BY id DESC LIMIT 1")
+            .ops_where("SELECT id, kind, state, at, planned FROM file_ops ORDER BY id DESC LIMIT 1")
             .await?
             .pop())
     }
@@ -252,7 +267,7 @@ impl Db {
     /// File actions a crash interrupted.
     pub async fn planned_ops(&self) -> Result<Vec<OpRow>> {
         self.ops_where(
-            "SELECT id, kind, state, at FROM file_ops WHERE state = 'planned' ORDER BY id",
+            "SELECT id, kind, state, at, planned FROM file_ops WHERE state = 'planned' ORDER BY id",
         )
         .await
     }
