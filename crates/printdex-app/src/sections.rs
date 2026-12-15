@@ -156,6 +156,18 @@ impl Layout {
         (next - self.top(row)).max(0.0)
     }
 
+    /// The hit indexes shown in rows `rows`, in order.
+    pub fn items(&self, rows: Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        self.rows
+            .get(rows)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|r| match r {
+                LayoutRow::Items { items, .. } => items.clone(),
+                LayoutRow::Heading(_) => 0..0,
+            })
+    }
+
     /// The row showing hit `item`; `None` when it is folded away or out
     /// of range.
     pub fn row_of_item(&self, item: usize) -> Option<usize> {
@@ -364,6 +376,32 @@ mod tests {
         let r = l.visible(3_000_000.0, 900.0);
         assert!(r.len() <= 10, "{r:?}");
         assert!(l.top(r.start) <= 3_000_000.0 && l.top(r.end) >= 3_000_900.0);
+    }
+
+    /// A viewport scrolled far down a long list, then reused for a much
+    /// shorter one (a new search), never indexes past the end (#165).
+    #[test]
+    fn stale_viewport_stays_inside_a_shorter_list() {
+        let far = 10_000.0 * 44.0;
+        for items in [0, 1, 3, 50] {
+            let l = Layout::flat(items, 1, 44.0);
+            let r = l.visible(far, 600.0);
+            assert!(
+                r.start <= r.end && r.end <= l.rows().len(),
+                "{items}: {r:?}"
+            );
+            let shown: Vec<usize> = l.items(r).collect();
+            assert!(shown.iter().all(|&i| i < items));
+        }
+    }
+
+    #[test]
+    fn visible_rows_for_a_list() {
+        let l = Layout::flat(1000, 1, 44.0);
+        // 440px shows rows 0..10; one overscan row below, none above row 0.
+        assert_eq!(l.visible(0.0, 440.0), 0..11);
+        // Scrolled by 10 rows: overscan of one above.
+        assert_eq!(l.visible(440.0, 440.0), 9..21);
     }
 
     #[test]

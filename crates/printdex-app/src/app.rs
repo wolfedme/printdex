@@ -19,7 +19,7 @@ use printdex_core::{
 use tokio_util::sync::CancellationToken;
 
 use crate::filters::{self, Chip};
-use crate::grid::{self, GridMetrics};
+use crate::grid::GridMetrics;
 use crate::i18n::{Arg, t, t_args};
 use crate::motion::{Cue, Motion};
 use crate::nav::{self, Move};
@@ -1009,17 +1009,14 @@ impl App {
             Screen::Library => {
                 let hits = &self.search.hits;
                 let vp = self.grid_viewport();
-                let range = match self.settings.view {
-                    ViewMode::Grid => {
-                        let m = self.metrics();
-                        let rows = m.visible_rows(vp.offset - GRID_PAD_Y, vp.height, hits.len());
-                        grid::item_range(rows, m.columns, hits.len())
-                    }
-                    ViewMode::List => crate::list::visible_rows(vp.offset, vp.height, hits.len()),
+                let pad = match self.settings.view {
+                    ViewMode::Grid => GRID_PAD_Y,
+                    ViewMode::List => 0.0,
                 };
-                hits.get(range)
-                    .unwrap_or_default()
-                    .iter()
+                let layout = self.layout();
+                layout
+                    .items(layout.visible(vp.offset - pad, vp.height))
+                    .filter_map(|i| hits.get(i))
                     .map(|h| ThumbTarget::Model(h.id))
                     .collect()
             }
@@ -1775,9 +1772,6 @@ impl App {
                 } else {
                     let grouping =
                         grouping_for(&settings, &self.search.query.scope, self.search.query.sort);
-                    // Sections change the whole layout: start at the top.
-                    self.viewport = self.viewport.map(|v| GridViewport { offset: 0.0, ..v });
-                    let scroll = operation::snap_to(grid_id(), RelativeOffset::START);
                     let in_collection_order = self.search.query.sort == SortOrder::Collection;
                     match self.search.update(|q| {
                         if !in_collection_order {
@@ -1785,7 +1779,13 @@ impl App {
                         }
                         q.grouping = grouping;
                     }) {
-                        Some(ticket) => Task::batch([self.run_search(ticket), scroll]),
+                        Some(ticket) => {
+                            // A new order or sections: start at the top.
+                            self.viewport =
+                                self.viewport.map(|v| GridViewport { offset: 0.0, ..v });
+                            let scroll = operation::snap_to(grid_id(), RelativeOffset::START);
+                            Task::batch([self.run_search(ticket), scroll])
+                        }
                         None => Task::none(),
                     }
                 };
@@ -3098,6 +3098,62 @@ pub(crate) mod tests {
         let _ = a.update(Message::Files(crate::files::Fx::Modifiers(m)));
     }
 
+    /// Sections A (2), B (2), C (1) of one library, B folded.
+    fn folded_middle(a: &mut App) -> Vec<ModelId> {
+        let l = LibraryId::new();
+        let hits: Vec<_> = ["A/1", "A/2", "B/3", "B/4", "C/5"]
+            .iter()
+            .map(|p| hit_at(l, p))
+            .collect();
+        let ids = hits.iter().map(|h| h.id).collect();
+        deliver(a, hits);
+        let b = a.search.sections[1].key.clone();
+        let _ = a.update(Message::ToggleSection(b));
+        ids
+    }
+
+    #[test]
+    fn shift_click_skips_folded_sections() {
+        let mut a = app();
+        let ids = folded_middle(&mut a);
+        let _ = a.update(Message::Select(ids[0]));
+        with_mods(&mut a, keyboard::Modifiers::SHIFT);
+        let _ = a.update(Message::Select(ids[4]));
+        assert_eq!(picked(&a), [ids[0], ids[1], ids[4]]);
+    }
+
+    #[test]
+    fn thumbnails_follow_the_sectioned_layout() {
+        let mut a = app();
+        let ids = folded_middle(&mut a);
+        let shown: Vec<_> = a.visible_thumbnails();
+        for (i, id) in ids.iter().enumerate() {
+            let wanted = i != 2 && i != 3;
+            assert_eq!(
+                shown.contains(&ThumbTarget::Model(*id)),
+                wanted,
+                "model {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_settings_change_that_runs_no_search_keeps_the_viewport() {
+        let mut a = app();
+        let _ = a.update(Message::SelectScope(Scope::Collection(CollectionId::new())));
+        deliver(&mut a, vec![hit("m")]);
+        a.viewport = Some(GridViewport {
+            offset: 500.0,
+            height: 600.0,
+        });
+        let settings = Settings {
+            sort: SortOrder::RecentlyAdded,
+            ..a.settings
+        };
+        let _ = a.update(Message::SettingsChanged(settings));
+        assert_eq!(a.viewport.map(|v| v.offset), Some(500.0));
+    }
+
     #[test]
     fn ctrl_click_toggles_selection() {
         let mut a = app();
@@ -4399,7 +4455,9 @@ pub(crate) mod tests {
     #[test]
     fn scroll_requests_visible_models() {
         let mut a = app();
-        let hits: Vec<ModelHit> = (0..300).map(|i| hit(&format!("m{i:03}"))).collect();
+        // One library's loose models: one section.
+        let lib = LibraryId::new();
+        let hits: Vec<ModelHit> = (0..300).map(|i| hit_at(lib, &format!("m{i:03}"))).collect();
         deliver(&mut a, hits.clone());
         let first = ThumbTarget::Model(hits[0].id);
         let last = ThumbTarget::Model(hits[299].id);
@@ -4407,9 +4465,8 @@ pub(crate) mod tests {
         assert_eq!(seen.first(), Some(&first), "reading order");
         assert!(!seen.contains(&last));
         // Scrolled to the end.
-        let m = a.metrics();
         let _ = a.update(Message::Scrolled(GridViewport {
-            offset: m.rows(300) as f32 * m.stride() + 2.0 * GRID_PAD_Y - 600.0,
+            offset: a.layout().height() + 2.0 * GRID_PAD_Y - 600.0,
             height: 600.0,
         }));
         let seen = a.visible_thumbnails();

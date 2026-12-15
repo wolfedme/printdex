@@ -496,14 +496,15 @@ fn push_search(
     push_select(q);
     push_from_where(q, scope, text, filter);
     q.push(" ORDER BY ");
+    // Sections stay whole: a numbered model leads its own section.
+    if grouping == Grouping::Folder && !in_own_order(sort, scope) {
+        push_section_order(q, scope);
+    }
     if let Text::Number(n, _) = text {
         // The model with that number first.
         q.push("(m.number = ")
             .push_bind(i64::from(n.number))
             .push(") DESC, ");
-    }
-    if grouping == Grouping::Folder && !in_own_order(sort, scope) {
-        push_section_order(q, scope);
     }
     match (sort, scope, text) {
         (SortOrder::Collection, Scope::Collection(_), _) => q.push("cm.position, "),
@@ -1111,6 +1112,24 @@ mod tests {
         assert_eq!(
             grouped(&f, &Scope::All, "dragon", 50).await,
             ["Zz dragon", "Aa", "Zy dragon", "Bb"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_number_search_keeps_sections_whole() {
+        let f = fx().await;
+        f.model("A/one", "part 2 one", false).await;
+        let b = f.model("B/two", "part 2 two", false).await;
+        f.model("A/three", "part 2 three", false).await;
+        sqlx::query("UPDATE models SET number = 2 WHERE id = ?")
+            .bind(b)
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        // №2 lives in B: it leads B, not the whole page.
+        assert_eq!(
+            grouped(&f, &Scope::All, "2", 50).await,
+            ["part 2 one", "part 2 three", "part 2 two"]
         );
     }
 
