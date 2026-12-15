@@ -41,6 +41,7 @@ pub mod photos;
 pub mod queue;
 mod queue_api;
 pub mod scan;
+pub mod sections;
 pub mod sidecar;
 mod supervise;
 pub mod sync;
@@ -80,6 +81,7 @@ pub use monitor::{Monitor, MonitorConfig, WatchMode};
 pub use queue::{DONE_KEEP_MS, Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued};
 pub use queue_api::{MaterialStock, QueueItem, QueueLine};
 pub use scan::ScanSummary;
+pub use sections::{SectionKey, natural_cmp, scope_root, section_key};
 pub use supervise::TaskName;
 pub use thumbs::{
     DEFAULT_CACHE_LIMIT, Detail, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure, ThumbKind,
