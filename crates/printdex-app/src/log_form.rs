@@ -280,7 +280,10 @@ fn parse_f32(s: &str, field: Field, range: Range) -> Result<Option<f32>, (Field,
     range
         .check(v)
         .map_err(|_| range_message(range.field, range.min, range.max))?;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "checked against the field's range, which fits an f32"
+    )]
     Ok(Some(v as f32))
 }
 
@@ -292,7 +295,10 @@ fn parse_int<T: TryFrom<i64>>(
     let Some(v) = parse_f32(s, field, range)? else {
         return Ok(None);
     };
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "float-to-int `as` saturates; try_from below rejects what doesn't fit"
+    )]
     let rounded = f64::from(v).round() as i64;
     Ok(T::try_from(rounded).ok())
 }

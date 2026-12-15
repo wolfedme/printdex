@@ -272,8 +272,9 @@ pub fn mode_choices() -> Vec<ModeChoice> {
 
 /// What Printdex does for `lib` right now ("Network share, checked every
 /// 15 minutes").
-pub fn change_summary(lib: &Library) -> String {
-    summary_for(lib, printdex_core::monitor::library_watch_mode(lib))
+/// `libs` are all libraries: they share the system's watch limit.
+pub fn change_summary(lib: &Library, libs: &[Library]) -> String {
+    summary_for(lib, printdex_core::monitor::library_watch_mode(lib, libs))
 }
 
 /// [`change_summary`] when the monitor's preflight for `lib` says `watch`.
@@ -333,7 +334,7 @@ fn change_detection(app: &App, p: Palette) -> Element<'_, Message> {
         col = col.push(setting(
             p,
             lib.display_name.clone(),
-            change_summary(lib),
+            change_summary(lib, &app.libraries),
             control.into(),
         ));
     }

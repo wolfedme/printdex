@@ -641,15 +641,42 @@ async fn restore_overwrites_nfc_file_for_nfd_snapshot_file() {
         .unwrap();
     let f = diff.iter().find(|d| d.rel.contains("ller")).unwrap();
     assert_eq!(f.change, FileChange::Changed, "same file, other spelling");
+    // The system trash is stood in for, so what went there can be checked.
+    let trash = fx.dir.path().join(".test-trash");
+    let trashed = {
+        use printdex_core::fsx::faults::{self, Action, Op};
+        let trash = trash.clone();
+        faults::arm(
+            &fx.root(),
+            Op::Trash,
+            0,
+            Action::Instead(Box::new(move |p| {
+                fs::create_dir_all(&trash)?;
+                let name = p.file_name().unwrap_or_default().to_owned();
+                fs::rename(p, trash.join(name))
+            })),
+        )
+    };
     fx.engine
         .restore_model(model, &snap.id, ModelRestoreDest::Original)
         .await
         .unwrap();
+    assert_eq!(trashed.fired(), 1, "the changed file went to the trash");
     let names = spellings(&fx.root().join("Bin"), nfc);
     assert_eq!(names.len(), 1, "no second spelling is created: {names:?}");
     assert_eq!(
         fs::read_to_string(fx.root().join("Bin").join(&names[0])).unwrap(),
         "solid old\nendsolid old\n"
+    );
+    // The trash holds the live (NFC) file with the new contents, and only it.
+    let in_trash: Vec<_> = fs::read_dir(&trash)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(in_trash, [std::ffi::OsString::from(nfc)], "{in_trash:?}");
+    assert_eq!(
+        fs::read_to_string(trash.join(nfc)).unwrap(),
+        "solid new\nendsolid new\n"
     );
 }
 
