@@ -77,7 +77,9 @@ pub use model_data::{
     PartOverride, PhotoRef, PrintSettings, Recipe, RecipeNote, Supports, TagCount,
 };
 pub use monitor::{Monitor, MonitorConfig, WatchMode};
-pub use queue::{DONE_KEEP_MS, Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued};
+pub use queue::{
+    DONE_KEEP_MS, Place, QueueBatch, QueueEntry, QueueMark, QueueOptions, QueueSnapshot, Queued,
+};
 pub use queue_api::{MaterialStock, QueueItem, QueueLine};
 pub use scan::ScanSummary;
 pub use supervise::TaskName;

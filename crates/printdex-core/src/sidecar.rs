@@ -718,6 +718,7 @@ pub async fn import(
             updated_at: a.updated_at,
             // Import never counts the queue down.
             queue_count: false,
+            from_queue: false,
         };
         db.import_attempt(id, &attempt).await?;
     }

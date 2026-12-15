@@ -1051,6 +1051,9 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
             .await
             .unwrap();
         for sql in [
+            // Queue print marks (0019) came later.
+            "DROP TRIGGER queue_printed_on_count",
+            "DROP TABLE queue_printed",
             // Printer maintenance (0018) came later.
             "DROP TABLE maintenance_notified",
             "DROP TABLE printer_tombstones",
@@ -1119,4 +1122,115 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
     assert_eq!((q.len(), q[0].counted, q[0].left), (1, 1, 1));
     assert!(q[0].hit.favourite);
     assert_eq!(e.model_data(m[0]).await.unwrap().unwrap().attempts.len(), 2);
+}
+
+#[tokio::test]
+async fn queue_prints_stay_marked_after_remove_and_requeue() {
+    let f = Fx::new().await;
+    let now = crate_now();
+    f.queue_n(0, 2).await;
+    f.queue_n(1, 1).await;
+    let a = f
+        .log(0, &print(now, AttemptResult::Success, &[], true))
+        .await;
+    let b = f
+        .log(1, &print(now, AttemptResult::Success, &[], true))
+        .await;
+    // Bravo is done; queued again it starts from nothing.
+    f.e.queue_add(f.m[1], &QueueOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(f.state(1).await, (0, 1, false));
+    // Alpha is taken off the queue.
+    f.e.queue_remove(f.m[0]).await.unwrap();
+    // Both prints still came from the queue.
+    assert!(f.attempt(0, a).await.from_queue);
+    assert!(f.attempt(1, b).await.from_queue);
+    assert!(!f.attempt(0, a).await.queue_count, "no entry to count on");
+    let week = f.e.queue_printed_since(now - 7 * DAY).await.unwrap();
+    assert_eq!(week, 2);
+    // A print that no longer counts (edited to failed) loses the mark.
+    f.queue_n(2, 2).await;
+    let c = f
+        .log(2, &print(now, AttemptResult::Success, &[], true))
+        .await;
+    let mut edited = f.attempt(2, c).await;
+    edited.result = AttemptResult::Failed;
+    f.e.update_attempt(&edited).await.unwrap();
+    assert!(!f.attempt(2, c).await.from_queue);
+    assert_eq!(f.e.queue_printed_since(now - 7 * DAY).await.unwrap(), 2);
+    // A print logged without the queue switch is never marked.
+    let d = f
+        .log(3, &print(now, AttemptResult::Success, &[], false))
+        .await;
+    assert!(!f.attempt(3, d).await.from_queue);
+}
+
+#[tokio::test]
+async fn guarded_undo_leaves_a_changed_entry_alone() {
+    let f = Fx::new().await;
+    f.queue_n(0, 1).await;
+    f.log(0, &print(1_000, AttemptResult::Success, &[], true))
+        .await;
+    // "Queue again" on a done entry, and how it left the entry.
+    let got =
+        f.e.queue_add(f.m[0], &QueueOptions::default())
+            .await
+            .unwrap();
+    let printdex_core::Queued::Reopened(snap) = got else {
+        panic!("reopened, got {got:?}");
+    };
+    let after = f.e.queue_mark(f.m[0]).await.unwrap();
+    assert!(after.is_some_and(|m| !m.done && m.counted == 0));
+    // Edited since (a later write stamps it again): Undo leaves it.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let edit = QueueOptions {
+        wanted: 4,
+        ..QueueOptions::default()
+    };
+    f.e.queue_update(f.m[0], &edit).await.unwrap();
+    assert!(!f.e.queue_restore_if(&snap, after).await.unwrap());
+    assert_eq!(f.state(0).await, (0, 4, false), "the edit stays");
+    // Unchanged since: Undo puts it back to done.
+    let now = f.e.queue_mark(f.m[0]).await.unwrap();
+    assert!(f.e.queue_restore_if(&snap, now).await.unwrap());
+    assert_eq!(f.state(0).await, (1, 0, true));
+
+    // A removed entry queued again since is not overwritten.
+    f.add(1).await;
+    let gone = f.e.queue_remove(f.m[1]).await.unwrap().unwrap();
+    f.queue_n(1, 3).await;
+    assert!(!f.e.queue_restore_if(&gone, None).await.unwrap());
+    assert_eq!(f.state(1).await, (0, 3, false));
+
+    // An edit's undo: refused after a print counted, else applied.
+    f.queue_n(2, 3).await;
+    let before = QueueOptions {
+        wanted: 3,
+        ..QueueOptions::default()
+    };
+    f.e.queue_update(
+        f.m[2],
+        &QueueOptions {
+            wanted: 5,
+            ..before.clone()
+        },
+    )
+    .await
+    .unwrap();
+    let saved = f.e.queue_mark(f.m[2]).await.unwrap();
+    f.log(2, &print(2_000, AttemptResult::Success, &[], true))
+        .await;
+    assert!(!f.e.queue_update_if(f.m[2], &before, saved).await.unwrap());
+    assert_eq!(f.state(2).await, (1, 4, false));
+    let now = f.e.queue_mark(f.m[2]).await.unwrap();
+    assert!(f.e.queue_update_if(f.m[2], &before, now).await.unwrap());
+    assert_eq!(f.state(2).await, (1, 2, false));
+}
+
+fn crate_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }

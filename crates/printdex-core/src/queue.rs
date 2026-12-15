@@ -25,6 +25,17 @@ pub struct QueueEntry {
     pub updated_at: i64,
 }
 
+/// How an entry stood right after a change, so its Undo can tell whether
+/// anything changed it since (then Undo leaves it alone rather than throw
+/// that change away).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueMark {
+    pub updated_at: i64,
+    pub done: bool,
+    /// Prints counted on it.
+    pub counted: u32,
+}
+
 /// An entry as it was, with the attempts counted on it: what Undo puts
 /// back.
 #[derive(Clone, Debug, PartialEq)]

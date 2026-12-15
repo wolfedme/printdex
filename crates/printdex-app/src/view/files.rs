@@ -292,29 +292,39 @@ pub fn selection_bar<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message
                     .font(theme::FONT_STRONG)
                     .color(p.n.ink),
                 Space::new().width(Length::Fill),
-                icon_button(
+                // Their keys, one hover away: Q and F (or Shift+F) act on
+                // every picked model too.
+                with_tip(
                     p,
-                    Icon::ListPlus,
-                    t_args(
-                        "queue-add-many",
-                        &[
-                            ("count", Arg::count(n as u64)),
-                            ("n", Arg::str(crate::format::group(n as u64))),
-                        ],
+                    icon_button(
+                        p,
+                        Icon::ListPlus,
+                        t_args(
+                            "queue-add-many",
+                            &[
+                                ("count", Arg::count(n as u64)),
+                                ("n", Arg::str(crate::format::group(n as u64))),
+                            ],
+                        ),
+                        Palette::button_secondary,
+                        Some(Message::Queue(Qu::AddPicked)),
                     ),
-                    Palette::button_secondary,
-                    Some(Message::Queue(Qu::AddPicked)),
+                    t_args("files-key-tip", &[("key", Arg::str(String::from("Q")))]),
                 ),
-                icon_button(
+                with_tip(
                     p,
-                    Icon::Star,
-                    t(if app.picked_all_favourite() {
-                        "files-unfavourite"
-                    } else {
-                        "files-favourite"
-                    }),
-                    Palette::button_secondary,
-                    Some(Message::Queue(Qu::FavouritePicked)),
+                    icon_button(
+                        p,
+                        Icon::Star,
+                        t(if app.picked_all_favourite() {
+                            "files-unfavourite"
+                        } else {
+                            "files-favourite"
+                        }),
+                        Palette::button_secondary,
+                        Some(Message::Queue(Qu::FavouritePicked)),
+                    ),
+                    t_args("files-key-tip", &[("key", Arg::str(String::from("F")))]),
                 ),
                 tag_menu(app, p),
                 collection_menu(app, p),

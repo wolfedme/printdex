@@ -519,6 +519,7 @@ mod tests {
             number: 1,
             updated_at: 60,
             queue_count: false,
+            from_queue: false,
         }
     }
 

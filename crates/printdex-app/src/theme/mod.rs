@@ -834,6 +834,28 @@ impl Palette {
         }
     }
 
+    /// One half of a split button: the corners where the halves meet are
+    /// square, so the two read as one control.
+    pub fn split_half(mut style: button::Style, main: bool) -> button::Style {
+        let r = RADIUS_CONTROL;
+        style.border.radius = if main {
+            iced::border::Radius {
+                top_left: r,
+                bottom_left: r,
+                top_right: 0.0,
+                bottom_right: 0.0,
+            }
+        } else {
+            iced::border::Radius {
+                top_left: 0.0,
+                bottom_left: 0.0,
+                top_right: r,
+                bottom_right: r,
+            }
+        };
+        style
+    }
+
     /// One segment of a segmented control.
     pub fn segment(&self, active: bool, status: button::Status) -> button::Style {
         let (bg, fg) = if active {

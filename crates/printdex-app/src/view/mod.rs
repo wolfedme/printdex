@@ -30,6 +30,7 @@ mod widgets;
 pub use anim::Indicator;
 pub(crate) use model::part_groups;
 pub use organize::notes_editor_id;
+pub use widgets::date;
 
 use focus::button;
 use iced::widget::{Space, column, container, row, stack, text};

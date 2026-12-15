@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT updated_at as \"updated_at!: i64\", done_at as \"done_at: i64\",\n                  (SELECT count(*) FROM queue_counted c WHERE c.model_id = q.model_id)\n                    as \"counted!: i64\"\n           FROM queue_entries q WHERE model_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "updated_at!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "name": "done_at: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "queue_entries",
+            "name": "done_at"
+          }
+        }
+      },
+      {
+        "name": "counted!: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "574a4491a41cfee45fc3d2a775cb2a8863b554a13519ae3c17c3d3ed4bca2ffd"
+}

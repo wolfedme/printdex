@@ -1953,6 +1953,7 @@ impl WantAttempt {
             updated_at: self.updated_at.max(1),
             // Applying a synced attempt never counts the queue down.
             queue_count: false,
+            from_queue: false,
         })
     }
 }

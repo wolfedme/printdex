@@ -410,6 +410,8 @@ struct Seen {
     section: SettingsSection,
     dialog: bool,
     menu: (bool, bool, bool, bool),
+    /// A list opened from inside a popover (the queue popover's "After…").
+    sub_menu: bool,
     toast: (Option<u64>, bool, bool),
     saved_toast: bool,
     notes: usize,
@@ -439,6 +441,7 @@ impl Seen {
                 app.sync.popover,
                 app.queue.popover.is_some() || app.queue.board.time_menu,
             ),
+            sub_menu: app.queue.popover.as_ref().is_some_and(|p| p.after_open),
             toast: (
                 app.files
                     .toast
@@ -485,6 +488,9 @@ impl Seen {
             || opened(self.menu.3, before.menu.3)
         {
             motion.cue(Cue::Menu, now);
+        }
+        if self.sub_menu && !before.sub_menu {
+            motion.cue(Cue::SubMenu, now);
         }
         let toast_shown = self.toast.0.is_some() || self.toast.1 || self.toast.2;
         if toast_shown && self.toast != before.toast {
@@ -1101,12 +1107,18 @@ impl App {
             }
             // A newer query started: drop these before any other work.
             Message::Results(ticket, _) if !self.search.is_current(&ticket) => Task::none(),
-            Message::Libraries(Err(e)) | Message::Results(_, Err(e)) => {
-                // A quick add's toast waited for these results.
-                self.queue.forget_pending();
+            // The library list says nothing about a queued model's place:
+            // a quick add's toast keeps waiting for the results.
+            Message::Libraries(Err(e)) => {
+                self.show_error(&e);
+                Task::none()
+            }
+            Message::Results(_, Err(e)) => {
                 self.show_error(&e);
                 self.search.loading = false;
-                Task::none()
+                // A quick add's toast waited for these results: the add
+                // happened, so it shows without the place.
+                self.queue_toast_without_place()
             }
             Message::Engine(event) => self.on_engine_event(event),
             Message::EventsLagged(n) => {
@@ -2630,7 +2642,9 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
                     Some(Message::Prints(Pr::Outcome(o)))
                 }
                 // F is Failed while the form is open, else favourite
-                // (`App::route_key` decides); Q queues, Shift+Q asks how.
+                // (`App::route_key` decides; Shift+F too, so the bulk star
+                // works with Shift still held from picking); Q queues,
+                // Shift+Q asks how.
                 keyboard::Key::Character(c @ ("f" | "q"))
                     if free && !modifiers.command() && !modifiers.alt() =>
                 {
