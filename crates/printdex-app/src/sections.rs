@@ -1,0 +1,300 @@
+//! Folder sections of the overview: splitting ordered hits into sections
+//! and laying out heading rows and model rows for the virtualized grid and
+//! list. Pure functions, no widgets.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use printdex_core::{ModelHit, Scope, SectionKey, section_key};
+
+/// Height of a section heading row, including the 8px above its content.
+pub const SECTION_HEADING: f32 = 32.0;
+/// Space above every heading but the first.
+pub const SECTION_GAP: f32 = 24.0;
+
+/// A run of hits in one section: `hits[start..start + len]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub key: SectionKey,
+    pub start: usize,
+    pub len: usize,
+}
+
+/// Splits `hits`, ordered by section (see `Grouping::Folder`), into runs.
+pub fn split(hits: &[ModelHit], scope: &Scope) -> Vec<Section> {
+    let mut out: Vec<Section> = Vec::new();
+    for (i, hit) in hits.iter().enumerate() {
+        let key = section_key(scope, hit.library_id, &hit.rel_path);
+        match out.last_mut() {
+            Some(last) if last.key == key => last.len += 1,
+            _ => out.push(Section {
+                key,
+                start: i,
+                len: 1,
+            }),
+        }
+    }
+    out
+}
+
+/// One row of the layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayoutRow {
+    /// The heading of section `.0`.
+    Heading(usize),
+    /// Models `items` (hit indexes) of section `section`.
+    Items { section: usize, items: Range<usize> },
+}
+
+/// Rows with their top offsets, for virtualization and keyboard movement.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    rows: Vec<LayoutRow>,
+    tops: Vec<f32>,
+    height: f32,
+}
+
+impl Layout {
+    /// Headings and model rows of `sections`, `columns` models per row.
+    /// Folded sections keep only their heading.
+    pub fn build(
+        sections: &[Section],
+        folded: &HashSet<SectionKey>,
+        columns: usize,
+        heading_h: f32,
+        row_stride: f32,
+        group_gap: f32,
+    ) -> Layout {
+        let mut l = Layout::default();
+        let columns = columns.max(1);
+        for (i, section) in sections.iter().enumerate() {
+            if i > 0 {
+                l.height += group_gap;
+            }
+            l.push(LayoutRow::Heading(i), heading_h);
+            if folded.contains(&section.key) {
+                continue;
+            }
+            let end = section.start + section.len;
+            for start in (section.start..end).step_by(columns) {
+                l.push(
+                    LayoutRow::Items {
+                        section: i,
+                        items: start..(start + columns).min(end),
+                    },
+                    row_stride,
+                );
+            }
+        }
+        l
+    }
+
+    fn push(&mut self, row: LayoutRow, height: f32) {
+        self.rows.push(row);
+        self.tops.push(self.height);
+        self.height += height;
+    }
+
+    /// `len` models in rows of `columns`, no headings.
+    pub fn flat(len: usize, columns: usize, row_stride: f32) -> Layout {
+        let mut l = Layout::default();
+        for start in (0..len).step_by(columns.max(1)) {
+            l.push(
+                LayoutRow::Items {
+                    section: 0,
+                    items: start..(start + columns.max(1)).min(len),
+                },
+                row_stride,
+            );
+        }
+        l
+    }
+
+    /// Rows to build for a viewport at `offset` that is `height` tall, plus
+    /// [`crate::grid::OVERSCAN`] rows each side; always a valid range.
+    pub fn visible(&self, offset: f32, height: f32) -> Range<usize> {
+        let finite = |v: f32| if v.is_nan() { 0.0 } else { v.max(0.0) };
+        let top = finite(offset);
+        let bottom = top + finite(height);
+        let rows = self.rows.len();
+        // The row holding `top`, and every row that starts above `bottom`.
+        let first = self.tops.partition_point(|&t| t <= top).saturating_sub(1);
+        let last = self.tops.partition_point(|&t| t < bottom);
+        let first = first.saturating_sub(crate::grid::OVERSCAN).min(rows);
+        let last = last.saturating_add(crate::grid::OVERSCAN).min(rows);
+        first..last.max(first)
+    }
+
+    pub fn rows(&self) -> &[LayoutRow] {
+        &self.rows
+    }
+
+    /// Top of row `row` (the layout's height past the end).
+    pub fn top(&self, row: usize) -> f32 {
+        self.tops.get(row).copied().unwrap_or(self.height)
+    }
+
+    pub fn height(&self) -> f32 {
+        self.height
+    }
+
+    /// The row showing hit `item`; `None` when it is folded away or out
+    /// of range.
+    pub fn row_of_item(&self, item: usize) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|r| matches!(r, LayoutRow::Items { items, .. } if items.contains(&item)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::hit;
+    use printdex_core::LibraryId;
+
+    fn at(lib: LibraryId, path: &str) -> ModelHit {
+        let mut h = hit(path);
+        h.library_id = lib;
+        h
+    }
+
+    fn sections(sizes: &[usize]) -> Vec<Section> {
+        let lib = LibraryId::new();
+        let mut start = 0;
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let s = Section {
+                    key: SectionKey {
+                        library_id: lib,
+                        path: format!("f{i}"),
+                        loose: false,
+                    },
+                    start,
+                    len,
+                };
+                start += len;
+                s
+            })
+            .collect()
+    }
+
+    #[test]
+    fn split_runs_by_folder() {
+        let lib = LibraryId::new();
+        let hits = [
+            at(lib, "Vase"),
+            at(lib, "Minis/Knight"),
+            at(lib, "Minis/Dragons/Red"),
+            at(lib, "Part 2/Blue"),
+        ];
+        let s = split(&hits, &Scope::All);
+        assert_eq!(s.len(), 3);
+        assert!(s[0].key.loose);
+        assert_eq!((s[0].start, s[0].len), (0, 1));
+        assert_eq!(s[1].key.path, "Minis");
+        assert_eq!((s[1].start, s[1].len), (1, 2));
+        assert_eq!((s[2].start, s[2].len), (3, 1));
+        assert!(split(&[], &Scope::All).is_empty());
+    }
+
+    #[test]
+    fn layout_has_headings_and_rows() {
+        let s = 100.0;
+        let l = Layout::build(&sections(&[7, 3]), &HashSet::new(), 5, 32.0, s, 24.0);
+        assert_eq!(
+            l.rows(),
+            [
+                LayoutRow::Heading(0),
+                LayoutRow::Items {
+                    section: 0,
+                    items: 0..5
+                },
+                LayoutRow::Items {
+                    section: 0,
+                    items: 5..7
+                },
+                LayoutRow::Heading(1),
+                LayoutRow::Items {
+                    section: 1,
+                    items: 7..10
+                },
+            ]
+        );
+        let tops: Vec<f32> = (0..5).map(|r| l.top(r)).collect();
+        assert_eq!(
+            tops,
+            [
+                0.0,
+                32.0,
+                32.0 + s,
+                32.0 + 2.0 * s + 24.0,
+                64.0 + 2.0 * s + 24.0
+            ]
+        );
+        assert_eq!(l.height(), 64.0 + 3.0 * s + 24.0);
+        assert_eq!(l.row_of_item(6), Some(2));
+        assert_eq!(l.row_of_item(7), Some(4));
+        assert_eq!(l.row_of_item(10), None);
+    }
+
+    #[test]
+    fn folded_sections_keep_their_heading() {
+        let secs = sections(&[7, 3]);
+        let folded = HashSet::from([secs[0].key.clone()]);
+        let l = Layout::build(&secs, &folded, 5, 32.0, 100.0, 24.0);
+        assert_eq!(
+            l.rows(),
+            [
+                LayoutRow::Heading(0),
+                LayoutRow::Heading(1),
+                LayoutRow::Items {
+                    section: 1,
+                    items: 7..10
+                },
+            ]
+        );
+        assert_eq!(l.row_of_item(3), None);
+        assert_eq!(l.row_of_item(8), Some(2));
+    }
+
+    #[test]
+    fn flat_rows_follow_the_stride() {
+        let l = Layout::flat(12, 5, 100.0);
+        assert_eq!(l.rows().len(), 3);
+        assert_eq!(l.top(2), 200.0);
+        assert_eq!(l.height(), 300.0);
+        assert_eq!(l.row_of_item(11), Some(2));
+        assert!(Layout::flat(0, 5, 100.0).rows().is_empty());
+    }
+
+    #[test]
+    fn visible_builds_few_rows_for_huge_lists() {
+        let l = Layout::flat(100_000, 5, 300.0);
+        let r = l.visible(3_000_000.0, 900.0);
+        assert!(r.len() <= 10, "{r:?}");
+        assert!(l.top(r.start) <= 3_000_000.0 && l.top(r.end) >= 3_000_900.0);
+    }
+
+    #[test]
+    fn visible_survives_odd_viewports() {
+        let l = Layout::build(&sections(&[7, 3]), &HashSet::new(), 5, 32.0, 100.0, 24.0);
+        for (offset, height) in [
+            (-50.0, 600.0),
+            (f32::NAN, 600.0),
+            (0.0, f32::INFINITY),
+            (1e9, 600.0),
+            (0.0, f32::NAN),
+        ] {
+            let r = l.visible(offset, height);
+            assert!(
+                r.start <= r.end && r.end <= l.rows().len(),
+                "{offset} {height}: {r:?}"
+            );
+        }
+        assert_eq!(l.visible(0.0, 1000.0), 0..5);
+        assert!(Layout::default().visible(0.0, 100.0).is_empty());
+    }
+}
