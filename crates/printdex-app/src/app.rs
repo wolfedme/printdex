@@ -1,6 +1,6 @@
 //! Application state and update logic (Elm style). Views live in `view`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,8 +12,9 @@ use iced::widget::{Id, operation};
 use iced::{Event, Size, Subscription, Task, event, mouse, window};
 use printdex_core::diagnostics::{self, CrashReport};
 use printdex_core::{
-    AttemptResult, CoreError, Engine, EngineEvent, Library, LibraryId, LibraryStatus, ModelDetail,
-    ModelHit, ModelId, PartInfo, ScanPhase, ScanSummary, Scope, SortOrder, TaskName, ThumbTarget,
+    AttemptResult, CoreError, Engine, EngineEvent, Grouping, Library, LibraryId, LibraryStatus,
+    ModelDetail, ModelHit, ModelId, PartInfo, ScanPhase, ScanSummary, Scope, SectionKey, SortOrder,
+    TaskName, ThumbTarget,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +26,7 @@ use crate::nav::{self, Move};
 use crate::org::{Org, OrgState};
 use crate::prints::{Pr, PrintsUi};
 use crate::search::{SEARCH_LIMIT, SearchState, Ticket};
+use crate::sections::{Layout, LayoutRow, SECTION_GAP, SECTION_HEADING};
 use crate::settings::{Settings, ThemeMode, Translucency, ViewMode};
 use crate::theme::{self, ColorTheme, Mode, Palette, Surface};
 use crate::thumbs::Thumbs;
@@ -298,6 +300,17 @@ pub struct GridViewport {
     pub height: f32,
 }
 
+/// How the overview arranges results: folder sections when the setting is
+/// on, except a collection shown in its own order.
+fn grouping_for(settings: &Settings, scope: &Scope, sort: SortOrder) -> Grouping {
+    let own_order = matches!(scope, Scope::Collection(_)) && sort == SortOrder::Collection;
+    if settings.group_by_folder && !own_order {
+        Grouping::Folder
+    } else {
+        Grouping::Flat
+    }
+}
+
 pub struct App {
     pub options: Options,
     pub engine: Option<Engine>,
@@ -331,6 +344,8 @@ pub struct App {
     pub first_scans: std::collections::HashSet<LibraryId>,
     pub search: SearchState,
     pub selected: Option<ModelId>,
+    /// Folder sections folded in the overview (this session only).
+    pub folded: HashSet<SectionKey>,
     pub hovered: Option<ModelId>,
     pub error: Option<String>,
     pub screen: Screen,
@@ -601,6 +616,8 @@ pub enum Message {
     SelectScope(Scope),
     /// A sort picked inside a collection (not saved).
     QuerySort(SortOrder),
+    /// Folds or unfolds a folder section of the overview.
+    ToggleSection(SectionKey),
     Org(Org),
     Prints(Pr),
     /// Queue and favourite from cards, keys and the selection bar.
@@ -704,6 +721,7 @@ impl App {
         let crash = options.crash.clone();
         let mut search = SearchState::default();
         search.query.sort = settings.sort;
+        search.query.grouping = grouping_for(&settings, &search.query.scope, settings.sort);
         App {
             options,
             engine: None,
@@ -727,6 +745,7 @@ impl App {
             first_scans: Default::default(),
             search,
             selected: None,
+            folded: HashSet::new(),
             hovered: None,
             error: None,
             screen: Screen::Library,
@@ -897,6 +916,30 @@ impl App {
             offset: 0.0,
             height: (self.window.height - TOOLBAR_HEIGHT - theme::STATUSBAR_HEIGHT).max(0.0),
         })
+    }
+
+    /// Rows of the grid or list: folder sections when the results are
+    /// grouped, plain rows otherwise.
+    pub fn layout(&self) -> Layout {
+        let (columns, stride) = match self.settings.view {
+            ViewMode::Grid => {
+                let m = self.metrics();
+                (m.columns, m.stride())
+            }
+            ViewMode::List => (1, crate::list::ROW_HEIGHT),
+        };
+        if self.search.query.grouping == Grouping::Flat {
+            Layout::flat(self.search.hits.len(), columns, stride)
+        } else {
+            Layout::build(
+                &self.search.sections,
+                &self.folded,
+                columns,
+                SECTION_HEADING,
+                stride,
+                SECTION_GAP,
+            )
+        }
     }
 
     pub fn selected_index(&self) -> Option<usize> {
@@ -1121,10 +1164,31 @@ impl App {
                 self.arm_changes()
             }
             Message::ChangesSettled => self.refresh_changes(),
-            Message::QuerySort(sort) => match self.search.update(|q| q.sort = sort) {
-                Some(ticket) => self.run_search(ticket),
-                None => Task::none(),
-            },
+            Message::QuerySort(sort) => {
+                let grouping = grouping_for(&self.settings, &self.search.query.scope, sort);
+                match self.search.update(|q| {
+                    q.sort = sort;
+                    q.grouping = grouping;
+                }) {
+                    Some(ticket) => self.run_search(ticket),
+                    None => Task::none(),
+                }
+            }
+            Message::ToggleSection(key) => {
+                if !self.folded.remove(&key) {
+                    let selected_there = self.selected_index().is_some_and(|i| {
+                        self.search
+                            .sections
+                            .iter()
+                            .any(|s| s.key == key && (s.start..s.start + s.len).contains(&i))
+                    });
+                    if selected_there {
+                        self.set_selected(None);
+                    }
+                    self.folded.insert(key);
+                }
+                Task::none()
+            }
             Message::Org(msg) => self.handle_org(msg),
             Message::Prints(msg) => self.handle_prints(msg),
             Message::Queue(msg) => self.on_queue(msg),
@@ -1704,11 +1768,24 @@ impl App {
                     // The other layout starts at the top.
                     self.viewport = None;
                 }
-                let search = if old.sort == settings.sort {
+                let search = if old.sort == settings.sort
+                    && old.group_by_folder == settings.group_by_folder
+                {
                     Task::none()
                 } else {
-                    match self.search.update(|q| q.sort = settings.sort) {
-                        Some(ticket) => self.run_search(ticket),
+                    let grouping =
+                        grouping_for(&settings, &self.search.query.scope, self.search.query.sort);
+                    // Sections change the whole layout: start at the top.
+                    self.viewport = self.viewport.map(|v| GridViewport { offset: 0.0, ..v });
+                    let scroll = operation::snap_to(grid_id(), RelativeOffset::START);
+                    let in_collection_order = self.search.query.sort == SortOrder::Collection;
+                    match self.search.update(|q| {
+                        if !in_collection_order {
+                            q.sort = settings.sort;
+                        }
+                        q.grouping = grouping;
+                    }) {
+                        Some(ticket) => Task::batch([self.run_search(ticket), scroll]),
                         None => Task::none(),
                     }
                 };
@@ -2145,9 +2222,11 @@ impl App {
         } else {
             self.settings.sort
         };
+        let grouping = grouping_for(&self.settings, &scope, sort);
         match self.search.update(|q| {
             q.scope = scope;
             q.sort = sort;
+            q.grouping = grouping;
         }) {
             Some(ticket) => Task::batch([self.run_search(ticket), scroll]),
             None => Task::none(),
@@ -2155,39 +2234,26 @@ impl App {
     }
 
     fn navigate(&mut self, mv: Move) -> Task<Message> {
-        let metrics = self.metrics();
-        let len = self.search.hits.len();
-        let columns = match self.settings.view {
-            ViewMode::Grid => metrics.columns,
-            ViewMode::List => 1,
-        };
-        let Some(index) = nav::step(self.selected_index(), mv, columns, len) else {
+        let layout = self.layout();
+        let Some(index) = nav::step_in(&layout, self.selected_index(), mv) else {
             return Task::none();
         };
         let Some(hit) = self.search.hits.get(index) else {
             return Task::none();
         };
         self.set_selected(Some(hit.id));
-        if self.settings.view == ViewMode::List {
-            let vp = self.grid_viewport();
-            return match crate::list::scroll_target(index, vp.offset, vp.height) {
-                Some(y) => operation::scroll_to(grid_id(), AbsoluteOffset { x: 0.0, y }),
-                None => Task::none(),
-            };
-        }
-        let row = index / metrics.columns.max(1);
+        let Some(row) = layout.row_of_item(index) else {
+            return Task::none();
+        };
+        let (pad, row_height) = match self.settings.view {
+            ViewMode::Grid => (GRID_PAD_Y, self.metrics().row_height),
+            ViewMode::List => (0.0, crate::list::ROW_HEIGHT),
+        };
         let vp = self.grid_viewport();
-        // Rows start below the grid's top padding: row coordinates are
-        // content coordinates minus GRID_PAD_Y.
-        match metrics.scroll_target(row, vp.offset - GRID_PAD_Y, vp.height) {
-            Some(target) => {
-                let y = if row == 0 {
-                    0.0
-                } else {
-                    (target + GRID_PAD_Y).max(0.0)
-                };
-                operation::scroll_to(grid_id(), AbsoluteOffset { x: 0.0, y })
-            }
+        let target =
+            crate::sections::scroll_target(&layout, row, pad, row_height, vp.offset, vp.height);
+        match target {
+            Some(y) => operation::scroll_to(grid_id(), AbsoluteOffset { x: 0.0, y }),
             None => Task::none(),
         }
     }
@@ -2355,7 +2421,14 @@ impl App {
                 let result = async {
                     let q = &ticket.query;
                     let hits = engine
-                        .search_in(&q.scope, &q.text, &q.filter, q.sort, SEARCH_LIMIT)
+                        .search_grouped(
+                            &q.scope,
+                            &q.text,
+                            &q.filter,
+                            q.sort,
+                            q.grouping,
+                            SEARCH_LIMIT,
+                        )
                         .await?;
                     let total = if hits.len() < SEARCH_LIMIT as usize {
                         hits.len() as u64
@@ -2899,6 +2972,86 @@ pub(crate) mod tests {
 
     pub(crate) fn app() -> App {
         App::new(Options::in_memory(PathBuf::from("/nonexistent")))
+    }
+
+    #[test]
+    fn overview_groups_by_folder_by_default() {
+        let a = app();
+        assert_eq!(a.search.query.grouping, Grouping::Folder);
+    }
+
+    #[test]
+    fn collection_order_stays_flat() {
+        let mut a = app();
+        let _ = a.update(Message::SelectScope(Scope::Collection(CollectionId::new())));
+        assert_eq!(a.search.query.sort, SortOrder::Collection);
+        assert_eq!(a.search.query.grouping, Grouping::Flat);
+        let _ = a.update(Message::QuerySort(SortOrder::Name));
+        assert_eq!(a.search.query.grouping, Grouping::Folder);
+        let _ = a.update(Message::SelectScope(Scope::All));
+        assert_eq!(a.search.query.grouping, Grouping::Folder);
+    }
+
+    #[test]
+    fn switching_grouping_off_runs_a_flat_search() {
+        let mut a = app();
+        let settings = Settings {
+            group_by_folder: false,
+            ..a.settings
+        };
+        let _ = a.update(Message::SettingsChanged(settings));
+        assert_eq!(a.search.query.grouping, Grouping::Flat);
+        assert!(
+            a.layout()
+                .rows()
+                .iter()
+                .all(|r| !matches!(r, LayoutRow::Heading(_)))
+        );
+    }
+
+    fn hit_at(lib: LibraryId, rel_path: &str) -> ModelHit {
+        let mut h = hit(rel_path);
+        h.library_id = lib;
+        h
+    }
+
+    #[test]
+    fn results_split_into_sections() {
+        let mut a = app();
+        let l = LibraryId::new();
+        let hits = vec![
+            hit_at(l, "Vase"),
+            hit_at(l, "A/x"),
+            hit_at(l, "A/y"),
+            hit_at(l, "B/z"),
+        ];
+        deliver(&mut a, hits);
+        let paths: Vec<_> = a
+            .search
+            .sections
+            .iter()
+            .map(|s| s.key.path.as_str())
+            .collect();
+        assert_eq!(paths, ["", "A", "B"]);
+        assert!(matches!(a.layout().rows()[0], LayoutRow::Heading(0)));
+    }
+
+    #[test]
+    fn folding_the_selected_models_section_clears_the_selection() {
+        let mut a = app();
+        let l = LibraryId::new();
+        let hits = vec![hit_at(l, "A/x"), hit_at(l, "B/y")];
+        let (x, y) = (hits[0].id, hits[1].id);
+        deliver(&mut a, hits);
+        a.selected = Some(x);
+        let a_key = a.search.sections[0].key.clone();
+        let _ = a.update(Message::ToggleSection(a_key.clone()));
+        assert!(a.folded.contains(&a_key));
+        assert_eq!(a.selected, None);
+        let _ = a.update(Message::Nav(Move::Down));
+        assert_eq!(a.selected, Some(y), "the folded section is skipped");
+        let _ = a.update(Message::ToggleSection(a_key.clone()));
+        assert!(!a.folded.contains(&a_key));
     }
 
     pub(crate) fn hit(name: &str) -> ModelHit {
@@ -3484,7 +3637,9 @@ pub(crate) mod tests {
     #[test]
     fn arrows_move_selection_through_the_grid() {
         let mut a = app();
-        let hits: Vec<_> = (0..12).map(|i| hit(&format!("m{i}"))).collect();
+        // One library's loose models: one section.
+        let lib = LibraryId::new();
+        let hits: Vec<_> = (0..12).map(|i| hit_at(lib, &format!("m{i}"))).collect();
         deliver(&mut a, hits.clone());
         assert_eq!(a.metrics().columns, 5);
         let _ = a.update(Message::Nav(Move::Right));

@@ -147,6 +147,34 @@ impl Layout {
     }
 }
 
+/// Scroll offset that brings row `row` of `layout` fully into view (with
+/// its heading, when it is a section's first row), if it is not. Rows
+/// start `pad` below the top of the scrolled content and are `row_height`
+/// tall; the viewport is at `offset`, `height` tall.
+pub fn scroll_target(
+    layout: &Layout,
+    row: usize,
+    pad: f32,
+    row_height: f32,
+    offset: f32,
+    height: f32,
+) -> Option<f32> {
+    let shown_from = match row.checked_sub(1).and_then(|r| layout.rows().get(r)) {
+        Some(LayoutRow::Heading(_)) => row - 1,
+        _ => row,
+    };
+    let top = layout.top(shown_from) + pad;
+    let bottom = layout.top(row) + pad + row_height;
+    if top < offset {
+        // The first row scrolls all the way up, padding included.
+        Some(if shown_from == 0 { 0.0 } else { top })
+    } else if bottom > offset + height {
+        Some((bottom - height).max(0.0))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +286,33 @@ mod tests {
         );
         assert_eq!(l.row_of_item(3), None);
         assert_eq!(l.row_of_item(8), Some(2));
+    }
+
+    #[test]
+    fn scroll_target_for_list_rows() {
+        let l = Layout::flat(100, 1, 44.0);
+        assert_eq!(scroll_target(&l, 0, 0.0, 44.0, 0.0, 440.0), None);
+        // Row 10 starts at 440 and ends at 484: scroll so its bottom shows.
+        assert_eq!(scroll_target(&l, 10, 0.0, 44.0, 0.0, 440.0), Some(44.0));
+        // Row 2 above an offset of 200: scroll to its top.
+        assert_eq!(scroll_target(&l, 2, 0.0, 44.0, 200.0, 440.0), Some(88.0));
+        assert_eq!(scroll_target(&l, 0, 0.0, 44.0, 200.0, 440.0), Some(0.0));
+    }
+
+    #[test]
+    fn scroll_target_brings_the_heading_along() {
+        let l = Layout::build(&sections(&[7, 3]), &HashSet::new(), 5, 32.0, 100.0, 24.0);
+        // Row 4 (section 1's first row) is under heading row 3 at 256.
+        assert_eq!(
+            scroll_target(&l, 4, 16.0, 84.0, 1000.0, 400.0),
+            Some(256.0 + 16.0)
+        );
+        // Scrolling up to the very first row goes to the top, padding too.
+        assert_eq!(scroll_target(&l, 1, 16.0, 84.0, 300.0, 400.0), Some(0.0));
+        assert_eq!(
+            scroll_target(&l, 4, 16.0, 84.0, 0.0, 300.0),
+            Some(288.0 + 16.0 + 84.0 - 300.0)
+        );
     }
 
     #[test]

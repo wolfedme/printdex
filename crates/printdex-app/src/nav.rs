@@ -15,36 +15,6 @@ pub enum Move {
     End,
 }
 
-/// The new selected index after `mv`, in a grid of `len` items laid out in
-/// `columns` columns. With nothing selected, any key selects the first item.
-pub fn step(selected: Option<usize>, mv: Move, columns: usize, len: usize) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    let last = len - 1;
-    let cols = columns.max(1);
-    let Some(i) = selected.map(|i| i.min(last)) else {
-        return Some(0);
-    };
-    Some(match mv {
-        Move::Left => i.saturating_sub(1),
-        Move::Right => (i + 1).min(last),
-        Move::Up => i.checked_sub(cols).unwrap_or(i),
-        Move::Down => {
-            if i + cols <= last {
-                i + cols
-            } else if i / cols < last / cols {
-                // The row below is shorter: land on its last item.
-                last
-            } else {
-                i
-            }
-        }
-        Move::Home => 0,
-        Move::End => last,
-    })
-}
-
 /// The new selected hit index after `mv` in a sectioned `layout`: arrows
 /// cross section headings as if they weren't there and skip folded
 /// sections. With nothing selected, or the selection folded away, any key
@@ -83,6 +53,37 @@ pub fn step_in(layout: &Layout, selected: Option<usize>, mv: Move) -> Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The plain grid movement `step_in` must keep on flat layouts.
+    /// The new selected index after `mv`, in a grid of `len` items laid out in
+    /// `columns` columns. With nothing selected, any key selects the first item.
+    pub fn step(selected: Option<usize>, mv: Move, columns: usize, len: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let last = len - 1;
+        let cols = columns.max(1);
+        let Some(i) = selected.map(|i| i.min(last)) else {
+            return Some(0);
+        };
+        Some(match mv {
+            Move::Left => i.saturating_sub(1),
+            Move::Right => (i + 1).min(last),
+            Move::Up => i.checked_sub(cols).unwrap_or(i),
+            Move::Down => {
+                if i + cols <= last {
+                    i + cols
+                } else if i / cols < last / cols {
+                    // The row below is shorter: land on its last item.
+                    last
+                } else {
+                    i
+                }
+            }
+            Move::Home => 0,
+            Move::End => last,
+        })
+    }
     use crate::sections::{SECTION_GAP, SECTION_HEADING, Section};
     use printdex_core::{LibraryId, SectionKey};
     use std::collections::HashSet;

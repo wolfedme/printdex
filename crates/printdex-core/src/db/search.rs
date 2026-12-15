@@ -639,6 +639,7 @@ impl Db {
     }
 
     /// [`Db::search_models_in`] with the bm25 threshold as a parameter.
+    #[allow(clippy::too_many_arguments)] // crate-private; `broad` is a test hook
     pub(crate) async fn search_models_with(
         &self,
         scope: &Scope,

@@ -65,11 +65,6 @@ impl GridMetrics {
     pub fn visible_rows(&self, offset: f32, height: f32, items: usize) -> Range<usize> {
         visible_range(offset, height, self.stride(), self.rows(items))
     }
-
-    /// Scroll offset that brings `row` fully into view, if it is not.
-    pub fn scroll_target(&self, row: usize, offset: f32, height: f32) -> Option<f32> {
-        scroll_target(row, offset, height, self.stride(), self.row_height)
-    }
 }
 
 /// How many panes fit side by side; at least one.

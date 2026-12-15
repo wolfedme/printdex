@@ -15,11 +15,6 @@ pub fn visible_rows(offset: f32, height: f32, items: usize) -> Range<usize> {
     grid::visible_range(offset, height, ROW_HEIGHT, items)
 }
 
-/// Scroll offset that brings `row` fully into view, if it is not.
-pub fn scroll_target(row: usize, offset: f32, height: f32) -> Option<f32> {
-    grid::scroll_target(row, offset, height, ROW_HEIGHT, ROW_HEIGHT)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,14 +45,5 @@ mod tests {
         assert_eq!(visible_rows(440.0, 440.0, 1000), 9..22);
         assert_eq!(visible_rows(0.0, 440.0, 3), 0..3);
         assert_eq!(visible_rows(0.0, 440.0, 0), 0..0);
-    }
-
-    #[test]
-    fn scroll_target_for_list_row() {
-        assert_eq!(scroll_target(0, 0.0, 440.0), None);
-        // Row 10 starts at 440 and ends at 484: scroll so its bottom shows.
-        assert_eq!(scroll_target(10, 0.0, 440.0), Some(44.0));
-        // Row 2 above an offset of 200: scroll to its top.
-        assert_eq!(scroll_target(2, 200.0, 440.0), Some(88.0));
     }
 }
