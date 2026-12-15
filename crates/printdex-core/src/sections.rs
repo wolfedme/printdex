@@ -61,17 +61,20 @@ pub fn section_key(scope: &Scope, library_id: LibraryId, rel_path: &str) -> Sect
 /// "Part 2" comes before "Part 10". A total order: ties fall back to
 /// plain byte order. `""` sorts first.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    // Sorting a section's rows compares equal names most of the time.
+    if a == b {
+        return Ordering::Equal;
+    }
     natural_key_cmp(a, b).then_with(|| a.cmp(b))
 }
 
 /// [`natural_cmp`] without the byte-order tie break.
-fn natural_key_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a, b);
+fn natural_key_cmp(mut a: &str, mut b: &str) -> Ordering {
     loop {
-        let (Some(ca), Some(cb)) = (a.chars().next(), b.chars().next()) else {
+        let (Some(&ba), Some(&bb)) = (a.as_bytes().first(), b.as_bytes().first()) else {
             return a.is_empty().cmp(&b.is_empty()).reverse();
         };
-        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+        if ba.is_ascii_digit() && bb.is_ascii_digit() {
             let (da, ra) = split_digits(a);
             let (db, rb) = split_digits(b);
             let (ta, tb) = (da.trim_start_matches('0'), db.trim_start_matches('0'));
@@ -82,14 +85,26 @@ fn natural_key_cmp(a: &str, b: &str) -> Ordering {
                 return by_value;
             }
             (a, b) = (ra, rb);
-            continue;
+        } else if ba.is_ascii() && bb.is_ascii() {
+            let by_byte = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if by_byte != Ordering::Equal {
+                return by_byte;
+            }
+            (a, b) = (&a[1..], &b[1..]);
+        } else {
+            let (ca, cb) = (first_char(a), first_char(b));
+            let by_char = ca.to_lowercase().cmp(cb.to_lowercase());
+            if by_char != Ordering::Equal {
+                return by_char;
+            }
+            (a, b) = (&a[ca.len_utf8()..], &b[cb.len_utf8()..]);
         }
-        let by_char = ca.to_lowercase().cmp(cb.to_lowercase());
-        if by_char != Ordering::Equal {
-            return by_char;
-        }
-        (a, b) = (&a[ca.len_utf8()..], &b[cb.len_utf8()..]);
     }
+}
+
+/// The first character of a non-empty `s`.
+fn first_char(s: &str) -> char {
+    s.chars().next().unwrap_or_default()
 }
 
 /// The leading run of ASCII digits of `s`, and the rest.
@@ -120,6 +135,16 @@ mod tests {
         assert_ne!(natural_cmp("x007", "x7"), Ordering::Equal);
         assert_eq!(natural_cmp("x07", "x7").reverse(), natural_cmp("x7", "x07"));
         assert_eq!(natural_cmp("same", "same"), Ordering::Equal);
+    }
+
+    #[test]
+    fn non_ascii_letters_ignore_case() {
+        assert_eq!(
+            natural_cmp("Ärger", "äpfel").reverse(),
+            natural_cmp("äpfel", "Ärger")
+        );
+        assert_eq!(natural_cmp("Ölfass", "ölfass 2"), Ordering::Less);
+        assert_eq!(natural_cmp("é", "z"), Ordering::Greater);
     }
 
     #[test]

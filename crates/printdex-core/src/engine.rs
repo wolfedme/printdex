@@ -8,8 +8,8 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::{
-    ChangeMode, Db, Library, LibraryKind, ModelDetail, ModelHit, Scope, SearchFilter, SmartCounts,
-    SortOrder, Stats,
+    ChangeMode, Db, Grouping, Library, LibraryKind, ModelDetail, ModelHit, Scope, SearchFilter,
+    SmartCounts, SortOrder, Stats,
 };
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
@@ -653,6 +653,21 @@ impl Engine {
     ) -> Result<Vec<ModelHit>> {
         self.db
             .search_models_in(scope, query, filter, sort, limit)
+            .await
+    }
+
+    /// [`Engine::search_in`] arranged by `grouping` (folder sections).
+    pub async fn search_grouped(
+        &self,
+        scope: &Scope,
+        query: &str,
+        filter: &SearchFilter,
+        sort: SortOrder,
+        grouping: Grouping,
+        limit: u32,
+    ) -> Result<Vec<ModelHit>> {
+        self.db
+            .search_models_grouped(scope, query, filter, sort, grouping, limit)
             .await
     }
 

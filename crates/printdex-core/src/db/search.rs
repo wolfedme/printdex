@@ -147,6 +147,18 @@ pub enum SortOrder {
     Collection,
 }
 
+/// How results are arranged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Grouping {
+    /// One run, in the sort order.
+    #[default]
+    Flat,
+    /// In folder sections one level below the scope root (see
+    /// [`crate::sections`]), loose models first; the sort order applies
+    /// inside each section. A collection in its own order stays flat.
+    Folder,
+}
+
 /// Counts models per ancestor folder of each `rel_path`.
 fn folder_counts(rows: Vec<(LibraryId, String)>) -> Vec<FolderCount> {
     let mut counts: std::collections::BTreeMap<(LibraryId, String), u64> =
@@ -442,6 +454,35 @@ fn push_select(q: &mut QueryBuilder<Sqlite>) {
     ));
 }
 
+/// Whether results keep a collection's own order.
+fn in_own_order(sort: SortOrder, scope: &Scope) -> bool {
+    matches!((sort, scope), (SortOrder::Collection, Scope::Collection(_)))
+}
+
+/// Pushes the order keys of folder sections (ending in `, `): library by
+/// name where several can show, then the first folder below the scope
+/// root, `''` (loose models) first. Mirrors [`crate::section_key`].
+fn push_section_order(q: &mut QueryBuilder<Sqlite>, scope: &Scope) {
+    if !matches!(scope, Scope::Library(_) | Scope::Folder(..)) {
+        q.push(
+            "(SELECT l.display_name FROM libraries l WHERE l.id = m.library_id) \
+             COLLATE NATURAL_ORDER, m.library_id, ",
+        );
+    }
+    let root = crate::scope_root(scope);
+    let rest = if root.is_empty() {
+        "m.rel_path".to_owned()
+    } else {
+        // Folder scopes only hold paths under `root/`; substr counts
+        // characters, not bytes.
+        format!("substr(m.rel_path, {})", root.chars().count() + 2)
+    };
+    q.push(format!(
+        "CASE WHEN instr({rest}, '/') > 0 THEN substr({rest}, 1, instr({rest}, '/') - 1) \
+         ELSE '' END COLLATE NATURAL_ORDER, "
+    ));
+}
+
 /// Pushes a whole search query (`SELECT … LIMIT limit`) onto `q`.
 fn push_search(
     q: &mut QueryBuilder<Sqlite>,
@@ -449,6 +490,7 @@ fn push_search(
     text: &Text,
     filter: &SearchFilter,
     sort: SortOrder,
+    grouping: Grouping,
     limit: u32,
 ) {
     push_select(q);
@@ -459,6 +501,9 @@ fn push_search(
         q.push("(m.number = ")
             .push_bind(i64::from(n.number))
             .push(") DESC, ");
+    }
+    if grouping == Grouping::Folder && !in_own_order(sort, scope) {
+        push_section_order(q, scope);
     }
     match (sort, scope, text) {
         (SortOrder::Collection, Scope::Collection(_), _) => q.push("cm.position, "),
@@ -567,7 +612,29 @@ impl Db {
         sort: SortOrder,
         limit: u32,
     ) -> Result<Vec<ModelHit>> {
-        self.search_models_with(scope, input, filter, sort, limit, BROAD_MATCHES)
+        self.search_models_with(
+            scope,
+            input,
+            filter,
+            sort,
+            Grouping::Flat,
+            limit,
+            BROAD_MATCHES,
+        )
+        .await
+    }
+
+    /// [`Db::search_models_in`] arranged by `grouping`.
+    pub async fn search_models_grouped(
+        &self,
+        scope: &Scope,
+        input: &str,
+        filter: &SearchFilter,
+        sort: SortOrder,
+        grouping: Grouping,
+        limit: u32,
+    ) -> Result<Vec<ModelHit>> {
+        self.search_models_with(scope, input, filter, sort, grouping, limit, BROAD_MATCHES)
             .await
     }
 
@@ -578,6 +645,7 @@ impl Db {
         input: &str,
         filter: &SearchFilter,
         sort: SortOrder,
+        grouping: Grouping,
         limit: u32,
         broad: usize,
     ) -> Result<Vec<ModelHit>> {
@@ -607,7 +675,7 @@ impl Db {
             }
         }
         let mut q = QueryBuilder::<Sqlite>::new("");
-        push_search(&mut q, scope, &text, filter, sort, limit);
+        push_search(&mut q, scope, &text, filter, sort, grouping, limit);
         let rows = q.build().fetch_all(self.reader()).await?;
         rows.iter().map(hit_from_row).collect()
     }
@@ -953,6 +1021,149 @@ mod tests {
             .unwrap();
             id
         }
+    }
+
+    async fn grouped(f: &Fx, scope: &Scope, q: &str, limit: u32) -> Vec<String> {
+        f.db.search_models_grouped(
+            scope,
+            q,
+            &SearchFilter::default(),
+            SortOrder::Name,
+            Grouping::Folder,
+            limit,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| h.name)
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn grouped_all_orders_loose_then_folders() {
+        let f = fx().await;
+        f.model("Vase", "Vase", false).await;
+        f.model("Part 10/Red", "Red", false).await;
+        f.model("Part 2/Blue", "Blue", false).await;
+        f.model("Minis/Knight", "Knight", false).await;
+        assert_eq!(
+            grouped(&f, &Scope::All, "", 50).await,
+            ["Vase", "Knight", "Blue", "Red"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_folder_scope_sections_below_it() {
+        let f = fx().await;
+        f.model("Minis/Knight", "Knight", false).await;
+        f.model("Minis/Dragons/Red", "Red", false).await;
+        f.model("Minis/Dragons/Green", "Green", false).await;
+        f.model("Minis/Bases/Round", "Round", false).await;
+        f.model("Other/Vase", "Vase", false).await;
+        assert_eq!(
+            grouped(&f, &Scope::Folder(f.lib, "Minis".into()), "", 50).await,
+            ["Knight", "Round", "Green", "Red"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_order_matches_section_key() {
+        let f = fx().await;
+        let other = f.second_library().await;
+        for p in ["b/x/1", "a/2", "B/3", "a/b/4", "5", "c10/6", "c9/7", "A/8"] {
+            f.model(p, p, false).await;
+            f.model_in(other, p).await;
+        }
+        let hits =
+            f.db.search_models_grouped(
+                &Scope::All,
+                "",
+                &SearchFilter::default(),
+                SortOrder::Name,
+                Grouping::Folder,
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 16);
+        let keys: Vec<_> = hits
+            .iter()
+            .map(|h| crate::section_key(&Scope::All, h.library_id, &h.rel_path))
+            .collect();
+        let mut seen = Vec::new();
+        for k in keys {
+            if seen.last() != Some(&k) {
+                assert!(!seen.contains(&k), "section {k:?} split in two");
+                seen.push(k);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grouped_text_search_keeps_relevance_inside_sections() {
+        let f = fx().await;
+        f.model("A/dragon/Aa", "Aa", false).await;
+        f.model("A/Zz dragon", "Zz dragon", false).await;
+        f.model("B/dragon/Bb", "Bb", false).await;
+        f.model("B/Zy dragon", "Zy dragon", false).await;
+        f.model("C/Vase", "Vase", false).await;
+        assert_eq!(
+            grouped(&f, &Scope::All, "dragon", 50).await,
+            ["Zz dragon", "Aa", "Zy dragon", "Bb"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_cap_drops_trailing_sections_only() {
+        let f = fx().await;
+        f.model("B/One", "One", false).await;
+        f.model("B/Two", "Two", false).await;
+        f.model("A/Three", "Three", false).await;
+        f.model("A/Four", "Four", false).await;
+        assert_eq!(
+            grouped(&f, &Scope::All, "", 3).await,
+            ["Four", "Three", "One"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_several_libraries_by_library_name() {
+        let f = fx().await;
+        // "/lib2" sorts before "lib".
+        let other = f.second_library().await;
+        f.model("A/Mine", "Mine", false).await;
+        f.model_in(other, "Z/Theirs").await;
+        assert_eq!(grouped(&f, &Scope::All, "", 50).await, ["Z/Theirs", "Mine"]);
+    }
+
+    #[tokio::test]
+    async fn flat_unchanged() {
+        let f = fx().await;
+        for p in ["b/x/1", "a/2", "B/3", "5", "c10/6"] {
+            f.model(p, p, false).await;
+        }
+        let flat =
+            f.db.search_models_grouped(
+                &Scope::All,
+                "",
+                &SearchFilter::default(),
+                SortOrder::Name,
+                Grouping::Flat,
+                50,
+            )
+            .await
+            .unwrap();
+        let before =
+            f.db.search_models_in(
+                &Scope::All,
+                "",
+                &SearchFilter::default(),
+                SortOrder::Name,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(flat, before);
     }
 
     #[tokio::test]
@@ -1577,6 +1788,7 @@ mod tests {
             text,
             &SearchFilter::default(),
             SortOrder::Name,
+            Grouping::Flat,
             5_000,
         );
         q.build()
@@ -1619,6 +1831,7 @@ mod tests {
             "st",
             &SearchFilter::default(),
             SortOrder::Name,
+            Grouping::Flat,
             50,
             broad,
         )
