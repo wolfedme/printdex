@@ -668,14 +668,21 @@ async fn restore_overwrites_nfc_file_for_nfd_snapshot_file() {
         fs::read_to_string(fx.root().join("Bin").join(&names[0])).unwrap(),
         "solid old\nendsolid old\n"
     );
-    // The trash holds the live (NFC) file with the new contents, and only it.
+    // The trash holds the live file with the new contents, and only it.
+    // (Under either spelling: APFS keeps a name as first created.)
     let in_trash: Vec<_> = fs::read_dir(&trash)
         .unwrap()
-        .map(|e| e.unwrap().file_name())
+        .map(|e| e.unwrap().path())
         .collect();
-    assert_eq!(in_trash, [std::ffi::OsString::from(nfc)], "{in_trash:?}");
+    assert_eq!(in_trash.len(), 1, "{in_trash:?}");
+    let name = in_trash[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(name == nfc || name == nfd, "{name:?}");
     assert_eq!(
-        fs::read_to_string(trash.join(nfc)).unwrap(),
+        fs::read_to_string(&in_trash[0]).unwrap(),
         "solid new\nendsolid new\n"
     );
 }

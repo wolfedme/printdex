@@ -177,7 +177,8 @@ async fn unreadable_folder_widens_the_scope_and_keeps_its_rows() {
         .await
         .unwrap();
     // The folder stops reading; a file appears in it and one beside it.
-    let locked = root.join("Shelf/Cat/Locked");
+    // The path the engine walks (macOS resolves /var to /private/var).
+    let locked = lib.path.join("Shelf/Cat/Locked");
     fs.locked.lock().unwrap().push(locked.clone());
     write(&root, "Shelf/Cat/Locked/new.stl", b"new");
     write(&root, "Shelf/Cat/Other/o2.stl", b"o2");
