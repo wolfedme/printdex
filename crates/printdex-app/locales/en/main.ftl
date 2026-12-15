@@ -65,6 +65,15 @@ scan-skip-unreadable = Printdex could not read it
 toolbar-search = Search models
 toolbar-rescan = Rescan
 
+section-loose = In { $name }
+section-count = { $count ->
+    [one] 1 model
+   *[other] { $n } models
+}
+section-fold = Fold
+section-unfold = Unfold
+toolbar-group-by-folder = Group by folder
+
 pane-parts = { $count ->
     [one] 1 part
    *[other] { $n } parts

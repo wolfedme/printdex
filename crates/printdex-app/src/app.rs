@@ -26,7 +26,7 @@ use crate::nav::{self, Move};
 use crate::org::{Org, OrgState};
 use crate::prints::{Pr, PrintsUi};
 use crate::search::{SEARCH_LIMIT, SearchState, Ticket};
-use crate::sections::{Layout, LayoutRow, SECTION_GAP, SECTION_HEADING};
+use crate::sections::{Layout, SECTION_GAP, SECTION_HEADING};
 use crate::settings::{Settings, ThemeMode, Translucency, ViewMode};
 use crate::theme::{self, ColorTheme, Mode, Palette, Surface};
 use crate::thumbs::Thumbs;
@@ -2769,6 +2769,7 @@ fn event_stream(rx: tokio::sync::broadcast::Receiver<EngineEvent>) -> impl Strea
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sections::LayoutRow;
 
     fn summary(added: u64, moved: u64, missing: u64, ms: u64) -> ScanSummary {
         ScanSummary {

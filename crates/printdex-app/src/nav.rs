@@ -29,22 +29,23 @@ pub fn step_in(layout: &Layout, selected: Option<usize>, mv: Move) -> Option<usi
         })
         .collect();
     let (first, last) = (rows.first()?.start, rows.last()?.end - 1);
-    let Some((r, i)) = selected.and_then(|i| {
-        rows.iter()
-            .position(|items| items.contains(&i))
-            .map(|r| (r, i))
+    let Some((r, row, i)) = selected.and_then(|i| {
+        let r = rows.iter().position(|items| items.contains(&i))?;
+        Some((r, *rows.get(r)?, i))
     }) else {
         return Some(first);
     };
-    let col = i - rows[r].start;
-    let in_row = |items: &Range<usize>| (items.start + col).min(items.end - 1);
+    let col = i - row.start;
+    let in_row = |items: &&Range<usize>| (items.start + col).min(items.end - 1);
+    let prev = r.checked_sub(1).and_then(|p| rows.get(p));
+    let next = rows.get(r + 1);
     Some(match mv {
-        Move::Left if i == rows[r].start => r.checked_sub(1).map_or(i, |p| rows[p].end - 1),
+        Move::Left if i == row.start => prev.map_or(i, |p| p.end - 1),
         Move::Left => i - 1,
-        Move::Right if i + 1 == rows[r].end => rows.get(r + 1).map_or(i, |n| n.start),
+        Move::Right if i + 1 == row.end => next.map_or(i, |n| n.start),
         Move::Right => i + 1,
-        Move::Up => r.checked_sub(1).map_or(i, |p| in_row(rows[p])),
-        Move::Down => rows.get(r + 1).map_or(i, |n| in_row(n)),
+        Move::Up => prev.map_or(i, in_row),
+        Move::Down => next.map_or(i, in_row),
         Move::Home => first,
         Move::End => last,
     })

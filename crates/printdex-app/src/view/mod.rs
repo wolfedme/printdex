@@ -17,6 +17,7 @@ mod prints;
 mod queue;
 mod queue_popover;
 mod restore;
+mod section_heading;
 pub mod settings;
 mod sidebar;
 mod statusbar;

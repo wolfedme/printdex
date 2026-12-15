@@ -10,7 +10,8 @@ use crate::app::{App, GRID_PAD_X, GRID_PAD_Y, GridViewport, Message, grid_id};
 use crate::format::{group, parent_path};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
-use crate::list::{HEADER_HEIGHT, ROW_HEIGHT, visible_rows};
+use crate::list::{HEADER_HEIGHT, ROW_HEIGHT};
+use crate::sections::LayoutRow;
 use crate::theme::{self, Palette};
 
 const THUMB_COLUMN: f32 = 64.0;
@@ -21,15 +22,30 @@ const STATUS_COLUMN: f32 = 200.0;
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     let hits = &app.search.hits;
+    let layout = app.layout();
     let vp = app.grid_viewport();
-    let visible = visible_rows(vp.offset, vp.height, hits.len());
+    let visible = layout.visible(vp.offset, vp.height);
 
-    let mut rows = column![Space::new().height(visible.start as f32 * ROW_HEIGHT)];
-    for hit in hits.get(visible.clone()).unwrap_or_default() {
-        rows = rows.push(list_row(app, p, hit));
+    let mut rows = column![Space::new().height(layout.top(visible.start))];
+    for r in layout.rows().get(visible.clone()).unwrap_or_default() {
+        match r {
+            LayoutRow::Heading(s) => {
+                if let Some(section) = app.search.sections.get(*s) {
+                    let folded = app.folded.contains(&section.key);
+                    rows = rows.push(
+                        container(super::section_heading::view(app, p, section, folded))
+                            .padding([0.0, theme::S5]),
+                    );
+                }
+            }
+            LayoutRow::Items { items, .. } => {
+                for hit in hits.get(items.clone()).unwrap_or_default() {
+                    rows = rows.push(list_row(app, p, hit));
+                }
+            }
+        }
     }
-    rows =
-        rows.push(Space::new().height(hits.len().saturating_sub(visible.end) as f32 * ROW_HEIGHT));
+    rows = rows.push(Space::new().height(layout.height() - layout.top(visible.end)));
 
     let header = container(
         row![

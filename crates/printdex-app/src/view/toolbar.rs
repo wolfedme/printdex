@@ -155,6 +155,32 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         .style(move |_, status| p.pick(status))
         .menu_style(move |_| p.pick_menu()),
     );
+    // Folder sections: a switch beside the sort (a pick list can't hold
+    // one). A collection in its own order is never sectioned.
+    let own_order = in_collection && app.search.query.sort == SortOrder::Collection;
+    let sort = if own_order {
+        sort
+    } else {
+        let on = settings.group_by_folder;
+        sort.push(widgets::with_tip(
+            p,
+            button(icons::icon(Icon::Folder, theme::ICON, p.n.ink_2))
+                .height(theme::CONTROL_HEIGHT)
+                .padding([8.0, theme::S4])
+                .style(move |_, status| {
+                    if on {
+                        p.segment(true, status)
+                    } else {
+                        p.button_secondary(status)
+                    }
+                })
+                .on_press(Message::SettingsChanged(Settings {
+                    group_by_folder: !on,
+                    ..settings
+                })),
+            t("toolbar-group-by-folder"),
+        ))
+    };
 
     let retry = matches!(
         app.search.query.scope,
