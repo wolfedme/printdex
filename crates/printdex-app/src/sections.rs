@@ -51,6 +51,8 @@ pub enum LayoutRow {
 pub struct Layout {
     rows: Vec<LayoutRow>,
     tops: Vec<f32>,
+    /// Empty space above each row (the gap before a later section).
+    gaps: Vec<f32>,
     height: f32,
 }
 
@@ -68,10 +70,8 @@ impl Layout {
         let mut l = Layout::default();
         let columns = columns.max(1);
         for (i, section) in sections.iter().enumerate() {
-            if i > 0 {
-                l.height += group_gap;
-            }
-            l.push(LayoutRow::Heading(i), heading_h);
+            let gap = if i > 0 { group_gap } else { 0.0 };
+            l.push_after(gap, LayoutRow::Heading(i), heading_h);
             if folded.contains(&section.key) {
                 continue;
             }
@@ -90,8 +90,14 @@ impl Layout {
     }
 
     fn push(&mut self, row: LayoutRow, height: f32) {
+        self.push_after(0.0, row, height);
+    }
+
+    fn push_after(&mut self, gap: f32, row: LayoutRow, height: f32) {
+        self.height += gap;
         self.rows.push(row);
         self.tops.push(self.height);
+        self.gaps.push(gap);
         self.height += height;
     }
 
@@ -136,6 +142,18 @@ impl Layout {
 
     pub fn height(&self) -> f32 {
         self.height
+    }
+
+    /// Empty space between row `row` and the one before it (0 past the end).
+    pub fn gap_before(&self, row: usize) -> f32 {
+        self.gaps.get(row).copied().unwrap_or(0.0)
+    }
+
+    /// Height of row `row` itself, without the gap above it.
+    #[cfg(test)]
+    pub fn row_height(&self, row: usize) -> f32 {
+        let next = self.top(row + 1) - self.gap_before(row + 1);
+        (next - self.top(row)).max(0.0)
     }
 
     /// The row showing hit `item`; `None` when it is folded away or out
@@ -266,6 +284,21 @@ mod tests {
         assert_eq!(l.row_of_item(6), Some(2));
         assert_eq!(l.row_of_item(7), Some(4));
         assert_eq!(l.row_of_item(10), None);
+    }
+
+    #[test]
+    fn gaps_sit_above_later_headings_only() {
+        let l = Layout::build(&sections(&[7, 3]), &HashSet::new(), 5, 32.0, 100.0, 24.0);
+        let gaps: Vec<f32> = (0..5).map(|r| l.gap_before(r)).collect();
+        assert_eq!(gaps, [0.0, 0.0, 0.0, 24.0, 0.0]);
+        // Rows plus gaps fill the layout exactly.
+        for r in 1..5 {
+            assert_eq!(
+                l.top(r),
+                l.top(r - 1) + l.row_height(r - 1) + l.gap_before(r)
+            );
+        }
+        assert_eq!(l.gap_before(99), 0.0);
     }
 
     #[test]

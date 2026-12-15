@@ -484,14 +484,27 @@ fn open_folders(app: &App, lib: LibraryId, selected: &str) -> Vec<(String, u64)>
         .filter(|f| f.library_id == lib && open(&parent(&f.path)))
         .map(|f| (f.path.clone(), f.count))
         .collect();
-    // Segment by segment, so "Minis/Dragons" follows "Minis", not
-    // "Minis-old".
-    out.sort_by(|a, b| {
-        a.0.split('/')
-            .map(str::to_lowercase)
-            .cmp(b.0.split('/').map(str::to_lowercase))
-    });
+    out.sort_by(|a, b| tree_order(&a.0, &b.0));
     out
+}
+
+/// Folder tree order: segment by segment, so "Minis/Dragons" follows
+/// "Minis", not "Minis-old"; each segment in the natural order the
+/// overview's sections use ("Set 2" before "Set 10").
+fn tree_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut a = a.split('/');
+    let mut b = b.split('/');
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => match printdex_core::natural_cmp(x, y) {
+                std::cmp::Ordering::Equal => {}
+                o => return o,
+            },
+        }
+    }
 }
 
 /// A group heading, with an optional "+" action.
@@ -625,4 +638,19 @@ fn scan_block<'a>(app: &App, p: Palette, id: LibraryId, scan: &ScanState) -> Ele
     .width(Length::Fill)
     .style(move |_| p.scan_badge())
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tree_order;
+
+    #[test]
+    fn tree_order_is_natural_per_segment() {
+        let mut v = vec!["Set 10", "Minis-old", "Set 2", "Minis/Dragons", "Minis"];
+        v.sort_by(|a, b| tree_order(a, b));
+        assert_eq!(
+            v,
+            ["Minis", "Minis/Dragons", "Minis-old", "Set 2", "Set 10"]
+        );
+    }
 }

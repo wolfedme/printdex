@@ -24,7 +24,19 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     let visible = layout.visible(vp.offset - GRID_PAD_Y, vp.height);
 
     let mut col = column![Space::new().height(GRID_PAD_Y + layout.top(visible.start))];
-    for r in layout.rows().get(visible.clone()).unwrap_or_default() {
+    for (n, r) in layout
+        .rows()
+        .get(visible.clone())
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        // The space before a later section (the first row's is in the
+        // spacer above).
+        let gap = layout.gap_before(visible.start + n);
+        if n > 0 && gap > 0.0 {
+            col = col.push(Space::new().height(gap));
+        }
         match r {
             LayoutRow::Heading(s) => {
                 if let Some(section) = app.search.sections.get(*s) {
