@@ -105,7 +105,7 @@ fn open(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>> {
     zip::ZipArchive::new(file).map_err(zip_err)
 }
 
-fn zip_err(e: zip::result::ZipError) -> MeshError {
+pub(crate) fn zip_err(e: zip::result::ZipError) -> MeshError {
     match e {
         zip::result::ZipError::Io(e) => MeshError::Io(e),
         other => malformed(format!("bad 3MF package: {other}")),
@@ -113,7 +113,7 @@ fn zip_err(e: zip::result::ZipError) -> MeshError {
 }
 
 /// Entry name for a package path such as `/3D/3dmodel.model`.
-fn entry_name<R: Read + Seek>(zip: &zip::ZipArchive<R>, target: &str) -> Option<String> {
+pub(crate) fn entry_name<R: Read + Seek>(zip: &zip::ZipArchive<R>, target: &str) -> Option<String> {
     let want = target.trim_start_matches('/');
     if zip.index_for_name(want).is_some() {
         return Some(want.to_owned());
@@ -124,7 +124,7 @@ fn entry_name<R: Read + Seek>(zip: &zip::ZipArchive<R>, target: &str) -> Option<
         .map(|n| n.into_owned())
 }
 
-fn read_entry<R: Read + Seek>(
+pub(crate) fn read_entry<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
     cap: u64,
@@ -141,7 +141,7 @@ fn read_entry<R: Read + Seek>(
     Ok(out)
 }
 
-fn attr(e: &BytesStart<'_>, name: &[u8]) -> Option<String> {
+pub(crate) fn attr(e: &BytesStart<'_>, name: &[u8]) -> Option<String> {
     e.attributes()
         .flatten()
         .find(|a| a.key.local_name().as_ref() == name)
@@ -587,7 +587,7 @@ fn thumbnail_from<R: Read + Seek>(
 }
 
 /// Largest slicer config entry read for the filament, in bytes.
-const MAX_CONFIG: u64 = 8 << 20;
+pub(crate) const MAX_CONFIG: u64 = 8 << 20;
 
 /// The filament type a slicer saved in the 3MF package `reader` ("PLA",
 /// "PETG-CF", as written), for the first object's extruder. Reads only
