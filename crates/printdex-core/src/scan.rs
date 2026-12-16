@@ -150,31 +150,35 @@ pub fn needs_fingerprint(known: &HashMap<&str, &KnownFile>, entry: &FileEntry) -
 }
 
 /// Whether every walked printable, and every other walked file with a
-/// present row, matches a present row of the same kind with the size and
-/// mtime stored for it, and no present row is left over. A non-printable
-/// file without a present row may be one no model holds; [`models_match`]
-/// decides.
+/// present row, matches a present row of the same kind (part, sliced
+/// asset or plain asset) with the size and mtime stored for it, and no
+/// present row is left over. A non-printable file without a present row
+/// may be one no model holds; [`models_match`] decides.
 fn unchanged_files(files: &[FileEntry], known: &HashMap<&str, &KnownFile>) -> bool {
     let mut matched = 0;
     for f in files {
         let is_part = match f.kind {
             FileKind::Sidecar => continue,
             FileKind::Printable(_) => true,
-            FileKind::Other => false,
+            FileKind::Sliced | FileKind::Other => false,
         };
+        let sliced = f.kind == FileKind::Sliced;
         match known.get(f.rel_path.as_str()) {
             Some(k)
                 if k.present
                     && k.is_part == is_part
+                    && k.sliced == sliced
                     && k.size == f.size
                     && k.mtime_ns == f.mtime_ns =>
             {
                 matched += 1;
             }
             // A missing asset row stays missing while no model holds the
-            // file again; [`models_match`] checks that.
+            // file again; [`models_match`] checks that. So does the missing
+            // part row of a file that is no longer a part (a sliced file
+            // that was a model of its own before).
             None if !is_part => {}
-            Some(k) if !is_part && !k.is_part && !k.present => {}
+            Some(k) if !is_part && !k.present => {}
             _ => return false,
         }
     }
@@ -203,7 +207,7 @@ fn models_match(
     let mut seen = std::collections::HashSet::with_capacity(groups.len());
     let mut rows = 0;
     for g in groups {
-        let mut owners = g.parts.iter().chain(&g.assets).map(|&i| {
+        let mut owners = g.parts.iter().chain(&g.assets).chain(&g.sliced).map(|&i| {
             files
                 .get(i)
                 .and_then(|f| known.get(f.rel_path.as_str()))
@@ -226,9 +230,10 @@ fn models_match(
         {
             return false;
         }
-        rows += g.parts.len() + g.assets.len();
+        rows += g.parts.len() + g.assets.len() + g.sliced.len();
     }
-    // A row no group holds any more (an asset outside every folder model).
+    // A row no group holds any more (an asset outside every folder model,
+    // a sliced file no model takes).
     rows == known.values().filter(|k| k.present).count()
 }
 
@@ -915,13 +920,18 @@ async fn scoped_walk(
                 let want = stem(&p).to_lowercase();
                 let list: &Vec<crate::fs::DirEntry> =
                     root_list.get_or_insert_with(|| stat_fs.read_dir(&root).unwrap_or_default());
+                let names: Vec<&str> = list
+                    .iter()
+                    .filter(|e| e.kind == crate::fs::EntryKind::File)
+                    .filter_map(|e| e.name.to_str())
+                    .collect();
                 tops.extend(
-                    list.iter()
-                        .filter(|e| e.kind == crate::fs::EntryKind::File)
-                        .filter_map(|e| e.name.to_str())
+                    names
+                        .iter()
                         .filter(|name| stem(name).to_lowercase() == want)
-                        .map(str::to_owned),
+                        .map(|&name| name.to_owned()),
                 );
+                tops.extend(sliced_at_root(&p, &names));
                 tops.push(p);
             } else {
                 starts.push(grouping_root(dir).to_owned());
@@ -960,6 +970,83 @@ async fn scoped_walk(
     }
     let known = db.known_files(lib.id, Some(&scope)).await?;
     Ok((scope, walked, known))
+}
+
+/// The files at the library root, of `names`, that a rescan of root file
+/// `changed` takes in besides it and its other formats, so that sliced
+/// files at the root attach as in a whole-library grouping: the sliced
+/// files whose model the change can change, and the parts of the models
+/// they attach to. A sliced file no model takes goes with two models, so
+/// it is not the only one. Nothing when `changed` is neither a printable
+/// nor a sliced file, or no sliced file is at the root.
+fn sliced_at_root(changed: &str, names: &[&str]) -> Vec<String> {
+    use crate::grouping::{sliced_stem, sliced_target, stem_prefix_of};
+    use crate::walk::classify;
+    let changed_kind = classify(changed);
+    let is_sliced = changed_kind == FileKind::Sliced;
+    if !is_sliced && !matches!(changed_kind, FileKind::Printable(_)) {
+        return Vec::new();
+    }
+    let slices: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| classify(n) == FileKind::Sliced)
+        .collect();
+    if slices.is_empty() && !is_sliced {
+        return Vec::new();
+    }
+    // The root's single-file models by lower-case stem, as grouping makes
+    // them.
+    let mut models: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
+    for &n in names {
+        if matches!(classify(n), FileKind::Printable(_)) {
+            models.entry(stem(n).to_lowercase()).or_default().push(n);
+        }
+    }
+    let stems: Vec<&str> = models.keys().map(String::as_str).collect();
+    let own = stem(changed).to_lowercase();
+    let affected: Vec<&str> = if is_sliced {
+        vec![changed]
+    } else {
+        // Same stem or a longer one starting with it; any while the count
+        // of models may pass through one.
+        slices
+            .into_iter()
+            .filter(|n| {
+                let theirs = sliced_stem(n).to_lowercase();
+                models.len() <= 2 || theirs == own || stem_prefix_of(&theirs, &own)
+            })
+            .collect()
+    };
+    // The models the rescan groups: the changed file's own, and each
+    // affected sliced file's.
+    let mut taken = std::collections::BTreeSet::new();
+    if models.contains_key(&own) {
+        taken.insert(own.as_str());
+    }
+    let mut out = Vec::new();
+    let mut loose = false;
+    for f in affected {
+        if f != changed {
+            out.push(f.to_owned());
+        }
+        match sliced_target(f, &stems).and_then(|k| stems.get(k)) {
+            Some(&s) => {
+                taken.insert(s);
+            }
+            None => loose = true,
+        }
+    }
+    if loose
+        && taken.len() == 1
+        && let Some(&other) = stems.iter().find(|s| !taken.contains(*s))
+    {
+        taken.insert(other);
+    }
+    for s in taken {
+        out.extend(models.get(s).into_iter().flatten().map(|&n| n.to_owned()));
+    }
+    out
 }
 
 /// `rel` spelled the way the folders on disk spell it.
@@ -1596,6 +1683,50 @@ mod tests {
     }
 
     #[test]
+    fn root_rescan_takes_in_the_sliced_files_it_can_move() {
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        // Nothing sliced at the root: as before.
+        assert!(sliced_at_root("a.stl", &["a.stl", "b.stl", "notes.txt"]).is_empty());
+        assert!(sliced_at_root("notes.txt", &["a.stl", "a.gcode"]).is_empty());
+        let names = [
+            "Ben.stl",
+            "Benchy.stl",
+            "Benchy.obj",
+            "Benchy_PLA.gcode",
+            "Ben_x.gcode",
+            "Cube.stl",
+            "loose.gcode",
+        ];
+        // A sliced file brings its model's files.
+        assert_eq!(
+            sorted(sliced_at_root("Benchy_PLA.gcode", &names)),
+            ["Benchy.obj", "Benchy.stl"]
+        );
+        // A part brings the sliced files that may join it, with theirs.
+        assert_eq!(
+            sorted(sliced_at_root("Benchy.stl", &names)),
+            ["Benchy.obj", "Benchy.stl", "Benchy_PLA.gcode"]
+        );
+        // No model takes a loose sliced file, none comes with it.
+        assert!(sliced_at_root("loose.gcode", &names).is_empty());
+        // Two models: any change can make one the only one. A loose
+        // sliced file goes with both, so neither takes it.
+        let two = ["a.stl", "b.stl", "plate.gcode"];
+        assert_eq!(
+            sorted(sliced_at_root("a.stl", &two)),
+            ["a.stl", "b.stl", "plate.gcode"]
+        );
+        let one = ["a.stl", "plate.gcode"];
+        assert_eq!(
+            sorted(sliced_at_root("b.stl", &one)),
+            ["a.stl", "plate.gcode"]
+        );
+    }
+
+    #[test]
     fn needs_fingerprint_rules() {
         let e = FileEntry {
             rel_path: "a.stl".into(),
@@ -1610,6 +1741,7 @@ mod tests {
             fp_hash: Some(7),
             material_fp: None,
             is_part: true,
+            sliced: false,
             present: true,
             id: crate::ids::Uuid::nil(),
             model_id: crate::ids::ModelId::new(),

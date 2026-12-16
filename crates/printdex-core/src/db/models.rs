@@ -23,12 +23,15 @@ pub struct PartInfo {
     pub material: Option<Material>,
 }
 
-/// A non-printable file of a model (image, PDF, readme…).
+/// A non-printable file of a model (image, PDF, readme…, or a sliced
+/// file).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetInfo {
     pub id: AssetId,
     pub rel_path: String,
     pub size: u64,
+    /// A sliced file (`.gcode`, `.gcode.3mf`) attached to the model.
+    pub sliced: bool,
 }
 
 /// A model with its present files.
@@ -124,7 +127,7 @@ impl Db {
         })
         .collect();
         let assets = sqlx::query!(
-            r#"SELECT id as "id!: AssetId", rel_path, size FROM assets
+            r#"SELECT id as "id!: AssetId", rel_path, size, kind FROM assets
                WHERE model_id = ? AND (missing_since IS NULL OR ?) ORDER BY rel_path"#,
             id,
             gone
@@ -136,6 +139,7 @@ impl Db {
             id: r.id,
             rel_path: r.rel_path,
             size: size(r.size),
+            sliced: r.kind == "sliced",
         })
         .collect();
         Ok(Some(ModelDetail {

@@ -55,6 +55,9 @@ pub enum FileKind {
     Printable(PrintableFormat),
     /// A Printdex sidecar (`.printdex.toml` or `.<file>.printdex.toml`).
     Sidecar,
+    /// A slicer's output (`.gcode`, `.gcode.3mf`): never a part, never
+    /// thumbnailed, never a model. Grouping attaches it to a model.
+    Sliced,
     Other,
 }
 
@@ -180,6 +183,9 @@ pub fn classify(file_name: &str) -> FileKind {
     };
     if stem.is_empty() {
         return FileKind::Other;
+    }
+    if printdex_mesh::sliced_kind(file_name).is_some() {
+        return FileKind::Sliced;
     }
     if ext.eq_ignore_ascii_case("stl") {
         FileKind::Printable(PrintableFormat::Stl)
@@ -415,6 +421,23 @@ mod tests {
         assert_eq!(classify("c.Obj"), FileKind::Printable(PrintableFormat::Obj));
         assert_eq!(classify("readme.md"), FileKind::Other);
         assert_eq!(classify("stl"), FileKind::Other);
+    }
+
+    #[test]
+    fn classifies_sliced_files() {
+        assert_eq!(classify("Benchy.gcode.3mf"), FileKind::Sliced);
+        assert_eq!(classify("Benchy.GCODE.3MF"), FileKind::Sliced);
+        assert_eq!(classify("a.GCODE"), FileKind::Sliced);
+        assert_eq!(classify("a.gcode"), FileKind::Sliced);
+        assert_eq!(
+            classify("a.3mf"),
+            FileKind::Printable(PrintableFormat::ThreeMf)
+        );
+        assert_eq!(
+            classify("a.gcode.stl"),
+            FileKind::Printable(PrintableFormat::Stl)
+        );
+        assert_eq!(classify(".gcode"), FileKind::Other);
     }
 
     #[test]

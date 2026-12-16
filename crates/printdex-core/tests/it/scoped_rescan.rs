@@ -101,7 +101,7 @@ async fn dump(dir: &Path) -> Vec<String> {
     out.extend(
         sqlx::query_scalar::<_, String>(
             "SELECT 'A|' || a.rel_path || '|' || m.rel_path || '|' || (m.missing_since IS NULL)
-                    || '|' || a.size || '|' || a.mtime_ns
+                    || '|' || a.size || '|' || a.mtime_ns || '|' || a.kind
              FROM assets a JOIN models m ON m.id = a.model_id
              WHERE a.missing_since IS NULL ORDER BY a.rel_path",
         )
@@ -122,6 +122,9 @@ const FILE_NAMES: &[&str] = &[
     "w.obj",
     "cover.jpg",
     "notes.txt",
+    "x.gcode.3mf",
+    "X_PLA.gcode",
+    "plate_1.gcode",
 ];
 
 fn pick<'a>(rng: &mut fastrand::Rng, from: &[&'a str]) -> &'a str {

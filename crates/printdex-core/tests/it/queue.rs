@@ -1051,6 +1051,11 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
             .await
             .unwrap();
         for sql in [
+            // Sliced files (0019) came later.
+            "ALTER TABLE libraries DROP COLUMN sliced_merge_done",
+            "ALTER TABLE attempts DROP COLUMN sliced_from",
+            "DROP TABLE sliced_cache",
+            "ALTER TABLE assets DROP COLUMN kind",
             // Printer maintenance (0018) came later.
             "DROP TABLE maintenance_notified",
             "DROP TABLE printer_tombstones",
