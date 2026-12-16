@@ -260,7 +260,7 @@ async fn move_user_data(conn: &mut SqliteConnection, fake: &Fake, target: ModelI
     .bind(target)
     .execute(&mut *conn)
     .await?;
-    move_queue_entry(conn, fake.id, target, now).await?;
+    move_queue_entry(conn, fake.id, target, file_name, now).await?;
     // Edits that lost to another install's stay listed with the model.
     sqlx::query("UPDATE edit_history SET model_id = ? WHERE model_id = ?")
         .bind(target)
@@ -288,21 +288,25 @@ async fn move_user_data(conn: &mut SqliteConnection, fake: &Fake, target: ModelI
 }
 
 /// Moves `fake`'s queue entry to `target`: as it is when the target has
-/// none, else the wanted counts add up and the counted prints join.
+/// none, else the wanted counts add up, the counted prints join, and the
+/// fake entry's note (and its parts, when they differ) joins the target
+/// entry's note under a "From <file>" line; the target's parts stay.
 async fn move_queue_entry(
     conn: &mut SqliteConnection,
     fake: ModelId,
     target: ModelId,
+    file_name: &str,
     now: i64,
 ) -> Result<()> {
-    let fake_wanted: Option<i64> =
-        sqlx::query_scalar("SELECT wanted FROM queue_entries WHERE model_id = ?")
+    let Some(fake_row) =
+        sqlx::query("SELECT wanted, parts, note FROM queue_entries WHERE model_id = ?")
             .bind(fake)
             .fetch_optional(&mut *conn)
-            .await?;
-    let Some(fake_wanted) = fake_wanted else {
+            .await?
+    else {
         return Ok(());
     };
+    let fake_wanted: i64 = fake_row.try_get("wanted")?;
     let moved = sqlx::query(
         "INSERT OR IGNORE INTO queue_entries
            (model_id, wanted, position, parts, note, added_at, done_at, updated_at)
@@ -316,12 +320,26 @@ async fn move_queue_entry(
     .await?
     .rows_affected();
     if moved == 0 {
+        let (t_parts, t_note): (String, String) =
+            sqlx::query_as("SELECT parts, note FROM queue_entries WHERE model_id = ?")
+                .bind(target)
+                .fetch_one(&mut *conn)
+                .await?;
+        let parts_line = parts_line(&t_parts, &fake_row.try_get::<String, _>("parts")?);
+        let note = merged_notes(
+            &t_note,
+            &fake_row.try_get::<String, _>("note")?,
+            parts_line.as_deref(),
+            file_name,
+        );
         let max = i64::from(super::queue::WANTED_MAX);
         sqlx::query(
-            "UPDATE queue_entries SET wanted = min(wanted + ?, ?), updated_at = ? WHERE model_id = ?",
+            "UPDATE queue_entries SET wanted = min(wanted + ?, ?), note = ?, updated_at = ?
+             WHERE model_id = ?",
         )
         .bind(fake_wanted)
         .bind(max)
+        .bind(&note)
         .bind(now)
         .bind(target)
         .execute(&mut *conn)
@@ -360,19 +378,32 @@ async fn remove_fake(conn: &mut SqliteConnection, id: ModelId) -> Result<()> {
     Ok(())
 }
 
-/// The target's notes after a merge: the fake model's notes, and its
-/// recipe when it could not move, under a "From <file>" line. A target
-/// without notes takes the fake model's as they are when nothing else
-/// comes with them. Cut to [`TEXT_MAX_BYTES`].
-fn merged_notes(target: &str, fake: &str, recipe: Option<&str>, file_name: &str) -> String {
-    let parts: Vec<&str> = [Some(fake.trim_end()), recipe]
+/// The fake queue entry's parts as a note line (`Parts: a.stl, b.stl`,
+/// or `Parts: all` for the whole model), when they differ from the
+/// target entry's. Both are the stored JSON lists.
+fn parts_line(target: &str, fake: &str) -> Option<String> {
+    let list = |s: &str| serde_json::from_str::<Vec<String>>(s).unwrap_or_default();
+    let (t, f) = (list(target), list(fake));
+    (t != f).then(|| match f.as_slice() {
+        [] => "Parts: all".to_owned(),
+        f => format!("Parts: {}", f.join(", ")),
+    })
+}
+
+/// The target's notes (model or queue entry) after a merge: the fake
+/// model's, and `extra` (its recipe when it could not move, or its queue
+/// parts), under a "From <file>" line. A target without notes takes the
+/// fake model's as they are when nothing else comes with them. Cut to
+/// [`TEXT_MAX_BYTES`].
+fn merged_notes(target: &str, fake: &str, extra: Option<&str>, file_name: &str) -> String {
+    let parts: Vec<&str> = [Some(fake.trim_end()), extra]
         .into_iter()
         .flatten()
         .filter(|s| !s.is_empty())
         .collect();
     let mut notes = match (target.is_empty(), parts.as_slice()) {
         (_, []) => target.to_owned(),
-        (true, [only]) if recipe.is_none() => (*only).to_owned(),
+        (true, [only]) if extra.is_none() => (*only).to_owned(),
         (empty, parts) => {
             let block = format!("From {file_name}\n{}", parts.join("\n\n"));
             if empty {
@@ -482,6 +513,20 @@ mod tests {
             merged_notes(&long, "é", None, "B").len(),
             TEXT_MAX_BYTES,
             "cut to the limit"
+        );
+    }
+
+    #[test]
+    fn queue_parts_noted_only_when_different() {
+        assert_eq!(parts_line("[]", "[]"), None);
+        assert_eq!(parts_line(r#"["a.stl"]"#, r#"["a.stl"]"#), None);
+        assert_eq!(
+            parts_line("[]", r#"["a.stl","b.stl"]"#).as_deref(),
+            Some("Parts: a.stl, b.stl")
+        );
+        assert_eq!(
+            parts_line(r#"["a.stl"]"#, "[]").as_deref(),
+            Some("Parts: all")
         );
     }
 

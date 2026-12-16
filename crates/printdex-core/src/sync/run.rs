@@ -397,9 +397,15 @@ impl Engine {
             ..SyncReport::default()
         };
         // 1. Publish.
-        let captured = self.capture(open, dirty, hlc).await?;
+        let mut captured = self.capture(open, dirty, hlc).await?;
         report.sent = captured.records.len();
+        let folded = std::mem::take(&mut captured.folded);
         self.publish(open, captured).await?;
+        // A gone model's id, now published as the model it went into, is
+        // folded into that model's id here too, as other installs do.
+        for (alias, winner) in folded {
+            self.merge_ids(space, alias, winner).await?;
+        }
         self.write_device(open).await?;
         // 2. Read the others.
         let mut touched = Touched::default();
@@ -562,7 +568,30 @@ impl Engine {
         }
         let local_coll_sids: HashSet<Uuid> = coll_ids.values().copied().collect();
 
-        for &id in dirty {
+        // Each changed model under its own sync id; then, for a model
+        // another local model went away into (a merged fake sliced model),
+        // its whole state again under the gone model's id, so other
+        // installs match that id to it and fold it in (`match_identity`)
+        // instead of listing it as on another computer.
+        let mut jobs: Vec<(ModelId, Option<(Uuid, Uuid)>)> =
+            dirty.iter().map(|&id| (id, None)).collect();
+        let mut next = 0;
+        let mut leftovers_queued = false;
+        loop {
+            if next == jobs.len() {
+                if leftovers_queued {
+                    break;
+                }
+                leftovers_queued = true;
+                for (alias, winner, model) in self.db.alias_leftovers(space).await? {
+                    jobs.push((model, Some((alias, winner))));
+                }
+                continue;
+            }
+            let Some(&(id, alias)) = jobs.get(next) else {
+                break;
+            };
+            next += 1;
             let Some((lib, path, fps)) = self.db.model_identity(id).await? else {
                 continue;
             };
@@ -574,7 +603,10 @@ impl Engine {
             };
             let org = self.db.organize(id).await?;
             let number = self.db.model_number(id).await?;
-            let sid = self.db.model_sync_id(space, lib_sync, id).await?;
+            let sid = match alias {
+                Some((alias, _)) => alias,
+                None => self.db.model_sync_id(space, lib_sync, id).await?,
+            };
             let published: Vec<FieldRow> = self
                 .db
                 .model_fields(space, sid)
@@ -676,6 +708,9 @@ impl Engine {
                     continue;
                 }
                 out.push(Some(sid), &ch, hlc, now);
+            }
+            if let Some(pair) = alias {
+                out.folded.push(pair);
             }
         }
         Ok(out)
@@ -1839,6 +1874,9 @@ pub(crate) struct Captured {
     pub rows: Vec<FieldRow>,
     /// Photos to upload: path in the space, local file.
     pub uploads: Vec<(String, std::path::PathBuf)>,
+    /// Alias sync ids published as their winner (alias, winner): folded
+    /// into the winner once written.
+    pub folded: Vec<(Uuid, Uuid)>,
 }
 
 impl Captured {

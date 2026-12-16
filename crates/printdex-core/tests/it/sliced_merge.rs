@@ -96,6 +96,16 @@ impl Fx {
 /// Inserts the model and part rows an older version made for the sliced
 /// file `rel` under `root` (it must exist).
 pub(crate) async fn legacy_model(c: &mut SqliteConnection, root: &Path, rel: &str) -> ModelId {
+    legacy_model_with_id(c, root, rel, ModelId::new()).await
+}
+
+/// [`legacy_model`] with the model id given.
+async fn legacy_model_with_id(
+    c: &mut SqliteConnection,
+    root: &Path,
+    rel: &str,
+    id: ModelId,
+) -> ModelId {
     let meta = fs::metadata(root.join(rel)).unwrap();
     let mtime = meta
         .modified()
@@ -103,7 +113,6 @@ pub(crate) async fn legacy_model(c: &mut SqliteConnection, root: &Path, rel: &st
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let id = ModelId::new();
     let name = rel.rsplit('/').next().unwrap().trim_end_matches(".3mf");
     sqlx::query(
         "INSERT INTO models (id, library_id, rel_path, name, kind, created_at, updated_at)
@@ -380,6 +389,65 @@ async fn merge_queue_counts_add_up() {
 }
 
 #[tokio::test]
+async fn merge_queue_keeps_both_notes() {
+    let f = Fx::new(&[
+        TARGET,
+        SLICED,
+        "Boat/boat.stl",
+        "Boat/Boat.gcode.3mf",
+        "Cube/cube.stl",
+        "Cube/Cube.gcode.3mf",
+    ])
+    .await;
+    let e = &f.engine;
+    let q = |wanted, note: &str, parts: &[&str]| QueueOptions {
+        wanted,
+        note: note.into(),
+        parts: parts.iter().map(|p| (*p).to_owned()).collect(),
+        ..QueueOptions::default()
+    };
+    // Both queued with notes, and the fake picked other parts.
+    let target = f.target().await;
+    let fake = f.fake(SLICED).await;
+    e.queue_add(target, &q(1, "black PETG", &[])).await.unwrap();
+    e.queue_add(fake, &q(2, "for the club", &["Benchy.gcode.3mf"]))
+        .await
+        .unwrap();
+    // Only the fake's entry has a note.
+    let boat = f.id_at("Boat").await.unwrap();
+    let boat_fake = f.fake("Boat/Boat.gcode.3mf").await;
+    e.queue_add(boat, &q(1, "", &[])).await.unwrap();
+    e.queue_add(boat_fake, &q(1, "gift", &[])).await.unwrap();
+    // The same parts and no note: nothing to add.
+    let cube = f.id_at("Cube").await.unwrap();
+    let cube_fake = f.fake("Cube/Cube.gcode.3mf").await;
+    e.queue_add(cube, &q(1, "keep", &[])).await.unwrap();
+    e.queue_add(cube_fake, &q(1, "", &[])).await.unwrap();
+
+    f.upgrade().await;
+    f.scan().await;
+
+    let items = e.queue().await.unwrap();
+    let entry = |id| {
+        items
+            .iter()
+            .find(|i| i.hit.id == id)
+            .expect("queued")
+            .entry
+            .clone()
+    };
+    let t = entry(target);
+    assert_eq!(t.wanted, 3);
+    assert_eq!(t.parts, Vec::<String>::new(), "the target's parts stay");
+    assert_eq!(
+        t.note,
+        "black PETG\n\nFrom Benchy.gcode.3mf\nfor the club\n\nParts: Benchy.gcode.3mf"
+    );
+    assert_eq!(entry(boat).note, "gift", "taken as it is");
+    assert_eq!(entry(cube).note, "keep");
+}
+
+#[tokio::test]
 async fn merge_favourite_is_or() {
     let f = Fx::new(&[TARGET, SLICED, "Boat/boat.stl", "Boat/Boat.gcode.3mf"]).await;
     let e = &f.engine;
@@ -592,8 +660,24 @@ async fn merge_trashes_fake_sidecar_and_rewrites_target() {
     assert_eq!(d.attempts.len(), 2);
 }
 
+/// The fake model's sync id is newer than the target's: other installs
+/// keep the target's id.
 #[tokio::test]
 async fn merge_syncs_as_edit_plus_removal() {
+    merge_syncs(ModelId::new, false).await;
+}
+
+/// The fake model's sync id is older than every other: other installs move
+/// the target to the fake model's id (the smaller id wins), and its old
+/// fields must not beat the target's.
+#[tokio::test]
+async fn merge_syncs_when_the_fake_id_is_older() {
+    merge_syncs(|| ModelId(printdex_core::ids::Uuid::from_u128(1)), true).await;
+}
+
+/// `fake_wins`: the fake model's id is the smallest, so B keeps the target
+/// under it.
+async fn merge_syncs(fake_id: fn() -> ModelId, fake_wins: bool) {
     use crate::sync::OwnCopies;
     let fx = OwnCopies::new("").await;
     for who in ["a", "b"] {
@@ -604,13 +688,20 @@ async fn merge_syncs_as_edit_plus_removal() {
     fx.a.rescan().await;
     fx.b.rescan().await;
     fx.round().await;
-    // A still has the model an older version made, with prints and a tag.
+    let a_target = fx.a.model("Benchy").await;
+    fx.a.engine
+        .set_recipe(a_target, Some(&recipe(0.2, "mine")))
+        .await
+        .unwrap();
+    fx.round().await;
+    // A still has the model an older version made, with prints, a tag and
+    // a recipe of its own (edited after the target's).
     let a_root = fx.dir.path().join("a/lib");
     let db_a = fx.dir.path().join("a/data/printdex.db");
     let mut c = SqliteConnection::connect(&format!("sqlite://{}", db_a.display()))
         .await
         .unwrap();
-    let fake = legacy_model(&mut c, &a_root, SLICED).await;
+    let fake = legacy_model_with_id(&mut c, &a_root, SLICED, fake_id()).await;
     fx.a.engine
         .log_attempt(fake, &printed(1_000, "printed on A"))
         .await
@@ -620,7 +711,19 @@ async fn merge_syncs_as_edit_plus_removal() {
         .await
         .unwrap();
     fx.a.engine.add_tag(fake, "benchy").await.unwrap();
+    fx.a.engine
+        .set_recipe(fake, Some(&recipe(0.12, "slow")))
+        .await
+        .unwrap();
     fx.round().await;
+    for s in fx.b.engine.sync_status().await.unwrap() {
+        let parked = fx.b.engine.parked_models(s.id).await.unwrap();
+        assert_eq!(
+            parked.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
+            vec![SLICED],
+            "before the merge B sees A's fake model as on another computer"
+        );
+    }
 
     sqlx::query("UPDATE libraries SET sliced_merge_done = 0")
         .execute(&mut c)
@@ -628,25 +731,59 @@ async fn merge_syncs_as_edit_plus_removal() {
         .unwrap();
     fx.a.rescan().await;
     fx.round().await;
+    fx.round().await;
 
     for i in [&fx.a, &fx.b] {
         let target = i.model("Benchy").await;
         let d = i.engine.model_data(target).await.unwrap().unwrap();
         let mut notes: Vec<&str> = d.attempts.iter().map(|a| a.notes.as_str()).collect();
         notes.sort_unstable();
-        assert_eq!(notes, vec!["again on A", "printed on A"]);
+        assert_eq!(notes, vec!["again on A", "printed on A"], "once each");
         assert_eq!(d.tags, vec!["benchy".to_string()]);
+        let r = d.recipe.expect("the target's recipe");
+        assert_eq!(r.settings.layer_mm, Some(0.2), "the target's recipe stays");
+        assert!(d.notes.contains("From Benchy.gcode.3mf"), "{}", d.notes);
         let hits = i.engine.search("Benchy", 10).await.unwrap();
         assert!(
             hits.iter().all(|h| h.name != "Benchy.gcode"),
             "no fake model: {hits:?}"
         );
+        // Neither install lists the fake model as "on another computer".
+        for s in i.engine.sync_status().await.unwrap() {
+            assert_eq!(s.last_error, None);
+            let parked = i.engine.parked_models(s.id).await.unwrap();
+            assert!(parked.is_empty(), "{parked:?}");
+        }
     }
-    // On A the fake model's sync id is an alias of the target's, not a
-    // model that is "on another computer".
-    for s in fx.a.engine.sync_status().await.unwrap() {
-        assert_eq!(s.last_error, None);
-        let parked = fx.a.engine.parked_models(s.id).await.unwrap();
-        assert!(parked.is_empty(), "{parked:?}");
+    // Neither lists the fake model's id as parked: it is an alias of the
+    // target's id, or (on B, when it is the smaller id) the id B now keeps
+    // the target under. An alias keeps no fields, so A stops publishing it.
+    for who in ["a", "b"] {
+        let db = fx.dir.path().join(who).join("data/printdex.db");
+        let mut c = SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let (model, alias): (Option<Vec<u8>>, Option<Vec<u8>>) =
+            sqlx::query_as("SELECT model_id, alias_of FROM sync_models WHERE sync_id = ?")
+                .bind(fake.0.as_bytes().to_vec())
+                .fetch_one(&mut c)
+                .await
+                .unwrap();
+        if who == "a" || !fake_wins {
+            assert!(alias.is_some(), "{who} points the fake's id at the target");
+        } else {
+            assert!(
+                alias.is_none() && model.is_some(),
+                "B keeps the target under the fake's id"
+            );
+        }
+        if alias.is_some() {
+            let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sync_fields WHERE model = ?")
+                .bind(fake.0.as_bytes().to_vec())
+                .fetch_one(&mut c)
+                .await
+                .unwrap();
+            assert_eq!(left, 0, "{who} keeps no fields under the alias");
+        }
     }
 }
