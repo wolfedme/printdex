@@ -134,7 +134,8 @@ pub fn candidate_roots(home: &Path, appdata: Option<&Path>, os: Os) -> Vec<Detec
                 roots.push(DetectedRoot {
                     slicer,
                     path: home
-                        .join(".var/app")
+                        .join(".var")
+                        .join("app")
                         .join(id)
                         .join("config")
                         .join(slicer.folder()),

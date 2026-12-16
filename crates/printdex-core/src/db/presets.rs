@@ -176,6 +176,15 @@ pub struct AlertRow {
     pub closed_at: Option<i64>,
 }
 
+/// A folder path as stored: separators made uniform (on Windows `/` and
+/// `\` both separate), so one folder is always one row.
+fn path_text(path: &std::path::Path) -> String {
+    path.components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn root_from(r: &SqliteRow) -> Result<RootRow> {
     let slicer: String = r.try_get("slicer")?;
     let added: String = r.try_get("added_by")?;
@@ -255,7 +264,7 @@ impl Db {
         path: &std::path::Path,
         added_by: RootOrigin,
     ) -> Result<RootRow> {
-        let p = path.to_string_lossy().into_owned();
+        let p = path_text(path);
         sqlx::query(
             "INSERT INTO preset_roots (id, slicer, path, added_by) VALUES (?, ?, ?, ?)
              ON CONFLICT(path) DO NOTHING",
@@ -323,7 +332,7 @@ impl Db {
         path: &std::path::Path,
     ) -> Result<()> {
         sqlx::query("UPDATE preset_roots SET path = ? WHERE id = ?")
-            .bind(path.to_string_lossy().into_owned())
+            .bind(path_text(path))
             .bind(id)
             .execute(self.writer())
             .await?;
