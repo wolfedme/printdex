@@ -73,7 +73,10 @@ fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
 /// (the live database is untouched), then vacuums so the pages go too.
 pub(crate) async fn clear_local_caches(db: &Path) -> Result<()> {
     use sqlx::Connection;
-    let mut c = sqlx::SqliteConnection::connect(&format!("sqlite://{}", db.display())).await?;
+    use sqlx::sqlite::SqliteConnectOptions;
+    // `filename` takes the path as is; a `sqlite://` URL would misread `?`, `#`, `%`.
+    let mut c =
+        sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(db)).await?;
     sqlx::query("DELETE FROM sliced_cache")
         .execute(&mut c)
         .await?;
