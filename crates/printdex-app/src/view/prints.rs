@@ -4,11 +4,12 @@
 use super::anim::{Indicator, Slide};
 use super::focus::button;
 use iced::widget::{
-    Space, column, container, image, mouse_area, row, text, text_editor, text_input,
+    Space, column, container, image, mouse_area, pick_list, row, text, text_editor, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Padding, keyboard};
 use printdex_core::{
-    Adhesion, Attempt, AttemptResult, Material, ModelData, PrintSettings, Supports,
+    Adhesion, Attempt, AttemptResult, Material, ModelData, PrintSettings, SlicedChoice, SourcePath,
+    Supports,
 };
 
 use super::widgets::{self, date, ghost_icon, segmented};
@@ -710,6 +711,23 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
     ));
     let mut body = column![head].spacing(theme::S5);
     let is_recipe = f.mode == FormMode::Recipe;
+    let is_log = f.mode == FormMode::Log;
+    // "recipe says X" for fields the sliced file filled.
+    let hints: Vec<(Field, String, bool)> = if is_log {
+        app.org
+            .data
+            .as_ref()
+            .and_then(|(_, d)| d.recipe.as_ref())
+            .map(|r| f.recipe_hints(r))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mark = |field: Field| slicer_mark(p, f, field, &hints);
+
+    if is_log && !f.sliced.is_empty() {
+        body = body.push(sliced_row(p, f));
+    }
 
     if is_recipe && f.has_part_choice() {
         body = body.push(part_picker(p, f));
@@ -802,12 +820,15 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
             body = body.push(queue_line(p, f, line));
         }
         if f.prefilled && !f.settings_folded() {
+            let note = if f.from_slicer.is_empty() {
+                t("form-prefilled")
+            } else {
+                t("form-prefilled-slicer")
+            };
             body = body.push(
                 row![
                     icons::icon(Icon::Sparkle, theme::ICON_DENSE, p.t.accent_ink),
-                    text(t("form-prefilled"))
-                        .size(theme::SIZE_CAPTION)
-                        .color(p.n.ink_2),
+                    text(note).size(theme::SIZE_CAPTION).color(p.n.ink_2),
                 ]
                 .spacing(theme::S3)
                 .align_y(Alignment::Center),
@@ -816,14 +837,17 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
     }
 
     // Printer (+ date).
-    let printer = field(
-        p,
-        t("form-printer"),
-        Input::Printer,
-        &f.printer,
-        &f.hint(Input::Printer),
-        None,
-        false,
+    let printer = marked(
+        field(
+            p,
+            t("form-printer"),
+            Input::Printer,
+            &f.printer,
+            &f.hint(Input::Printer),
+            None,
+            false,
+        ),
+        mark(Field::Printer),
     );
     if is_recipe {
         body = body.push(printer);
@@ -844,6 +868,13 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
             .spacing(theme::S4),
         );
     }
+    if is_log && let Some(name) = &f.slicer_printer_hint {
+        body = body.push(note_line(
+            Icon::Info,
+            p.n.ink_2,
+            t_args("form-sliced-for", &[("printer", Arg::str(name.clone()))]),
+        ));
+    }
     let printers = app.prints.printer_suggestions(&f.printer);
     if !printers.is_empty() && !f.printer.is_empty() || f.printer.is_empty() && !printers.is_empty()
     {
@@ -856,29 +887,35 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
     // them into one summary line: most prints follow the recipe, and the
     // outcome and notes are what the user came to write.
     if f.settings_folded() {
-        body = body.push(folded_settings(p, f));
+        body = body.push(folded_settings(p, f, &hints));
     } else {
         let mut settings = column![].spacing(theme::S5);
         // Material.
         settings = settings.push(
             row![
-                field(
-                    p,
-                    t("form-material"),
-                    Input::Material,
-                    &f.material,
-                    &f.hint(Input::Material),
-                    None,
-                    false
+                marked(
+                    field(
+                        p,
+                        t("form-material"),
+                        Input::Material,
+                        &f.material,
+                        &f.hint(Input::Material),
+                        None,
+                        false
+                    ),
+                    mark(Field::Material),
                 ),
-                field(
-                    p,
-                    t("form-filament"),
-                    Input::Filament,
-                    &f.filament,
-                    &f.hint(Input::Filament),
-                    None,
-                    false
+                marked(
+                    field(
+                        p,
+                        t("form-filament"),
+                        Input::Filament,
+                        &f.filament,
+                        &f.hint(Input::Filament),
+                        None,
+                        false
+                    ),
+                    mark(Field::Filament),
                 ),
             ]
             .spacing(theme::S4),
@@ -895,64 +932,82 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         // Numbers.
         settings = settings.push(
             row![
-                field(
-                    p,
-                    t("form-layer"),
-                    Input::Layer,
-                    &f.layer,
-                    &f.hint(Input::Layer),
-                    Some("mm"),
-                    has_error(f, Field::Layer)
+                marked(
+                    field(
+                        p,
+                        t("form-layer"),
+                        Input::Layer,
+                        &f.layer,
+                        &f.hint(Input::Layer),
+                        Some("mm"),
+                        has_error(f, Field::Layer)
+                    ),
+                    mark(Field::Layer),
                 ),
-                field(
-                    p,
-                    t("form-nozzle"),
-                    Input::Nozzle,
-                    &f.nozzle,
-                    &f.hint(Input::Nozzle),
-                    Some("mm"),
-                    has_error(f, Field::Nozzle)
+                marked(
+                    field(
+                        p,
+                        t("form-nozzle"),
+                        Input::Nozzle,
+                        &f.nozzle,
+                        &f.hint(Input::Nozzle),
+                        Some("mm"),
+                        has_error(f, Field::Nozzle)
+                    ),
+                    mark(Field::Nozzle),
                 ),
-                field(
-                    p,
-                    t("form-infill"),
-                    Input::Infill,
-                    &f.infill,
-                    &f.hint(Input::Infill),
-                    Some("%"),
-                    has_error(f, Field::Infill)
+                marked(
+                    field(
+                        p,
+                        t("form-infill"),
+                        Input::Infill,
+                        &f.infill,
+                        &f.hint(Input::Infill),
+                        Some("%"),
+                        has_error(f, Field::Infill)
+                    ),
+                    mark(Field::Infill),
                 ),
             ]
             .spacing(theme::S4),
         );
         settings = settings.push(
             row![
-                field(
-                    p,
-                    t("form-bed"),
-                    Input::Bed,
-                    &f.bed,
-                    &f.hint(Input::Bed),
-                    Some("°C"),
-                    has_error(f, Field::Bed)
+                marked(
+                    field(
+                        p,
+                        t("form-bed"),
+                        Input::Bed,
+                        &f.bed,
+                        &f.hint(Input::Bed),
+                        Some("°C"),
+                        has_error(f, Field::Bed)
+                    ),
+                    mark(Field::Bed),
                 ),
-                field(
-                    p,
-                    t("form-hotend"),
-                    Input::Hotend,
-                    &f.hotend,
-                    &f.hint(Input::Hotend),
-                    Some("°C"),
-                    has_error(f, Field::Hotend)
+                marked(
+                    field(
+                        p,
+                        t("form-hotend"),
+                        Input::Hotend,
+                        &f.hotend,
+                        &f.hint(Input::Hotend),
+                        Some("°C"),
+                        has_error(f, Field::Hotend)
+                    ),
+                    mark(Field::Hotend),
                 ),
-                field(
-                    p,
-                    t("form-walls"),
-                    Input::Walls,
-                    &f.walls,
-                    &f.hint(Input::Walls),
-                    None,
-                    has_error(f, Field::Walls)
+                marked(
+                    field(
+                        p,
+                        t("form-walls"),
+                        Input::Walls,
+                        &f.walls,
+                        &f.hint(Input::Walls),
+                        None,
+                        has_error(f, Field::Walls)
+                    ),
+                    mark(Field::Walls),
                 ),
             ]
             .spacing(theme::S4),
@@ -966,9 +1021,7 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         };
         settings = settings.push(
             column![
-                text(t("form-supports"))
-                    .size(theme::SIZE_DATA)
-                    .color(p.n.ink_2),
+                label_with_mark(p, t("form-supports"), mark(Field::Supports)),
                 segmented(
                     p,
                     &[
@@ -985,9 +1038,7 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         );
         settings = settings.push(
             column![
-                text(t("form-adhesion"))
-                    .size(theme::SIZE_DATA)
-                    .color(p.n.ink_2),
+                label_with_mark(p, t("form-adhesion"), mark(Field::Adhesion)),
                 segmented(
                     p,
                     &[
@@ -1427,38 +1478,295 @@ pub fn form_foot<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Me
     .into()
 }
 
+/// A small icon and caption: a mark or hint under a field.
+fn note_line<'a>(icon: Icon, color: Color, words: String) -> Element<'a, Message> {
+    row![
+        icons::icon(icon, theme::ICON_CHIP, color),
+        text(words).size(theme::SIZE_DATA).color(color),
+    ]
+    .spacing(theme::S2)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// "recipe says 0.20 mm" (warning colour when the recipe requires the
+/// field) or "from slicer", for a field the sliced file filled.
+fn slicer_mark<'a>(
+    p: Palette,
+    f: &LogForm,
+    field: Field,
+    hints: &[(Field, String, bool)],
+) -> Option<Element<'a, Message>> {
+    if let Some((_, value, required)) = hints.iter().find(|h| h.0 == field) {
+        let (icon, color) = if *required {
+            (Icon::Alert, p.status.partial)
+        } else {
+            (Icon::Info, p.n.ink_2)
+        };
+        let words = t_args("form-recipe-says", &[("value", Arg::str(value.clone()))]);
+        return Some(note_line(icon, color, words));
+    }
+    f.from_slicer
+        .contains(&field)
+        .then(|| note_line(Icon::Layers, p.n.ink_3, t("form-from-slicer")))
+}
+
+/// A field with its mark under it.
+fn marked<'a>(
+    field: Element<'a, Message>,
+    mark: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    match mark {
+        Some(m) => column![field, m]
+            .spacing(theme::S1)
+            .width(Length::Fill)
+            .into(),
+        None => field,
+    }
+}
+
+/// A field label with its mark at the end of the line.
+fn label_with_mark<'a>(
+    p: Palette,
+    label: String,
+    mark: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut r = row![
+        text(label)
+            .size(theme::SIZE_DATA)
+            .color(p.n.ink_2)
+            .width(Length::Fill)
+    ]
+    .spacing(theme::S3)
+    .align_y(Alignment::Center);
+    if let Some(m) = mark {
+        r = r.push(m);
+    }
+    r.into()
+}
+
+/// The translated name of a settings field.
+fn field_name(field: Field) -> String {
+    t(match field {
+        Field::Printer => "form-printer",
+        Field::Material => "form-material",
+        Field::Filament => "form-filament",
+        Field::Layer => "form-layer",
+        Field::Nozzle => "form-nozzle",
+        Field::Bed => "form-bed",
+        Field::Hotend => "form-hotend",
+        Field::Infill => "form-infill",
+        Field::Walls => "form-walls",
+        Field::Supports => "form-supports",
+        Field::Adhesion => "form-adhesion",
+        _ => "form-notes",
+    })
+}
+
+/// A choice in the Sliced file pick.
+#[derive(Clone, Debug, PartialEq)]
+enum SlicedPick {
+    /// A file, with its label ("Benchy.gcode.3mf · 2 days ago").
+    File(SourcePath, String),
+    Choose,
+    Off,
+}
+
+impl std::fmt::Display for SlicedPick {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SlicedPick::File(_, label) => out.write_str(label),
+            SlicedPick::Choose => out.write_str(&t("form-sliced-choose")),
+            SlicedPick::Off => out.write_str(&t("form-sliced-none")),
+        }
+    }
+}
+
+/// A plate in the Plate pick: its number, and its name when it has one.
+#[derive(Clone, Debug, PartialEq)]
+struct PlatePick(u32, String);
+
+impl std::fmt::Display for PlatePick {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.1)
+    }
+}
+
+/// The Sliced file row at the top of a new log: the file (and plate)
+/// the settings, time and grams come from, and what it says.
+fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
+    let now = crate::format::now_ms();
+    let mut picks: Vec<SlicedPick> = f
+        .sliced
+        .iter()
+        .map(|s| {
+            let label = match s.path {
+                SourcePath::Library(..) => {
+                    format!("{} · {}", s.file_name, crate::sync_ui::ago(s.mtime_ms, now))
+                }
+                SourcePath::External(_) => s.file_name.clone(),
+            };
+            SlicedPick::File(s.path.clone(), label)
+        })
+        .collect();
+    let selected = match &f.choice {
+        Some(c) => picks
+            .iter()
+            .find(|x| matches!(x, SlicedPick::File(path, _) if *path == c.source))
+            .cloned(),
+        None => Some(SlicedPick::Off),
+    };
+    picks.push(SlicedPick::Choose);
+    picks.push(SlicedPick::Off);
+    let file_pick = pick_list(picks, selected, |x| match x {
+        SlicedPick::File(source, _) => pr(Pr::PickSliced(Some(SlicedChoice {
+            source,
+            plate: None,
+        }))),
+        SlicedPick::Choose => pr(Pr::ChooseSlicedFile),
+        SlicedPick::Off => pr(Pr::PickSliced(None)),
+    })
+    .width(Length::Fill)
+    .text_size(theme::SIZE_BODY)
+    .padding([5.0, theme::S4])
+    .style(move |_, st| p.pick(st))
+    .menu_style(move |_| p.pick_menu());
+    let mut line = row![
+        column![
+            text(t("form-sliced-file"))
+                .size(theme::SIZE_DATA)
+                .color(p.n.ink_2),
+            file_pick,
+        ]
+        .spacing(theme::S1)
+        .width(Length::Fill)
+    ]
+    .spacing(theme::S4);
+    if let (Some(read), Some(c)) = (&f.sliced_read, &f.choice)
+        && read.plates.len() > 1
+    {
+        let plates: Vec<PlatePick> = read
+            .plates
+            .iter()
+            .map(|pl| {
+                let label = match pl.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(name) => format!("{} · {name}", pl.index),
+                    None => pl.index.to_string(),
+                };
+                PlatePick(pl.index, label)
+            })
+            .collect();
+        let shown = crate::log_form::chosen_plate(read).map(|pl| pl.index);
+        let selected = plates.iter().find(|x| Some(x.0) == shown).cloned();
+        let source = c.source.clone();
+        line = line.push(
+            column![
+                text(t("form-sliced-plate"))
+                    .size(theme::SIZE_DATA)
+                    .color(p.n.ink_2),
+                pick_list(plates, selected, move |x: PlatePick| {
+                    pr(Pr::PickSliced(Some(SlicedChoice {
+                        source: source.clone(),
+                        plate: Some(x.0),
+                    })))
+                })
+                .width(Length::Fill)
+                .text_size(theme::SIZE_BODY)
+                .padding([5.0, theme::S4])
+                .style(move |_, st| p.pick(st))
+                .menu_style(move |_| p.pick_menu()),
+            ]
+            .spacing(theme::S1)
+            .width(96),
+        );
+    }
+    let mut col = column![line].spacing(theme::S1);
+    if f.choice.is_some() {
+        let caption = if f.sliced_failed {
+            Some(t("form-sliced-unreadable"))
+        } else {
+            f.sliced_read.as_ref().map(crate::log_form::sliced_summary)
+        };
+        if let Some(c) = caption {
+            col = col.push(text(c).size(theme::SIZE_CAPTION).color(p.n.ink_3));
+        }
+        if let Some(at) = f.sliced_stale() {
+            col = col.push(note_line(
+                Icon::Recent,
+                p.n.ink_2,
+                t_args("form-sliced-stale", &[("date", Arg::str(date(at)))]),
+            ));
+        }
+    }
+    col.into()
+}
+
 /// One line standing in for the settings of a log filled in from the
-/// recipe: what will be saved, and a way to change it.
-fn folded_settings<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
+/// recipe or a sliced file: what will be saved, where it came from, how
+/// it differs from the recipe, and a way to change it.
+fn folded_settings<'a>(
+    p: Palette,
+    f: &'a LogForm,
+    hints: &[(Field, String, bool)],
+) -> Element<'a, Message> {
     let summary = f
         .settings()
         .map(|s| setting_chips(p, &s, None))
         .unwrap_or_else(|_| Space::new().into());
-    button(
-        column![
-            row![
-                icons::icon(Icon::Sparkle, theme::ICON_DENSE, p.t.accent_ink),
-                text(t("form-settings-folded"))
-                    .size(theme::SIZE_CAPTION)
-                    .color(p.n.ink_2)
-                    .width(Length::Fill),
-                text(t("form-settings-change"))
-                    .size(theme::SIZE_CAPTION)
-                    .font(theme::FONT_MEDIUM)
-                    .color(p.n.ink),
-                icons::icon(Icon::ChevronDown, theme::ICON_DENSE, p.n.ink_2),
-            ]
-            .spacing(theme::S3)
-            .align_y(Alignment::Center),
-            summary,
+    let heading = if f.from_slicer.is_empty() {
+        t("form-settings-folded")
+    } else {
+        t("form-settings-folded-slicer")
+    };
+    let mut marks = row![].spacing(theme::S4);
+    if !f.from_slicer.is_empty() {
+        marks = marks.push(note_line(Icon::Layers, p.n.ink_3, t("form-from-slicer")));
+    }
+    for (field, value, required) in hints {
+        let (icon, color) = if *required {
+            (Icon::Alert, p.status.partial)
+        } else {
+            (Icon::Info, p.n.ink_2)
+        };
+        marks = marks.push(note_line(
+            icon,
+            color,
+            t_args(
+                "form-recipe-says-field",
+                &[
+                    ("field", Arg::str(field_name(*field))),
+                    ("value", Arg::str(value.clone())),
+                ],
+            ),
+        ));
+    }
+    let mut inner = column![
+        row![
+            icons::icon(Icon::Sparkle, theme::ICON_DENSE, p.t.accent_ink),
+            text(heading)
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_2)
+                .width(Length::Fill),
+            text(t("form-settings-change"))
+                .size(theme::SIZE_CAPTION)
+                .font(theme::FONT_MEDIUM)
+                .color(p.n.ink),
+            icons::icon(Icon::ChevronDown, theme::ICON_DENSE, p.n.ink_2),
         ]
-        .spacing(theme::S3),
-    )
-    .width(Length::Fill)
-    .padding([theme::S4, theme::S4])
-    .style(move |_, status| p.button_secondary(status))
-    .on_press(pr(Pr::ShowSettings))
-    .into()
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+        summary,
+    ]
+    .spacing(theme::S3);
+    if !f.from_slicer.is_empty() || !hints.is_empty() {
+        inner = inner.push(marks.wrap().vertical_spacing(theme::S2));
+    }
+    button(inner)
+        .width(Length::Fill)
+        .padding([theme::S4, theme::S4])
+        .style(move |_, status| p.button_secondary(status))
+        .on_press(pr(Pr::ShowSettings))
+        .into()
 }
 
 /// "Takes one off the queue (2 of 4 left)" with its switch: on for a

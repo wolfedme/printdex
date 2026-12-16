@@ -8,9 +8,10 @@ use iced::widget::text_editor;
 use printdex_core::model_data::{self, Range};
 use printdex_core::{
     Adhesion, Attempt, AttemptId, AttemptResult, CoreError, FilamentId, Material, NewAttempt,
-    PartOverride, PrefillRow, PrintSettings, QueueLine, Recipe, RecipeNote, SpoolId, SpoolUse,
-    Supports,
+    PartOverride, PrefillRow, PrintSettings, QueueLine, Recipe, RecipeNote, SlicedChoice,
+    SlicedRef, SlicedSource, SourcePath, SpoolId, SpoolUse, Supports,
 };
+use printdex_mesh::{AdhesionRead, PlateInfo, SlicedSettings, Slicer, SupportsRead};
 
 use crate::i18n::{Arg, t, t_args};
 
@@ -25,21 +26,57 @@ pub enum FormMode {
     Recipe,
 }
 
-/// A field that can be wrong.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A field of the form: one that can be wrong, typed in, or filled from
+/// a sliced file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Field {
     Date,
+    Printer,
+    Material,
+    Filament,
     Layer,
     Nozzle,
     Bed,
     Hotend,
     Infill,
     Walls,
+    Supports,
+    Adhesion,
     Duration,
     Outcome,
     Text,
     Spools,
 }
+
+/// Settings fields a sliced file can fill (the printer is apart: it is
+/// matched against the user's printers).
+const SLICED_FIELDS: [Field; 10] = [
+    Field::Material,
+    Field::Filament,
+    Field::Layer,
+    Field::Nozzle,
+    Field::Bed,
+    Field::Hotend,
+    Field::Infill,
+    Field::Walls,
+    Field::Supports,
+    Field::Adhesion,
+];
+
+/// Fields a "recipe says X" hint can be about, in the order shown. The
+/// filament's brand text is left out: it rarely matches a slicer preset's
+/// name word for word.
+const HINT_FIELDS: [Field; 9] = [
+    Field::Material,
+    Field::Layer,
+    Field::Nozzle,
+    Field::Hotend,
+    Field::Bed,
+    Field::Infill,
+    Field::Walls,
+    Field::Supports,
+    Field::Adhesion,
+];
 
 /// One "Filament used" row: a spool and the grams this print took.
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +169,38 @@ pub struct LogForm {
     /// The user's own setting of the switch (made while Success was
     /// picked); it outlasts a detour through another outcome.
     queue_choice: Option<bool>,
+    /// Log: the model's sliced files, then any picked or dropped from
+    /// elsewhere.
+    pub sliced: Vec<SlicedSource>,
+    /// Log: the sliced file and plate the form fills from; `None` is
+    /// "None (use recipe)".
+    pub choice: Option<SlicedChoice>,
+    /// What `choice` read as, once read.
+    pub sliced_read: Option<SlicedSettings>,
+    /// `choice` could not be read.
+    pub sliced_failed: bool,
+    /// The model's sliced files were listed once (a reopened draft keeps
+    /// its pick).
+    pub sliced_loaded: bool,
+    /// Fields whose value came from the sliced file.
+    pub from_slicer: BTreeSet<Field>,
+    /// Fields the user typed in or picked: a sliced file never fills them.
+    pub touched: BTreeSet<Field>,
+    /// The slicer's printer name when it matched none of the user's
+    /// printers ("sliced for Bambu Lab X1 Carbon").
+    pub slicer_printer_hint: Option<String>,
+    /// When the model was last printed (unix ms), for the stale caption.
+    pub last_print_ms: Option<i64>,
+    /// File names of the model's parts.
+    pub part_names: Vec<String>,
+    /// The parts being logged; empty is the whole model.
+    pub log_parts: Vec<String>,
+    /// `log_parts` came from the sliced plate.
+    parts_from_slicer: bool,
+    /// The printer the log started with (recipe or last print).
+    base_printer: String,
+    /// Whether the recipe filled the settings, apart from a sliced file.
+    recipe_prefilled: bool,
 }
 
 /// `0.2` → `"0.20"` for layer heights, `"0.4"` for nozzles: short and exact.
@@ -341,6 +410,20 @@ impl LogForm {
             queue: None,
             queue_on: false,
             queue_choice: None,
+            sliced: Vec::new(),
+            choice: None,
+            sliced_read: None,
+            sliced_failed: false,
+            sliced_loaded: false,
+            from_slicer: BTreeSet::new(),
+            touched: BTreeSet::new(),
+            slicer_printer_hint: None,
+            last_print_ms: None,
+            part_names: Vec::new(),
+            log_parts: Vec::new(),
+            parts_from_slicer: false,
+            base_printer: String::new(),
+            recipe_prefilled: false,
         }
     }
 
@@ -411,6 +494,8 @@ impl LogForm {
                 .or_else(|| last_printer.map(str::to_owned))
                 .unwrap_or_default();
         }
+        f.base_printer = f.printer.clone();
+        f.recipe_prefilled = f.prefilled;
         f
     }
 
@@ -448,10 +533,14 @@ impl LogForm {
         f
     }
 
-    /// Starts an empty duration of a new log from the slicer's estimate or
-    /// the model's last print.
+    /// Starts the duration of a new log from the slicer's estimate or the
+    /// model's last print: when it is empty, or still the earlier
+    /// estimate (another sliced file or plate was picked). A time the
+    /// user typed stays.
     pub fn apply_duration(&mut self, est: Option<(u32, printdex_core::DurationSource)>) {
-        if self.mode != FormMode::Log || !self.duration.trim().is_empty() {
+        if self.mode != FormMode::Log
+            || (!self.duration.trim().is_empty() && self.duration_from.is_none())
+        {
             return;
         }
         if let Some((min, from)) = est {
@@ -703,10 +792,10 @@ impl LogForm {
             settings: self.settings()?,
             duration_min: self.duration_min()?,
             notes: self.notes_text(),
-            parts: Vec::new(),
+            parts: self.log_parts.clone(),
             spools: self.spool_uses()?,
             queue_count: self.queue_on,
-            sliced_from: None,
+            sliced_from: self.sliced_ref(),
         })
     }
 
@@ -760,6 +849,524 @@ impl LogForm {
             return Ok(None);
         }
         Ok(Some(r))
+    }
+}
+
+// ---------------------------------------------------------------------
+// Slicer prefill (slicer prefill spec §9)
+// ---------------------------------------------------------------------
+
+/// The sliced file to start a log with, from `sources` listed newest
+/// first: the newest, and whether it is stale (sliced no later than the
+/// model's last print, so it may be a file already logged).
+pub fn preselect(sources: &[SlicedSource], last_print_ms: Option<i64>) -> Option<(usize, bool)> {
+    let newest = sources.first()?;
+    Some((0, last_print_ms.is_some_and(|at| newest.mtime_ms <= at)))
+}
+
+/// The sliced kind of a file by its name, for a dropped or chosen file:
+/// `.gcode`, `.gcode.3mf`, or a `.3mf` project (its content says whether
+/// it is sliced).
+pub fn sliced_file_kind(path: &std::path::Path) -> Option<printdex_mesh::SlicedKind> {
+    let name = path.file_name()?.to_str()?;
+    printdex_mesh::sliced_kind(name).or_else(|| {
+        name.to_ascii_lowercase()
+            .ends_with(".3mf")
+            .then_some(printdex_mesh::SlicedKind::ProjectThreeMf)
+    })
+}
+
+/// A file from outside the libraries as a sliced source.
+pub fn external_source(path: PathBuf) -> Option<SlicedSource> {
+    let kind = sliced_file_kind(&path)?;
+    let file_name = path.file_name()?.to_string_lossy().into_owned();
+    Some(SlicedSource {
+        path: SourcePath::External(path),
+        file_name,
+        kind,
+        mtime_ms: 0,
+        info: None,
+    })
+}
+
+/// The plate a read describes, or its first.
+pub fn chosen_plate(s: &SlicedSettings) -> Option<&PlateInfo> {
+    s.plates
+        .iter()
+        .find(|p| Some(p.index) == s.plate)
+        .or_else(|| s.plates.first())
+}
+
+/// Lower case, without the last extension: "Lid.STL" → "lid".
+fn stem(name: &str) -> String {
+    let lower = name.to_lowercase();
+    match lower.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
+        _ => lower,
+    }
+}
+
+/// The parts a plate's objects stand for, by file name or stem (case
+/// ignored), in the model's order; empty when they are every part. `None`
+/// when an object matches no part, or the plate names none.
+pub fn plate_parts(objects: &[String], parts: &[String]) -> Option<Vec<String>> {
+    if objects.is_empty() || parts.is_empty() {
+        return None;
+    }
+    let mut picked = vec![false; parts.len()];
+    for o in objects {
+        let (o_lower, o_stem) = (o.to_lowercase(), stem(o));
+        let i = parts
+            .iter()
+            .position(|p| p.to_lowercase() == o_lower || stem(p) == o_stem || stem(p) == o_lower)?;
+        if let Some(slot) = picked.get_mut(i) {
+            *slot = true;
+        }
+    }
+    if picked.iter().all(|p| *p) {
+        return Some(Vec::new());
+    }
+    Some(
+        parts
+            .iter()
+            .zip(&picked)
+            .filter(|(_, on)| **on)
+            .map(|(p, _)| p.clone())
+            .collect(),
+    )
+}
+
+/// A sliced read as print settings (the fields the form shows).
+fn sliced_print_settings(s: &SlicedSettings) -> PrintSettings {
+    PrintSettings {
+        material: s.material.as_deref().and_then(Material::parse),
+        filament: s.filament.as_deref().and_then(opt),
+        nozzle_mm: s.nozzle_mm,
+        layer_mm: s.layer_mm,
+        infill_pct: s.infill_pct,
+        walls: s.walls,
+        supports: s.supports.map(|r| match r {
+            SupportsRead::None => Supports::None,
+            SupportsRead::Normal => Supports::Normal,
+            SupportsRead::Tree => Supports::Tree,
+        }),
+        adhesion: s.adhesion.map(|r| match r {
+            AdhesionRead::None => Adhesion::None,
+            AdhesionRead::Skirt => Adhesion::Skirt,
+            AdhesionRead::Brim => Adhesion::Brim,
+            AdhesionRead::Raft => Adhesion::Raft,
+        }),
+        nozzle_temp: s.nozzle_temp,
+        bed_temp: s.bed_temp,
+        ..PrintSettings::default()
+    }
+}
+
+/// The text the form shows for `field` of `s` (text fields only).
+fn field_text(s: &PrintSettings, field: Field) -> Option<String> {
+    let v = match field {
+        Field::Material => s.material.as_ref().map(|m| m.label().to_owned()),
+        Field::Filament => s.filament.clone(),
+        Field::Layer => s.layer_mm.map(|v| num(Some(v), 2)),
+        Field::Nozzle => s.nozzle_mm.map(|v| num(Some(v), 1)),
+        Field::Bed => s.bed_temp.map(|v| v.to_string()),
+        Field::Hotend => s.nozzle_temp.map(|v| v.to_string()),
+        Field::Infill => s.infill_pct.map(|v| v.to_string()),
+        Field::Walls => s.walls.map(|v| v.to_string()),
+        _ => None,
+    };
+    v.filter(|v| !v.is_empty())
+}
+
+/// The settings fields `s` sets.
+fn fields_set(s: &PrintSettings) -> BTreeSet<Field> {
+    SLICED_FIELDS
+        .into_iter()
+        .filter(|f| match f {
+            Field::Supports => s.supports.is_some(),
+            Field::Adhesion => s.adhesion.is_some(),
+            f => field_text(s, *f).is_some(),
+        })
+        .collect()
+}
+
+/// `part`'s settings over the whole model's.
+fn overlay(model: &PrintSettings, part: &PrintSettings) -> PrintSettings {
+    PrintSettings {
+        material: part.material.clone().or_else(|| model.material.clone()),
+        filament: part.filament.clone().or_else(|| model.filament.clone()),
+        nozzle_mm: part.nozzle_mm.or(model.nozzle_mm),
+        layer_mm: part.layer_mm.or(model.layer_mm),
+        infill_pct: part.infill_pct.or(model.infill_pct),
+        walls: part.walls.or(model.walls),
+        supports: part.supports.or(model.supports),
+        supports_where: part
+            .supports_where
+            .clone()
+            .or_else(|| model.supports_where.clone()),
+        adhesion: part.adhesion.or(model.adhesion),
+        nozzle_temp: part.nozzle_temp.or(model.nozzle_temp),
+        bed_temp: part.bed_temp.or(model.bed_temp),
+        orientation: part
+            .orientation
+            .clone()
+            .or_else(|| model.orientation.clone()),
+        printer: part.printer.clone().or_else(|| model.printer.clone()),
+        custom: model.custom.clone(),
+    }
+}
+
+/// The recipe settings for logging `parts` (empty: the whole model), and
+/// the fields not to compare: a part's override when the parts logged
+/// share one, else the whole model's settings, leaving out every field
+/// one of those parts overrides (they disagree, so no hint can be right).
+fn recipe_basis(recipe: &Recipe, parts: &[String]) -> (PrintSettings, BTreeSet<Field>) {
+    let model = &recipe.settings;
+    if parts.is_empty() {
+        return (model.clone(), BTreeSet::new());
+    }
+    let overrides: Vec<Option<&PrintSettings>> = parts
+        .iter()
+        .map(|p| {
+            recipe
+                .parts
+                .iter()
+                .find(|o| &o.part == p)
+                .map(|o| &o.settings)
+        })
+        .collect();
+    let first = overrides.first().copied().flatten();
+    if overrides.iter().all(|o| *o == first) {
+        return match first {
+            Some(o) => (overlay(model, o), BTreeSet::new()),
+            None => (model.clone(), BTreeSet::new()),
+        };
+    }
+    let skip = overrides
+        .iter()
+        .flatten()
+        .flat_map(|o| fields_set(o))
+        .collect();
+    (model.clone(), skip)
+}
+
+/// "0.20 mm", "240 °C", "Tree": a recipe value as a hint shows it.
+fn hint_value(s: &PrintSettings, field: Field) -> Option<String> {
+    match field {
+        Field::Material => s.material.as_ref().map(|m| m.label().to_owned()),
+        Field::Layer => s.layer_mm.map(|v| format!("{v:.2} mm")),
+        Field::Nozzle => s.nozzle_mm.map(|v| format!("{v} mm")),
+        Field::Hotend => s.nozzle_temp.map(|v| format!("{v} °C")),
+        Field::Bed => s.bed_temp.map(|v| format!("{v} °C")),
+        Field::Infill => s.infill_pct.map(|v| format!("{v} %")),
+        Field::Walls => s.walls.map(|v| v.to_string()),
+        Field::Supports => s.supports.map(|v| {
+            t(match v {
+                Supports::None => "supports-none",
+                Supports::Normal => "supports-normal",
+                Supports::Tree => "supports-tree",
+            })
+        }),
+        Field::Adhesion => s.adhesion.map(|v| {
+            t(match v {
+                Adhesion::None => "adhesion-none",
+                Adhesion::Skirt => "adhesion-skirt",
+                Adhesion::Brim => "adhesion-brim",
+                Adhesion::Raft => "adhesion-raft",
+            })
+        }),
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` hold the same value for `field`.
+fn same_value(a: &PrintSettings, b: &PrintSettings, field: Field) -> bool {
+    let close = |x: Option<f32>, y: Option<f32>| match (x, y) {
+        (Some(x), Some(y)) => (x - y).abs() < 1e-3,
+        (x, y) => x == y,
+    };
+    match field {
+        Field::Material => a.material == b.material,
+        Field::Layer => close(a.layer_mm, b.layer_mm),
+        Field::Nozzle => close(a.nozzle_mm, b.nozzle_mm),
+        Field::Hotend => a.nozzle_temp == b.nozzle_temp,
+        Field::Bed => a.bed_temp == b.bed_temp,
+        Field::Infill => a.infill_pct == b.infill_pct,
+        Field::Walls => a.walls == b.walls,
+        Field::Supports => a.supports == b.supports,
+        Field::Adhesion => a.adhesion == b.adhesion,
+        _ => true,
+    }
+}
+
+/// The recipe's stored name of a field it can require.
+fn required_key(field: Field) -> Option<&'static str> {
+    Some(match field {
+        Field::Material => "material",
+        Field::Nozzle => "nozzle_mm",
+        Field::Layer => "layer_mm",
+        Field::Bed => "bed_temp",
+        Field::Hotend => "nozzle_temp",
+        Field::Supports => "supports",
+        _ => return None,
+    })
+}
+
+/// "Bambu Studio 1.9" from version "01.09.05.52": major and minor
+/// without leading zeros; a version in another shape stays as written.
+pub fn slicer_label(slicer: &(Slicer, String)) -> String {
+    let name = match slicer.0 {
+        Slicer::BambuStudio => "Bambu Studio",
+        Slicer::OrcaSlicer => "OrcaSlicer",
+    };
+    let mut parts = slicer.1.trim().split('.');
+    let short = match (
+        parts.next().and_then(|v| v.parse::<u32>().ok()),
+        parts.next().and_then(|v| v.parse::<u32>().ok()),
+    ) {
+        (Some(major), Some(minor)) => format!("{major}.{minor}"),
+        _ => slicer.1.trim().to_owned(),
+    };
+    if short.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} {short}")
+    }
+}
+
+/// The caption under the Sliced file pick: "from Bambu Studio 1.9 ·
+/// 1 h 12 m · 14 g", for the plate the read describes.
+pub fn sliced_summary(s: &SlicedSettings) -> String {
+    if s.is_empty() {
+        return t("form-sliced-nothing");
+    }
+    let mut bits: Vec<String> = Vec::new();
+    if let Some(slicer) = &s.slicer {
+        bits.push(t_args(
+            "form-sliced-from",
+            &[("slicer", Arg::str(slicer_label(slicer)))],
+        ));
+    }
+    if let Some(plate) = chosen_plate(s) {
+        if let Some(secs) = plate.seconds.filter(|s| *s > 0) {
+            let min = u32::try_from(secs.div_ceil(60)).unwrap_or(u32::MAX);
+            bits.push(format_duration(min));
+        }
+        let grams: f32 = plate.filaments.iter().map(|f| f.grams).sum();
+        if grams > 0.0 {
+            bits.push(format!("{} g", crate::format::to_u32(grams.round())));
+        }
+    }
+    if bits.is_empty() {
+        return t("form-sliced-nothing");
+    }
+    bits.join(" · ")
+}
+
+impl LogForm {
+    /// The user typed in or picked `field`: a sliced file leaves it, and
+    /// it is no longer marked as from the slicer.
+    pub fn touch(&mut self, field: Field) {
+        self.touched.insert(field);
+        self.from_slicer.remove(&field);
+    }
+
+    /// The field an input edits, for [`LogForm::touch`].
+    pub fn input_field(input: crate::prints::Input) -> Option<Field> {
+        use crate::prints::Input;
+        Some(match input {
+            Input::Printer => Field::Printer,
+            Input::Material => Field::Material,
+            Input::Filament => Field::Filament,
+            Input::Layer => Field::Layer,
+            Input::Nozzle => Field::Nozzle,
+            Input::Bed => Field::Bed,
+            Input::Hotend => Field::Hotend,
+            Input::Infill => Field::Infill,
+            Input::Walls => Field::Walls,
+            Input::Date => Field::Date,
+            Input::Duration => Field::Duration,
+            Input::NewNote => return None,
+        })
+    }
+
+    fn text_slot(&mut self, field: Field) -> Option<&mut String> {
+        Some(match field {
+            Field::Material => &mut self.material,
+            Field::Filament => &mut self.filament,
+            Field::Layer => &mut self.layer,
+            Field::Nozzle => &mut self.nozzle,
+            Field::Bed => &mut self.bed,
+            Field::Hotend => &mut self.hotend,
+            Field::Infill => &mut self.infill,
+            Field::Walls => &mut self.walls,
+            _ => return None,
+        })
+    }
+
+    /// Fills the fields the user hasn't touched from a sliced file read:
+    /// a value the file has takes the place of the recipe's, and a field
+    /// an earlier file filled but this one doesn't say goes back to the
+    /// recipe's value. `printer` is the user's printer the file's printer
+    /// stands for, when exactly one does; else the printer stays and the
+    /// slicer's name shows as a hint. A plate whose objects all map onto
+    /// parts logs those parts. Log only.
+    pub fn apply_sliced(
+        &mut self,
+        s: &SlicedSettings,
+        recipe: Option<&Recipe>,
+        printer: Option<String>,
+    ) {
+        if self.mode != FormMode::Log {
+            return;
+        }
+        match chosen_plate(s).and_then(|p| plate_parts(&p.objects, &self.part_names)) {
+            Some(parts) => {
+                self.log_parts = parts;
+                self.parts_from_slicer = true;
+            }
+            None if self.parts_from_slicer => {
+                self.log_parts.clear();
+                self.parts_from_slicer = false;
+            }
+            None => {}
+        }
+        let basis = recipe
+            .map(|r| recipe_basis(r, &self.log_parts).0)
+            .unwrap_or_default();
+        let read = sliced_print_settings(s);
+        for field in SLICED_FIELDS {
+            if self.touched.contains(&field) {
+                continue;
+            }
+            let filled = match field {
+                Field::Supports => {
+                    let (has, v) = (read.supports.is_some(), read.supports.or(basis.supports));
+                    if has || self.from_slicer.contains(&field) {
+                        self.supports = v;
+                    }
+                    has
+                }
+                Field::Adhesion => {
+                    let (has, v) = (read.adhesion.is_some(), read.adhesion.or(basis.adhesion));
+                    if has || self.from_slicer.contains(&field) {
+                        self.adhesion = v;
+                    }
+                    has
+                }
+                _ => {
+                    let v = field_text(&read, field);
+                    let has = v.is_some();
+                    let was = self.from_slicer.contains(&field);
+                    let fallback = field_text(&basis, field);
+                    if let Some(slot) = self.text_slot(field) {
+                        match v {
+                            Some(v) => *slot = v,
+                            None if was => *slot = fallback.unwrap_or_default(),
+                            None => {}
+                        }
+                    }
+                    has
+                }
+            };
+            if filled {
+                self.from_slicer.insert(field);
+            } else {
+                self.from_slicer.remove(&field);
+            }
+        }
+        let touched_printer = self.touched.contains(&Field::Printer);
+        match printer {
+            Some(name) => {
+                if !touched_printer {
+                    self.printer = name;
+                    self.from_slicer.insert(Field::Printer);
+                }
+                self.slicer_printer_hint = None;
+            }
+            None => {
+                if self.from_slicer.remove(&Field::Printer) && !touched_printer {
+                    self.printer = self.base_printer.clone();
+                }
+                self.slicer_printer_hint = s
+                    .printer
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned);
+            }
+        }
+        self.prefilled = self.recipe_prefilled || !self.from_slicer.is_empty();
+    }
+
+    /// "None (use recipe)": the fields the sliced file filled go back to
+    /// the recipe's values (typed fields stay), and the parts back to the
+    /// whole model.
+    pub fn clear_sliced(&mut self, recipe: Option<&Recipe>) {
+        self.apply_sliced(&SlicedSettings::default(), recipe, None);
+        self.choice = None;
+        self.sliced_read = None;
+        self.sliced_failed = false;
+    }
+
+    /// "recipe says X" for each field filled from the sliced file whose
+    /// value differs from the recipe's for the parts logged: the field,
+    /// the recipe's value as text, and whether the recipe requires it.
+    pub fn recipe_hints(&self, recipe: &Recipe) -> Vec<(Field, String, bool)> {
+        let Ok(now) = self.settings() else {
+            return Vec::new();
+        };
+        let (basis, skip) = recipe_basis(recipe, &self.log_parts);
+        HINT_FIELDS
+            .into_iter()
+            .filter(|f| self.from_slicer.contains(f) && !skip.contains(f))
+            .filter(|f| !same_value(&now, &basis, *f))
+            .filter_map(|f| {
+                let value = hint_value(&basis, f)?;
+                let required = required_key(f).is_some_and(|k| recipe.required.contains(k));
+                Some((f, value, required))
+            })
+            .collect()
+    }
+
+    /// The picked sliced source.
+    pub fn chosen_source(&self) -> Option<&SlicedSource> {
+        let c = self.choice.as_ref()?;
+        self.sliced.iter().find(|s| s.path == c.source)
+    }
+
+    /// When the picked library file was sliced, if that was no later
+    /// than the model's last print ("sliced 12 Mar").
+    pub fn sliced_stale(&self) -> Option<i64> {
+        let src = self.chosen_source()?;
+        let last = self.last_print_ms?;
+        (matches!(src.path, SourcePath::Library(..)) && src.mtime_ms <= last)
+            .then_some(src.mtime_ms)
+    }
+
+    /// Where the settings came from, for the attempt: the picked file,
+    /// once read and found to hold something.
+    fn sliced_ref(&self) -> Option<SlicedRef> {
+        let read = self.sliced_read.as_ref().filter(|s| !s.is_empty())?;
+        let src = self.chosen_source()?;
+        // A plate is only worth naming in a file with several.
+        let plate = if read.plates.len() > 1 {
+            read.plate
+                .or_else(|| self.choice.as_ref().and_then(|c| c.plate))
+        } else {
+            None
+        };
+        Some(SlicedRef {
+            file: src.file_name.clone(),
+            plate,
+            slicer: read.slicer.as_ref().map(|(sl, v)| {
+                let name = match sl {
+                    Slicer::BambuStudio => "Bambu Studio",
+                    Slicer::OrcaSlicer => "OrcaSlicer",
+                };
+                format!("{name} {}", v.trim()).trim().to_owned()
+            }),
+        })
     }
 }
 
@@ -1128,5 +1735,351 @@ mod tests {
         assert!(!f.updated(&counted).unwrap().queue_count);
         f.set_outcome(AttemptResult::Success);
         assert!(f.updated(&counted).unwrap().queue_count);
+    }
+
+    // ---- Slicer prefill (spec §9) ----
+
+    use printdex_core::{SlicedChoice, SlicedSource, SourcePath};
+    use printdex_mesh::{
+        AdhesionRead, FilamentUse, PlateInfo, SlicedKind, SlicedSettings, Slicer, SupportsRead,
+    };
+
+    fn source(name: &str, mtime_ms: i64) -> SlicedSource {
+        SlicedSource {
+            path: SourcePath::External(PathBuf::from(format!("/s/{name}"))),
+            file_name: name.into(),
+            kind: SlicedKind::GcodeThreeMf,
+            mtime_ms,
+            info: None,
+        }
+    }
+
+    fn plate(index: u32, objects: &[&str]) -> PlateInfo {
+        PlateInfo {
+            index,
+            name: None,
+            seconds: Some(4320),
+            filaments: vec![FilamentUse {
+                material: "PETG".into(),
+                color: None,
+                grams: 14.2,
+            }],
+            objects: objects.iter().map(|o| (*o).to_owned()).collect(),
+        }
+    }
+
+    fn sliced() -> SlicedSettings {
+        SlicedSettings {
+            slicer: Some((Slicer::BambuStudio, "01.09.05.52".into())),
+            printer: Some("Bambu Lab X1 Carbon".into()),
+            plates: vec![plate(1, &[])],
+            plate: Some(1),
+            layer_mm: Some(0.16),
+            nozzle_mm: Some(0.4),
+            nozzle_temp: Some(250),
+            bed_temp: Some(80),
+            infill_pct: Some(15),
+            walls: Some(3),
+            supports: Some(SupportsRead::Tree),
+            adhesion: Some(AdhesionRead::Brim),
+            material: Some("PETG".into()),
+            filament: Some("Bambu PETG HF".into()),
+        }
+    }
+
+    #[test]
+    fn preselects_newest_sliced_after_last_print() {
+        // Newest first, as the engine lists them.
+        let list = [source("new.gcode", 300), source("old.gcode", 100)];
+        assert_eq!(preselect(&list, Some(200)), Some((0, false)));
+        assert_eq!(preselect(&list, None), Some((0, false)));
+        // Every file is older than the last print: still the newest, but
+        // marked stale so the caption shows its date.
+        assert_eq!(preselect(&list, Some(500)), Some((0, true)));
+        assert_eq!(preselect(&[], Some(1)), None);
+    }
+
+    #[test]
+    fn apply_sliced_fills_untouched_only() {
+        let mut f = LogForm::log(Some(&recipe()), Some("Voron"));
+        f.layer = "0.28".into();
+        f.touch(Field::Layer);
+        f.apply_sliced(&sliced(), Some(&recipe()), None);
+        assert_eq!(f.layer, "0.28", "a typed field is never overwritten");
+        assert_eq!(f.nozzle, "0.4");
+        assert_eq!(f.hotend, "250");
+        assert_eq!(f.bed, "80");
+        assert_eq!(f.infill, "15");
+        assert_eq!(f.walls, "3");
+        assert_eq!(f.supports, Some(Supports::Tree));
+        assert_eq!(f.adhesion, Some(Adhesion::Brim));
+        assert_eq!(f.material, "PETG");
+        assert_eq!(f.filament, "Bambu PETG HF");
+        assert!(f.prefilled && f.settings_folded());
+        // Edit and recipe forms are never filled.
+        let mut r = LogForm::recipe(Some(&recipe()), &[]);
+        r.apply_sliced(&sliced(), Some(&recipe()), None);
+        assert_eq!(r.bed, "85");
+    }
+
+    #[test]
+    fn switching_source_keeps_typed_fields() {
+        let mut f = LogForm::log(Some(&recipe()), None);
+        f.apply_sliced(&sliced(), Some(&recipe()), None);
+        assert_eq!(f.layer, "0.16");
+        f.layer = "0.12".into();
+        f.touch(Field::Layer);
+        let other = SlicedSettings {
+            layer_mm: Some(0.28),
+            bed_temp: Some(70),
+            nozzle_temp: None,
+            ..sliced()
+        };
+        f.apply_sliced(&other, Some(&recipe()), None);
+        assert_eq!(f.layer, "0.12", "typed value stays");
+        assert_eq!(f.bed, "70", "untouched field refills");
+        // The new file doesn't say the hotend: back to the recipe's.
+        assert_eq!(f.hotend, "240");
+        assert!(!f.from_slicer.contains(&Field::Hotend));
+    }
+
+    #[test]
+    fn from_slicer_marks_follow_filled_fields() {
+        let mut f = LogForm::log(Some(&recipe()), None);
+        assert!(f.from_slicer.is_empty());
+        let partial = SlicedSettings {
+            layer_mm: Some(0.16),
+            bed_temp: Some(80),
+            ..SlicedSettings::default()
+        };
+        f.apply_sliced(&partial, Some(&recipe()), None);
+        assert_eq!(
+            f.from_slicer,
+            BTreeSet::from([Field::Layer, Field::Bed]),
+            "only what the file filled"
+        );
+        // Typing in a filled field takes its mark away.
+        f.bed = "90".into();
+        f.touch(Field::Bed);
+        assert_eq!(f.from_slicer, BTreeSet::from([Field::Layer]));
+    }
+
+    #[test]
+    fn recipe_hint_when_value_differs() {
+        let mut f = LogForm::log(Some(&recipe()), None);
+        f.apply_sliced(&sliced(), Some(&recipe()), None);
+        let hints = f.recipe_hints(&recipe());
+        // Layer 0.16 vs 0.20, bed 80 vs 85, hotend 250 vs 240; nozzle and
+        // material match; infill, walls, supports, adhesion aren't in the
+        // recipe.
+        assert_eq!(
+            hints,
+            vec![
+                (Field::Layer, "0.20 mm".to_owned(), false),
+                (Field::Hotend, "240 °C".to_owned(), false),
+                (Field::Bed, "85 °C".to_owned(), false),
+            ]
+        );
+        // A value the user typed is theirs: no hint.
+        f.bed = "70".into();
+        f.touch(Field::Bed);
+        assert!(!f.recipe_hints(&recipe()).iter().any(|h| h.0 == Field::Bed));
+    }
+
+    #[test]
+    fn required_field_hint_is_warning() {
+        let mut r = recipe();
+        r.required.insert("layer_mm".into());
+        let mut f = LogForm::log(Some(&r), None);
+        f.apply_sliced(&sliced(), Some(&r), None);
+        let hints = f.recipe_hints(&r);
+        assert!(hints.contains(&(Field::Layer, "0.20 mm".to_owned(), true)));
+        assert!(hints.contains(&(Field::Bed, "85 °C".to_owned(), false)));
+    }
+
+    fn two_part_recipe(b_layer: Option<f32>) -> Recipe {
+        let mut r = recipe();
+        r.parts = vec![PartOverride {
+            part: "a.stl".into(),
+            settings: PrintSettings {
+                layer_mm: Some(0.16),
+                ..PrintSettings::default()
+            },
+        }];
+        if let Some(l) = b_layer {
+            r.parts.push(PartOverride {
+                part: "b.stl".into(),
+                settings: PrintSettings {
+                    layer_mm: Some(l),
+                    ..PrintSettings::default()
+                },
+            });
+        }
+        r
+    }
+
+    #[test]
+    fn hints_use_part_override_for_single_part() {
+        let r = two_part_recipe(None);
+        let mut f = LogForm::log(Some(&r), None);
+        f.part_names = vec!["a.stl".into(), "b.stl".into()];
+        let s = SlicedSettings {
+            plates: vec![plate(1, &["a.stl"])],
+            ..sliced()
+        };
+        f.apply_sliced(&s, Some(&r), None);
+        assert_eq!(f.log_parts, vec!["a.stl".to_owned()]);
+        // a.stl's recipe layer is 0.16, as sliced: no layer hint.
+        let hints = f.recipe_hints(&r);
+        assert!(!hints.iter().any(|h| h.0 == Field::Layer), "{hints:?}");
+        assert!(hints.iter().any(|h| h.0 == Field::Bed));
+    }
+
+    #[test]
+    fn no_part_hints_when_parts_have_different_overrides() {
+        let r = two_part_recipe(Some(0.28));
+        let mut f = LogForm::log(Some(&r), None);
+        f.part_names = vec!["a.stl".into(), "b.stl".into(), "c.stl".into()];
+        let s = SlicedSettings {
+            layer_mm: Some(0.12),
+            plates: vec![plate(1, &["a.stl", "b.stl"])],
+            ..sliced()
+        };
+        f.apply_sliced(&s, Some(&r), None);
+        assert_eq!(f.log_parts, vec!["a.stl".to_owned(), "b.stl".to_owned()]);
+        let hints = f.recipe_hints(&r);
+        // The parts disagree on the layer: no layer hint at all, but the
+        // whole-model values still compare.
+        assert!(!hints.iter().any(|h| h.0 == Field::Layer), "{hints:?}");
+        assert!(hints.iter().any(|h| h.0 == Field::Bed));
+    }
+
+    #[test]
+    fn plate_objects_set_parts_when_all_map() {
+        let parts = [
+            "Base.stl".to_owned(),
+            "Lid.STL".to_owned(),
+            "Pin.3mf".to_owned(),
+        ];
+        // By file name or stem, ignoring case.
+        assert_eq!(
+            plate_parts(&["base.stl".into(), "Lid".into()], &parts),
+            Some(vec!["Base.stl".to_owned(), "Lid.STL".to_owned()])
+        );
+        // Every part: the whole model.
+        assert_eq!(
+            plate_parts(&["Base".into(), "Lid".into(), "Pin".into()], &parts),
+            Some(Vec::new())
+        );
+        // One doesn't map: leave the parts alone.
+        assert_eq!(plate_parts(&["Base".into(), "Hinge".into()], &parts), None);
+        assert_eq!(plate_parts(&[], &parts), None);
+        let mut f = LogForm::log(None, None);
+        f.part_names = parts.to_vec();
+        let s = SlicedSettings {
+            plates: vec![plate(1, &["Base", "Hinge"])],
+            ..sliced()
+        };
+        f.apply_sliced(&s, None, None);
+        assert!(f.log_parts.is_empty(), "the whole model, as before");
+    }
+
+    #[test]
+    fn printer_filled_only_when_engine_matches() {
+        let mut f = LogForm::log(None, Some("Voron"));
+        f.apply_sliced(&sliced(), None, Some("Studio X1C".into()));
+        assert_eq!(f.printer, "Studio X1C");
+        assert!(f.from_slicer.contains(&Field::Printer));
+        assert_eq!(f.slicer_printer_hint, None);
+        // No match: the last print's printer stays, with a hint.
+        f.apply_sliced(&sliced(), None, None);
+        assert_eq!(f.printer, "Voron");
+        assert!(!f.from_slicer.contains(&Field::Printer));
+        assert_eq!(
+            f.slicer_printer_hint.as_deref(),
+            Some("Bambu Lab X1 Carbon")
+        );
+        // A printer the user typed stays even when one matches.
+        f.printer = "Mine".into();
+        f.touch(Field::Printer);
+        f.apply_sliced(&sliced(), None, Some("Studio X1C".into()));
+        assert_eq!(f.printer, "Mine");
+    }
+
+    #[test]
+    fn none_option_restores_recipe_values() {
+        let mut f = LogForm::log(Some(&recipe()), Some("Voron"));
+        f.part_names = vec!["a.stl".into(), "b.stl".into()];
+        f.walls = "5".into();
+        f.touch(Field::Walls);
+        let s = SlicedSettings {
+            plates: vec![plate(1, &["a.stl"])],
+            ..sliced()
+        };
+        f.apply_sliced(&s, Some(&recipe()), Some("Studio X1C".into()));
+        f.clear_sliced(Some(&recipe()));
+        assert_eq!(f.layer, "0.20");
+        assert_eq!(f.bed, "85");
+        assert_eq!(f.infill, "", "the recipe doesn't say");
+        assert_eq!(f.supports, None);
+        assert_eq!(f.walls, "5", "typed stays");
+        assert_eq!(f.printer, "MK4", "back to the recipe's printer");
+        assert!(f.from_slicer.is_empty());
+        assert!(f.log_parts.is_empty());
+        assert_eq!(f.slicer_printer_hint, None);
+    }
+
+    #[test]
+    fn save_writes_sliced_from() {
+        let mut f = LogForm::log(None, None);
+        f.outcome = Some(AttemptResult::Success);
+        assert_eq!(f.new_attempt().unwrap().sliced_from, None);
+        let s = SlicedSettings {
+            plates: vec![plate(1, &[]), plate(2, &[])],
+            plate: Some(2),
+            ..sliced()
+        };
+        f.choice = Some(SlicedChoice {
+            source: SourcePath::External(PathBuf::from("/s/Benchy.gcode.3mf")),
+            plate: Some(2),
+        });
+        f.sliced.push(source("Benchy.gcode.3mf", 1));
+        f.sliced_read = Some(s.clone());
+        f.apply_sliced(&s, None, None);
+        let a = f.new_attempt().unwrap();
+        assert_eq!(
+            a.sliced_from,
+            Some(printdex_core::SlicedRef {
+                file: "Benchy.gcode.3mf".into(),
+                plate: Some(2),
+                slicer: Some("Bambu Studio 01.09.05.52".into()),
+            })
+        );
+        assert_eq!(a.settings.layer_mm, Some(0.16));
+    }
+
+    #[test]
+    fn sliced_caption_names_slicer_time_and_grams() {
+        assert_eq!(
+            sliced_summary(&sliced()),
+            "from Bambu Studio 1.9 · 1 h 12 m · 14 g"
+        );
+        assert_eq!(
+            sliced_summary(&SlicedSettings::default()),
+            "Nothing to fill in from this file"
+        );
+    }
+
+    #[test]
+    fn duration_refills_while_untouched() {
+        use printdex_core::DurationSource::Slicer as S;
+        let mut f = LogForm::log(None, None);
+        f.apply_duration(Some((72, S)));
+        f.apply_duration(Some((30, S)));
+        assert_eq!(f.duration, "30 m", "a prefilled time follows the file");
+        f.duration = "2h".into();
+        f.duration_from = None;
+        f.apply_duration(Some((72, S)));
+        assert_eq!(f.duration, "2h");
     }
 }
