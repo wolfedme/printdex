@@ -86,6 +86,8 @@ pub struct Engine {
     /// Grams per print of queued models, read from their 3MFs, until the
     /// entry's parts or the files change.
     pub(crate) grams_cache: Arc<Mutex<crate::queue_api::GramsCache>>,
+    /// Slicer preset capture: where to look, and the pass lock.
+    pub(crate) presets: Arc<crate::presets_api::PresetState>,
 }
 
 /// Removes a library from the "scanning" set on every exit path. Holds the
@@ -337,6 +339,7 @@ impl Engine {
                 crate::photos::DISPLAY_DECODES as usize,
             )),
             grams_cache: Arc::default(),
+            presets: Arc::default(),
         };
         match engine.reconcile_ops().await {
             Ok(names) => *engine.recovered.lock().unwrap_or_else(|p| p.into_inner()) = names,

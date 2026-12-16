@@ -1,0 +1,619 @@
+//! Slicer preset history on [`Engine`]: the capture pass, config folders,
+//! listing, alerts (slicer presets design §6, §7).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::UNIX_EPOCH;
+
+use crate::db::presets::{
+    AlertKind, AlertRow, NewVersion, PresetFilter, PresetKey, PresetListRow, RootOrigin, RootRow,
+    VersionSource,
+};
+use crate::engine::Engine;
+use crate::error::{CoreError, Result};
+use crate::events::EngineEvent;
+use crate::ids::{PresetId, PresetRootId, PresetVersionId};
+use crate::presets::store::BlobStore;
+use crate::presets::{
+    Change, MAX_PRESET_BYTES, PresetEnv, PresetKind, Slicer, candidate_roots, change_list,
+    left_behind, mass_deleted, parse_preset, thin,
+};
+use crate::time::now_ms;
+
+/// Preset state shared by engine clones.
+#[derive(Debug)]
+pub struct PresetState {
+    env: Mutex<PresetEnv>,
+    /// Held for a whole pass, so passes never overlap.
+    pub(crate) pass: tokio::sync::Mutex<()>,
+    enabled: AtomicBool,
+    /// Woken when the set of folders to watch changed.
+    pub(crate) roots_changed: tokio::sync::Notify,
+}
+
+impl Default for PresetState {
+    fn default() -> Self {
+        PresetState {
+            env: Mutex::new(PresetEnv::default()),
+            pass: tokio::sync::Mutex::new(()),
+            enabled: AtomicBool::new(true),
+            roots_changed: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+/// What one capture pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureSummary {
+    pub new_versions: usize,
+    pub deleted: usize,
+    pub roots_gone: usize,
+}
+
+/// A config folder as Settings shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetRootView {
+    pub id: PresetRootId,
+    pub slicer: Slicer,
+    pub path: PathBuf,
+    pub added_by: RootOrigin,
+    pub enabled: bool,
+    /// Its `user/` folder is missing.
+    pub gone: bool,
+    /// Presets it has now (not deleted).
+    pub presets: usize,
+    /// Its folder is gone and more than one detected folder of the same
+    /// slicer could take its history: the user picks one.
+    pub needs_choice: bool,
+}
+
+/// One version of a preset, with what changed against the one before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetVersionView {
+    pub id: PresetVersionId,
+    pub seen_at: i64,
+    pub source: VersionSource,
+    pub json_size: i64,
+    /// At most [`CHANGES_SHOWN`] keys.
+    pub changes: Vec<Change>,
+    pub total_changes: usize,
+}
+
+/// Changed keys shown per version.
+pub const CHANGES_SHOWN: usize = 20;
+
+/// A preset file found in a pass.
+#[derive(Debug)]
+struct Found {
+    key: PresetKey,
+    json: PathBuf,
+    /// JSON plus `.info` size.
+    size: i64,
+    /// Newer of the JSON and `.info` modified times, ms.
+    mtime: i64,
+}
+
+fn mtime_ms(m: &std::fs::Metadata) -> i64 {
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn i64_of(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// Every preset file under `<root>/user/` (symlinks not followed, files
+/// over [`MAX_PRESET_BYTES`] skipped), and each account's newest file time.
+fn walk_root(root: PresetRootId, user_dir: &Path) -> (Vec<Found>, HashMap<String, i64>) {
+    let mut found = Vec::new();
+    let mut newest = HashMap::new();
+    let Ok(accounts) = std::fs::read_dir(user_dir) else {
+        return (found, newest);
+    };
+    for account in accounts.flatten() {
+        if !account.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = account.file_name().to_string_lossy().into_owned();
+        for kind in PresetKind::ALL {
+            let dir = account.path().join(kind.dir());
+            walk_kind(&dir, &dir, &mut |rel, json, size, mtime| {
+                let t = newest.entry(name.clone()).or_insert(0);
+                *t = (*t).max(mtime);
+                found.push(Found {
+                    key: PresetKey {
+                        root,
+                        account: name.clone(),
+                        kind,
+                        rel_path: rel,
+                    },
+                    json,
+                    size,
+                    mtime,
+                });
+            });
+        }
+    }
+    (found, newest)
+}
+
+fn walk_kind(base: &Path, dir: &Path, out: &mut dyn FnMut(String, PathBuf, i64, i64)) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            walk_kind(base, &path, out);
+            continue;
+        }
+        if !kind.is_file() || path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() > MAX_PRESET_BYTES {
+            tracing::info!(path = %path.display(), "skipping an oversized preset file");
+            continue;
+        }
+        let info = std::fs::symlink_metadata(path.with_extension("info"))
+            .ok()
+            .filter(std::fs::Metadata::is_file);
+        let size = i64_of(meta.len()) + info.as_ref().map_or(0, |m| i64_of(m.len()));
+        let mtime = mtime_ms(&meta).max(info.as_ref().map_or(0, mtime_ms));
+        let Ok(rel) = path
+            .with_extension("")
+            .strip_prefix(base)
+            .map(Path::to_path_buf)
+        else {
+            continue;
+        };
+        let rel = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        out(rel, path, size, mtime);
+    }
+}
+
+/// The JSON and `.info` bytes of a preset file, read for a new version.
+fn read_preset(json: &Path) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let bytes = std::fs::read(json).ok()?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PRESET_BYTES {
+        return None;
+    }
+    let info = std::fs::read(json.with_extension("info"))
+        .ok()
+        .filter(|b| b.len() <= 64 * 1024);
+    Some((bytes, info))
+}
+
+fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CoreError + '_ {
+    move |source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+impl Engine {
+    /// Where to look for slicer folders (tests point it at a temp home).
+    pub fn set_preset_env(&self, env: PresetEnv) {
+        *self
+            .presets
+            .env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = env;
+        self.presets.roots_changed.notify_one();
+    }
+
+    pub(crate) fn preset_env(&self) -> PresetEnv {
+        self.presets
+            .env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Turns preset capture on or off (Settings › Presets). History stays.
+    pub fn set_presets_enabled(&self, on: bool) {
+        self.presets.enabled.store(on, Ordering::Relaxed);
+        self.presets.roots_changed.notify_one();
+    }
+
+    pub fn presets_enabled(&self) -> bool {
+        self.presets.enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn blob_store(&self) -> BlobStore {
+        BlobStore::new(&self.data_dir)
+    }
+
+    /// Detected config folders that exist now, added to the table.
+    async fn sync_detected_roots(&self) -> Result<()> {
+        let env = self.preset_env();
+        let Some(home) = env.home else {
+            return Ok(());
+        };
+        for d in candidate_roots(&home, env.appdata.as_deref(), env.os) {
+            if d.path.join("user").is_dir() {
+                self.db
+                    .upsert_preset_root(d.slicer, &d.path, RootOrigin::Detected)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One capture pass over every enabled config folder.
+    pub async fn capture_presets(&self) -> Result<CaptureSummary> {
+        let _pass = self.presets.pass.lock().await;
+        let mut summary = CaptureSummary::default();
+        if !self.presets_enabled() {
+            return Ok(summary);
+        }
+        self.sync_detected_roots().await?;
+        self.repoint_moved_roots().await?;
+        let now = now_ms();
+        let mut changed = false;
+        let mut touched: Vec<PresetId> = Vec::new();
+        for root in self.db.preset_roots().await? {
+            if !root.enabled {
+                continue;
+            }
+            let r = self.capture_root(&root, now, &mut touched).await?;
+            changed |= r.new_versions > 0 || r.deleted > 0 || r.roots_gone > 0;
+            summary.new_versions += r.new_versions;
+            summary.deleted += r.deleted;
+            summary.roots_gone += r.roots_gone;
+        }
+        self.thin_presets(&touched).await?;
+        self.close_settled_alerts(now).await?;
+        if changed {
+            let _ = self.events.send(EngineEvent::PresetsChanged);
+        }
+        Ok(summary)
+    }
+
+    async fn capture_root(
+        &self,
+        root: &RootRow,
+        now: i64,
+        touched: &mut Vec<PresetId>,
+    ) -> Result<CaptureSummary> {
+        let mut summary = CaptureSummary::default();
+        let user_dir = root.path.join("user");
+        let existing = self.db.presets_of(root.id).await?;
+        let present: Vec<PresetId> = existing
+            .iter()
+            .filter(|p| p.deleted_at.is_none())
+            .map(|p| p.id)
+            .collect();
+        if !user_dir.is_dir() {
+            summary.roots_gone = 1;
+            if root.gone_since.is_none() {
+                self.db.set_preset_root_gone(root.id, Some(now)).await?;
+                if root.added_by == RootOrigin::Detected && !present.is_empty() {
+                    self.raise_alert(AlertKind::RootGone, root.id, None, None, &present, now)
+                        .await?;
+                }
+            }
+            return Ok(summary);
+        }
+        if root.gone_since.is_some() {
+            self.db.set_preset_root_gone(root.id, None).await?;
+            for a in self.db.open_preset_alerts().await? {
+                if a.root == root.id && a.kind == AlertKind::RootGone {
+                    self.db.close_preset_alert(a.id, now).await?;
+                }
+            }
+        }
+        let (rid, dir) = (root.id, user_dir.clone());
+        let (found, newest) = tokio::task::spawn_blocking(move || walk_root(rid, &dir))
+            .await
+            .map_err(|e| CoreError::Io {
+                path: user_dir.clone(),
+                source: std::io::Error::other(e.to_string()),
+            })?;
+        let by_key: HashMap<&PresetKey, &crate::db::presets::PresetRow> =
+            existing.iter().map(|p| (&p.key, p)).collect();
+        let store = self.blob_store();
+        let mut seen_keys: HashSet<PresetKey> = HashSet::new();
+        let mut unchanged: Vec<PresetId> = Vec::new();
+        for f in found {
+            seen_keys.insert(f.key.clone());
+            if let Some(p) = by_key.get(&f.key)
+                && p.deleted_at.is_none()
+                && p.file_size == f.size
+                && p.file_mtime == f.mtime
+            {
+                unchanged.push(p.id);
+                continue;
+            }
+            let json = f.json.clone();
+            let read = tokio::task::spawn_blocking(move || read_preset(&json))
+                .await
+                .ok()
+                .flatten();
+            let Some((bytes, info)) = read else {
+                continue;
+            };
+            let Some(meta) = parse_preset(&bytes) else {
+                // Half-written or not a preset: try again next pass.
+                continue;
+            };
+            let json_hash = store.put(&bytes).map_err(io_err(store.dir()))?;
+            let info_hash = match &info {
+                Some(b) => Some(store.put(b).map_err(io_err(store.dir()))?),
+                None => None,
+            };
+            let (id, version) = self
+                .db
+                .record_preset_version(&NewVersion {
+                    key: &f.key,
+                    meta: &meta,
+                    json_hash: &json_hash,
+                    info_hash: info_hash.as_deref(),
+                    json_size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+                    file_size: f.size,
+                    file_mtime: f.mtime,
+                    source: VersionSource::Capture,
+                    now,
+                })
+                .await?;
+            if version.is_some() {
+                summary.new_versions += 1;
+                touched.push(id);
+            }
+        }
+        self.db.mark_presets_seen(&unchanged, now).await?;
+        // Gone files: deleted (half-written ones were seen above).
+        let mut deleted_by_account: BTreeMap<String, Vec<PresetId>> = BTreeMap::new();
+        for p in &existing {
+            if p.deleted_at.is_none() && !seen_keys.contains(&p.key) {
+                deleted_by_account
+                    .entry(p.key.account.clone())
+                    .or_default()
+                    .push(p.id);
+            }
+        }
+        for (account, ids) in &deleted_by_account {
+            self.db.mark_presets_deleted(ids, now).await?;
+            summary.deleted += ids.len();
+            if mass_deleted(ids.len()) {
+                self.raise_alert(AlertKind::Deleted, root.id, Some(account), None, ids, now)
+                    .await?;
+            }
+        }
+        self.check_left_behind(root.id, &newest, now).await?;
+        Ok(summary)
+    }
+
+    /// Opens a "left behind" alert when the slicer moved to a new account
+    /// folder and an older one has presets the new one lacks.
+    async fn check_left_behind(
+        &self,
+        root: PresetRootId,
+        newest: &HashMap<String, i64>,
+        now: i64,
+    ) -> Result<()> {
+        let presets = self.db.presets_of(root).await?;
+        let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for p in presets.iter().filter(|p| p.deleted_at.is_none()) {
+            names
+                .entry(p.key.account.clone())
+                .or_default()
+                .insert(format!("{}/{}", p.key.kind.dir(), p.name));
+        }
+        let accounts: Vec<_> = names
+            .iter()
+            .map(|(a, set)| (a.clone(), newest.get(a).copied().unwrap_or(0), set.clone()))
+            .collect();
+        let Some((from, to, _)) = left_behind(&accounts) else {
+            return Ok(());
+        };
+        let open = self.db.open_preset_alerts().await?;
+        let already = open.iter().any(|a| {
+            a.root == root
+                && a.kind == AlertKind::LeftBehind
+                && a.from_account.as_deref() == Some(from.as_str())
+                && a.to_account.as_deref() == Some(to.as_str())
+        });
+        if already {
+            return Ok(());
+        }
+        let in_to = names.get(&to).cloned().unwrap_or_default();
+        let ids: Vec<PresetId> = presets
+            .iter()
+            .filter(|p| {
+                p.deleted_at.is_none()
+                    && p.key.account == from
+                    && !in_to.contains(&format!("{}/{}", p.key.kind.dir(), p.name))
+            })
+            .map(|p| p.id)
+            .collect();
+        self.raise_alert(
+            AlertKind::LeftBehind,
+            root,
+            Some(&from),
+            Some(&to),
+            &ids,
+            now,
+        )
+        .await
+    }
+
+    async fn raise_alert(
+        &self,
+        kind: AlertKind,
+        root: PresetRootId,
+        from: Option<&str>,
+        to: Option<&str>,
+        ids: &[PresetId],
+        now: i64,
+    ) -> Result<()> {
+        let alert = self
+            .db
+            .open_preset_alert(kind, root, from, to, ids, now)
+            .await?;
+        tracing::warn!(?kind, count = ids.len(), "slicer presets need attention");
+        let _ = self.events.send(EngineEvent::PresetAlert(alert));
+        Ok(())
+    }
+
+    /// Closes "deleted" alerts whose presets are all back.
+    async fn close_settled_alerts(&self, now: i64) -> Result<()> {
+        for a in self.db.open_preset_alerts().await? {
+            if a.kind != AlertKind::Deleted {
+                continue;
+            }
+            let mut all_back = true;
+            for id in &a.presets {
+                if self
+                    .db
+                    .preset(*id)
+                    .await?
+                    .is_none_or(|p| p.deleted_at.is_some())
+                {
+                    all_back = false;
+                    break;
+                }
+            }
+            if all_back {
+                self.db.close_preset_alert(a.id, now).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Thins the history of presets that just got a version, and removes
+    /// blobs nothing points to any more.
+    async fn thin_presets(&self, touched: &[PresetId]) -> Result<()> {
+        let mut dropped = Vec::new();
+        for id in touched {
+            let versions = self.db.preset_versions(*id).await?;
+            let pairs: Vec<(i64, PresetVersionId)> =
+                versions.iter().map(|v| (v.seen_at, v.id)).collect();
+            dropped.extend(thin(&pairs));
+        }
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        self.db.drop_preset_versions(&dropped).await?;
+        let keep = self.db.preset_blob_hashes().await?;
+        let store = self.blob_store();
+        tokio::task::spawn_blocking(move || store.gc(&keep))
+            .await
+            .map_err(|e| CoreError::Io {
+                path: PathBuf::new(),
+                source: std::io::Error::other(e.to_string()),
+            })?
+            .map_err(io_err(&self.data_dir))?;
+        Ok(())
+    }
+
+    /// Placeholder for moving history to this computer's folders (Task 6).
+    async fn repoint_moved_roots(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Adds a config folder by hand (Settings › Presets › Add folder).
+    pub async fn add_preset_root(&self, path: PathBuf, slicer: Slicer) -> Result<()> {
+        self.db
+            .upsert_preset_root(slicer, &path, RootOrigin::User)
+            .await?;
+        self.presets.roots_changed.notify_one();
+        let _ = self.events.send(EngineEvent::PresetsChanged);
+        Ok(())
+    }
+
+    pub async fn set_preset_root_enabled(&self, id: PresetRootId, on: bool) -> Result<()> {
+        self.db.set_preset_root_enabled(id, on).await?;
+        self.presets.roots_changed.notify_one();
+        let _ = self.events.send(EngineEvent::PresetsChanged);
+        Ok(())
+    }
+
+    /// Every config folder, for Settings.
+    pub async fn preset_roots(&self) -> Result<Vec<PresetRootView>> {
+        let roots = self.db.preset_roots().await?;
+        let mut out = Vec::with_capacity(roots.len());
+        for r in roots {
+            let presets = self
+                .db
+                .presets_of(r.id)
+                .await?
+                .iter()
+                .filter(|p| p.deleted_at.is_none())
+                .count();
+            out.push(PresetRootView {
+                id: r.id,
+                slicer: r.slicer,
+                path: r.path,
+                added_by: r.added_by,
+                enabled: r.enabled,
+                gone: r.gone_since.is_some(),
+                presets,
+                needs_choice: false,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The presets the Presets page lists.
+    pub async fn presets(&self, filter: &PresetFilter) -> Result<Vec<PresetListRow>> {
+        self.db.list_presets(filter).await
+    }
+
+    /// Every version of a preset, oldest first, each with what changed
+    /// against the one before.
+    pub async fn preset_history(&self, preset: PresetId) -> Result<Vec<PresetVersionView>> {
+        let versions = self.db.preset_versions(preset).await?;
+        let store = self.blob_store();
+        let mut out = Vec::with_capacity(versions.len());
+        let mut prev: Vec<u8> = Vec::new();
+        for v in versions {
+            let bytes = store.get(&v.json_hash).unwrap_or_default();
+            let (changes, total_changes) = change_list(&prev, &bytes, CHANGES_SHOWN);
+            out.push(PresetVersionView {
+                id: v.id,
+                seen_at: v.seen_at,
+                source: v.source,
+                json_size: v.json_size,
+                changes,
+                total_changes,
+            });
+            prev = bytes;
+        }
+        Ok(out)
+    }
+
+    /// Open preset alerts, oldest first.
+    pub async fn preset_alerts(&self) -> Result<Vec<AlertRow>> {
+        self.db.open_preset_alerts().await
+    }
+
+    /// "Dismiss" on an alert.
+    pub async fn dismiss_preset_alert(&self, id: crate::ids::PresetAlertId) -> Result<()> {
+        self.db.close_preset_alert(id, now_ms()).await?;
+        let _ = self.events.send(EngineEvent::PresetsChanged);
+        Ok(())
+    }
+
+    /// Bytes the preset history takes on disk.
+    pub async fn presets_history_bytes(&self) -> Result<u64> {
+        let store = self.blob_store();
+        Ok(tokio::task::spawn_blocking(move || store.size())
+            .await
+            .unwrap_or(0))
+    }
+}

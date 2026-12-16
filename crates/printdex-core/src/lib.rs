@@ -39,6 +39,7 @@ pub mod monitor;
 pub mod paths;
 pub mod photos;
 pub mod presets;
+pub mod presets_api;
 pub mod queue;
 mod queue_api;
 pub mod scan;

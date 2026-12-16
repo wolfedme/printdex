@@ -2134,6 +2134,8 @@ impl App {
             EngineEvent::PrintersChanged => {
                 Task::batch([self.load_printers_page(), self.check_newly_due()])
             }
+            // The Presets page comes with #290; until then nothing shows them.
+            EngineEvent::PresetsChanged | EngineEvent::PresetAlert(_) => Task::none(),
             // Badges, stars and the Favourites count follow the queue.
             EngineEvent::QueueChanged => {
                 let ticket = self.search.refresh();

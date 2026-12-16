@@ -1,0 +1,347 @@
+//! Slicer preset history through the engine: capture, deletion, alerts,
+//! restore, and data backups (slicer presets design).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use printdex_core::Engine;
+use printdex_core::db::presets::{AlertKind, PresetFilter};
+use printdex_core::presets::{Os, PresetEnv, Slicer};
+
+pub(crate) struct Fx {
+    pub dir: tempfile::TempDir,
+    pub engine: Engine,
+}
+
+impl Fx {
+    pub fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+    /// `~/.config/BambuStudio`.
+    pub fn bambu(&self) -> PathBuf {
+        self.home().join(".config/BambuStudio")
+    }
+    pub fn orca(&self) -> PathBuf {
+        self.home().join(".config/OrcaSlicer")
+    }
+}
+
+pub(crate) async fn fx() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(&dir.path().join("data")).await.unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    engine.set_preset_env(PresetEnv {
+        home: Some(home),
+        appdata: None,
+        os: Os::Linux,
+        running: Some(BTreeSet::new()),
+    });
+    Fx { dir, engine }
+}
+
+pub(crate) fn preset_json(name: &str, extra: &str) -> String {
+    format!(
+        r#"{{"name":"{name}","inherits":"Bambu PLA Basic @BBL X1C","version":"2.0.0.0"{extra}}}"#
+    )
+}
+
+/// Writes `<root>/user/<account>/<kind>/<rel>.json` (and `.info`).
+pub(crate) fn write_preset(
+    root: &Path,
+    account: &str,
+    kind: &str,
+    rel: &str,
+    json: &str,
+    info: Option<&str>,
+) -> PathBuf {
+    let file = root
+        .join("user")
+        .join(account)
+        .join(kind)
+        .join(format!("{rel}.json"));
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, json).unwrap();
+    if let Some(info) = info {
+        fs::write(file.with_extension("info"), info).unwrap();
+    }
+    file
+}
+
+pub(crate) fn set_mtime(file: &Path, secs_ago: u64) {
+    let f = fs::File::options().write(true).open(file).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(secs_ago))
+        .unwrap();
+}
+
+async fn all(engine: &Engine) -> Vec<printdex_core::db::presets::PresetListRow> {
+    engine.presets(&PresetFilter::default()).await.unwrap()
+}
+
+#[tokio::test]
+async fn first_capture_records_every_preset() {
+    let fx = fx().await;
+    write_preset(
+        &fx.bambu(),
+        "default",
+        "filament",
+        "My PLA",
+        &preset_json("My PLA", ""),
+        Some("sync_info = \n"),
+    );
+    write_preset(
+        &fx.orca(),
+        "default",
+        "process",
+        "0.2 fine",
+        &preset_json("0.2 fine", ""),
+        None,
+    );
+    write_preset(
+        &fx.orca(),
+        "default",
+        "machine",
+        "sub/My X1C",
+        &preset_json("My X1C", ""),
+        None,
+    );
+    let s = fx.engine.capture_presets().await.unwrap();
+    assert_eq!(s.new_versions, 3);
+    let rows = all(&fx.engine).await;
+    let names: BTreeSet<_> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, BTreeSet::from(["My PLA", "0.2 fine", "My X1C"]));
+    let x1c = rows.iter().find(|r| r.name == "My X1C").unwrap();
+    assert_eq!(x1c.rel_path, "sub/My X1C");
+    assert_eq!(x1c.slicer, Slicer::OrcaSlicer);
+    let roots = fx.engine.preset_roots().await.unwrap();
+    assert_eq!(roots.len(), 2);
+}
+
+#[tokio::test]
+async fn edit_makes_a_version_identical_rewrite_does_not() {
+    let fx = fx().await;
+    let file = write_preset(
+        &fx.bambu(),
+        "default",
+        "filament",
+        "My PLA",
+        &preset_json("My PLA", ""),
+        None,
+    );
+    fx.engine.capture_presets().await.unwrap();
+    set_mtime(&file, 0);
+    fs::write(&file, preset_json("My PLA", "")).unwrap();
+    assert_eq!(fx.engine.capture_presets().await.unwrap().new_versions, 0);
+    fs::write(
+        &file,
+        preset_json("My PLA", r#","nozzle_temperature":["215"]"#),
+    )
+    .unwrap();
+    set_mtime(&file, 0);
+    assert_eq!(fx.engine.capture_presets().await.unwrap().new_versions, 1);
+    let row = &all(&fx.engine).await[0];
+    assert_eq!(row.versions, 2);
+    let versions = fx.engine.preset_history(row.id).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[1].changes[0].key, "nozzle_temperature");
+    assert_eq!(versions[1].changes[0].new.as_deref(), Some("215"));
+}
+
+#[tokio::test]
+async fn half_written_json_is_skipped_not_deleted() {
+    let fx = fx().await;
+    let file = write_preset(
+        &fx.bambu(),
+        "default",
+        "filament",
+        "My PLA",
+        &preset_json("My PLA", ""),
+        None,
+    );
+    fx.engine.capture_presets().await.unwrap();
+    fs::write(&file, r#"{"name":"My PL"#).unwrap();
+    let s = fx.engine.capture_presets().await.unwrap();
+    assert_eq!((s.new_versions, s.deleted), (0, 0));
+    let row = &all(&fx.engine).await[0];
+    assert_eq!((row.versions, row.deleted_at), (1, None));
+}
+
+#[tokio::test]
+async fn delete_keeps_history() {
+    let fx = fx().await;
+    let file = write_preset(
+        &fx.bambu(),
+        "default",
+        "filament",
+        "My PLA",
+        &preset_json("My PLA", ""),
+        None,
+    );
+    fx.engine.capture_presets().await.unwrap();
+    fs::remove_file(&file).unwrap();
+    assert_eq!(fx.engine.capture_presets().await.unwrap().deleted, 1);
+    let row = &all(&fx.engine).await[0];
+    assert!(row.deleted_at.is_some());
+    assert_eq!(row.versions, 1);
+    assert!(
+        fx.engine.preset_alerts().await.unwrap().is_empty(),
+        "one delete is no alert"
+    );
+}
+
+#[tokio::test]
+async fn three_deletes_open_one_alert() {
+    let fx = fx().await;
+    let files: Vec<_> = ["A", "B", "C"]
+        .iter()
+        .map(|n| write_preset(&fx.bambu(), "123", "filament", n, &preset_json(n, ""), None))
+        .collect();
+    fx.engine.capture_presets().await.unwrap();
+    let mut events = fx.engine.subscribe();
+    for f in &files {
+        fs::remove_file(f).unwrap();
+    }
+    fx.engine.capture_presets().await.unwrap();
+    fx.engine.capture_presets().await.unwrap();
+    let alerts = fx.engine.preset_alerts().await.unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].kind, AlertKind::Deleted);
+    assert_eq!(alerts[0].presets.len(), 3);
+    assert_eq!(alerts[0].from_account.as_deref(), Some("123"));
+    let mut raised = 0;
+    while let Ok(e) = events.try_recv() {
+        if matches!(e, printdex_core::events::EngineEvent::PresetAlert(_)) {
+            raised += 1;
+        }
+    }
+    assert_eq!(raised, 1);
+    // They come back: the alert closes.
+    for (f, n) in files.iter().zip(["A", "B", "C"]) {
+        fs::write(f, preset_json(n, "")).unwrap();
+    }
+    fx.engine.capture_presets().await.unwrap();
+    assert!(fx.engine.preset_alerts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn account_switch_opens_left_behind() {
+    let fx = fx().await;
+    for n in ["A", "B"] {
+        let f = write_preset(
+            &fx.orca(),
+            "1509812367",
+            "filament",
+            n,
+            &preset_json(n, ""),
+            None,
+        );
+        set_mtime(&f, 3600);
+    }
+    fx.engine.capture_presets().await.unwrap();
+    write_preset(
+        &fx.orca(),
+        "6b89c630-39bb-42cb-a1f0-476bef493c06",
+        "filament",
+        "A",
+        &preset_json("A", ""),
+        None,
+    );
+    fx.engine.capture_presets().await.unwrap();
+    let alerts = fx.engine.preset_alerts().await.unwrap();
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!(a.kind, AlertKind::LeftBehind);
+    assert_eq!(a.from_account.as_deref(), Some("1509812367"));
+    assert_eq!(
+        a.to_account.as_deref(),
+        Some("6b89c630-39bb-42cb-a1f0-476bef493c06")
+    );
+    assert_eq!(a.presets.len(), 1);
+    fx.engine.capture_presets().await.unwrap();
+    assert_eq!(
+        fx.engine.preset_alerts().await.unwrap().len(),
+        1,
+        "raised once"
+    );
+}
+
+#[tokio::test]
+async fn removed_config_folder_marks_root_gone_not_deleted() {
+    let fx = fx().await;
+    for n in ["A", "B", "C"] {
+        write_preset(
+            &fx.bambu(),
+            "default",
+            "filament",
+            n,
+            &preset_json(n, ""),
+            None,
+        );
+    }
+    fx.engine.capture_presets().await.unwrap();
+    fs::remove_dir_all(fx.bambu()).unwrap();
+    let s = fx.engine.capture_presets().await.unwrap();
+    assert_eq!((s.deleted, s.roots_gone), (0, 1));
+    assert!(all(&fx.engine).await.iter().all(|r| r.deleted_at.is_none()));
+    let alerts = fx.engine.preset_alerts().await.unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].kind, AlertKind::RootGone);
+    assert_eq!(alerts[0].presets.len(), 3);
+    let root = &fx.engine.preset_roots().await.unwrap()[0];
+    assert!(root.gone);
+    fx.engine.capture_presets().await.unwrap();
+    assert_eq!(
+        fx.engine.preset_alerts().await.unwrap().len(),
+        1,
+        "raised once"
+    );
+}
+
+#[tokio::test]
+async fn user_added_root_gone_has_no_alert() {
+    let fx = fx().await;
+    let portable = fx.dir.path().join("usb/OrcaSlicer");
+    write_preset(
+        &portable,
+        "default",
+        "filament",
+        "A",
+        &preset_json("A", ""),
+        None,
+    );
+    fx.engine
+        .add_preset_root(portable.clone(), Slicer::OrcaSlicer)
+        .await
+        .unwrap();
+    fx.engine.capture_presets().await.unwrap();
+    assert_eq!(all(&fx.engine).await.len(), 1);
+    fs::remove_dir_all(&portable).unwrap();
+    let s = fx.engine.capture_presets().await.unwrap();
+    assert_eq!((s.deleted, s.roots_gone), (0, 1));
+    assert!(fx.engine.preset_alerts().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn oversized_and_symlinked_files_are_skipped() {
+    let fx = fx().await;
+    let real = write_preset(
+        &fx.bambu(),
+        "default",
+        "filament",
+        "A",
+        &preset_json("A", ""),
+        None,
+    );
+    std::os::unix::fs::symlink(&real, real.with_file_name("Link.json")).unwrap();
+    let big = format!(
+        r#"{{"name":"Big","version":"1","x":"{}"}}"#,
+        "x".repeat(5 * 1024 * 1024)
+    );
+    write_preset(&fx.bambu(), "default", "filament", "Big", &big, None);
+    fx.engine.capture_presets().await.unwrap();
+    let names: Vec<_> = all(&fx.engine).await.into_iter().map(|r| r.name).collect();
+    assert_eq!(names, vec!["A"]);
+}
