@@ -67,7 +67,10 @@ impl Db {
         .await?
         .rows_affected();
         tx.commit().await?;
-        self.prune_sliced_cache(lib).await?;
+        // The cache can be rebuilt, so a failed prune is not a failed purge.
+        if let Err(e) = self.prune_sliced_cache(lib).await {
+            tracing::warn!(error = %e, "pruning the sliced cache failed");
+        }
         Ok(Purged {
             models,
             parts,

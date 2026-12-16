@@ -711,7 +711,10 @@ impl Db {
         // Cached sliced reads of files now gone or moved. One statement,
         // only when a file went missing or a row changed.
         if !missing_parts.is_empty() || !missing_assets.is_empty() || !updates.is_empty() {
-            self.prune_sliced_cache(lib).await?;
+            // The cache can be rebuilt, so a failed prune is not a failed scan.
+            if let Err(e) = self.prune_sliced_cache(lib).await {
+                tracing::warn!(error = %e, "pruning the sliced cache failed");
+            }
             self.note_statements(1);
         }
         // Parts a file operation left unfilled (it failed before its own

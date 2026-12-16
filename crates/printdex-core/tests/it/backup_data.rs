@@ -374,3 +374,36 @@ async fn repository_size_after_first_backup() {
     fx.engine.backup_now(BackupScope::Data).await.unwrap();
     assert!(fx.engine.backup_size().await.unwrap().unwrap() > 0);
 }
+
+#[tokio::test]
+async fn data_snapshot_leaves_out_sliced_cache() {
+    use sqlx::Connection;
+    let fx = Fx::new().await;
+    let live = fx.dir.path().join("data/printdex.db");
+    let url = format!("sqlite://{}", live.display());
+    let mut c = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO sliced_cache (library_id, rel_path, size, mtime_ns, read_at, settings)
+         SELECT id, 'a.gcode.3mf', 1, 1, 1, '{}' FROM libraries",
+    )
+    .execute(&mut c)
+    .await
+    .unwrap();
+    let count = |db: String| async move {
+        let mut c = sqlx::SqliteConnection::connect(&db).await.unwrap();
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sliced_cache")
+            .fetch_one(&mut c)
+            .await
+            .unwrap()
+    };
+    assert_eq!(count(url.clone()).await, 1);
+
+    fx.engine.backup_now(BackupScope::Data).await.unwrap();
+    let out = fx.restore_latest();
+    assert_eq!(
+        count(format!("sqlite://{}", out.join("printdex.db").display())).await,
+        0,
+        "the backed-up copy has no cache rows"
+    );
+    assert_eq!(count(url).await, 1, "the live cache keeps its rows");
+}

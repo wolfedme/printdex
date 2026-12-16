@@ -320,7 +320,10 @@ impl Engine {
 
     /// Fills `staging` with the data snapshot's files.
     async fn stage_data(&self, staging: &Path) -> Result<()> {
-        self.db.copy_into(&staging.join("printdex.db")).await?;
+        let staged_db = staging.join("printdex.db");
+        self.db.copy_into(&staged_db).await?;
+        // The sliced-settings cache is local only: not backed up.
+        data::clear_local_caches(&staged_db).await?;
         let photos = self.db.photo_dir().to_path_buf();
         let extras = self
             .backup
