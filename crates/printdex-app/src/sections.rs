@@ -5,22 +5,20 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use printdex_core::{ModelHit, Scope, SectionKey, section_key};
+use printdex_core::SectionKey;
+#[cfg(test)]
+use printdex_core::{ModelHit, Scope, section_key};
 
 /// Height of a section heading row, including the 8px above its content.
 pub const SECTION_HEADING: f32 = 32.0;
 /// Space above every heading but the first.
 pub const SECTION_GAP: f32 = 24.0;
 
-/// A run of hits in one section: `hits[start..start + len]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Section {
-    pub key: SectionKey,
-    pub start: usize,
-    pub len: usize,
-}
+pub use printdex_core::Section;
 
-/// Splits `hits`, ordered by section (see `Grouping::Folder`), into runs.
+/// Splits `hits`, ordered by section (see `Grouping::Folder`), into runs;
+/// the engine does this for the app (`Engine::search_refs`).
+#[cfg(test)]
 pub fn split(hits: &[ModelHit], scope: &Scope) -> Vec<Section> {
     let mut out: Vec<Section> = Vec::new();
     for (i, hit) in hits.iter().enumerate() {

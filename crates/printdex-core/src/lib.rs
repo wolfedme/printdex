@@ -53,8 +53,8 @@ pub mod walk;
 
 pub use db::{
     AssetInfo, ChangeMode, FolderCount, Grouping, Library, LibraryKind, ModelDetail, ModelHit,
-    PartInfo, RecipeFacts, Scope, SearchFilter, SkippedFile, Smart, SmartCounts, SortOrder, Stats,
-    format_number, preview_ramp,
+    ModelRef, PartInfo, RecipeFacts, Scope, SearchFilter, SearchRefs, Section, SkippedFile, Smart,
+    SmartCounts, SortOrder, Stats, format_number, preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
 pub use error::{BackupError, CoreError, Result, SyncError};

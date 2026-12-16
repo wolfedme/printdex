@@ -25,7 +25,7 @@ use crate::motion::{Cue, Motion};
 use crate::nav::{self, Move};
 use crate::org::{Org, OrgState};
 use crate::prints::{Pr, PrintsUi};
-use crate::search::{SEARCH_LIMIT, SearchState, Ticket};
+use crate::search::{CardPage, Found, PAGE, SearchState, Ticket};
 use crate::sections::{Layout, SECTION_GAP, SECTION_HEADING};
 use crate::settings::{Settings, ThemeMode, Translucency, ViewMode};
 use crate::theme::{self, ColorTheme, Mode, Palette, Surface};
@@ -612,7 +612,9 @@ pub enum Message {
     SearchSettled(u64),
     /// Escape or "Clear search": clears the text and searches at once.
     ClearSearch,
-    Results(Ticket, Result<(Vec<ModelHit>, u64), Arc<CoreError>>),
+    Results(Ticket, Result<Found, Arc<CoreError>>),
+    /// Card facts of one page of the results (see [`crate::search::PAGE`]).
+    Cards(CardPage, Result<Vec<ModelHit>, Arc<CoreError>>),
     SelectScope(Scope),
     /// A sort picked inside a collection (not saved).
     QuerySort(SortOrder),
@@ -929,7 +931,7 @@ impl App {
             ViewMode::List => (1, crate::list::ROW_HEIGHT),
         };
         if self.search.query.grouping == Grouping::Flat {
-            Layout::flat(self.search.hits.len(), columns, stride)
+            Layout::flat(self.search.len(), columns, stride)
         } else {
             Layout::build(
                 &self.search.sections,
@@ -944,7 +946,7 @@ impl App {
 
     pub fn selected_index(&self) -> Option<usize> {
         let id = self.selected?;
-        self.search.hits.iter().position(|h| h.id == id)
+        self.search.position(id)
     }
 
     pub fn library(&self, id: LibraryId) -> Option<&Library> {
@@ -962,7 +964,8 @@ impl App {
         self.request_thumbnails();
         let viewer = self.sync_viewer();
         let photos = self.request_photos();
-        Task::batch([task, viewer, photos])
+        let cards = self.request_cards();
+        Task::batch([task, viewer, photos, cards])
     }
 
     /// Loads the selected part into the 3D preview, or closes the preview
@@ -1006,21 +1009,53 @@ impl App {
             },
             Screen::Settings | Screen::Filament | Screen::Printers => Vec::new(),
             Screen::Queue => self.queue_thumbnails(),
-            Screen::Library => {
-                let hits = &self.search.hits;
-                let vp = self.grid_viewport();
-                let pad = match self.settings.view {
-                    ViewMode::Grid => GRID_PAD_Y,
-                    ViewMode::List => 0.0,
-                };
-                let layout = self.layout();
-                layout
-                    .items(layout.visible(vp.offset - pad, vp.height))
-                    .filter_map(|i| hits.get(i))
-                    .map(|h| ThumbTarget::Model(h.id))
-                    .collect()
-            }
+            Screen::Library => self
+                .visible_items()
+                .filter_map(|i| self.search.id(i))
+                .map(ThumbTarget::Model)
+                .collect(),
         }
+    }
+
+    /// Indexes of the results the grid or list shows now, in order.
+    fn visible_items(&self) -> std::vec::IntoIter<usize> {
+        let vp = self.grid_viewport();
+        let pad = match self.settings.view {
+            ViewMode::Grid => GRID_PAD_Y,
+            ViewMode::List => 0.0,
+        };
+        let layout = self.layout();
+        layout
+            .items(layout.visible(vp.offset - pad, vp.height))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// Starts reading the cards of results on screen (and a page each
+    /// side) that weren't read for the current results yet.
+    fn request_cards(&mut self) -> Task<Message> {
+        if self.screen != Screen::Library {
+            return Task::none();
+        }
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let mut items = self.visible_items();
+        let Some(first) = items.next() else {
+            return Task::none();
+        };
+        let last = items.last().unwrap_or(first);
+        let pages = self.search.want(first..last + 1);
+        Task::batch(pages.into_iter().map(|page| {
+            let engine = engine.clone();
+            Task::perform(
+                async move {
+                    let r = engine.hits(&page.ids).await.map_err(Arc::new);
+                    (page, r)
+                },
+                |(page, r)| Message::Cards(page, r),
+            )
+        }))
     }
 
     /// Tells the engine what is on screen without a thumbnail, when that
@@ -1211,21 +1246,32 @@ impl App {
                 Some(ticket) => self.run_search(ticket),
                 None => Task::none(),
             },
-            Message::Results(ticket, Ok((hits, total))) => {
+            Message::Results(ticket, Ok(found)) => {
                 if !self.search.loaded {
                     tracing::info!(
                         ms = self.started.elapsed().as_millis(),
-                        models = total,
+                        models = found.refs.refs.len(),
                         "library browsable"
                     );
                 }
-                if self.search.accept(&ticket, hits, total) {
+                if self.search.accept(&ticket, found) {
                     if self.selected_index().is_none() {
                         self.selected = None;
                     }
                     self.sync_picked();
                     return self.queue_results();
                 }
+                Task::none()
+            }
+            Message::Cards(page, Ok(cards)) => {
+                self.search.accept_cards(page.generation, page.page, cards);
+                Task::none()
+            }
+            Message::Cards(page, Err(e)) => {
+                // Placeholders stay; the page is read again when next on
+                // screen.
+                tracing::warn!(error = %e, page = page.page, "reading cards failed");
+                self.search.cards_failed(page.generation, page.page);
                 Task::none()
             }
             Message::SelectScope(scope) => {
@@ -1903,7 +1949,7 @@ impl App {
         let ticket = self.search.refresh();
         let mut targets: Vec<ThumbTarget> = ids.iter().map(|&id| ThumbTarget::Model(id)).collect();
         if everything {
-            targets.extend(self.search.hits.iter().map(|h| ThumbTarget::Model(h.id)));
+            self.thumbs.refresh_all();
         }
         let mut tasks = vec![self.run_search(ticket), self.load_lists()];
         let open = self.model.as_ref().map(ModelView::id);
@@ -2034,8 +2080,10 @@ impl App {
                 if self.skips_open == Some(id) {
                     self.skips_open = None;
                 }
-                let selected_there = self.selected_index().and_then(|i| self.search.hits.get(i));
-                if selected_there.is_some_and(|h| h.library_id == id) {
+                let selected_there = self
+                    .selected_index()
+                    .and_then(|i| self.search.refs().get(i));
+                if selected_there.is_some_and(|r| r.library_id == id) {
                     self.set_selected(None);
                 }
                 let ticket = self.search.refresh();
@@ -2241,10 +2289,10 @@ impl App {
         let Some(index) = nav::step_in(&layout, self.selected_index(), mv) else {
             return Task::none();
         };
-        let Some(hit) = self.search.hits.get(index) else {
+        let Some(id) = self.search.id(index) else {
             return Task::none();
         };
-        self.set_selected(Some(hit.id));
+        self.set_selected(Some(id));
         let Some(row) = layout.row_of_item(index) else {
             return Task::none();
         };
@@ -2419,26 +2467,33 @@ impl App {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
+        // The first page, and the pages on screen now: a refresh keeps its
+        // place, so its cards show without a blank frame.
+        let mut wanted = vec![0];
+        if self.screen == Screen::Library {
+            let items: Vec<usize> = self.visible_items().collect();
+            if let (Some(&a), Some(&b)) = (items.first(), items.last()) {
+                wanted.extend(crate::search::pages_of(a..b + 1));
+            }
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
         Task::perform(
             async move {
                 let result = async {
                     let q = &ticket.query;
-                    let hits = engine
-                        .search_grouped(
-                            &q.scope,
-                            &q.text,
-                            &q.filter,
-                            q.sort,
-                            q.grouping,
-                            SEARCH_LIMIT,
-                        )
+                    let refs = engine
+                        .search_refs(&q.scope, &q.text, &q.filter, q.sort, q.grouping)
                         .await?;
-                    let total = if hits.len() < SEARCH_LIMIT as usize {
-                        hits.len() as u64
-                    } else {
-                        engine.count(&q.scope, &q.text, &q.filter).await?
-                    };
-                    Ok::<_, CoreError>((hits, total))
+                    let last = refs.refs.len().div_ceil(PAGE);
+                    let pages: Vec<usize> = wanted.into_iter().filter(|&p| p < last).collect();
+                    let ids: Vec<ModelId> = pages
+                        .iter()
+                        .flat_map(|&p| refs.refs.iter().skip(p * PAGE).take(PAGE))
+                        .map(|r| r.id)
+                        .collect();
+                    let cards = engine.hits(&ids).await?;
+                    Ok::<_, CoreError>(Found { refs, pages, cards })
                 }
                 .await;
                 (ticket, result.map_err(Arc::new))
@@ -3081,8 +3136,8 @@ pub(crate) mod tests {
     /// Delivers `hits` as the results of a fresh run of the current query.
     pub(crate) fn deliver(app: &mut App, hits: Vec<ModelHit>) {
         let ticket = app.search.refresh();
-        let total = hits.len() as u64;
-        let _ = app.update(Message::Results(ticket, Ok((hits, total))));
+        let found = Found::of(hits, &ticket.query);
+        let _ = app.update(Message::Results(ticket, Ok(found)));
     }
 
     fn four(a: &mut App) -> Vec<ModelId> {
@@ -3155,6 +3210,55 @@ pub(crate) mod tests {
         };
         let _ = a.update(Message::SettingsChanged(settings));
         assert_eq!(a.viewport.map(|v| v.offset), Some(500.0));
+    }
+
+    /// Results of `n` models in library `lib` whose cards weren't read.
+    fn deliver_bare(a: &mut App, lib: LibraryId, n: usize) -> Vec<ModelId> {
+        let ticket = a.search.refresh();
+        let refs: Vec<printdex_core::ModelRef> = (0..n)
+            .map(|_| printdex_core::ModelRef {
+                id: ModelId::new(),
+                library_id: lib,
+            })
+            .collect();
+        let ids = refs.iter().map(|r| r.id).collect();
+        let found = Found {
+            refs: printdex_core::SearchRefs {
+                refs,
+                sections: Vec::new(),
+            },
+            ..Found::default()
+        };
+        let _ = a.update(Message::Results(ticket, Ok(found)));
+        ids
+    }
+
+    #[test]
+    fn select_all_picks_every_match_not_only_read_cards() {
+        let mut a = app();
+        let mut lib = library("Big");
+        lib.read_only = true;
+        a.libraries.push(lib.clone());
+        let ids = deliver_bare(&mut a, lib.id, 12_000);
+        assert_eq!(a.search.len(), 12_000);
+        assert!(a.search.card(11_999).is_none());
+        let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
+        assert_eq!(a.files.picked.len(), 12_000);
+        assert_eq!(a.action_targets().last(), Some(&ids[11_999]));
+        // The library is known from the ids alone.
+        assert!(a.targets_read_only());
+        // Not starred as far as the screen knows: the action stars them.
+        assert!(!a.picked_all_favourite());
+    }
+
+    #[test]
+    fn arrows_move_over_cards_not_read_yet() {
+        let mut a = app();
+        a.search.query.grouping = Grouping::Flat;
+        let ids = deliver_bare(&mut a, LibraryId::new(), 500);
+        a.set_selected(Some(ids[0]));
+        let _ = a.update(Message::Nav(Move::Down));
+        assert!(a.selected_index().is_some_and(|i| i > 0));
     }
 
     #[test]
@@ -3534,11 +3638,9 @@ pub(crate) mod tests {
         };
         let _ = a.update(Message::SearchSettled(old.generation));
         let _ = a.update(Message::SearchChanged("dr".into()));
-        let _ = a.update(Message::Results(
-            old.clone(),
-            Ok((vec![hit("Dog"), hit("Dragon")], 2)),
-        ));
-        assert!(a.search.hits.is_empty());
+        let found = Found::of(vec![hit("Dog"), hit("Dragon")], &old.query);
+        let _ = a.update(Message::Results(old.clone(), Ok(found)));
+        assert!(a.search.is_empty());
         assert!(a.search.loading);
         // A stale failure neither shows nor stops the newer query.
         let _ = a.update(Message::Results(
@@ -4207,7 +4309,7 @@ pub(crate) mod tests {
         in_ro.library_id = ro.id;
         in_rw.library_id = rw.id;
         a.libraries = vec![ro, rw];
-        a.search.hits = vec![in_ro.clone(), in_rw.clone()];
+        deliver(&mut a, vec![in_ro.clone(), in_rw.clone()]);
         a.selected = Some(in_rw.id);
         assert!(!a.targets_read_only());
         a.selected = Some(in_ro.id);
@@ -4248,7 +4350,7 @@ pub(crate) mod tests {
         assert!(a.offline.contains_key(&lib.id));
         assert!(a.scans.is_empty(), "no scan of an offline library");
         assert_eq!(a.libraries.len(), 1);
-        assert_eq!(a.search.hits, vec![h]);
+        assert_eq!(a.search.cards(), vec![&h]);
         assert_eq!(a.error, None);
     }
 

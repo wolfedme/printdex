@@ -83,7 +83,6 @@ status-models = { $count ->
     [one] 1 model
    *[other] { $n } models
 }
-status-models-capped = Showing { $shown } of { $total } models
 status-libraries = { $count ->
     [one] 1 library
    *[other] { $n } libraries
@@ -469,7 +468,7 @@ files-read-only = This library is read-only
 files-clear = Clear selection
 files-selected = { $count ->
     [one] 1 model selected
-   *[other] { $count } models selected
+   *[other] { $n } models selected
 }
 files-set-material = Set material
 files-clear-material = No material
