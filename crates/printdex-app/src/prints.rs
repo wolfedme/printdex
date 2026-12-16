@@ -972,8 +972,9 @@ impl App {
 
     /// The model's sliced files arrived: the first time, the newest is
     /// picked (unless a file was dropped meanwhile); a reopened draft
-    /// reads its pick again. Without a pick, time and spools prefill as
-    /// before.
+    /// reads its pick again, or drops it (and what it filled) when its file
+    /// is gone, so a saved print never names a file that isn't there.
+    /// Without a pick, time and spools prefill as before.
     fn sliced_loaded(&mut self, id: ModelId, list: Vec<SlicedSource>) -> Task<Message> {
         let Some(f) = self.log_form_of(id) else {
             return Task::none();
@@ -1001,7 +1002,9 @@ impl App {
         };
         match pick {
             Some(c) if f.sliced.iter().any(|s| s.path == c.source) => self.pick_sliced(Some(c)),
-            _ => self.sliced_prefill(id),
+            // Only a kept pick can be missing from the list.
+            Some(_) => self.pick_sliced(None),
+            None => self.sliced_prefill(id),
         }
     }
 

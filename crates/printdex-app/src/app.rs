@@ -5293,6 +5293,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reopened_draft_drops_a_pick_whose_file_is_gone() {
+        use crate::log_form::Field;
+        let mut a = app();
+        let id = model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let file = lib_source("Benchy.gcode.3mf", 300);
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(id, vec![file.clone()])));
+        let choice = a.prints.form.as_ref().unwrap().choice.clone().unwrap();
+        let read = printdex_mesh::SlicedSettings {
+            layer_mm: Some(0.16),
+            ..printdex_mesh::SlicedSettings::default()
+        };
+        let _ = a.update(Message::Prints(Pr::SlicedRead(choice, Ok((read, None)))));
+        a.prints.form.as_mut().unwrap().outcome = Some(AttemptResult::Success);
+        assert!(a.prints.close_form(), "kept as a draft");
+
+        // Its file still there: the pick stays.
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(id, vec![file.clone()])));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.choice.as_ref().map(|c| &c.source), Some(&file.path));
+        assert!(a.prints.close_form());
+
+        // Gone (moved or deleted): the pick and what it filled go too.
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(id, Vec::new())));
+        let f = a.prints.form.as_ref().unwrap();
+        assert!(f.choice.is_none(), "no stale pick");
+        assert!(f.sliced_read.is_none());
+        assert!(!f.from_slicer.contains(&Field::Layer));
+        assert_eq!(f.layer, "0.20", "back to the recipe");
+        assert_eq!(f.outcome, Some(AttemptResult::Success), "the draft stays");
+    }
+
+    #[test]
     fn material_chip_filters() {
         use crate::filters::MatChip;
         let mut a = app();
