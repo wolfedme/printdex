@@ -666,10 +666,10 @@ impl App {
             Pr::Prefill(choice, rows) => {
                 if let Some(f) = &mut self.prints.form {
                     f.apply_prefill(&choice, &rows);
-                    if f.choice == choice {
-                        if let Some(spool) = f.spools.iter().find_map(|r| r.spool) {
-                            fill_from_spool(&self.filament, f, spool);
-                        }
+                    if f.choice == choice
+                        && let Some(spool) = f.spools.iter().find_map(|r| r.spool)
+                    {
+                        fill_from_spool(&self.filament, f, spool);
                     }
                 }
                 Task::none()
