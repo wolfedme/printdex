@@ -10,6 +10,7 @@ mod missing;
 mod models;
 pub(crate) mod numbers;
 pub(crate) mod organize;
+pub mod presets;
 mod prints;
 pub(crate) mod queue;
 mod search;
