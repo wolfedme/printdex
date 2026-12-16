@@ -1592,6 +1592,23 @@ impl std::fmt::Display for PlatePick {
     }
 }
 
+/// `name` cut to at most `max` characters by dropping the middle, so the
+/// start and the extension stay (a pick list cannot ellipsize by itself).
+fn shorten_middle(name: &str, max: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max {
+        return name.to_string();
+    }
+    let tail = max / 2;
+    let head = max.saturating_sub(tail).saturating_sub(1);
+    let start: String = chars.iter().take(head).collect();
+    let end: String = chars
+        .iter()
+        .skip(chars.len().saturating_sub(tail))
+        .collect();
+    format!("{start}…{end}")
+}
+
 /// The Sliced file row at the top of a new log: the file (and plate)
 /// the settings, time and grams come from, and what it says.
 fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
@@ -1602,9 +1619,13 @@ fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
         .map(|s| {
             let label = match s.path {
                 SourcePath::Library(..) => {
-                    format!("{} · {}", s.file_name, crate::sync_ui::ago(s.mtime_ms, now))
+                    format!(
+                        "{} · {}",
+                        shorten_middle(&s.file_name, 18),
+                        crate::sync_ui::ago(s.mtime_ms, now)
+                    )
                 }
-                SourcePath::External(_) => s.file_name.clone(),
+                SourcePath::External(_) => shorten_middle(&s.file_name, 40),
             };
             SlicedPick::File(s.path.clone(), label)
         })
@@ -1677,7 +1698,7 @@ fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
                 .menu_style(move |_| p.pick_menu()),
             ]
             .spacing(theme::S1)
-            .width(96),
+            .width(112),
         );
     }
     let mut col = column![line].spacing(theme::S1);
@@ -1806,4 +1827,17 @@ fn queue_line<'a>(p: Palette, f: &LogForm, line: printdex_core::QueueLine) -> El
         );
     }
     col.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shorten_middle;
+
+    #[test]
+    fn long_names_lose_their_middle_and_keep_the_extension() {
+        assert_eq!(shorten_middle("Clip.gcode", 18), "Clip.gcode");
+        let s = shorten_middle("Benchy_PLA_0.2mm.gcode.3mf", 18);
+        assert_eq!(s.chars().count(), 18);
+        assert!(s.starts_with("Benchy_") && s.ends_with("gcode.3mf") && s.contains('…'));
+    }
 }
