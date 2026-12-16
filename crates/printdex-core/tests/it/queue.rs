@@ -104,6 +104,7 @@ fn success(duration_min: Option<u32>, at: i64, result: AttemptResult) -> NewAtte
         parts: vec![],
         spools: vec![],
         queue_count: false,
+        sliced_from: None,
     }
 }
 

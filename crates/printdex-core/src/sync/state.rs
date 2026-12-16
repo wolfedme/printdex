@@ -157,6 +157,7 @@ pub fn model_state(
         put(key(AttemptField::DurationMin), json!(a.duration_min), aat);
         put(key(AttemptField::Notes), json!(a.notes), aat);
         put(key(AttemptField::Parts), json!(a.parts), aat);
+        put(key(AttemptField::SlicedFrom), json!(a.sliced_from), aat);
         for p in &a.photos {
             if let Some(v) = photo(p.id) {
                 put(
@@ -519,6 +520,7 @@ mod tests {
             number: 1,
             updated_at: 60,
             queue_count: false,
+            sliced_from: None,
         }
     }
 

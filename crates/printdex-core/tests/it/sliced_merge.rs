@@ -158,6 +158,7 @@ pub(crate) fn printed(at: i64, notes: &str) -> NewAttempt {
         parts: vec![],
         spools: vec![],
         queue_count: false,
+        sliced_from: None,
     }
 }
 

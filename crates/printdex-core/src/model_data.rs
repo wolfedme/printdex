@@ -416,6 +416,36 @@ pub struct PhotoRef {
     pub path: std::path::PathBuf,
 }
 
+/// The sliced file an attempt's settings were filled from (slicer prefill
+/// spec §8). Only a record of where they came from: the settings live in
+/// [`PrintSettings`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlicedRef {
+    /// The file's name ("Benchy_PLA.gcode.3mf").
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate: Option<u32>,
+    /// Slicer name and version ("Bambu Studio 01.09.05.52").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slicer: Option<String>,
+}
+
+impl SlicedRef {
+    /// Whether it fits the database's limits (text of at most
+    /// [`SETTING_TEXT_MAX_BYTES`]).
+    pub fn validate(&self) -> Result<()> {
+        let long = self.file.len() > SETTING_TEXT_MAX_BYTES
+            || self
+                .slicer
+                .as_ref()
+                .is_some_and(|s| s.len() > SETTING_TEXT_MAX_BYTES);
+        if long {
+            return Err(CoreError::TextTooLong);
+        }
+        Ok(())
+    }
+}
+
 /// One print attempt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Attempt {
@@ -438,6 +468,8 @@ pub struct Attempt {
     /// It took one off its model's queue entry. Install-wide, like the
     /// queue: never in sidecars. On save, "Takes one off the queue".
     pub queue_count: bool,
+    /// The sliced file its settings were filled from, if any.
+    pub sliced_from: Option<SlicedRef>,
 }
 
 /// A new attempt, as the "Log a print" form sends it.
@@ -454,6 +486,8 @@ pub struct NewAttempt {
     /// "Takes one off the queue": counts a successful print against the
     /// model's active queue entry.
     pub queue_count: bool,
+    /// The sliced file its settings were filled from, if any.
+    pub sliced_from: Option<SlicedRef>,
 }
 
 /// A collection with its model count.

@@ -23,7 +23,7 @@ use crate::engine::Engine;
 use crate::error::{CoreError, Result, SyncError};
 use crate::events::EngineEvent;
 use crate::ids::{AttemptId, CollectionId, LibraryId, ModelId, PhotoId};
-use crate::model_data::{Attempt, AttemptResult, PrintSettings, Recipe};
+use crate::model_data::{Attempt, AttemptResult, PrintSettings, Recipe, SlicedRef};
 use crate::queue::{DONE_KEEP_MS, QueueEntry};
 use crate::time::now_ms;
 
@@ -1675,6 +1675,7 @@ impl Engine {
                     && c.duration_min == a.duration_min
                     && c.notes == a.notes
                     && c.parts == a.parts
+                    && c.sliced_from == a.sliced_from
             });
             if !same {
                 if self.db.apply_attempt(model, &a).await? {
@@ -2093,6 +2094,7 @@ struct WantAttempt {
     duration_min: Option<u32>,
     notes: String,
     parts: Vec<String>,
+    sliced_from: Option<SlicedRef>,
     updated_at: i64,
     photos: BTreeMap<Uuid, Option<WantPhoto>>,
 }
@@ -2113,6 +2115,8 @@ impl WantAttempt {
             updated_at: self.updated_at.max(1),
             // Applying a synced attempt never counts the queue down.
             queue_count: false,
+            // One the database would refuse is left out, not the attempt.
+            sliced_from: self.sliced_from.clone().filter(|r| r.validate().is_ok()),
         })
     }
 }
@@ -2226,6 +2230,9 @@ impl Wanted {
                         AttemptField::Notes => a.notes = v.as_str().unwrap_or_default().to_owned(),
                         AttemptField::Parts => {
                             a.parts = serde_json::from_value(v.clone()).unwrap_or_default()
+                        }
+                        AttemptField::SlicedFrom => {
+                            a.sliced_from = serde_json::from_value(v.clone()).ok().flatten();
                         }
                     }
                 }

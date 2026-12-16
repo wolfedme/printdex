@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM sliced_cache WHERE library_id = ?1\n               AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.library_id = ?1\n                                 AND a.rel_path = sliced_cache.rel_path AND a.missing_since IS NULL)\n               AND NOT EXISTS (SELECT 1 FROM parts p WHERE p.library_id = ?1\n                                 AND p.rel_path = sliced_cache.rel_path AND p.missing_since IS NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "0baa436df596f26b4ffd1d08214a1e0540c0d16521562abebc100a9963330cd3"
+}

@@ -35,6 +35,7 @@ async fn fx() -> (tempfile::TempDir, Engine, printdex_core::AttemptId) {
                 parts: vec![],
                 spools: vec![],
                 queue_count: false,
+                sliced_from: None,
             },
         )
         .await

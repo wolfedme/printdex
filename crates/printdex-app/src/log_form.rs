@@ -706,6 +706,7 @@ impl LogForm {
             parts: Vec::new(),
             spools: self.spool_uses()?,
             queue_count: self.queue_on,
+            sliced_from: None,
         })
     }
 
@@ -879,6 +880,7 @@ mod tests {
             updated_at: 0,
             spools: vec![],
             queue_count: false,
+            sliced_from: None,
         };
         let mut f = LogForm::edit(&a);
         assert_eq!(f.duration, "1 h 30 m");
@@ -1104,6 +1106,7 @@ mod tests {
             updated_at: 0,
             spools: vec![],
             queue_count: false,
+            sliced_from: None,
         };
         let mut f = LogForm::edit(&a);
         f.set_queue(Some(line(true)));

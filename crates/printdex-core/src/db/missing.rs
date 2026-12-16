@@ -67,6 +67,7 @@ impl Db {
         .await?
         .rows_affected();
         tx.commit().await?;
+        self.prune_sliced_cache(lib).await?;
         Ok(Purged {
             models,
             parts,

@@ -13,6 +13,7 @@ use crate::maintenance::{
     Done, Job, JobStatus, PrintUse, Printer, Reading, State, Usage, job_status, name_key,
     period_start, presets, usage_between,
 };
+use crate::sliced_api::{SlicedChoice, chosen_plate};
 use crate::time::now_ms;
 use crate::walk::PrintableFormat;
 
@@ -484,16 +485,30 @@ pub enum DurationSource {
 
 impl Engine {
     /// A duration to start Log a print with, for model `model` printing
-    /// `parts` (file names; empty: the whole model): the sliced 3MFs'
-    /// estimate, else the model's last print with a duration.
+    /// `parts` (file names; empty: the whole model): the chosen sliced
+    /// file's plate (`from`), else the sliced 3MFs' estimate, else the
+    /// model's last print with a duration.
     pub async fn duration_estimate(
         &self,
         model: ModelId,
         parts: &[String],
+        from: Option<&SlicedChoice>,
     ) -> Result<Option<(u32, DurationSource)>> {
         let Some(detail) = self.db.model_detail(model).await? else {
             return Ok(None);
         };
+        if let Some(c) = from {
+            match self.read_sliced(c).await {
+                Ok(s) => {
+                    if let Some(secs) = chosen_plate(&s).and_then(|p| p.seconds).filter(|s| *s > 0)
+                    {
+                        let min = u32::try_from(secs.div_ceil(60)).unwrap_or(u32::MAX);
+                        return Ok(Some((min, DurationSource::Slicer)));
+                    }
+                }
+                Err(e) => tracing::debug!(error = %e, "no sliced print time"),
+            }
+        }
         let lib = self.db.library(detail.library_id).await?;
         let files: Vec<std::path::PathBuf> = detail
             .parts

@@ -708,6 +708,12 @@ impl Db {
         mark_missing(&mut w, "parts", &missing_parts, now).await?;
         mark_missing(&mut w, "assets", &missing_assets, now).await?;
         w.finish().await?;
+        // Cached sliced reads of files now gone or moved. One statement,
+        // only when a file went missing or a row changed.
+        if !missing_parts.is_empty() || !missing_assets.is_empty() || !updates.is_empty() {
+            self.prune_sliced_cache(lib).await?;
+            self.note_statements(1);
+        }
         // Parts a file operation left unfilled (it failed before its own
         // fill; one that stopped the app is filled on the next open): one
         // indexed lookup when there are none, skipped when no part was

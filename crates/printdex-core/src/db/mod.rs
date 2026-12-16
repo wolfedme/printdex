@@ -15,6 +15,7 @@ pub(crate) mod queue;
 mod search;
 mod sidecars;
 mod skips;
+pub(crate) mod sliced;
 mod sliced_merge;
 pub(crate) mod sync;
 mod thumbs;

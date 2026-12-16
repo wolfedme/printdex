@@ -42,6 +42,7 @@ pub mod queue;
 mod queue_api;
 pub mod scan;
 pub mod sidecar;
+mod sliced_api;
 mod supervise;
 pub mod sync;
 pub mod thumbs;
@@ -74,12 +75,13 @@ pub use maintenance_api::{
 };
 pub use model_data::{
     Adhesion, Attempt, AttemptResult, CollectionInfo, LastPrint, Material, ModelData, NewAttempt,
-    PartOverride, PhotoRef, PrintSettings, Recipe, RecipeNote, Supports, TagCount,
+    PartOverride, PhotoRef, PrintSettings, Recipe, RecipeNote, SlicedRef, Supports, TagCount,
 };
 pub use monitor::{Monitor, MonitorConfig, WatchMode};
 pub use queue::{DONE_KEEP_MS, Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued};
 pub use queue_api::{MaterialStock, QueueItem, QueueLine};
 pub use scan::ScanSummary;
+pub use sliced_api::{SlicedChoice, SlicedSource, SourcePath};
 pub use supervise::TaskName;
 pub use thumbs::{
     DEFAULT_CACHE_LIMIT, Detail, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure, ThumbKind,

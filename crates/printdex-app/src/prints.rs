@@ -531,11 +531,16 @@ impl App {
                         let e2 = engine.clone();
                         Task::batch([
                             Task::perform(
-                                async move { engine.usage_prefill(id, &[]).await.unwrap_or_default() },
+                                async move {
+                                    engine
+                                        .usage_prefill(id, &[], None)
+                                        .await
+                                        .unwrap_or_default()
+                                },
                                 |rows| Message::Prints(Pr::Prefill(rows)),
                             ),
                             Task::perform(
-                                async move { e2.duration_estimate(id, &[]).await.ok().flatten() },
+                                async move { e2.duration_estimate(id, &[], None).await.ok().flatten() },
                                 |d| Message::Prints(Pr::DurationPrefill(d)),
                             ),
                         ])
@@ -1080,6 +1085,7 @@ mod tests {
             updated_at: 0,
             spools: vec![],
             queue_count: false,
+            sliced_from: None,
         }
     }
 
