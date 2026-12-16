@@ -537,22 +537,40 @@ impl LogForm {
     /// model's last print: when it is empty, or still the earlier
     /// estimate (another sliced file or plate was picked). A time the
     /// user typed stays.
-    pub fn apply_duration(&mut self, est: Option<(u32, printdex_core::DurationSource)>) {
+    ///
+    /// An estimate for another pick than the current one is dropped. When
+    /// the estimate is `None` (the new pick has none, and neither has the
+    /// non-sliced fallback), a time that is still an earlier prefill is
+    /// cleared, so a file's time never lingers for another file.
+    pub fn apply_duration(
+        &mut self,
+        choice: &Option<SlicedChoice>,
+        est: Option<(u32, printdex_core::DurationSource)>,
+    ) {
         if self.mode != FormMode::Log
+            || self.choice != *choice
             || (!self.duration.trim().is_empty() && self.duration_from.is_none())
         {
             return;
         }
-        if let Some((min, from)) = est {
-            self.duration = format_duration(min);
-            self.duration_from = Some(from);
+        match est {
+            Some((min, from)) => {
+                self.duration = format_duration(min);
+                self.duration_from = Some(from);
+            }
+            None if self.duration_from.is_some() => {
+                self.duration.clear();
+                self.duration_from = None;
+            }
+            None => {}
         }
     }
 
     /// Starts the spool rows from the sliced file and the drawer, unless
     /// the user already changed them.
-    pub fn apply_prefill(&mut self, rows: &[PrefillRow]) {
-        if self.mode != FormMode::Log || self.spools_touched {
+    /// Rows computed for another pick than the current one are dropped.
+    pub fn apply_prefill(&mut self, choice: &Option<SlicedChoice>, rows: &[PrefillRow]) {
+        if self.mode != FormMode::Log || self.spools_touched || self.choice != *choice {
             return;
         }
         self.spools = rows
@@ -1624,14 +1642,14 @@ mod tests {
             spool: Some(s),
         }];
         let mut f = LogForm::log(None, None);
-        f.apply_prefill(&rows);
+        f.apply_prefill(&None, &rows);
         assert_eq!(f.spools.len(), 1);
         assert_eq!(f.spools[0].grams, "84");
         f.spools_touched = true;
-        f.apply_prefill(&[]);
+        f.apply_prefill(&None, &[]);
         assert_eq!(f.spools.len(), 1);
         let mut r = LogForm::recipe(None, &[]);
-        r.apply_prefill(&rows);
+        r.apply_prefill(&None, &rows);
         assert!(r.spools.is_empty());
     }
 
@@ -2074,12 +2092,63 @@ mod tests {
     fn duration_refills_while_untouched() {
         use printdex_core::DurationSource::Slicer as S;
         let mut f = LogForm::log(None, None);
-        f.apply_duration(Some((72, S)));
-        f.apply_duration(Some((30, S)));
+        f.apply_duration(&None, Some((72, S)));
+        f.apply_duration(&None, Some((30, S)));
         assert_eq!(f.duration, "30 m", "a prefilled time follows the file");
         f.duration = "2h".into();
         f.duration_from = None;
-        f.apply_duration(Some((72, S)));
+        f.apply_duration(&None, Some((72, S)));
         assert_eq!(f.duration, "2h");
+    }
+
+    fn pick(name: &str) -> Option<SlicedChoice> {
+        Some(SlicedChoice {
+            source: printdex_core::SourcePath::External(std::path::PathBuf::from(name)),
+            plate: None,
+        })
+    }
+
+    #[test]
+    fn stale_duration_and_prefill_are_ignored() {
+        use printdex_core::DurationSource::Slicer as S;
+        let mut f = LogForm::log(None, None);
+        f.choice = pick("b.3mf");
+        f.apply_duration(&pick("a.3mf"), Some((72, S)));
+        assert_eq!(f.duration, "");
+        assert!(f.duration_from.is_none());
+        f.apply_duration(&pick("b.3mf"), Some((30, S)));
+        f.apply_duration(&pick("a.3mf"), Some((72, S)));
+        assert_eq!(f.duration, "30 m");
+        let row = PrefillRow {
+            spool: None,
+            material: None,
+            color: Default::default(),
+            grams: 5,
+        };
+        f.apply_prefill(&pick("a.3mf"), std::slice::from_ref(&row));
+        assert!(f.spools.is_empty(), "{:?}", f.spools.len());
+        f.apply_prefill(&pick("b.3mf"), std::slice::from_ref(&row));
+        assert_eq!(f.spools.len(), 1);
+        f.apply_prefill(&pick("b.3mf"), &[]);
+        assert!(f.spools.is_empty(), "no filament use clears untouched rows");
+    }
+
+    #[test]
+    fn no_estimate_clears_the_prefilled_time_only() {
+        use printdex_core::DurationSource::Slicer as S;
+        let mut f = LogForm::log(None, None);
+        f.choice = pick("a.3mf");
+        f.apply_duration(&pick("a.3mf"), Some((72, S)));
+        f.choice = None;
+        f.apply_duration(&None, None);
+        assert_eq!(f.duration, "");
+        assert!(f.duration_from.is_none());
+        f.duration = "2h".into();
+        f.duration_from = None;
+        f.apply_duration(&None, None);
+        assert_eq!(f.duration, "2h", "a typed time survives");
+        f.choice = pick("c.3mf");
+        f.apply_duration(&pick("a.3mf"), Some((9, S)));
+        assert_eq!(f.duration, "2h", "and a stale estimate");
     }
 }

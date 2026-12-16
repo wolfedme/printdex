@@ -270,9 +270,12 @@ pub enum Pr {
     HideToast(u64),
     Unmark(AttemptId),
     /// Spool rows worked out from the sliced file and the drawer.
-    Prefill(Vec<PrefillRow>),
+    Prefill(Option<SlicedChoice>, Vec<PrefillRow>),
     /// The duration to start a new log with, and where it comes from.
-    DurationPrefill(Option<(u32, printdex_core::DurationSource)>),
+    DurationPrefill(
+        Option<SlicedChoice>,
+        Option<(u32, printdex_core::DurationSource)>,
+    ),
     SpoolPick(usize, SpoolId),
     SpoolGrams(usize, String),
     AddSpoolRow,
@@ -654,17 +657,19 @@ impl App {
                 }
                 Task::none()
             }
-            Pr::DurationPrefill(d) => {
+            Pr::DurationPrefill(choice, d) => {
                 if let Some(f) = &mut self.prints.form {
-                    f.apply_duration(d);
+                    f.apply_duration(&choice, d);
                 }
                 Task::none()
             }
-            Pr::Prefill(rows) => {
+            Pr::Prefill(choice, rows) => {
                 if let Some(f) = &mut self.prints.form {
-                    f.apply_prefill(&rows);
-                    if let Some(spool) = f.spools.iter().find_map(|r| r.spool) {
-                        fill_from_spool(&self.filament, f, spool);
+                    f.apply_prefill(&choice, &rows);
+                    if f.choice == choice {
+                        if let Some(spool) = f.spools.iter().find_map(|r| r.spool) {
+                            fill_from_spool(&self.filament, f, spool);
+                        }
                     }
                 }
                 Task::none()
@@ -1119,6 +1124,7 @@ impl App {
         let choice = f.choice.clone();
         let parts = f.log_parts.clone();
         let (e2, c2, p2) = (engine.clone(), choice.clone(), parts.clone());
+        let (t1, t2) = (choice.clone(), choice.clone());
         Task::batch([
             Task::perform(
                 async move {
@@ -1127,7 +1133,7 @@ impl App {
                         .await
                         .unwrap_or_default()
                 },
-                |rows| Message::Prints(Pr::Prefill(rows)),
+                move |rows| Message::Prints(Pr::Prefill(t1, rows)),
             ),
             Task::perform(
                 async move {
@@ -1136,7 +1142,7 @@ impl App {
                         .ok()
                         .flatten()
                 },
-                |d| Message::Prints(Pr::DurationPrefill(d)),
+                move |d| Message::Prints(Pr::DurationPrefill(t2, d)),
             ),
         ])
     }
