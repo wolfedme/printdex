@@ -657,8 +657,16 @@ async fn run_scan_with(
             }
         })
         .collect();
-    let groups = group_models_with(&files, &opaque);
+    let mut groups = group_models_with(&files, &opaque);
     let models = db.known_models(lib.id, scope.as_deref()).await?;
+    keep_fake_models(&mut groups, &files, &models);
+    // The one-time merge of fake sliced models needs the whole library's
+    // grouping, so only a full scan runs it.
+    let merge_groups = if subtrees.is_none() && !db.sliced_merge_done(lib.id).await? {
+        Some(groups.clone())
+    } else {
+        None
+    };
     let unchanged = files_unchanged && models_match(&groups, &files, &known, &models);
     tracing::debug!(unchanged, files = files.len(), "scan compared");
     // Skips are replaced under the folders walked.
@@ -781,6 +789,12 @@ async fn run_scan_with(
         }
     }
 
+    // After the sidecars were read back, so edits made to them outside
+    // Printdex move along.
+    if let Some(groups) = merge_groups {
+        merge_fake_models(db, lib, &groups, &files, sidecar_ctx).await;
+    }
+
     // New models get catalogue numbers after sidecars had a chance to
     // bring back their old ones.
     db.assign_numbers(lib.id).await?;
@@ -797,6 +811,108 @@ async fn run_scan_with(
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         partial: subtrees.is_some(),
     })
+}
+
+/// Adds a group for each fake sliced model in `models` (a single-file
+/// model an older version made of a `.gcode.3mf`) whose file is walked and
+/// taken by no model: it stays present, holding its file as a sliced asset,
+/// for as long as the file is there (slicer prefill spec §5.1 step 4). One
+/// with a model to join gets no group: it goes missing, and the one-time
+/// merge hands its data to that model.
+fn keep_fake_models<'a>(
+    groups: &mut Vec<ModelGroup<'a>>,
+    files: &'a [FileEntry],
+    models: &[KnownModel],
+) {
+    let fakes: std::collections::HashSet<&str> = models
+        .iter()
+        .filter(|m| {
+            m.kind == crate::grouping::ModelKind::SingleFile.as_str()
+                && crate::db::is_fake_sliced_path(&m.rel_path)
+        })
+        .map(|m| m.rel_path.as_str())
+        .collect();
+    if fakes.is_empty() {
+        return;
+    }
+    let taken: std::collections::HashSet<usize> = groups
+        .iter()
+        .flat_map(|g| g.sliced.iter().copied())
+        .collect();
+    for (i, f) in files.iter().enumerate() {
+        if f.kind == FileKind::Sliced && !taken.contains(&i) && fakes.contains(f.rel_path.as_str())
+        {
+            groups.push(ModelGroup {
+                rel_path: std::borrow::Cow::Borrowed(f.rel_path.as_str()),
+                kind: crate::grouping::ModelKind::SingleFile,
+                parts: Vec::new(),
+                assets: Vec::new(),
+                sliced: vec![i],
+            });
+        }
+    }
+}
+
+/// Runs the one-time merge of fake sliced models of `lib` (see
+/// [`Db::merge_fake_sliced_models`]), then sends the removed models'
+/// sidecars to the trash (journaled) and queues the targets' sidecar
+/// rewrites. A failure is logged and leaves the merge for the next scan.
+async fn merge_fake_models(
+    db: &Db,
+    lib: &Library,
+    groups: &[ModelGroup<'_>],
+    files: &[FileEntry],
+    sidecar_ctx: Option<SidecarCtx<'_>>,
+) {
+    let report = match db.merge_fake_sliced_models(lib.id, groups, files).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not merge models made of sliced files; trying again next scan");
+            return;
+        }
+    };
+    if report.merged > 0 || report.kept > 0 || !report.removed.is_empty() {
+        tracing::info!(
+            merged = report.merged,
+            kept = report.kept,
+            removed = report.removed.len(),
+            "moved data off models made of sliced files"
+        );
+    }
+    let Some(ctx) = sidecar_ctx else {
+        return;
+    };
+    // Written from the database, as owed (set by the merge), so a write a
+    // crash cuts short is done at the next open.
+    if !report.targets.is_empty() {
+        ctx.writer.queue_owed(db).await;
+    }
+    // A library Printdex keeps no sidecars in, or can't write to, is left
+    // as it is.
+    let read_only = db.library(lib.id).await.map_or(true, |l| l.read_only);
+    if report.removed.is_empty() || read_only || !lib.sidecar_enabled {
+        return;
+    }
+    let left: Vec<crate::file_ops::LeftSidecar> = report
+        .removed
+        .into_iter()
+        .filter_map(|f| {
+            let side = crate::sidecar::path_for(
+                &lib.path,
+                &f.rel_path,
+                crate::grouping::ModelKind::SingleFile,
+            );
+            let rel = side.strip_prefix(&lib.path).ok().and_then(rel_string)?;
+            Some(crate::file_ops::LeftSidecar {
+                model: f.id,
+                name: f.name,
+                rel_path: rel,
+            })
+        })
+        .collect();
+    if let Err(e) = crate::file_ops::trash_sidecars(db, lib.id, &lib.path, left).await {
+        tracing::warn!(error = %e, "could not move a removed model's sidecar to the trash");
+    }
 }
 
 /// Walks `subtrees` of `root` on the blocking pool.

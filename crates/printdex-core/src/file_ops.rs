@@ -1480,6 +1480,74 @@ fn drop_copy(a: &Path, b: &Path) -> Option<bool> {
     }
 }
 
+/// A sidecar left behind by a model Printdex removed, for
+/// [`trash_sidecars`]: the model, its name and the sidecar's path relative
+/// to the library.
+pub(crate) struct LeftSidecar {
+    pub model: ModelId,
+    pub name: String,
+    pub rel_path: String,
+}
+
+/// Moves the sidecars in `items` (under library `lib` at `root`) that exist
+/// to the system trash as one journaled trash action, so a crash halfway is
+/// settled by `reconcile_ops` and undo can bring them back. Each step names
+/// the sidecar itself with kind `folder`, so neither undo nor reconcile
+/// looks for other files next to it. Called by a scan, which already holds
+/// the library.
+pub(crate) async fn trash_sidecars(
+    db: &crate::db::Db,
+    lib: LibraryId,
+    root: &Path,
+    items: Vec<LeftSidecar>,
+) -> Result<()> {
+    let steps: Vec<Step> = items
+        .into_iter()
+        .filter(|s| join_rel(root, &s.rel_path).is_file())
+        .map(|s| Step {
+            model: s.model,
+            kind: ModelKind::Folder,
+            new_name: s.name.clone(),
+            name: s.name,
+            from_lib: lib,
+            from_rel: s.rel_path.clone(),
+            to_lib: lib,
+            to_rel: s.rel_path,
+            how: How::Trash,
+        })
+        .collect();
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let op = db.insert_op(OpKind::Trash, &steps).await?;
+    let paths: Vec<PathBuf> = steps.iter().map(|s| join_rel(root, &s.from_rel)).collect();
+    let trashed = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        // Checked one by one, then trashed together; a test's `Instead`
+        // takes a path out of the batch.
+        let mut real = Vec::new();
+        for p in &paths {
+            faults::perform(Op::Trash, p, || {
+                real.push(p.clone());
+                Ok(())
+            })?;
+        }
+        if !real.is_empty() {
+            // Safe because the trash keeps them and the action is journaled (undo restores them).
+            trash::delete_all(&real).map_err(|e| trash_error(e, &real))?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+    match trashed {
+        Ok(()) => db.set_op_state(op, OpState::Done).await,
+        Err(e) => {
+            db.set_op_state(op, OpState::Failed).await?;
+            Err(io_err(root, e))
+        }
+    }
+}
+
 fn trash_path(p: &Path) -> io::Result<()> {
     faults::perform(Op::Trash, p, || {
         // Safe because only originals whose verified copy is in place are trashed, and the trash keeps them.

@@ -537,7 +537,7 @@ async fn sliced_file_change_keeps_model_identity() {
 }
 
 #[tokio::test]
-async fn former_sliced_model_goes_missing_and_rescans_stay_fast() {
+async fn former_sliced_model_without_data_goes_and_rescans_stay_fast() {
     let f = Fx::new().await;
     // A database from before sliced files: a model of its own, with a
     // part row as of the file on disk.
@@ -571,12 +571,17 @@ async fn former_sliced_model_goes_missing_and_rescans_stay_fast() {
     .execute(&mut c)
     .await
     .unwrap();
+    // The upgrade's one-time merge has yet to run.
+    sqlx::query("UPDATE libraries SET sliced_merge_done = 0")
+        .execute(&mut c)
+        .await
+        .unwrap();
 
     assert!(f.scan_applied().await);
-    assert_eq!(f.model_present(rel).await, Some(false));
-    // Nothing at the root takes it: no asset row.
+    // Nothing at the root takes it and it holds no user data: the merge
+    // removes it (slicer prefill spec §5.1, ruling R2), and its rows with it.
+    assert_eq!(f.model_present(rel).await, None);
     assert_eq!(f.asset_present(rel).await, None);
-    // The missing part row of a file that is no part now keeps the fast
-    // path.
+    // A sliced file without rows keeps the fast path.
     assert!(!f.scan_applied().await);
 }

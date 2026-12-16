@@ -1,0 +1,652 @@
+//! The one-time merge of "fake" sliced models (slicer prefill spec §5.1):
+//! older versions made a single-file model of every `.gcode.3mf`. On the
+//! first scan after the upgrade, its prints, photos, tags and the rest move
+//! to the model the file now belongs to.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use printdex_core::db::Db;
+use printdex_core::fsx::faults::{self, Action, FaultGuard, Op};
+use printdex_core::grouping::group_models;
+use printdex_core::walk::{FileEntry, FileKind, PrintableFormat};
+use printdex_core::{
+    AttemptResult, Engine, Library, ModelId, NewAttempt, PrintSettings, QueueOptions, Recipe,
+};
+use sqlx::{Connection, SqliteConnection};
+use tokio_util::sync::CancellationToken;
+
+const SLICED: &str = "Benchy.gcode.3mf";
+const TARGET: &str = "Benchy.stl";
+
+fn write(root: &Path, rel: &str, bytes: &[u8]) {
+    let p = root.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, bytes).unwrap();
+}
+
+struct Fx {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+    engine: Engine,
+    lib: Library,
+}
+
+impl Fx {
+    /// `files` scanned once by this version (so the merge already ran for
+    /// the library and found nothing).
+    async fn new(files: &[&str]) -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        for rel in files {
+            write(&root, rel, rel.as_bytes());
+        }
+        let data = dir.path().join("data");
+        let engine = Engine::open_with_cache(&data, &data.join("cache"))
+            .await
+            .unwrap();
+        let lib = engine.add_library(&root, None).await.unwrap();
+        let f = Fx {
+            dir,
+            root,
+            engine,
+            lib,
+        };
+        f.scan().await;
+        f
+    }
+
+    async fn sql(&self) -> SqliteConnection {
+        let db = self.dir.path().join("data/printdex.db");
+        SqliteConnection::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap()
+    }
+
+    async fn scan(&self) {
+        self.engine
+            .rescan(self.lib.id, CancellationToken::new())
+            .await
+            .unwrap();
+    }
+
+    /// What an older version left for `rel`: a single-file model of its
+    /// own with one part row as of the file on disk.
+    async fn fake(&self, rel: &str) -> ModelId {
+        legacy_model(&mut self.sql().await, &self.root, rel).await
+    }
+
+    /// Back to before the upgrade: the merge has not run.
+    async fn upgrade(&self) {
+        sqlx::query("UPDATE libraries SET sliced_merge_done = 0")
+            .execute(&mut self.sql().await)
+            .await
+            .unwrap();
+    }
+
+    async fn id_at(&self, rel: &str) -> Option<ModelId> {
+        model_at(&mut self.sql().await, rel).await
+    }
+
+    async fn target(&self) -> ModelId {
+        self.id_at(TARGET).await.expect("the target model")
+    }
+}
+
+/// Inserts the model and part rows an older version made for the sliced
+/// file `rel` under `root` (it must exist).
+pub(crate) async fn legacy_model(c: &mut SqliteConnection, root: &Path, rel: &str) -> ModelId {
+    let meta = fs::metadata(root.join(rel)).unwrap();
+    let mtime = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id = ModelId::new();
+    let name = rel.rsplit('/').next().unwrap().trim_end_matches(".3mf");
+    sqlx::query(
+        "INSERT INTO models (id, library_id, rel_path, name, kind, created_at, updated_at)
+         SELECT ?, id, ?, ?, 'file', 1, 1 FROM libraries",
+    )
+    .bind(id.0.as_bytes().to_vec())
+    .bind(rel)
+    .bind(name)
+    .execute(&mut *c)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns, fp_hash,
+                            created_at, updated_at)
+         SELECT randomblob(16), id, library_id, rel_path, '3mf', ?, ?, 7, 1, 1
+         FROM models WHERE id = ?",
+    )
+    .bind(i64::try_from(meta.len()).unwrap())
+    .bind(i64::try_from(mtime).unwrap())
+    .bind(id.0.as_bytes().to_vec())
+    .execute(&mut *c)
+    .await
+    .unwrap();
+    id
+}
+
+pub(crate) async fn model_at(c: &mut SqliteConnection, rel: &str) -> Option<ModelId> {
+    let id: Option<Vec<u8>> = sqlx::query_scalar("SELECT id FROM models WHERE rel_path = ?")
+        .bind(rel)
+        .fetch_optional(&mut *c)
+        .await
+        .unwrap();
+    id.map(|b| ModelId(printdex_core::ids::Uuid::from_slice(&b).unwrap()))
+}
+
+pub(crate) fn printed(at: i64, notes: &str) -> NewAttempt {
+    NewAttempt {
+        printed_at: at,
+        result: AttemptResult::Success,
+        settings: PrintSettings::default(),
+        duration_min: Some(30),
+        notes: notes.into(),
+        parts: vec![],
+        spools: vec![],
+        queue_count: false,
+    }
+}
+
+fn png(path: &Path) {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(4, 4)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    fs::write(path, out.into_inner()).unwrap();
+}
+
+fn recipe(layer: f32, note: &str) -> Recipe {
+    Recipe {
+        settings: PrintSettings {
+            layer_mm: Some(layer),
+            ..PrintSettings::default()
+        },
+        notes: vec![printdex_core::RecipeNote {
+            material: None,
+            text: note.into(),
+        }],
+        ..Recipe::default()
+    }
+}
+
+/// Sends what the merge trashes to `<dir>/.test-trash` instead of the
+/// system trash.
+fn test_trash(f: &Fx) -> Vec<FaultGuard> {
+    let bin = f.dir.path().join(".test-trash");
+    (0..8)
+        .map(|k| {
+            let bin = bin.clone();
+            faults::arm(
+                &f.root,
+                Op::Trash,
+                k,
+                Action::Instead(Box::new(move |p| {
+                    fs::create_dir_all(&bin)?;
+                    fs::rename(p, bin.join(p.file_name().unwrap()))
+                })),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn merge_moves_prints_photos_tags() {
+    let f = Fx::new(&[TARGET, SLICED]).await;
+    let target = f.target().await;
+    let fake = f.fake(SLICED).await;
+    let e = &f.engine;
+    let first = e.log_attempt(fake, &printed(1_000, "first")).await.unwrap();
+    e.log_attempt(fake, &printed(3_000, "third")).await.unwrap();
+    e.log_attempt(target, &printed(2_000, "second"))
+        .await
+        .unwrap();
+    let src = f.dir.path().join("photo.png");
+    png(&src);
+    let photo = e.add_photo(first, &src).await.unwrap();
+    e.add_tag(fake, "a").await.unwrap();
+    e.add_tag(fake, "b").await.unwrap();
+    e.add_tag(target, "b").await.unwrap();
+    let c = e.create_collection("C").await.unwrap();
+    e.add_to_collection(c.id, fake).await.unwrap();
+    // A build from before the merge already marked it missing (R1), and
+    // gave it a catalogue number.
+    f.scan().await;
+    let fake_detail = e.model(fake).await.unwrap().unwrap();
+    assert!(fake_detail.missing_since.is_some());
+    let fake_number = fake_detail.number.unwrap();
+
+    f.upgrade().await;
+    f.scan().await;
+
+    assert_eq!(
+        e.model(fake).await.unwrap(),
+        None,
+        "the fake model row is gone"
+    );
+    let d = e.model_data(target).await.unwrap().unwrap();
+    let by_date: Vec<(u32, &str)> = d
+        .attempts
+        .iter()
+        .rev()
+        .map(|a| (a.number, a.notes.as_str()))
+        .collect();
+    assert_eq!(by_date, vec![(1, "first"), (2, "second"), (3, "third")]);
+    let moved = d.attempts.iter().find(|a| a.id == first).unwrap();
+    assert_eq!(moved.photos.len(), 1);
+    assert_eq!(moved.photos[0].id, photo.id);
+    assert!(
+        moved.photos[0].path.is_file(),
+        "the photo file is reachable"
+    );
+    assert_eq!(d.tags, vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(
+        d.collections
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["C"]
+    );
+    let members: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT model_id FROM collection_models WHERE collection_id = ?")
+            .bind(c.id.0.as_bytes().to_vec())
+            .fetch_all(&mut f.sql().await)
+            .await
+            .unwrap();
+    assert_eq!(members, vec![target.0.as_bytes().to_vec()]);
+
+    // The fake model's catalogue number is retired, not handed out again.
+    write(&f.root, "Other.stl", b"other");
+    f.scan().await;
+    let other = f.id_at("Other.stl").await.unwrap();
+    let n = e.model(other).await.unwrap().unwrap().number.unwrap();
+    assert!(n > fake_number, "{n} reuses retired {fake_number}");
+}
+
+#[tokio::test]
+async fn merge_keeps_target_recipe_and_notes_the_other() {
+    let f = Fx::new(&[TARGET, SLICED, "Boat/boat.stl", "Boat/Boat.gcode.3mf"]).await;
+    let e = &f.engine;
+    // Both have a recipe: the target's stays, the other becomes a note.
+    let target = f.target().await;
+    let fake = f.fake(SLICED).await;
+    e.set_recipe(target, Some(&recipe(0.2, "mine")))
+        .await
+        .unwrap();
+    e.set_recipe(fake, Some(&recipe(0.12, "slow outer walls")))
+        .await
+        .unwrap();
+    e.set_notes(target, "Target notes.").await.unwrap();
+    // Only the fake model has one: it moves.
+    let boat = f.id_at("Boat").await.unwrap();
+    let boat_fake = f.fake("Boat/Boat.gcode.3mf").await;
+    e.set_recipe(boat_fake, Some(&recipe(0.28, "fast")))
+        .await
+        .unwrap();
+
+    f.upgrade().await;
+    f.scan().await;
+
+    let d = e.model_data(target).await.unwrap().unwrap();
+    let kept = d.recipe.unwrap();
+    assert_eq!(kept.settings.layer_mm, Some(0.2));
+    assert_eq!(kept.notes[0].text, "mine");
+    assert!(d.notes.starts_with("Target notes."), "{}", d.notes);
+    let (_, tail) = d
+        .notes
+        .split_once("From Benchy.gcode.3mf\n")
+        .unwrap_or_else(|| panic!("no From line in {:?}", d.notes));
+    assert!(tail.contains("layer_mm: 0.12"), "{tail}");
+    assert!(tail.contains("slow outer walls"), "{tail}");
+    assert!(d.notes.ends_with("slow outer walls"), "{}", d.notes);
+
+    let b = e.model_data(boat).await.unwrap().unwrap();
+    let moved = b.recipe.unwrap();
+    assert_eq!(moved.settings.layer_mm, Some(0.28));
+    assert_eq!(moved.notes[0].text, "fast");
+    assert_eq!(b.notes, "", "nothing to note");
+    assert_eq!(e.model(fake).await.unwrap(), None);
+    assert_eq!(e.model(boat_fake).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn merge_notes_join_under_a_from_line() {
+    let f = Fx::new(&[TARGET, SLICED, "Boat/boat.stl", "Boat/Boat.gcode.3mf"]).await;
+    let e = &f.engine;
+    let target = f.target().await;
+    let fake = f.fake(SLICED).await;
+    e.set_notes(target, "Glue the mast.").await.unwrap();
+    e.set_notes(fake, "Brim helps.").await.unwrap();
+    // A target without notes takes the other's as they are.
+    let boat = f.id_at("Boat").await.unwrap();
+    let boat_fake = f.fake("Boat/Boat.gcode.3mf").await;
+    e.set_notes(boat_fake, "Sails thin.").await.unwrap();
+
+    f.upgrade().await;
+    f.scan().await;
+
+    let d = e.model_data(target).await.unwrap().unwrap();
+    assert_eq!(
+        d.notes,
+        "Glue the mast.\n\nFrom Benchy.gcode.3mf\nBrim helps."
+    );
+    let b = e.model_data(boat).await.unwrap().unwrap();
+    assert_eq!(b.notes, "Sails thin.");
+}
+
+#[tokio::test]
+async fn merge_queue_counts_add_up() {
+    let f = Fx::new(&[TARGET, SLICED, "Boat/boat.stl", "Boat/Boat.gcode.3mf"]).await;
+    let e = &f.engine;
+    let target = f.target().await;
+    let fake = f.fake(SLICED).await;
+    let opts = |wanted| QueueOptions {
+        wanted,
+        ..QueueOptions::default()
+    };
+    e.queue_add(target, &opts(2)).await.unwrap();
+    e.queue_add(fake, &opts(3)).await.unwrap();
+    let counted = NewAttempt {
+        queue_count: true,
+        ..printed(1_000, "took one off")
+    };
+    e.log_attempt(fake, &counted).await.unwrap();
+    // Only the fake model is queued: its entry moves, done as it was.
+    let boat = f.id_at("Boat").await.unwrap();
+    let boat_fake = f.fake("Boat/Boat.gcode.3mf").await;
+    e.queue_add(boat_fake, &opts(1)).await.unwrap();
+    e.log_attempt(boat_fake, &counted).await.unwrap();
+
+    f.upgrade().await;
+    f.scan().await;
+
+    let q = e.queue().await.unwrap();
+    let item = q
+        .iter()
+        .find(|i| i.hit.id == target)
+        .expect("target queued");
+    assert_eq!((item.entry.wanted, item.counted, item.left), (5, 1, 4));
+    assert!(item.entry.done_at.is_none());
+    assert!(q.iter().all(|i| i.hit.id != fake));
+    let done = e.queue_done(10).await.unwrap();
+    let b = done.iter().find(|i| i.hit.id == boat).expect("boat done");
+    assert_eq!((b.entry.wanted, b.counted), (1, 1));
+    let d = e.model_data(target).await.unwrap().unwrap();
+    assert!(d.attempts[0].queue_count, "the attempt still counts");
+}
+
+#[tokio::test]
+async fn merge_favourite_is_or() {
+    let f = Fx::new(&[TARGET, SLICED, "Boat/boat.stl", "Boat/Boat.gcode.3mf"]).await;
+    let e = &f.engine;
+    let target = f.target().await;
+    let fake = f.fake(SLICED).await;
+    e.set_favourite(fake, true).await.unwrap();
+    let boat = f.id_at("Boat").await.unwrap();
+    let boat_fake = f.fake("Boat/Boat.gcode.3mf").await;
+    e.set_favourite(boat, true).await.unwrap();
+    e.add_tag(boat_fake, "x").await.unwrap();
+
+    f.upgrade().await;
+    f.scan().await;
+
+    assert!(e.model_data(target).await.unwrap().unwrap().favourite);
+    assert!(e.model_data(boat).await.unwrap().unwrap().favourite);
+}
+
+#[tokio::test]
+async fn merge_source_url_kept_if_target_empty() {
+    let f = Fx::new(&[TARGET, SLICED, "Boat/boat.stl", "Boat/Boat.gcode.3mf"]).await;
+    let e = &f.engine;
+    let target = f.target().await;
+    let fake = f.fake(SLICED).await;
+    e.set_source(fake, Some("https://example.com/fake"))
+        .await
+        .unwrap();
+    let boat = f.id_at("Boat").await.unwrap();
+    let boat_fake = f.fake("Boat/Boat.gcode.3mf").await;
+    e.set_source(boat, Some("https://example.com/boat"))
+        .await
+        .unwrap();
+    e.set_source(boat_fake, Some("https://example.com/other"))
+        .await
+        .unwrap();
+
+    f.upgrade().await;
+    f.scan().await;
+
+    let d = e.model_data(target).await.unwrap().unwrap();
+    assert_eq!(d.source.as_deref(), Some("https://example.com/fake"));
+    let b = e.model_data(boat).await.unwrap().unwrap();
+    assert_eq!(b.source.as_deref(), Some("https://example.com/boat"));
+}
+
+#[tokio::test]
+async fn no_target_keeps_fake_model() {
+    // Two single-file models and no stem rule: nothing takes either file.
+    let f = Fx::new(&["a.stl", "b.stl", SLICED, "Plain.gcode.3mf"]).await;
+    let e = &f.engine;
+    let fake = f.fake(SLICED).await;
+    e.log_attempt(fake, &printed(1_000, "kept")).await.unwrap();
+    // Without user data there is nothing to keep it for.
+    let empty = f.fake("Plain.gcode.3mf").await;
+    // A build from before the merge already marked it missing (R1).
+    sqlx::query("UPDATE models SET missing_since = 5")
+        .execute(&mut f.sql().await)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE models SET missing_since = NULL WHERE rel_path NOT LIKE '%.gcode.3mf'")
+        .execute(&mut f.sql().await)
+        .await
+        .unwrap();
+
+    f.upgrade().await;
+    f.scan().await;
+
+    let d = e.model(fake).await.unwrap().expect("kept");
+    assert_eq!(
+        d.missing_since, None,
+        "kept present while its file is there"
+    );
+    assert_eq!(
+        e.model_data(fake).await.unwrap().unwrap().attempts[0].notes,
+        "kept"
+    );
+    assert_eq!(e.model(empty).await.unwrap(), None, "nothing to keep");
+
+    // Later scans leave it present and take the unchanged fast path.
+    let applies = e.scan_applies();
+    f.scan().await;
+    assert_eq!(e.scan_applies(), applies, "settled");
+    assert_eq!(e.model(fake).await.unwrap().unwrap().missing_since, None);
+
+    // Its file gone: the normal missing rules.
+    fs::remove_file(f.root.join(SLICED)).unwrap();
+    f.scan().await;
+    assert!(
+        e.model(fake)
+            .await
+            .unwrap()
+            .unwrap()
+            .missing_since
+            .is_some()
+    );
+
+    // The report counts it as kept.
+    write(&f.root, SLICED, b"back");
+    let db = Db::open(&f.dir.path().join("data/printdex.db"))
+        .await
+        .unwrap();
+    let files = vec![
+        FileEntry {
+            rel_path: "a.stl".into(),
+            size: 1,
+            mtime_ns: 1,
+            kind: FileKind::Printable(PrintableFormat::Stl),
+        },
+        FileEntry {
+            rel_path: "b.stl".into(),
+            size: 1,
+            mtime_ns: 1,
+            kind: FileKind::Printable(PrintableFormat::Stl),
+        },
+        FileEntry {
+            rel_path: SLICED.into(),
+            size: 1,
+            mtime_ns: 1,
+            kind: FileKind::Sliced,
+        },
+    ];
+    let groups = group_models(&files);
+    let report = db
+        .merge_fake_sliced_models(f.lib.id, &groups, &files)
+        .await
+        .unwrap();
+    assert_eq!((report.merged, report.kept), (0, 1));
+    assert!(e.model(fake).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn merge_runs_once() {
+    let f = Fx::new(&[TARGET, SLICED]).await;
+    let e = &f.engine;
+    let done = || async {
+        sqlx::query_scalar::<_, i64>("SELECT sliced_merge_done FROM libraries")
+            .fetch_one(&mut f.sql().await)
+            .await
+            .unwrap()
+    };
+    assert_eq!(done().await, 1, "a new library's first scan settles it");
+    // A fake model left after the merge ran is not merged by later scans.
+    let fake = f.fake(SLICED).await;
+    e.add_tag(fake, "late").await.unwrap();
+    f.scan().await;
+    f.scan().await;
+    assert!(e.model(fake).await.unwrap().is_some());
+    let target = f.target().await;
+    assert!(e.model_data(target).await.unwrap().unwrap().tags.is_empty());
+
+    f.upgrade().await;
+    f.scan().await;
+    assert_eq!(done().await, 1);
+    assert_eq!(e.model(fake).await.unwrap(), None);
+    assert_eq!(
+        e.model_data(target).await.unwrap().unwrap().tags,
+        vec!["late".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn merge_trashes_fake_sidecar_and_rewrites_target() {
+    let f = Fx::new(&[TARGET, SLICED]).await;
+    let e = &f.engine;
+    let target = f.target().await;
+    let fake = f.fake(SLICED).await;
+    e.log_attempt(fake, &printed(1_000, "from the fake"))
+        .await
+        .unwrap();
+    e.log_attempt(target, &printed(2_000, "own")).await.unwrap();
+    e.flush_sidecars().await;
+    let fake_side = f.root.join(".Benchy.gcode.3mf.printdex.toml");
+    assert!(fake_side.is_file(), "the fake model wrote its sidecar");
+    let _trash = test_trash(&f);
+
+    f.upgrade().await;
+    f.scan().await;
+    e.flush_sidecars().await;
+
+    assert!(!fake_side.exists());
+    assert!(
+        f.dir
+            .path()
+            .join(".test-trash/.Benchy.gcode.3mf.printdex.toml")
+            .is_file(),
+        "it went to the trash"
+    );
+    let (kind, state, from): (String, String, String) = sqlx::query_as(
+        "SELECT o.kind, o.state, s.from_rel FROM file_ops o JOIN file_op_steps s ON s.op_id = o.id
+         ORDER BY o.id DESC LIMIT 1",
+    )
+    .fetch_one(&mut f.sql().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        (kind.as_str(), state.as_str(), from.as_str()),
+        ("trash", "done", ".Benchy.gcode.3mf.printdex.toml"),
+        "journaled"
+    );
+    let side = fs::read_to_string(f.root.join(".Benchy.stl.printdex.toml")).unwrap();
+    assert!(side.contains("from the fake"), "{side}");
+    assert!(side.contains("own"), "{side}");
+    let pending: i64 = sqlx::query_scalar("SELECT sidecar_pending FROM models WHERE rel_path = ?")
+        .bind(TARGET)
+        .fetch_one(&mut f.sql().await)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0, "written, no longer owed");
+    let d = e.model_data(target).await.unwrap().unwrap();
+    assert_eq!(d.attempts.len(), 2);
+}
+
+#[tokio::test]
+async fn merge_syncs_as_edit_plus_removal() {
+    use crate::sync::OwnCopies;
+    let fx = OwnCopies::new("").await;
+    for who in ["a", "b"] {
+        let root = fx.dir.path().join(who).join("lib");
+        write(&root, TARGET, b"benchy");
+        write(&root, SLICED, b"sliced benchy");
+    }
+    fx.a.rescan().await;
+    fx.b.rescan().await;
+    fx.round().await;
+    // A still has the model an older version made, with prints and a tag.
+    let a_root = fx.dir.path().join("a/lib");
+    let db_a = fx.dir.path().join("a/data/printdex.db");
+    let mut c = SqliteConnection::connect(&format!("sqlite://{}", db_a.display()))
+        .await
+        .unwrap();
+    let fake = legacy_model(&mut c, &a_root, SLICED).await;
+    fx.a.engine
+        .log_attempt(fake, &printed(1_000, "printed on A"))
+        .await
+        .unwrap();
+    fx.a.engine
+        .log_attempt(fake, &printed(2_000, "again on A"))
+        .await
+        .unwrap();
+    fx.a.engine.add_tag(fake, "benchy").await.unwrap();
+    fx.round().await;
+
+    sqlx::query("UPDATE libraries SET sliced_merge_done = 0")
+        .execute(&mut c)
+        .await
+        .unwrap();
+    fx.a.rescan().await;
+    fx.round().await;
+
+    for i in [&fx.a, &fx.b] {
+        let target = i.model("Benchy").await;
+        let d = i.engine.model_data(target).await.unwrap().unwrap();
+        let mut notes: Vec<&str> = d.attempts.iter().map(|a| a.notes.as_str()).collect();
+        notes.sort_unstable();
+        assert_eq!(notes, vec!["again on A", "printed on A"]);
+        assert_eq!(d.tags, vec!["benchy".to_string()]);
+        let hits = i.engine.search("Benchy", 10).await.unwrap();
+        assert!(
+            hits.iter().all(|h| h.name != "Benchy.gcode"),
+            "no fake model: {hits:?}"
+        );
+    }
+    // On A the fake model's sync id is an alias of the target's, not a
+    // model that is "on another computer".
+    for s in fx.a.engine.sync_status().await.unwrap() {
+        assert_eq!(s.last_error, None);
+        let parked = fx.a.engine.parked_models(s.id).await.unwrap();
+        assert!(parked.is_empty(), "{parked:?}");
+    }
+}

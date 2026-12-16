@@ -28,8 +28,8 @@ const FILES: &[&str] = &[
 ];
 
 /// One install: its own data folder and a library.
-struct Install {
-    engine: Engine,
+pub(crate) struct Install {
+    pub(crate) engine: Engine,
     lib: Library,
 }
 
@@ -50,7 +50,7 @@ impl Install {
         Install { engine, lib }
     }
 
-    async fn model(&self, name: &str) -> ModelId {
+    pub(crate) async fn model(&self, name: &str) -> ModelId {
         self.engine
             .search(name, 10)
             .await
@@ -73,7 +73,7 @@ impl Install {
         }
     }
 
-    async fn rescan(&self) {
+    pub(crate) async fn rescan(&self) {
         self.engine
             .rescan(self.lib.id, CancellationToken::new())
             .await
@@ -83,14 +83,14 @@ impl Install {
 
 /// Two installs with their own copies of the files, syncing through a
 /// folder target.
-struct OwnCopies {
-    dir: tempfile::TempDir,
-    a: Install,
-    b: Install,
+pub(crate) struct OwnCopies {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) a: Install,
+    pub(crate) b: Install,
 }
 
 impl OwnCopies {
-    async fn new(passphrase: &str) -> OwnCopies {
+    pub(crate) async fn new(passphrase: &str) -> OwnCopies {
         OwnCopies::staggered(passphrase, [None, None]).await
     }
 
@@ -156,7 +156,7 @@ impl OwnCopies {
         self.dir.path().join("space")
     }
 
-    async fn round(&self) {
+    pub(crate) async fn round(&self) {
         self.a.sync().await;
         self.b.sync().await;
         self.a.sync().await;

@@ -15,6 +15,7 @@ pub(crate) mod queue;
 mod search;
 mod sidecars;
 mod skips;
+mod sliced_merge;
 pub(crate) mod sync;
 mod thumbs;
 
@@ -59,6 +60,8 @@ pub use search::{
 };
 pub use sidecars::{SidecarState, SidecarTarget};
 pub use skips::SkippedFile;
+pub(crate) use sliced_merge::is_fake_sliced_path;
+pub use sliced_merge::{MergeReport, RemovedFake};
 pub use sync::{DeviceRow, EditEntry, FieldRow, SpaceKind, SpaceRow};
 pub use thumbs::{
     IMAGE_EXTENSIONS, ImageSource, ModelSources, PartSource, ramp as preview_ramp, render_material,
