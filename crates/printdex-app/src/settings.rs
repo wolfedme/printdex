@@ -81,6 +81,8 @@ pub struct Settings {
     /// Draw Printdex's own title bar instead of the system one.
     pub own_title_bar: bool,
     pub reduce_motion: bool,
+    /// Show the overview in folder sections.
+    pub group_by_folder: bool,
     /// Thumbnail cache size limit, one of [`CACHE_LIMITS_MB`].
     pub cache_mb: u32,
     /// Check for updates automatically: `None` until the user answered.
@@ -102,6 +104,7 @@ impl Default for Settings {
             translucency: Translucency::default(),
             own_title_bar: OWN_TITLE_BAR_DEFAULT,
             reduce_motion: false,
+            group_by_folder: true,
             cache_mb: DEFAULT_CACHE_MB,
             update_checks: None,
             update_prereleases: false,
@@ -288,6 +291,9 @@ impl Settings {
         if let Some(v) = table.get("reduce-motion").and_then(toml::Value::as_bool) {
             s.reduce_motion = v;
         }
+        if let Some(v) = table.get("group-by-folder").and_then(toml::Value::as_bool) {
+            s.group_by_folder = v;
+        }
         if let Some(v) = table
             .get("cache-limit-mb")
             .and_then(toml::Value::as_integer)
@@ -319,6 +325,7 @@ impl Settings {
         );
         t.insert("own-title-bar".into(), self.own_title_bar.into());
         t.insert("reduce-motion".into(), self.reduce_motion.into());
+        t.insert("group-by-folder".into(), self.group_by_folder.into());
         t.insert("cache-limit-mb".into(), i64::from(self.cache_mb).into());
         if let Some(v) = self.update_checks {
             t.insert("update-checks".into(), v.into());
@@ -447,6 +454,7 @@ mod tests {
             translucency: Translucency::Off,
             own_title_bar: !OWN_TITLE_BAR_DEFAULT,
             reduce_motion: true,
+            group_by_folder: false,
             cache_mb: 5000,
             update_checks: Some(true),
             update_prereleases: true,
@@ -460,6 +468,18 @@ mod tests {
         assert_eq!(Settings::load(dir.path()), Settings::default());
         assert_eq!(Settings::default().color_theme, ColorTheme::Graphite);
         assert_eq!(Settings::default().mode, ThemeMode::System);
+    }
+
+    #[test]
+    fn group_by_folder_defaults_on_and_round_trips() {
+        assert!(Settings::default().group_by_folder);
+        let off = Settings {
+            group_by_folder: false,
+            ..Settings::default()
+        };
+        assert!(off.to_toml().contains("group-by-folder = false"));
+        assert_eq!(Settings::parse(&off.to_toml()), off);
+        assert!(Settings::parse("").group_by_folder);
     }
 
     #[test]

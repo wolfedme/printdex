@@ -41,6 +41,7 @@ pub mod photos;
 pub mod queue;
 mod queue_api;
 pub mod scan;
+pub mod sections;
 pub mod sidecar;
 mod sliced_api;
 mod supervise;
@@ -52,8 +53,8 @@ pub mod volume;
 pub mod walk;
 
 pub use db::{
-    AssetInfo, ChangeMode, FolderCount, Library, LibraryKind, ModelDetail, ModelHit, PartInfo,
-    RecipeFacts, Scope, SearchFilter, SkippedFile, Smart, SmartCounts, SortOrder, Stats,
+    AssetInfo, ChangeMode, FolderCount, Grouping, Library, LibraryKind, ModelDetail, ModelHit,
+    PartInfo, RecipeFacts, Scope, SearchFilter, SkippedFile, Smart, SmartCounts, SortOrder, Stats,
     format_number, preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
@@ -81,6 +82,7 @@ pub use monitor::{Monitor, MonitorConfig, WatchMode};
 pub use queue::{DONE_KEEP_MS, Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued};
 pub use queue_api::{MaterialStock, QueueItem, QueueLine};
 pub use scan::ScanSummary;
+pub use sections::{SectionKey, natural_cmp, scope_root, section_key};
 pub use sliced_api::{SlicedChoice, SlicedSource, SourcePath};
 pub use supervise::TaskName;
 pub use thumbs::{
