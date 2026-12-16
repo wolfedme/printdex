@@ -57,9 +57,34 @@ enum Command {
     /// The print queue: what to print next.
     #[command(subcommand)]
     Queue(QueueCommand),
+    /// Slicer preset history (Bambu Studio, OrcaSlicer).
+    #[command(subcommand)]
+    Presets(PresetsCommand),
     /// Synthetic libraries and benchmarks.
     #[command(subcommand)]
     Bench(BenchCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum PresetsCommand {
+    /// List config folders and presets: id, slicer, account, kind, name,
+    /// versions, deleted.
+    List,
+    /// Capture every preset now (one pass).
+    Capture,
+    /// Put a preset back into its slicer: its newest version, or --version.
+    Restore {
+        /// The preset's id.
+        preset: String,
+        /// A version id from `printdex presets versions`.
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// List a preset's versions, oldest first, with what changed.
+    Versions {
+        /// The preset's id.
+        preset: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -174,6 +199,92 @@ fn init_diagnostics(
     guard
 }
 
+fn parse_id(s: &str) -> anyhow::Result<printdex_core::ids::Uuid> {
+    printdex_core::ids::Uuid::parse_str(s.trim()).map_err(|_| anyhow::anyhow!("not an id: {s}"))
+}
+
+async fn presets(engine: &Engine, cmd: PresetsCommand) -> anyhow::Result<()> {
+    use printdex_core::ids::{PresetId, PresetVersionId};
+    use printdex_core::presets_api::RestoreTarget;
+    match cmd {
+        PresetsCommand::List => {
+            for r in engine.preset_roots().await? {
+                let state = if r.gone { "  (gone)" } else { "" };
+                println!(
+                    "# {}  {}  {} presets{state}",
+                    r.slicer.display(),
+                    r.path.display(),
+                    r.presets
+                );
+            }
+            let filter = printdex_core::db::presets::PresetFilter::default();
+            for p in engine.presets(&filter).await? {
+                let deleted = if p.deleted_at.is_some() {
+                    "\tdeleted"
+                } else {
+                    ""
+                };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{} versions{deleted}",
+                    p.id,
+                    p.slicer.display(),
+                    p.account,
+                    p.kind.dir(),
+                    p.name,
+                    p.versions
+                );
+            }
+        }
+        PresetsCommand::Capture => {
+            let s = engine.capture_presets().await?;
+            println!(
+                "new versions: {}, deleted: {}, folders gone: {}",
+                s.new_versions, s.deleted, s.roots_gone
+            );
+        }
+        PresetsCommand::Restore { preset, version } => {
+            let out = match version {
+                Some(v) => {
+                    engine
+                        .restore_preset_version(
+                            PresetVersionId(parse_id(&v)?),
+                            RestoreTarget::Original,
+                        )
+                        .await?
+                }
+                None => {
+                    engine
+                        .restore_deleted(
+                            vec![PresetId(parse_id(&preset)?)],
+                            RestoreTarget::Original,
+                        )
+                        .await?
+                }
+            };
+            for path in out.written {
+                println!("restored {}", path.display());
+            }
+        }
+        PresetsCommand::Versions { preset } => {
+            for v in engine.preset_history(PresetId(parse_id(&preset)?)).await? {
+                println!(
+                    "{}\t{}\t{:?}\t{} changes",
+                    v.id, v.seen_at, v.source, v.total_changes
+                );
+                for c in v.changes {
+                    println!(
+                        "\t{}: {} -> {}",
+                        c.key,
+                        c.old.as_deref().unwrap_or("(none)"),
+                        c.new.as_deref().unwrap_or("(none)")
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if let Command::Bench(cmd) = cli.command {
         return run_bench(cmd).await;
@@ -244,6 +355,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             engine.queue_add(id, &opts).await?;
         }
+        Command::Presets(cmd) => presets(&engine, cmd).await?,
         Command::Bench(_) => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
