@@ -307,6 +307,15 @@ impl Db {
         Ok(())
     }
 
+    /// Forgets a config folder and its history.
+    pub async fn delete_preset_root(&self, id: PresetRootId) -> Result<()> {
+        sqlx::query("DELETE FROM preset_roots WHERE id = ?")
+            .bind(id)
+            .execute(self.writer())
+            .await?;
+        Ok(())
+    }
+
     /// Moves a config folder's history to `path` (a new computer).
     pub async fn repoint_preset_root(
         &self,

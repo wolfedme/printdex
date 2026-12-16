@@ -521,8 +521,87 @@ impl Engine {
         Ok(())
     }
 
-    /// Placeholder for moving history to this computer's folders (Task 6).
+    /// Detected config folders of this computer that exist (have `user/`).
+    fn detected_candidates(&self) -> Vec<crate::presets::DetectedRoot> {
+        let env = self.preset_env();
+        let Some(home) = env.home else {
+            return Vec::new();
+        };
+        candidate_roots(&home, env.appdata.as_deref(), env.os)
+            .into_iter()
+            .filter(|d| d.path.join("user").is_dir())
+            .collect()
+    }
+
+    /// Detected folders of `root`'s slicer that could take its history: no
+    /// other folder with history sits there. Empty when `root` is a user
+    /// folder or its own folder still exists.
+    async fn free_candidates(
+        &self,
+        root: &RootRow,
+        candidates: &[crate::presets::DetectedRoot],
+        roots: &[RootRow],
+    ) -> Result<Vec<PathBuf>> {
+        if root.added_by != RootOrigin::Detected || root.path.exists() {
+            return Ok(Vec::new());
+        }
+        let mut free = Vec::new();
+        for c in candidates.iter().filter(|c| c.slicer == root.slicer) {
+            let owner = roots.iter().find(|r| r.path == c.path && r.id != root.id);
+            let taken = match owner {
+                Some(r) => !self.db.presets_of(r.id).await?.is_empty(),
+                None => false,
+            };
+            if !taken {
+                free.push(c.path.clone());
+            }
+        }
+        Ok(free)
+    }
+
+    /// On a new computer (a restored history whose folders don't exist
+    /// here), moves each detected folder's history to the one folder of
+    /// the same slicer found here. With several, Settings asks.
     async fn repoint_moved_roots(&self) -> Result<()> {
+        let candidates = self.detected_candidates();
+        let roots = self.db.preset_roots().await?;
+        for root in &roots {
+            let free = self.free_candidates(root, &candidates, &roots).await?;
+            if let [only] = free.as_slice() {
+                self.move_root(root.id, only).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Points `id` at `path`, dropping an empty folder row already there.
+    async fn move_root(&self, id: PresetRootId, path: &Path) -> Result<()> {
+        if let Some(other) = self
+            .db
+            .preset_roots()
+            .await?
+            .into_iter()
+            .find(|r| r.path == path && r.id != id)
+        {
+            if !self.db.presets_of(other.id).await?.is_empty() {
+                return Err(CoreError::PresetInvalid("that folder already has history"));
+            }
+            self.db.delete_preset_root(other.id).await?;
+        }
+        self.db.repoint_preset_root(id, path).await?;
+        tracing::info!(path = %path.display(), "moved slicer preset history to this computer's folder");
+        Ok(())
+    }
+
+    /// Moves a gone config folder's history to `new_path` (Settings asks
+    /// when more than one folder of the slicer could take it).
+    pub async fn choose_preset_root(&self, old: PresetRootId, new_path: PathBuf) -> Result<()> {
+        {
+            let _pass = self.presets.pass.lock().await;
+            self.move_root(old, &new_path).await?;
+        }
+        self.presets.roots_changed.notify_one();
+        let _ = self.events.send(EngineEvent::PresetsChanged);
         Ok(())
     }
 
@@ -546,8 +625,11 @@ impl Engine {
     /// Every config folder, for Settings.
     pub async fn preset_roots(&self) -> Result<Vec<PresetRootView>> {
         let roots = self.db.preset_roots().await?;
+        let candidates = self.detected_candidates();
         let mut out = Vec::with_capacity(roots.len());
-        for r in roots {
+        for r in &roots {
+            let needs_choice = self.free_candidates(r, &candidates, &roots).await?.len() > 1;
+            let r = r.clone();
             let presets = self
                 .db
                 .presets_of(r.id)
@@ -563,7 +645,7 @@ impl Engine {
                 enabled: r.enabled,
                 gone: r.gone_since.is_some(),
                 presets,
-                needs_choice: false,
+                needs_choice,
             });
         }
         Ok(out)
@@ -816,6 +898,26 @@ fn preset_path(root: &Path, account: &str, kind: PresetKind, rel: &str) -> Resul
     Ok(path)
 }
 
+/// The account folder the slicer uses now: the one changed most recently.
+fn active_account(user_dir: &Path) -> Option<String> {
+    let (_, newest) = walk_root(PresetRootId(uuid::Uuid::nil()), user_dir);
+    let by_files = newest.into_iter().max_by_key(|(_, t)| *t).map(|(a, _)| a);
+    by_files.or_else(|| {
+        std::fs::read_dir(user_dir)
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| {
+                Some((
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.metadata().ok().map(|m| mtime_ms(&m))?,
+                ))
+            })
+            .max_by_key(|(_, t)| *t)
+            .map(|(a, _)| a)
+    })
+}
+
 fn file_state(json: &Path) -> (i64, i64) {
     let meta = std::fs::metadata(json).ok();
     let info = std::fs::metadata(json.with_extension("info")).ok();
@@ -910,7 +1012,16 @@ impl Engine {
             }
             .ok_or(CoreError::PresetNotFound)?;
             let account = match target {
-                RestoreTarget::Original => p.key.account.clone(),
+                RestoreTarget::Original => {
+                    let user = root.path.join("user");
+                    if user.join(&p.key.account).is_dir() {
+                        p.key.account.clone()
+                    } else {
+                        // Not here (another computer or account): the
+                        // slicer's active account, if it has one.
+                        active_account(&user).unwrap_or_else(|| p.key.account.clone())
+                    }
+                }
                 RestoreTarget::Account(a) => a.clone(),
             };
             let json = preset_path(&root.path, &account, p.key.kind, &p.key.rel_path)?;

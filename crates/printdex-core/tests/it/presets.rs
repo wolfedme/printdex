@@ -649,3 +649,132 @@ mod restore {
         assert!(file.exists());
     }
 }
+
+mod new_computer {
+    use super::*;
+
+    fn env(home: PathBuf) -> PresetEnv {
+        PresetEnv {
+            home: Some(home),
+            appdata: None,
+            os: Os::Linux,
+            running: Some(BTreeSet::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn old_root_repoints_to_detected_root_and_shows_deleted() {
+        let fx = fx().await;
+        for n in ["A", "B", "C"] {
+            write_preset(
+                &fx.bambu(),
+                "default",
+                "filament",
+                n,
+                &preset_json(n, ""),
+                None,
+            );
+        }
+        fx.engine.capture_presets().await.unwrap();
+        // The new computer: another home, the slicer freshly installed.
+        fs::remove_dir_all(fx.home()).unwrap();
+        let home2 = fx.dir.path().join("home2");
+        let bambu2 = home2.join(".config/BambuStudio");
+        fs::create_dir_all(bambu2.join("user/default")).unwrap();
+        fx.engine.set_preset_env(env(home2));
+        fx.engine.capture_presets().await.unwrap();
+        let roots = fx.engine.preset_roots().await.unwrap();
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert_eq!(roots[0].path, bambu2);
+        assert!(!roots[0].gone);
+        let rows = all(&fx.engine).await;
+        assert!(rows.iter().all(|r| r.deleted_at.is_some()));
+        let ids = rows.iter().map(|r| r.id).collect();
+        fx.engine
+            .restore_deleted(ids, printdex_core::presets_api::RestoreTarget::Original)
+            .await
+            .unwrap();
+        assert!(bambu2.join("user/default/filament/B.json").exists());
+    }
+
+    #[tokio::test]
+    async fn missing_account_restores_into_active_account() {
+        let fx = fx().await;
+        write_preset(
+            &fx.bambu(),
+            "111",
+            "filament",
+            "A",
+            &preset_json("A", ""),
+            None,
+        );
+        fx.engine.capture_presets().await.unwrap();
+        fs::remove_dir_all(fx.bambu().join("user/111")).unwrap();
+        write_preset(
+            &fx.bambu(),
+            "222",
+            "process",
+            "P",
+            &preset_json("P", ""),
+            None,
+        );
+        fx.engine.capture_presets().await.unwrap();
+        let a = all(&fx.engine)
+            .await
+            .into_iter()
+            .find(|r| r.name == "A")
+            .unwrap();
+        fx.engine
+            .restore_deleted(
+                vec![a.id],
+                printdex_core::presets_api::RestoreTarget::Original,
+            )
+            .await
+            .unwrap();
+        assert!(fx.bambu().join("user/222/filament/A.json").exists());
+        assert!(!fx.bambu().join("user/111").exists());
+    }
+
+    #[tokio::test]
+    async fn two_candidates_wait_for_choice() {
+        let fx = fx().await;
+        write_preset(
+            &fx.bambu(),
+            "default",
+            "filament",
+            "A",
+            &preset_json("A", ""),
+            None,
+        );
+        fx.engine.capture_presets().await.unwrap();
+        fs::remove_dir_all(fx.home()).unwrap();
+        let home2 = fx.dir.path().join("home2");
+        let native = home2.join(".config/BambuStudio");
+        let flat = home2.join(".var/app/com.bambulab.BambuStudio/config/BambuStudio");
+        fs::create_dir_all(native.join("user/default")).unwrap();
+        fs::create_dir_all(flat.join("user/default")).unwrap();
+        fx.engine.set_preset_env(env(home2));
+        fx.engine.capture_presets().await.unwrap();
+        let roots = fx.engine.preset_roots().await.unwrap();
+        let old = roots
+            .iter()
+            .find(|r| r.presets > 0 || r.needs_choice)
+            .unwrap();
+        assert!(old.needs_choice, "{roots:?}");
+        assert_eq!(
+            all(&fx.engine).await[0].deleted_at,
+            None,
+            "nothing moved yet"
+        );
+        fx.engine
+            .choose_preset_root(old.id, flat.clone())
+            .await
+            .unwrap();
+        fx.engine.capture_presets().await.unwrap();
+        let roots = fx.engine.preset_roots().await.unwrap();
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        let moved = roots.iter().find(|r| r.id == old.id).unwrap();
+        assert_eq!(moved.path, flat);
+        assert!(!moved.needs_choice);
+    }
+}
