@@ -787,3 +787,160 @@ async fn merge_syncs(fake_id: fn() -> ModelId, fake_wins: bool) {
         }
     }
 }
+
+/// B edits the target after A last read B's log; then A merges the fake
+/// model and both sync. Republishing the target under the fake's id must
+/// not bring A's older values back over B's edit, on either install.
+#[tokio::test]
+async fn merge_keeps_another_installs_newer_target_edits() {
+    for fake_id in [ModelId::new as fn() -> ModelId, || {
+        ModelId(printdex_core::ids::Uuid::from_u128(1))
+    }] {
+        merge_after_remote_edit(fake_id).await;
+    }
+}
+
+async fn merge_after_remote_edit(fake_id: fn() -> ModelId) {
+    use crate::sync::OwnCopies;
+    let fx = OwnCopies::new("").await;
+    for who in ["a", "b"] {
+        let root = fx.dir.path().join(who).join("lib");
+        write(&root, TARGET, b"benchy");
+        write(&root, SLICED, b"sliced benchy");
+    }
+    fx.a.rescan().await;
+    fx.b.rescan().await;
+    fx.round().await;
+    let a_target = fx.a.model("Benchy").await;
+    fx.a.engine
+        .set_recipe(a_target, Some(&recipe(0.2, "mine")))
+        .await
+        .unwrap();
+    fx.a.engine.add_tag(a_target, "old").await.unwrap();
+    fx.round().await;
+    let a_root = fx.dir.path().join("a/lib");
+    let db_a = fx.dir.path().join("a/data/printdex.db");
+    let mut c = SqliteConnection::connect(&format!("sqlite://{}", db_a.display()))
+        .await
+        .unwrap();
+    let fake = legacy_model_with_id(&mut c, &a_root, SLICED, fake_id()).await;
+    fx.a.engine
+        .log_attempt(fake, &printed(1_000, "printed on A"))
+        .await
+        .unwrap();
+    fx.a.engine
+        .set_recipe(fake, Some(&recipe(0.12, "slow")))
+        .await
+        .unwrap();
+    fx.round().await;
+
+    // B edits the target; A hasn't read it when it merges.
+    let b_target = fx.b.model("Benchy").await;
+    fx.b.engine
+        .set_recipe(b_target, Some(&recipe(0.28, "from B")))
+        .await
+        .unwrap();
+    fx.b.engine.remove_tag(b_target, "old").await.unwrap();
+    fx.b.sync().await;
+
+    sqlx::query("UPDATE libraries SET sliced_merge_done = 0")
+        .execute(&mut c)
+        .await
+        .unwrap();
+    fx.a.rescan().await;
+    fx.round().await;
+    fx.round().await;
+
+    for (who, i) in [("a", &fx.a), ("b", &fx.b)] {
+        let target = i.model("Benchy").await;
+        let d = i.engine.model_data(target).await.unwrap().unwrap();
+        let r = d.recipe.expect("the target's recipe");
+        assert_eq!(
+            r.settings.layer_mm,
+            Some(0.28),
+            "{who}: B's recipe edit stays"
+        );
+        assert!(
+            d.tags.is_empty(),
+            "{who}: B's tag removal stays: {:?}",
+            d.tags
+        );
+        let notes: Vec<&str> = d.attempts.iter().map(|a| a.notes.as_str()).collect();
+        assert_eq!(notes, vec!["printed on A"], "{who}");
+        for s in i.engine.sync_status().await.unwrap() {
+            assert_eq!(s.last_error, None);
+            let parked = i.engine.parked_models(s.id).await.unwrap();
+            assert!(parked.is_empty(), "{who}: {parked:?}");
+        }
+    }
+}
+
+/// An ordinary alias that still holds fields (a run cut off between
+/// aliasing two ids and folding them) is not taken for a merged fake: sync
+/// doesn't republish the model under it or fold it.
+#[tokio::test]
+async fn ordinary_alias_with_fields_is_not_republished() {
+    use crate::sync::OwnCopies;
+    use printdex_core::ids::Uuid;
+    let fx = OwnCopies::new("").await;
+    for who in ["a", "b"] {
+        write(&fx.dir.path().join(who).join("lib"), TARGET, b"benchy");
+    }
+    fx.a.rescan().await;
+    fx.b.rescan().await;
+    fx.round().await;
+    let target = fx.a.model("Benchy").await;
+    fx.a.engine.add_tag(target, "shared").await.unwrap();
+    fx.round().await;
+    let db_a = fx.dir.path().join("a/data/printdex.db");
+    let mut c = SqliteConnection::connect(&format!("sqlite://{}", db_a.display()))
+        .await
+        .unwrap();
+    let (space, lib, sid): (i64, Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT space, lib_sync_id, sync_id FROM sync_models
+         WHERE model_id = ? AND alias_of IS NULL",
+    )
+    .bind(target.0.as_bytes().to_vec())
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    let sid = Uuid::from_slice(&sid).unwrap();
+    let lose = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sync_models (space, lib_sync_id, sync_id, alias_of) VALUES (?, ?, ?, ?)",
+    )
+    .bind(space)
+    .bind(&lib)
+    .bind(lose.as_bytes().to_vec())
+    .bind(sid.as_bytes().to_vec())
+    .execute(&mut c)
+    .await
+    .unwrap();
+    let copied = sqlx::query(
+        "INSERT INTO sync_fields (space, key, model, stamp, seq, hash, value)
+         SELECT space, replace(key, ?, ?), ?, stamp, seq, hash, value
+         FROM sync_fields WHERE space = ? AND model = ?",
+    )
+    .bind(sid.to_string())
+    .bind(lose.to_string())
+    .bind(lose.as_bytes().to_vec())
+    .bind(space)
+    .bind(sid.as_bytes().to_vec())
+    .execute(&mut c)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert!(copied > 0);
+
+    fx.a.sync().await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sync_fields WHERE model = ?")
+        .bind(lose.as_bytes().to_vec())
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(
+        u64::try_from(left).unwrap(),
+        copied,
+        "not republished and folded as a merged fake"
+    );
+}

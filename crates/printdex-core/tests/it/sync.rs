@@ -66,7 +66,7 @@ impl Install {
         self.engine.model_data(id).await.unwrap().unwrap().notes
     }
 
-    async fn sync(&self) {
+    pub(crate) async fn sync(&self) {
         let reports = self.engine.sync_now().await.unwrap();
         for s in self.engine.sync_status().await.unwrap() {
             assert_eq!(s.last_error, None, "space {} failed: {reports:?}", s.id);

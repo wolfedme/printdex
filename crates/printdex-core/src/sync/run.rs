@@ -397,15 +397,9 @@ impl Engine {
             ..SyncReport::default()
         };
         // 1. Publish.
-        let mut captured = self.capture(open, dirty, hlc).await?;
+        let captured = self.capture(open, dirty, hlc).await?;
         report.sent = captured.records.len();
-        let folded = std::mem::take(&mut captured.folded);
         self.publish(open, captured).await?;
-        // A gone model's id, now published as the model it went into, is
-        // folded into that model's id here too, as other installs do.
-        for (alias, winner) in folded {
-            self.merge_ids(space, alias, winner).await?;
-        }
         self.write_device(open).await?;
         // 2. Read the others.
         let mut touched = Touched::default();
@@ -439,6 +433,17 @@ impl Engine {
         // 3. Bring local data up to date.
         report.history = touched.losers.len();
         self.apply_touched(open, touched).await?;
+        // 3b. Re-point merged fake models' ids at the model they went into.
+        // After reading, so the target's rows hold every edit seen so far.
+        let mut repointed = self.capture_merged_fakes(open, hlc).await?;
+        report.sent += repointed.records.len();
+        let folded = std::mem::take(&mut repointed.folded);
+        self.publish(open, repointed).await?;
+        // The gone model's id, now published as the model it went into, is
+        // folded into that model's id here too, as other installs do.
+        for (alias, winner) in folded {
+            self.merge_ids(space, alias, winner).await?;
+        }
         report.parked = self.db.parked(space).await?.len();
         // 4. Compact.
         let row = self
@@ -472,18 +477,10 @@ impl Engine {
     ) -> Result<Captured> {
         let space = open.row.id;
         let now = now_ms();
-        let links: HashMap<LibraryId, Uuid> =
-            self.db.sync_links(space).await?.into_iter().collect();
         let mut out = Captured::default();
 
         // Collections first: memberships refer to their sync ids.
-        let mut coll_ids: HashMap<CollectionId, Uuid> = HashMap::new();
-        let mut local_colls = Vec::new();
-        for c in self.db.collections().await? {
-            let sid = self.db.collection_sync_id(space, c.id).await?;
-            coll_ids.insert(c.id, sid);
-            local_colls.push((sid, c.name));
-        }
+        let (ctx, local_colls) = self.model_ctx(space).await?;
         let mapped_colls: HashSet<Uuid> = self
             .db
             .collection_maps(space)
@@ -566,40 +563,86 @@ impl Engine {
         {
             out.push(None, &ch, hlc, now);
         }
-        let local_coll_sids: HashSet<Uuid> = coll_ids.values().copied().collect();
+        // Each changed model under its own sync id.
+        for &id in dirty {
+            self.capture_model(open, &ctx, id, None, &mut out, hlc, now)
+                .await?;
+        }
+        Ok(out)
+    }
 
-        // Each changed model under its own sync id; then, for a model
-        // another local model went away into (a merged fake sliced model),
-        // its whole state again under the gone model's id, so other
-        // installs match that id to it and fold it in (`match_identity`)
-        // instead of listing it as on another computer.
-        let mut jobs: Vec<(ModelId, Option<(Uuid, Uuid)>)> =
-            dirty.iter().map(|&id| (id, None)).collect();
-        let mut next = 0;
-        let mut leftovers_queued = false;
-        loop {
-            if next == jobs.len() {
-                if leftovers_queued {
-                    break;
-                }
-                leftovers_queued = true;
-                for (alias, winner, model) in self.db.alias_leftovers(space).await? {
-                    jobs.push((model, Some((alias, winner))));
-                }
-                continue;
-            }
-            let Some(&(id, alias)) = jobs.get(next) else {
-                break;
-            };
-            next += 1;
+    /// Library links and collection sync ids, for capturing models; also
+    /// the local collections by sync id and name.
+    async fn model_ctx(&self, space: i64) -> Result<(ModelCtx, Vec<(Uuid, String)>)> {
+        let links: HashMap<LibraryId, Uuid> =
+            self.db.sync_links(space).await?.into_iter().collect();
+        let mut coll_ids: HashMap<CollectionId, Uuid> = HashMap::new();
+        let mut local_colls = Vec::new();
+        for c in self.db.collections().await? {
+            let sid = self.db.collection_sync_id(space, c.id).await?;
+            coll_ids.insert(c.id, sid);
+            local_colls.push((sid, c.name));
+        }
+        let local_coll_sids = coll_ids.values().copied().collect();
+        Ok((
+            ModelCtx {
+                links,
+                coll_ids,
+                local_coll_sids,
+            },
+            local_colls,
+        ))
+    }
+
+    /// For each model a merged fake sliced model went into: its state
+    /// under the fake's sync id, so other installs match that id to it
+    /// and fold it in (`match_identity`) instead of listing it as on
+    /// another computer. Only the keys the fold would otherwise get wrong
+    /// are sent (see [`repoint_stamp`]).
+    async fn capture_merged_fakes(&self, open: &Open, hlc: &mut Hlc) -> Result<Captured> {
+        let space = open.row.id;
+        let mut out = Captured::default();
+        let leftovers = self.db.alias_leftovers(space).await?;
+        if leftovers.is_empty() {
+            return Ok(out);
+        }
+        let now = now_ms();
+        let (ctx, _) = self.model_ctx(space).await?;
+        for (alias, winner, model) in leftovers {
+            self.capture_model(open, &ctx, model, Some((alias, winner)), &mut out, hlc, now)
+                .await?;
+        }
+        Ok(out)
+    }
+
+    /// Captures one model's changes: under its own sync id, or with
+    /// `alias` (alias, winner) under a merged fake's id.
+    #[allow(clippy::too_many_arguments)]
+    async fn capture_model(
+        &self,
+        open: &Open,
+        ctx: &ModelCtx,
+        id: ModelId,
+        alias: Option<(Uuid, Uuid)>,
+        out: &mut Captured,
+        hlc: &mut Hlc,
+        now: i64,
+    ) -> Result<()> {
+        let space = open.row.id;
+        let ModelCtx {
+            links,
+            coll_ids,
+            local_coll_sids,
+        } = ctx;
+        {
             let Some((lib, path, fps)) = self.db.model_identity(id).await? else {
-                continue;
+                return Ok(());
             };
             let Some(&lib_sync) = links.get(&lib) else {
-                continue;
+                return Ok(());
             };
             let Some(data) = self.db.model_data(id).await? else {
-                continue;
+                return Ok(());
             };
             let org = self.db.organize(id).await?;
             let number = self.db.model_number(id).await?;
@@ -660,7 +703,7 @@ impl Engine {
                 org.map_or(0, |o| o.updated_at),
                 number,
                 &identity,
-                &coll_ids,
+                coll_ids,
                 &mut photo,
                 now,
             );
@@ -703,17 +746,45 @@ impl Engine {
             }
             // A done entry purged at open: every install purges its own.
             let expired = queued.is_none() && state::queue_expired(&published, now - DONE_KEEP_MS);
+            // Under a merged fake's id: the target's own rows, to stamp
+            // against.
+            let target_stamps: HashMap<String, Stamp> = match alias {
+                Some((_, winner)) => self
+                    .db
+                    .model_fields(space, winner)
+                    .await?
+                    .into_iter()
+                    .map(|r| (r.key, r.stamp))
+                    .collect(),
+                None => HashMap::new(),
+            };
+            let fake_stamps: HashMap<&str, Stamp> = published
+                .iter()
+                .map(|r| (r.key.as_str(), r.stamp))
+                .collect();
             for ch in state::diff(&published, &cur) {
                 if expired && matches!(ch.key, Key::Queue { .. } | Key::QueueCount { .. }) {
                     continue;
                 }
-                out.push(Some(sid), &ch, hlc, now);
+                match alias {
+                    None => out.push(Some(sid), &ch, hlc, now),
+                    Some((_, winner)) => {
+                        let fake = fake_stamps.get(ch.key.text().as_str()).copied();
+                        let target = target_stamps
+                            .get(&ch.key.with_model(winner).text())
+                            .copied();
+                        let identity = matches!(ch.key, Key::Identity { .. });
+                        if let Some(stamp) = repoint_stamp(identity, fake, target, hlc, now) {
+                            out.push_at(Some(sid), &ch, stamp);
+                        }
+                    }
+                }
             }
             if let Some(pair) = alias {
                 out.folded.push(pair);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Writes captured records as batches, uploads new photos, and keeps
@@ -1881,13 +1952,64 @@ pub(crate) struct Captured {
 
 impl Captured {
     fn push(&mut self, model: Option<Uuid>, ch: &state::Change, hlc: &mut Hlc, now: i64) {
+        self.push_at(model, ch, state::stamp(ch, hlc, now));
+    }
+
+    fn push_at(&mut self, model: Option<Uuid>, ch: &state::Change, stamp: Stamp) {
         let rec = Record {
-            stamp: state::stamp(ch, hlc, now),
+            stamp,
             key: ch.key.clone(),
             value: ch.value.clone(),
         };
         self.rows.push(merge::row_for(&rec, model, 0));
         self.records.push(rec);
+    }
+}
+
+/// What capturing a model needs to know about the space.
+struct ModelCtx {
+    links: HashMap<LibraryId, Uuid>,
+    coll_ids: HashMap<CollectionId, Uuid>,
+    local_coll_sids: HashSet<Uuid>,
+}
+
+/// The stamp a key of the target is republished with under a merged fake's
+/// id, or `None` to leave the key out. `fake` and `target` are the stamps
+/// of the key's rows under the fake's id and the target's id.
+///
+/// Every install folds the two ids by keeping the newer row per key
+/// (`merge_ids`). So a key only needs sending when the fake's row would win
+/// that fold: it is then sent with the smallest stamp that beats the fake's
+/// row, never a fresh one, so an edit another install made to the target
+/// meanwhile (stamped later) still wins. A key whose target row is already
+/// newer, or that the fake never had, is left to the target's own row. The
+/// identity always goes, since it is what makes other installs match the
+/// fake's id to the target.
+fn repoint_stamp(
+    identity: bool,
+    fake: Option<Stamp>,
+    target: Option<Stamp>,
+    hlc: &mut Hlc,
+    now: i64,
+) -> Option<Stamp> {
+    let me = hlc.last().install;
+    let after = |s: Stamp| match s.counter.checked_add(1) {
+        Some(counter) => Stamp {
+            counter,
+            install: me,
+            ..s
+        },
+        None => Stamp {
+            wall_ms: s.wall_ms + 1,
+            counter: 0,
+            install: me,
+        },
+    };
+    match (fake, target) {
+        _ if identity => Some(fake.max(target).map_or_else(|| hlc.tick(now), after)),
+        (Some(f), None) => Some(after(f)),
+        (Some(f), Some(t)) if f > t => Some(after(f)),
+        _ => None,
     }
 }
 
@@ -2169,5 +2291,66 @@ impl Db {
         let prefix = format!("{{\"identity\":{{\"lib\":\"{}\"", lib_sync.hyphenated());
         let all = self.space_identity_rows(space, &prefix).await?;
         Ok(all)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ME: Uuid = Uuid::from_u128(9);
+    const OTHER: Uuid = Uuid::from_u128(5);
+
+    fn at(wall_ms: i64, counter: u32) -> Stamp {
+        Stamp {
+            wall_ms,
+            counter,
+            install: OTHER,
+        }
+    }
+
+    #[test]
+    fn repoint_sends_only_what_the_fake_would_win() {
+        let mut hlc = Hlc::new(ME, None);
+        let next = |s: Stamp| Stamp {
+            counter: s.counter + 1,
+            install: ME,
+            ..s
+        };
+        // The fake's row is newer: just past it, not a fresh stamp.
+        assert_eq!(
+            repoint_stamp(false, Some(at(200, 3)), Some(at(100, 0)), &mut hlc, 9_000),
+            Some(next(at(200, 3)))
+        );
+        assert_eq!(
+            repoint_stamp(false, Some(at(200, 3)), None, &mut hlc, 9_000),
+            Some(next(at(200, 3)))
+        );
+        // The target's row is newer, or the fake never had the key.
+        assert_eq!(
+            repoint_stamp(false, Some(at(100, 0)), Some(at(200, 0)), &mut hlc, 9_000),
+            None
+        );
+        assert_eq!(
+            repoint_stamp(false, None, Some(at(200, 0)), &mut hlc, 9_000),
+            None
+        );
+        assert_eq!(repoint_stamp(false, None, None, &mut hlc, 9_000), None);
+        // The identity always goes, past both rows.
+        assert_eq!(
+            repoint_stamp(true, Some(at(100, 0)), Some(at(200, 0)), &mut hlc, 9_000),
+            Some(next(at(200, 0)))
+        );
+        let fresh = repoint_stamp(true, None, None, &mut hlc, 9_000).unwrap();
+        assert_eq!((fresh.wall_ms, fresh.install), (9_000, ME));
+        // A full counter rolls over to the next millisecond.
+        assert_eq!(
+            repoint_stamp(false, Some(at(200, u32::MAX)), None, &mut hlc, 9_000),
+            Some(Stamp {
+                wall_ms: 201,
+                counter: 0,
+                install: ME
+            })
+        );
     }
 }

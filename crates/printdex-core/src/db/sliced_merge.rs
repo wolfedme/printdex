@@ -269,9 +269,13 @@ async fn move_user_data(conn: &mut SqliteConnection, fake: &Fake, target: ModelI
         .await?;
     // Sync: the fake model's ids become aliases of the target's, the way a
     // model published under two ids is merged, so a change another install
-    // still sends under them lands on the target.
+    // still sends under them lands on the target. `merged` tells sync to
+    // republish the target under them once (`Db::alias_leftovers`).
+    // The alias points fake -> target here even when the fake's id is the
+    // smaller one; other installs, matching by identity, pick the smaller
+    // id instead. Both resolve the two ids to the same local model.
     sqlx::query(
-        "UPDATE sync_models SET alias_of = coalesce(
+        "UPDATE sync_models SET merged = 1, alias_of = coalesce(
            (SELECT min(s.sync_id) FROM sync_models s
             WHERE s.space = sync_models.space AND s.lib_sync_id = sync_models.lib_sync_id
               AND s.model_id = ? AND s.alias_of IS NULL), ?)

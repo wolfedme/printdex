@@ -1052,6 +1052,7 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
             .unwrap();
         for sql in [
             // Sliced files (0019) came later.
+            "ALTER TABLE sync_models DROP COLUMN merged",
             "ALTER TABLE libraries DROP COLUMN sliced_merge_done",
             "ALTER TABLE attempts DROP COLUMN sliced_from",
             "DROP TABLE sliced_cache",

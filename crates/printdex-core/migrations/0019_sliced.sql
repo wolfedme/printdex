@@ -4,3 +4,5 @@ CREATE TABLE sliced_cache (library_id BLOB NOT NULL REFERENCES libraries(id) ON 
   read_at INTEGER NOT NULL, settings TEXT NOT NULL, PRIMARY KEY (library_id, rel_path));
 ALTER TABLE attempts ADD COLUMN sliced_from TEXT; -- JSON SlicedRef, NULL = none
 ALTER TABLE libraries ADD COLUMN sliced_merge_done INTEGER NOT NULL DEFAULT 0;
+-- 1 = the one-time sliced merge folded this id's model into its alias's winner.
+ALTER TABLE sync_models ADD COLUMN merged INTEGER NOT NULL DEFAULT 0;
