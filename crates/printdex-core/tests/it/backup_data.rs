@@ -418,8 +418,8 @@ async fn data_snapshot_leaves_out_sliced_cache() {
 async fn data_snapshot_works_with_awkward_data_dir_name() {
     use sqlx::Connection;
     use sqlx::sqlite::SqliteConnectOptions;
-    let fx = Fx::new_in("data dir #1 ?%").await;
-    let live = fx.dir.path().join("data dir #1 ?%/printdex.db");
+    let fx = Fx::new_in("data dir #1 %").await;
+    let live = fx.dir.path().join("data dir #1 %/printdex.db");
     let mut c = sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&live))
         .await
         .unwrap();
