@@ -257,6 +257,7 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
             println!("model_folders: {}", r.model_dirs);
             println!("parts: {}", r.parts);
             println!("assets: {}", r.assets);
+            println!("sliced: {}", r.sliced);
             println!("bytes: {}", r.bytes);
             println!("words: {}", r.words.len());
             Ok(ExitCode::SUCCESS)
