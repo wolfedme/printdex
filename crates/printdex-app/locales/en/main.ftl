@@ -98,6 +98,10 @@ model-parts-summary = { $count ->
    *[other] { $n } files
 } · { $size }
 model-other-files = Other files
+model-sliced-files = Sliced
+model-sliced-gcode = G-code
+model-sliced-3mf = Sliced 3MF
+model-sliced-open = Open in slicer
 model-details = Details
 model-detail-library = Library
 model-detail-folder = Folder

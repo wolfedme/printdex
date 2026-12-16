@@ -1315,6 +1315,7 @@ impl App {
             Message::Escape
                 if self.files.dialog.is_some()
                     || self.files.open_menu
+                    || self.files.sliced_menu.is_some()
                     || self.files.material_menu
                     || self.files.tag_menu
                     || self.files.collection_menu =>

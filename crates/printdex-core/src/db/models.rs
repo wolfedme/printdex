@@ -32,6 +32,8 @@ pub struct AssetInfo {
     pub size: u64,
     /// A sliced file (`.gcode`, `.gcode.3mf`) attached to the model.
     pub sliced: bool,
+    /// When the file was last changed, in unix milliseconds.
+    pub mtime_ms: i64,
 }
 
 /// A model with its present files.
@@ -127,7 +129,7 @@ impl Db {
         })
         .collect();
         let assets = sqlx::query!(
-            r#"SELECT id as "id!: AssetId", rel_path, size, kind FROM assets
+            r#"SELECT id as "id!: AssetId", rel_path, size, kind, mtime_ns FROM assets
                WHERE model_id = ? AND (missing_since IS NULL OR ?) ORDER BY rel_path"#,
             id,
             gone
@@ -140,6 +142,7 @@ impl Db {
             rel_path: r.rel_path,
             size: size(r.size),
             sliced: r.kind == "sliced",
+            mtime_ms: r.mtime_ns / 1_000_000,
         })
         .collect();
         Ok(Some(ModelDetail {
