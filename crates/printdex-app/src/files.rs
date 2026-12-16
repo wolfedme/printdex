@@ -299,10 +299,14 @@ impl App {
             let pos = |x: ModelId| self.search.hits.iter().position(|h| h.id == x);
             if let (Some(a), Some(b)) = (pos(anchor), pos(id)) {
                 let (lo, hi) = (a.min(b), a.max(b));
-                if let Some(span) = self.search.hits.get(lo..=hi) {
-                    let ids: Vec<ModelId> = span.iter().map(|h| h.id).collect();
-                    self.set_picked(ids);
-                }
+                // Only models on show: a folded section in between stays out.
+                let layout = self.layout();
+                let ids: Vec<ModelId> = layout
+                    .items(0..layout.rows().len())
+                    .filter(|i| (lo..=hi).contains(i))
+                    .filter_map(|i| self.search.hits.get(i).map(|h| h.id))
+                    .collect();
+                self.set_picked(ids);
             }
             false
         } else {

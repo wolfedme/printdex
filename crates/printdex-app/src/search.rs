@@ -2,7 +2,9 @@
 //! [`SEARCH_DEBOUNCE`], and results of an older query never replace those
 //! of a newer one.
 
-use printdex_core::{ModelHit, Scope, SearchFilter, SortOrder};
+use printdex_core::{Grouping, ModelHit, Scope, SearchFilter, SortOrder};
+
+use crate::sections::{Section, split};
 
 /// Maximum results per query; the status bar says when a result is capped.
 pub const SEARCH_LIMIT: u32 = 5_000;
@@ -18,6 +20,7 @@ pub struct Query {
     pub scope: Scope,
     pub filter: SearchFilter,
     pub sort: SortOrder,
+    pub grouping: Grouping,
 }
 
 /// Identifies one query run. Carried by the async task and handed back with
@@ -36,6 +39,8 @@ pub struct SearchState {
     /// Typed text waiting for [`SEARCH_DEBOUNCE`] to pass.
     debounced: Option<Ticket>,
     pub hits: Vec<ModelHit>,
+    /// Folder sections of `hits`; empty when the query isn't grouped.
+    pub sections: Vec<Section>,
     pub total: u64,
     pub loading: bool,
     /// Whether results have ever arrived (distinguishes "loading" from "empty").
@@ -102,6 +107,10 @@ impl SearchState {
         if !self.is_current(ticket) {
             return false;
         }
+        self.sections = match ticket.query.grouping {
+            Grouping::Folder => split(&hits, &ticket.query.scope),
+            Grouping::Flat => Vec::new(),
+        };
         self.hits = hits;
         self.total = total;
         self.loading = false;
