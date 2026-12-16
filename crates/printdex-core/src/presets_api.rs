@@ -759,3 +759,350 @@ impl Engine {
         }
     }
 }
+
+/// Where a restore writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreTarget {
+    /// Back where the preset was.
+    Original,
+    /// Into this account folder of the same config folder (its name).
+    Account(String),
+}
+
+/// What a restore wrote, and how to take it back.
+#[derive(Clone, Debug)]
+pub struct RestoreOutcome {
+    pub written: Vec<PathBuf>,
+    pub undo: RestoreUndo,
+}
+
+/// Takes a restore back ([`Engine::undo_preset_restore`]).
+#[derive(Clone, Debug, Default)]
+pub struct RestoreUndo {
+    entries: Vec<UndoEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct UndoEntry {
+    preset: PresetId,
+    json: PathBuf,
+    /// What the file held before, if it existed.
+    before: Option<PresetVersionId>,
+    /// The JSON hash the restore wrote.
+    written: String,
+}
+
+/// A path segment from the database or the user: one plain name.
+fn plain_segment(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0']) && !s.contains(':')
+}
+
+/// The JSON path of a preset at `key` in `root`, refusing anything that
+/// could point outside the kind folder.
+fn preset_path(root: &Path, account: &str, kind: PresetKind, rel: &str) -> Result<PathBuf> {
+    if !plain_segment(account) {
+        return Err(CoreError::PresetInvalid("account folder name"));
+    }
+    let mut path = root.join("user").join(account).join(kind.dir());
+    for part in rel.split('/') {
+        if !plain_segment(part) {
+            return Err(CoreError::PresetInvalid("preset file name"));
+        }
+        path.push(part);
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".json");
+    path.set_file_name(name);
+    Ok(path)
+}
+
+fn file_state(json: &Path) -> (i64, i64) {
+    let meta = std::fs::metadata(json).ok();
+    let info = std::fs::metadata(json.with_extension("info")).ok();
+    let size =
+        meta.as_ref().map_or(0, |m| i64_of(m.len())) + info.as_ref().map_or(0, |m| i64_of(m.len()));
+    let mtime = meta
+        .as_ref()
+        .map_or(0, mtime_ms)
+        .max(info.as_ref().map_or(0, mtime_ms));
+    (size, mtime)
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(io_err(dir))?;
+    }
+    crate::fsx::durable_write(path, bytes, crate::fsx::Durability::UserData).map_err(io_err(path))
+}
+
+impl Engine {
+    /// Which slicers run now (tests set them with [`Engine::set_preset_env`]).
+    pub fn running_slicers(&self) -> BTreeSet<Slicer> {
+        if let Some(set) = self.preset_env().running {
+            return set;
+        }
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+        let Ok(mut sys) = System::new() else {
+            return BTreeSet::new();
+        };
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        crate::presets::running_slicers(
+            sys.processes()
+                .values()
+                .map(|p| p.name().to_string_lossy().into_owned()),
+        )
+    }
+
+    /// Puts one version of a preset back into the slicer.
+    pub async fn restore_preset_version(
+        &self,
+        version: PresetVersionId,
+        target: RestoreTarget,
+    ) -> Result<RestoreOutcome> {
+        let v = self
+            .db
+            .preset_version(version)
+            .await?
+            .ok_or(CoreError::PresetNotFound)?;
+        self.restore(vec![(v.preset, Some(version))], &target).await
+    }
+
+    /// Puts the newest version of each preset back into the slicer.
+    pub async fn restore_deleted(
+        &self,
+        presets: Vec<PresetId>,
+        target: RestoreTarget,
+    ) -> Result<RestoreOutcome> {
+        self.restore(presets.into_iter().map(|p| (p, None)).collect(), &target)
+            .await
+    }
+
+    async fn restore(
+        &self,
+        items: Vec<(PresetId, Option<PresetVersionId>)>,
+        target: &RestoreTarget,
+    ) -> Result<RestoreOutcome> {
+        let _pass = self.presets.pass.lock().await;
+        // Work out everything first: nothing is written when any of it fails.
+        let roots: HashMap<PresetRootId, RootRow> = self
+            .db
+            .preset_roots()
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+        let mut plan = Vec::new();
+        for (preset, version) in items {
+            let p = self
+                .db
+                .preset(preset)
+                .await?
+                .ok_or(CoreError::PresetNotFound)?;
+            let root = roots.get(&p.key.root).ok_or(CoreError::PresetNotFound)?;
+            let versions = self.db.preset_versions(preset).await?;
+            let v = match version {
+                Some(id) => versions.into_iter().find(|v| v.id == id),
+                None => versions.into_iter().next_back(),
+            }
+            .ok_or(CoreError::PresetNotFound)?;
+            let account = match target {
+                RestoreTarget::Original => p.key.account.clone(),
+                RestoreTarget::Account(a) => a.clone(),
+            };
+            let json = preset_path(&root.path, &account, p.key.kind, &p.key.rel_path)?;
+            plan.push((p, root.clone(), v, account, json));
+        }
+        let running = self.running_slicers();
+        if let Some(s) = plan
+            .iter()
+            .map(|x| x.1.slicer)
+            .find(|s| running.contains(s))
+        {
+            return Err(CoreError::SlicerRunning(s));
+        }
+        let store = self.blob_store();
+        let now = now_ms();
+        let mut written = Vec::new();
+        let mut undo = RestoreUndo::default();
+        for (p, root, v, account, json) in plan {
+            let bytes = store.get(&v.json_hash).map_err(io_err(store.dir()))?;
+            let meta = parse_preset(&bytes).ok_or(CoreError::PresetInvalid("stored version"))?;
+            let captured = v
+                .info_hash
+                .as_deref()
+                .and_then(|h| store.get(h).ok())
+                .map(|b| crate::presets::parse_info(&String::from_utf8_lossy(&b)));
+            let key = PresetKey {
+                root: root.id,
+                account: account.clone(),
+                kind: p.key.kind,
+                rel_path: p.key.rel_path.clone(),
+            };
+            // What is there now goes into the history first.
+            let before = self.capture_file(&key, &json, now).await?;
+            let info = crate::presets::restored_info(captured.as_ref(), &account, now / 1000);
+            write_file(&json, &bytes)?;
+            write_file(&json.with_extension("info"), info.as_bytes())?;
+            let json_hash = store.put(&bytes).map_err(io_err(store.dir()))?;
+            let info_hash = store.put(info.as_bytes()).map_err(io_err(store.dir()))?;
+            let (size, mtime) = file_state(&json);
+            let (id, _) = self
+                .db
+                .record_preset_version(&NewVersion {
+                    key: &key,
+                    meta: &meta,
+                    json_hash: &json_hash,
+                    info_hash: Some(&info_hash),
+                    json_size: i64_of(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+                    file_size: size,
+                    file_mtime: mtime,
+                    source: VersionSource::Restore,
+                    now,
+                })
+                .await?;
+            tracing::info!(path = %json.display(), "restored a slicer preset");
+            undo.entries.push(UndoEntry {
+                preset: id,
+                json: json.clone(),
+                before,
+                written: json_hash,
+            });
+            written.push(json);
+        }
+        self.close_restored_alerts(now).await?;
+        let _ = self.events.send(EngineEvent::PresetsChanged);
+        Ok(RestoreOutcome { written, undo })
+    }
+
+    /// Records what a preset file holds now (if it exists and reads as a
+    /// preset) and returns that version.
+    async fn capture_file(
+        &self,
+        key: &PresetKey,
+        json: &Path,
+        now: i64,
+    ) -> Result<Option<PresetVersionId>> {
+        let Some((bytes, info)) = read_preset(json) else {
+            return Ok(None);
+        };
+        let Some(meta) = parse_preset(&bytes) else {
+            return Ok(None);
+        };
+        let store = self.blob_store();
+        let json_hash = store.put(&bytes).map_err(io_err(store.dir()))?;
+        let info_hash = match &info {
+            Some(b) => Some(store.put(b).map_err(io_err(store.dir()))?),
+            None => None,
+        };
+        let (size, mtime) = file_state(json);
+        let (id, version) = self
+            .db
+            .record_preset_version(&NewVersion {
+                key,
+                meta: &meta,
+                json_hash: &json_hash,
+                info_hash: info_hash.as_deref(),
+                json_size: i64_of(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+                file_size: size,
+                file_mtime: mtime,
+                source: VersionSource::Capture,
+                now,
+            })
+            .await?;
+        Ok(match version {
+            Some(v) => Some(v),
+            None => self.db.preset_versions(id).await?.last().map(|v| v.id),
+        })
+    }
+
+    /// Closes alerts a restore settled: deleted presets all back, and
+    /// left-behind presets all present in the new account.
+    async fn close_restored_alerts(&self, now: i64) -> Result<()> {
+        self.close_settled_alerts(now).await?;
+        for a in self.db.open_preset_alerts().await? {
+            let (AlertKind::LeftBehind, Some(to)) = (a.kind, a.to_account.as_deref()) else {
+                continue;
+            };
+            let present: HashSet<(PresetKind, String)> = self
+                .db
+                .presets_of(a.root)
+                .await?
+                .into_iter()
+                .filter(|p| p.deleted_at.is_none() && p.key.account == to)
+                .map(|p| (p.key.kind, p.name))
+                .collect();
+            let mut done = true;
+            for id in &a.presets {
+                if let Some(p) = self.db.preset(*id).await?
+                    && !present.contains(&(p.key.kind, p.name))
+                {
+                    done = false;
+                    break;
+                }
+            }
+            if done {
+                self.db.close_preset_alert(a.id, now).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a restore back: files changed since are left alone; others
+    /// get what they held before, or go to the OS trash when the restore
+    /// created them.
+    pub async fn undo_preset_restore(&self, undo: RestoreUndo) -> Result<()> {
+        let _pass = self.presets.pass.lock().await;
+        let store = self.blob_store();
+        let now = now_ms();
+        let mut trashed = Vec::new();
+        for e in undo.entries {
+            let current = std::fs::read(&e.json).ok();
+            if current.as_deref().map(crate::presets::store::hash) != Some(e.written.clone()) {
+                tracing::info!(path = %e.json.display(), "not undoing a preset restore: the file changed since");
+                continue;
+            }
+            match e.before {
+                Some(v) => {
+                    let v = self
+                        .db
+                        .preset_version(v)
+                        .await?
+                        .ok_or(CoreError::UndoUnavailable)?;
+                    let bytes = store.get(&v.json_hash).map_err(io_err(store.dir()))?;
+                    write_file(&e.json, &bytes)?;
+                    let info_path = e.json.with_extension("info");
+                    match v.info_hash.as_deref().map(|h| store.get(h)) {
+                        Some(Ok(info)) => write_file(&info_path, &info)?,
+                        Some(Err(err)) => return Err(io_err(store.dir())(err)),
+                        None => {
+                            let _ = trash::delete(&info_path);
+                        }
+                    }
+                    let p = self
+                        .db
+                        .preset(e.preset)
+                        .await?
+                        .ok_or(CoreError::PresetNotFound)?;
+                    self.capture_file(&p.key, &e.json, now).await?;
+                }
+                None => {
+                    let info_path = e.json.with_extension("info");
+                    let mut paths = vec![e.json.clone()];
+                    if info_path.exists() {
+                        paths.push(info_path);
+                    }
+                    trash::delete_all(&paths).map_err(|_| CoreError::TrashUnavailable(None))?;
+                    trashed.push(e.preset);
+                }
+            }
+        }
+        // Gone by our own hand: not a deletion to warn about.
+        self.db.mark_presets_deleted(&trashed, now).await?;
+        let _ = self.events.send(EngineEvent::PresetsChanged);
+        Ok(())
+    }
+}

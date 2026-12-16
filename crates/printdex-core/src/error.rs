@@ -85,6 +85,16 @@ pub enum CoreError {
     TrashUnavailable(Option<crate::LibraryId>),
     #[error("this action can no longer be undone")]
     UndoUnavailable,
+    /// A slicer keeps presets in memory and writes them back, so a restore
+    /// waits until it is closed.
+    #[error("Close {} to restore", .0.display())]
+    SlicerRunning(crate::presets::Slicer),
+    #[error("slicer preset not found")]
+    PresetNotFound,
+    /// A preset restore was asked for something it can't do (the text
+    /// says what, for the log).
+    #[error("can't restore this preset: {0}")]
+    PresetInvalid(&'static str),
     /// The database was last used by a newer Printdex (it has migrations
     /// this build doesn't know). Nothing was changed.
     #[error("the database at {} is from a newer Printdex", .0.display())]

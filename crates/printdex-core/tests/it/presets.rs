@@ -387,3 +387,265 @@ async fn watcher_captures_an_edit_within_debounce() {
     assert_eq!(all(&fx.engine).await[0].versions, 2);
     watch.stop().await;
 }
+
+mod restore {
+    use super::*;
+    use printdex_core::CoreError;
+    use printdex_core::presets::parse_info;
+    use printdex_core::presets_api::RestoreTarget;
+
+    const INFO: &str =
+        "sync_info = \nuser_id = 123\nsetting_id = PFUS1\nbase_id = GFSA04\nupdated_time = 5\n";
+
+    async fn deleted_one(
+        fx: &Fx,
+        name: &str,
+    ) -> (PathBuf, printdex_core::db::presets::PresetListRow) {
+        let file = write_preset(
+            &fx.bambu(),
+            "123",
+            "filament",
+            name,
+            &preset_json(name, ""),
+            Some(INFO),
+        );
+        fx.engine.capture_presets().await.unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::remove_file(file.with_extension("info")).unwrap();
+        fx.engine.capture_presets().await.unwrap();
+        let row = all(&fx.engine)
+            .await
+            .into_iter()
+            .find(|r| r.name == name)
+            .unwrap();
+        (file, row)
+    }
+
+    #[tokio::test]
+    async fn restore_version_writes_json_and_cleared_info() {
+        let fx = fx().await;
+        let (file, row) = deleted_one(&fx, "My PLA").await;
+        let v = fx.engine.preset_history(row.id).await.unwrap()[0].id;
+        let out = fx
+            .engine
+            .restore_preset_version(v, RestoreTarget::Original)
+            .await
+            .unwrap();
+        assert_eq!(out.written, vec![file.clone()]);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            preset_json("My PLA", "")
+        );
+        let info = parse_info(&fs::read_to_string(file.with_extension("info")).unwrap());
+        assert_eq!(
+            (info.setting_id.as_str(), info.sync_info.as_str()),
+            ("", "")
+        );
+        assert_eq!(
+            (info.user_id.as_str(), info.base_id.as_str()),
+            ("123", "GFSA04")
+        );
+        let row = all(&fx.engine).await.into_iter().next().unwrap();
+        assert_eq!(row.deleted_at, None);
+        // The next pass sees nothing new: the restore was recorded.
+        assert_eq!(fx.engine.capture_presets().await.unwrap().new_versions, 0);
+    }
+
+    #[tokio::test]
+    async fn restore_refused_while_slicer_runs() {
+        let fx = fx().await;
+        let (file, row) = deleted_one(&fx, "My PLA").await;
+        fx.engine.set_preset_env(PresetEnv {
+            home: Some(fx.home()),
+            appdata: None,
+            os: Os::Linux,
+            running: Some(BTreeSet::from([Slicer::BambuStudio])),
+        });
+        let err = fx
+            .engine
+            .restore_deleted(vec![row.id], RestoreTarget::Original)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::SlicerRunning(Slicer::BambuStudio)),
+            "{err:?}"
+        );
+        assert_eq!(err.to_string(), "Close Bambu Studio to restore");
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn restore_over_changed_file_captures_it_first() {
+        let fx = fx().await;
+        let file = write_preset(
+            &fx.bambu(),
+            "123",
+            "filament",
+            "My PLA",
+            &preset_json("My PLA", ""),
+            None,
+        );
+        fx.engine.capture_presets().await.unwrap();
+        let id = all(&fx.engine).await[0].id;
+        let first = fx.engine.preset_history(id).await.unwrap()[0].id;
+        // Changed after the last pass.
+        let newer = preset_json("My PLA", r#","temp":"230""#);
+        fs::write(&file, &newer).unwrap();
+        let out = fx
+            .engine
+            .restore_preset_version(first, RestoreTarget::Original)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            preset_json("My PLA", "")
+        );
+        assert_eq!(
+            fx.engine.preset_history(id).await.unwrap().len(),
+            3,
+            "first, newer, restored"
+        );
+        fx.engine.undo_preset_restore(out.undo).await.unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), newer);
+    }
+
+    #[tokio::test]
+    async fn restore_deleted_batch_closes_alert() {
+        let fx = fx().await;
+        let files: Vec<_> = ["A", "B", "C"]
+            .iter()
+            .map(|n| write_preset(&fx.bambu(), "123", "filament", n, &preset_json(n, ""), None))
+            .collect();
+        fx.engine.capture_presets().await.unwrap();
+        for f in &files {
+            fs::remove_file(f).unwrap();
+        }
+        fx.engine.capture_presets().await.unwrap();
+        let alert = fx.engine.preset_alerts().await.unwrap().remove(0);
+        let out = fx
+            .engine
+            .restore_deleted(alert.presets.clone(), RestoreTarget::Original)
+            .await
+            .unwrap();
+        assert_eq!(out.written.len(), 3);
+        assert!(files.iter().all(|f| f.exists()));
+        assert!(fx.engine.preset_alerts().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_into_other_account() {
+        let fx = fx().await;
+        for n in ["A", "B"] {
+            let f = write_preset(
+                &fx.orca(),
+                "1509812367",
+                "filament",
+                n,
+                &preset_json(n, ""),
+                Some(INFO),
+            );
+            set_mtime(&f, 3600);
+        }
+        fx.engine.capture_presets().await.unwrap();
+        let uuid = "6b89c630-39bb-42cb-a1f0-476bef493c06";
+        write_preset(
+            &fx.orca(),
+            uuid,
+            "filament",
+            "A",
+            &preset_json("A", ""),
+            None,
+        );
+        fx.engine.capture_presets().await.unwrap();
+        let alert = fx.engine.preset_alerts().await.unwrap().remove(0);
+        fx.engine
+            .restore_deleted(alert.presets.clone(), RestoreTarget::Account(uuid.into()))
+            .await
+            .unwrap();
+        let b = fx.orca().join("user").join(uuid).join("filament/B.json");
+        assert!(b.exists());
+        let info = parse_info(&fs::read_to_string(b.with_extension("info")).unwrap());
+        assert_eq!(info.user_id, uuid);
+        assert!(
+            fx.engine.preset_alerts().await.unwrap().is_empty(),
+            "left-behind alert closes"
+        );
+        let err = fx
+            .engine
+            .restore_deleted(alert.presets.clone(), RestoreTarget::Account("../x".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::PresetInvalid(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn undo_puts_back_previous_version() {
+        let fx = fx().await;
+        let file = write_preset(
+            &fx.bambu(),
+            "123",
+            "filament",
+            "A",
+            &preset_json("A", ""),
+            None,
+        );
+        fx.engine.capture_presets().await.unwrap();
+        fs::write(&file, preset_json("A", r#","x":"2""#)).unwrap();
+        set_mtime(&file, 0);
+        fx.engine.capture_presets().await.unwrap();
+        let id = all(&fx.engine).await[0].id;
+        let first = fx.engine.preset_history(id).await.unwrap()[0].id;
+        let out = fx
+            .engine
+            .restore_preset_version(first, RestoreTarget::Original)
+            .await
+            .unwrap();
+        fx.engine.undo_preset_restore(out.undo).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            preset_json("A", r#","x":"2""#)
+        );
+    }
+
+    /// Uses the real system trash, like `file_ops::trash_then_undo_restores`.
+    #[tokio::test]
+    async fn undo_trashes_a_new_file() {
+        let fx = fx().await;
+        let (file, row) = deleted_one(&fx, "A").await;
+        let out = fx
+            .engine
+            .restore_deleted(vec![row.id], RestoreTarget::Original)
+            .await
+            .unwrap();
+        fx.engine.undo_preset_restore(out.undo).await.unwrap();
+        assert!(!file.exists());
+        assert!(fx.engine.preset_alerts().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn undo_leaves_a_file_changed_since() {
+        let fx = fx().await;
+        let (file, row) = deleted_one(&fx, "A").await;
+        let out = fx
+            .engine
+            .restore_deleted(vec![row.id], RestoreTarget::Original)
+            .await
+            .unwrap();
+        fs::write(&file, preset_json("A", r#","edited":"1""#)).unwrap();
+        fx.engine.undo_preset_restore(out.undo).await.unwrap();
+        assert!(file.exists(), "the user's edit is never removed");
+    }
+
+    #[tokio::test]
+    async fn odd_names_round_trip() {
+        let fx = fx().await;
+        let rel = "PLA @Bambu Lab X1C 0.4 nozzle (2)";
+        let (file, row) = deleted_one(&fx, rel).await;
+        assert_eq!(row.rel_path, rel);
+        fx.engine
+            .restore_deleted(vec![row.id], RestoreTarget::Original)
+            .await
+            .unwrap();
+        assert!(file.exists());
+    }
+}
