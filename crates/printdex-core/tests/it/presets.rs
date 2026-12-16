@@ -345,3 +345,45 @@ async fn oversized_and_symlinked_files_are_skipped() {
     let names: Vec<_> = all(&fx.engine).await.into_iter().map(|r| r.name).collect();
     assert_eq!(names, vec!["A"]);
 }
+
+#[tokio::test]
+async fn watcher_captures_an_edit_within_debounce() {
+    let fx = fx().await;
+    let file = write_preset(
+        &fx.bambu(),
+        "default",
+        "filament",
+        "My PLA",
+        &preset_json("My PLA", ""),
+        None,
+    );
+    let mut events = fx.engine.subscribe();
+    let watch = fx
+        .engine
+        .start_preset_watch_with(printdex_core::presets_api::PresetWatchConfig {
+            interval: Duration::from_secs(3600),
+            debounce: Duration::from_millis(100),
+        });
+    // The first pass runs at start.
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(printdex_core::events::EngineEvent::PresetsChanged) = events.recv().await {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(first.is_ok(), "first pass");
+    fs::write(&file, preset_json("My PLA", r#","x":"1""#)).unwrap();
+    let edited = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(printdex_core::events::EngineEvent::PresetsChanged) = events.recv().await {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(edited.is_ok(), "edit captured");
+    assert_eq!(all(&fx.engine).await[0].versions, 2);
+    watch.stop().await;
+}

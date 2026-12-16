@@ -896,6 +896,7 @@ task-library-watch = Watching { $library } for changes
 task-library-unknown = a removed library
 task-backup = Scheduled backups
 task-sync = Sync
+task-presets = Slicer preset history
 
 ## Filament drawer
 

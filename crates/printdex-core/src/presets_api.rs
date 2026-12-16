@@ -617,3 +617,145 @@ impl Engine {
             .unwrap_or(0))
     }
 }
+
+/// Timings of the preset watcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresetWatchConfig {
+    /// A full pass at least this often.
+    pub interval: std::time::Duration,
+    /// Quiet time after a change before the pass.
+    pub debounce: std::time::Duration,
+}
+
+impl Default for PresetWatchConfig {
+    fn default() -> Self {
+        PresetWatchConfig {
+            interval: std::time::Duration::from_secs(15 * 60),
+            debounce: std::time::Duration::from_secs(2),
+        }
+    }
+}
+
+/// The running preset watcher; stops when dropped.
+#[derive(Debug)]
+pub struct PresetWatch {
+    cancel: tokio_util::sync::CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PresetWatch {
+    /// Stops the watcher and waits for it to finish.
+    pub async fn stop(mut self) {
+        self.cancel.cancel();
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for PresetWatch {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Watches every enabled config folder's `user/` folder. Events of any
+/// kind but reads are forwarded as a nudge.
+fn watch_roots(
+    dirs: &[PathBuf],
+    tx: &tokio::sync::mpsc::UnboundedSender<()>,
+) -> Vec<notify::RecommendedWatcher> {
+    use notify::{EventKind, RecursiveMode, Watcher};
+    let mut watchers = Vec::new();
+    for dir in dirs {
+        let tx = tx.clone();
+        let handler = move |res: notify::Result<notify::Event>| match res {
+            Ok(ev) if matches!(ev.kind, EventKind::Access(_)) => {}
+            _ => {
+                let _ = tx.send(());
+            }
+        };
+        let config = notify::Config::default().with_follow_symlinks(false);
+        match notify::RecommendedWatcher::new(handler, config) {
+            Ok(mut w) => match w.watch(dir, RecursiveMode::Recursive) {
+                Ok(()) => watchers.push(w),
+                Err(e) => {
+                    tracing::info!(path = %dir.display(), error = %e, "can't watch slicer presets; the timer still checks")
+                }
+            },
+            Err(e) => tracing::info!(error = %e, "can't start the slicer preset watcher"),
+        }
+    }
+    watchers
+}
+
+async fn watch_loop(
+    engine: Engine,
+    config: PresetWatchConfig,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    loop {
+        if let Err(e) = engine.capture_presets().await {
+            tracing::warn!(error = %e, "slicer preset capture failed");
+        }
+        let dirs: Vec<PathBuf> = if engine.presets_enabled() {
+            engine
+                .db
+                .preset_roots()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| r.enabled)
+                .map(|r| r.path.join("user"))
+                .filter(|d| d.is_dir())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _watchers = watch_roots(&dirs, &tx);
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(config.interval) => {}
+            () = engine.presets.roots_changed.notified() => {}
+            Some(()) = rx.recv() => {
+                // Wait for quiet: a slicer saving several files.
+                loop {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(config.debounce) => break,
+                        Some(()) = rx.recv() => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Engine {
+    /// Starts the preset watcher with the product's timings: a pass now,
+    /// on changes and every 15 minutes. Call inside a tokio runtime.
+    pub fn start_preset_watch(&self) -> PresetWatch {
+        self.start_preset_watch_with(PresetWatchConfig::default())
+    }
+
+    /// Starts the preset watcher with `config`.
+    pub fn start_preset_watch_with(&self, config: PresetWatchConfig) -> PresetWatch {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (engine, token) = (self.clone(), cancel.clone());
+        let task = crate::supervise::spawn_supervised(
+            crate::supervise::TaskName::PresetWatch,
+            self.events.clone(),
+            move || watch_loop(engine.clone(), config, token.clone()),
+        );
+        PresetWatch {
+            cancel,
+            task: Some(task),
+        }
+    }
+}

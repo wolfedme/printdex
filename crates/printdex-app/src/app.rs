@@ -332,6 +332,8 @@ pub struct App {
     pub restore: crate::restore_ui::RestoreUi,
     /// Watches libraries for changes and offline shares while the app runs.
     pub monitor: Option<Arc<printdex_core::Monitor>>,
+    /// Keeps slicer preset history while the app runs.
+    pub preset_watch: Option<Arc<printdex_core::presets_api::PresetWatch>>,
     pub boot: Boot,
     /// Where a damaged database was set aside: shown once the engine opens,
     /// beside the stopped-task toasts, until dismissed.
@@ -555,6 +557,7 @@ pub(crate) fn task_stopped_text(task: TaskName, libraries: &[Library]) -> String
         }
         TaskName::BackupScheduler => t("task-backup"),
         TaskName::Sync => t("task-sync"),
+        TaskName::PresetWatch => t("task-presets"),
     };
     t_args("task-stopped", &[("task", Arg::str(label))])
 }
@@ -580,6 +583,7 @@ pub enum Message {
     /// Hide the "damaged database kept at …" note.
     DismissBootNote,
     MonitorStarted(Arc<printdex_core::Monitor>),
+    PresetWatchStarted(Arc<printdex_core::presets_api::PresetWatch>),
     Files(crate::files::Fx),
     CrashNotice(CrashUx),
     /// Hide the "stopped after repeated errors" toast of this task.
@@ -726,6 +730,7 @@ impl App {
             options,
             engine: None,
             monitor: None,
+            preset_watch: None,
             updates: crate::updates::Updates::default(),
             whats_new: None,
             backup: crate::backup_ui::BackupUi::default(),
@@ -1045,11 +1050,19 @@ impl App {
                         Message::MonitorStarted,
                     )
                 };
+                let preset_watch = {
+                    let engine = engine.clone();
+                    Task::perform(
+                        async move { Arc::new(engine.start_preset_watch()) },
+                        Message::PresetWatchStarted,
+                    )
+                };
                 self.engine = Some(engine);
                 self.boot = Boot::Ready;
                 let ticket = self.search.refresh();
                 Task::batch([
                     monitor,
+                    preset_watch,
                     self.load_libraries(),
                     self.run_search(ticket),
                     self.apply_cache_limit(),
@@ -1088,6 +1101,10 @@ impl App {
             Message::Restore(r) => self.on_restore(r),
             Message::MonitorStarted(monitor) => {
                 self.monitor = Some(monitor);
+                Task::none()
+            }
+            Message::PresetWatchStarted(watch) => {
+                self.preset_watch = Some(watch);
                 Task::none()
             }
             Message::Booted(Err(e)) => {
