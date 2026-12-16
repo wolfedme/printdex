@@ -17,6 +17,7 @@ This is the v1 design's post-MVP item "Reading print settings from slicer projec
 - **File vs recipe:** **the sliced file wins.** A field whose value differs from the recipe shows a small hint, such as "recipe says 0.16".
 - **Slicers:** **Bambu Studio and OrcaSlicer only for now.** PrusaSlicer, Cura and binary G-code (`.bgcode`) come later.
 - **Approach:** **list at scan, read settings on log** (§4).
+- **Existing fake ".gcode" models (2026-12-16):** **move their data to the real model** (§5.1).
 - Inherited: local-first, no server, GPL-compatible deps, no `unsafe`, async engine, model files never modified, stays fast on NAS.
 
 ## 3. Goals, non-goals, anti-goals
@@ -58,6 +59,17 @@ A **sliced source** is a file the form can read settings from:
 3. **Sliced project 3MF**: an ordinary `.3mf` part of the model that already holds `Metadata/slice_info.config` with plate data. Printdex reads these already for time, material and grams. They stay parts and also act as sliced sources.
 
 **Finding today:** `walk::classify` treats `*.gcode.3mf` as a printable 3MF. So every Bambu sliced export in a library currently becomes a model of its own, named "… .gcode". This build fixes that: `.gcode.3mf` and `.gcode` get a new `FileKind::Sliced`, so they are never parts and never thumbnailed.
+
+### 5.1 Existing fake ".gcode" models (Max's pick)
+
+Libraries scanned before this build already hold single-file models made from `*.gcode.3mf` files. On the first scan after the upgrade, for each such model (a single-file model whose only part is a `.gcode.3mf`):
+
+1. Work out the model the file now joins, by the rules in §6.
+2. If there is one, move the user's data onto it: print attempts (renumbered after the target's own, by date), their photos and spool uses, tags (union), collection memberships (union, keeping the target's place), favourite (on if either is), notes (appended under a "From <file name>" line when both have some), source URL (kept if the target has none), queue entry (counts added together when both have one). The recipe moves only when the target has none. Otherwise it's kept as a note under the same "From …" line, so nothing is lost silently.
+3. Remove the fake model without leaving it in the missing grace period. Its catalogue number is retired, not reused, the same as any removed model.
+4. If no model can be found to join, keep the fake model as it is, so nothing is lost. It stays until its file goes away, then follows the normal missing rules.
+
+The move is one DB transaction per fake model. Sidecars of the target are rewritten from the DB as usual, and the fake model's single-file sidecar (`.<file>.printdex.toml`) goes to the OS trash (undo journal). Sync sends the merge as edits to the target plus a removal of the fake model, the same way aliasing works today. *(Claude's call)* This runs once per library, marked done in the library row, so later scans don't pay for it.
 
 ## 6. Which model a sliced file belongs to
 
