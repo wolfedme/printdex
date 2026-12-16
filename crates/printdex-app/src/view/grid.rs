@@ -11,6 +11,7 @@ use crate::grid::{
 };
 use crate::i18n::{Arg, t_args};
 use crate::icons::{self, Icon};
+use crate::sections::LayoutRow;
 use crate::theme::{self, Palette};
 
 use super::preview::{Look, preview};
@@ -18,22 +19,46 @@ use super::preview::{Look, preview};
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     let m = app.metrics();
     let hits = &app.search.hits;
+    let layout = app.layout();
     let vp = app.grid_viewport();
-    let total_rows = m.rows(hits.len());
-    let visible = m.visible_rows(vp.offset - GRID_PAD_Y, vp.height, hits.len());
-    let stride = m.stride();
+    let visible = layout.visible(vp.offset - GRID_PAD_Y, vp.height);
 
-    let mut col = column![Space::new().height(GRID_PAD_Y + visible.start as f32 * stride)];
-    for r in visible.clone() {
-        let items = crate::grid::item_range(r..r + 1, m.columns, hits.len());
-        let mut panes = row![].spacing(COLUMN_GAP);
-        for hit in hits.get(items).unwrap_or_default() {
-            panes = panes.push(pane(app, p, &m, hit));
+    let mut col = column![Space::new().height(GRID_PAD_Y + layout.top(visible.start))];
+    for (n, r) in layout
+        .rows()
+        .get(visible.clone())
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        // The space before a later section (the first row's is in the
+        // spacer above).
+        let gap = layout.gap_before(visible.start + n);
+        if n > 0 && gap > 0.0 {
+            col = col.push(Space::new().height(gap));
         }
-        col = col.push(container(panes).height(stride).align_y(Alignment::Start));
+        match r {
+            LayoutRow::Heading(s) => {
+                if let Some(section) = app.search.sections.get(*s) {
+                    let folded = app.folded.contains(&section.key);
+                    col = col.push(super::section_heading::view(app, p, section, folded));
+                }
+            }
+            LayoutRow::Items { items, .. } => {
+                let mut panes = row![].spacing(COLUMN_GAP);
+                for hit in hits.get(items.clone()).unwrap_or_default() {
+                    panes = panes.push(pane(app, p, &m, hit));
+                }
+                col = col.push(
+                    container(panes)
+                        .height(m.stride())
+                        .align_y(Alignment::Start),
+                );
+            }
+        }
     }
-    let below = total_rows.saturating_sub(visible.end) as f32 * stride;
-    col = col.push(Space::new().height(below - ROW_GAP + GRID_PAD_Y));
+    let below = layout.height() - layout.top(visible.end);
+    col = col.push(Space::new().height((below - ROW_GAP).max(0.0) + GRID_PAD_Y));
 
     scrollable(
         container(col)

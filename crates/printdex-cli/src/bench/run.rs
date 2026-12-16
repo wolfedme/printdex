@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use printdex_core::events::EngineEvent;
 use printdex_core::fs::{ChaosFs, Fs, RealFs};
 use printdex_core::{
-    ChangeMode, Engine, Material, PrintableFormat, Scope, SearchFilter, SortOrder,
+    ChangeMode, Engine, Grouping, Material, PrintableFormat, Scope, SearchFilter, SortOrder,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
@@ -60,6 +60,10 @@ pub struct BenchReport {
     /// of [`CHIP_LIMIT`] results plus the count, in ms.
     #[serde(default)]
     pub chip_ms: u64,
+    /// A blank search in folder sections, as the overview runs it at All:
+    /// a page of [`CHIP_LIMIT`] results, in ms.
+    #[serde(default)]
+    pub grouped_ms: u64,
     /// From starting the monitor to the end of its start-up scans, in ms
     /// (0 when the idle phase was skipped).
     #[serde(default)]
@@ -192,6 +196,18 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
         engine.count(&Scope::All, "", filter).await?;
         chip_ms = chip_ms.max(ms(t));
     }
+    let t = Instant::now();
+    engine
+        .search_grouped(
+            &Scope::All,
+            "",
+            &SearchFilter::default(),
+            SortOrder::Name,
+            Grouping::Folder,
+            CHIP_LIMIT,
+        )
+        .await?;
+    let grouped_ms = ms(t);
 
     let (idle_cpu_pct, settle_ms) = if opts.idle.is_zero() {
         (0.0, 0)
@@ -218,6 +234,7 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
         search_broad_p95_us: percentile(&broad, 0.95),
         search_specific_p95_us: percentile(&specific, 0.95),
         chip_ms,
+        grouped_ms,
         settle_ms,
     })
 }

@@ -34,6 +34,7 @@ mod queue_ui;
 mod report;
 mod restore_ui;
 mod search;
+mod sections;
 mod settings;
 mod sync_ui;
 mod theme;
