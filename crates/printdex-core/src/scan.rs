@@ -42,6 +42,10 @@ pub struct ScanWrite<'a> {
     /// left alone.
     /// `None` for a full scan.
     pub scope: Option<Vec<String>>,
+    /// Whether a single-file model may move into a folder model holding
+    /// its files: only until the library's one-time sliced merge has run
+    /// (see [`crate::identity::match_moves_with`]).
+    pub file_to_folder: bool,
 }
 
 /// Model counts from applying a scan.
@@ -59,6 +63,8 @@ pub struct ApplyStats {
 pub struct Moved {
     pub model: crate::ids::ModelId,
     pub kind: crate::grouping::ModelKind,
+    /// The model's kind before the move.
+    pub from_kind: crate::grouping::ModelKind,
     pub from: String,
     pub to: String,
 }
@@ -659,10 +665,11 @@ async fn run_scan_with(
         .collect();
     let mut groups = group_models_with(&files, &opaque);
     let models = db.known_models(lib.id, scope.as_deref()).await?;
-    keep_fake_models(&mut groups, &files, &models);
+    let merge_pending = !db.sliced_merge_done(lib.id).await?;
+    keep_fake_models(&mut groups, &files, &models, merge_pending);
     // The one-time merge of fake sliced models needs the whole library's
     // grouping, so only a full scan runs it.
-    let merge_groups = if subtrees.is_none() && !db.sliced_merge_done(lib.id).await? {
+    let merge_groups = if subtrees.is_none() && merge_pending {
         Some(groups.clone())
     } else {
         None
@@ -686,6 +693,7 @@ async fn run_scan_with(
                 groups,
                 keep,
                 scope,
+                file_to_folder: merge_pending,
             },
             &known_rows,
             &models,
@@ -759,6 +767,22 @@ async fn run_scan_with(
                 }
             }
         }
+        // A single-file model now a folder model (the sliced upgrade): its
+        // folder sidecar is written from the database; the file's own one
+        // goes, so it never comes back onto a model at that file.
+        let became_folders = stats
+            .moved
+            .iter()
+            .filter(|m| {
+                m.from_kind == crate::grouping::ModelKind::SingleFile
+                    && m.kind == crate::grouping::ModelKind::Folder
+            })
+            .map(|m| {
+                let name = m.from.rsplit('/').next().unwrap_or(&m.from).to_owned();
+                (m.model, name, m.from.clone())
+            })
+            .collect();
+        trash_file_sidecars(db, lib, became_folders).await;
     }
 
     let mut sidecars_imported = 0;
@@ -816,13 +840,17 @@ async fn run_scan_with(
 /// Adds a group for each fake sliced model in `models` (a single-file
 /// model an older version made of a `.gcode.3mf`) whose file is walked and
 /// taken by no model: it stays present, holding its file as a sliced asset,
-/// for as long as the file is there (slicer prefill spec §5.1 step 4). One
-/// with a model to join gets no group: it goes missing, and the one-time
-/// merge hands its data to that model.
+/// for as long as the file is there (slicer prefill spec §5.1 step 4).
+/// Before the one-time merge (`merge_pending`), one with a model to join
+/// gets no group: it goes missing, and the merge hands its data to that
+/// model. After it, a fake model still here was kept for its data (no model
+/// to join then, or its notes would not fit the target's), and it keeps
+/// its file even when another model would take it.
 fn keep_fake_models<'a>(
     groups: &mut Vec<ModelGroup<'a>>,
     files: &'a [FileEntry],
     models: &[KnownModel],
+    merge_pending: bool,
 ) {
     let fakes: std::collections::HashSet<&str> = models
         .iter()
@@ -839,9 +867,26 @@ fn keep_fake_models<'a>(
         .iter()
         .flat_map(|g| g.sliced.iter().copied())
         .collect();
+    let mut kept = Vec::new();
     for (i, f) in files.iter().enumerate() {
-        if f.kind == FileKind::Sliced && !taken.contains(&i) && fakes.contains(f.rel_path.as_str())
+        if f.kind == FileKind::Sliced
+            && fakes.contains(f.rel_path.as_str())
+            && (!merge_pending || !taken.contains(&i))
         {
+            kept.push(i);
+        }
+    }
+    if !merge_pending {
+        let own: std::collections::HashSet<usize> =
+            kept.iter().copied().filter(|i| taken.contains(i)).collect();
+        if !own.is_empty() {
+            for g in groups.iter_mut() {
+                g.sliced.retain(|i| !own.contains(i));
+            }
+        }
+    }
+    for i in kept {
+        if let Some(f) = files.get(i) {
             groups.push(ModelGroup {
                 rel_path: std::borrow::Cow::Borrowed(f.rel_path.as_str()),
                 kind: crate::grouping::ModelKind::SingleFile,
@@ -875,6 +920,7 @@ async fn merge_fake_models(
         tracing::info!(
             merged = report.merged,
             kept = report.kept,
+            folded = report.folded,
             removed = report.removed.len(),
             "moved data off models made of sliced files"
         );
@@ -887,25 +933,43 @@ async fn merge_fake_models(
     if !report.targets.is_empty() {
         ctx.writer.queue_owed(db).await;
     }
-    // A library Printdex keeps no sidecars in, or can't write to, is left
-    // as it is.
-    let read_only = db.library(lib.id).await.map_or(true, |l| l.read_only);
-    if report.removed.is_empty() || read_only || !lib.sidecar_enabled {
-        return;
-    }
-    let left: Vec<crate::file_ops::LeftSidecar> = report
+    let removed = report
         .removed
         .into_iter()
-        .filter_map(|f| {
+        .map(|f| (f.id, f.name, f.rel_path))
+        .collect();
+    trash_file_sidecars(db, lib, removed).await;
+}
+
+/// Sends the single-file sidecars of `models` (id, name, the model's old
+/// file path) to the trash as one journaled action: models removed by the
+/// sliced merge, or single-file models now part of a folder model. A
+/// library Printdex keeps no sidecars in, or can't write to, is left as it
+/// is.
+async fn trash_file_sidecars(
+    db: &Db,
+    lib: &Library,
+    models: Vec<(crate::ids::ModelId, String, String)>,
+) {
+    if models.is_empty() || !lib.sidecar_enabled {
+        return;
+    }
+    let read_only = db.library(lib.id).await.map_or(true, |l| l.read_only);
+    if read_only {
+        return;
+    }
+    let left: Vec<crate::file_ops::LeftSidecar> = models
+        .into_iter()
+        .filter_map(|(id, name, rel_path)| {
             let side = crate::sidecar::path_for(
                 &lib.path,
-                &f.rel_path,
+                &rel_path,
                 crate::grouping::ModelKind::SingleFile,
             );
             let rel = side.strip_prefix(&lib.path).ok().and_then(rel_string)?;
             Some(crate::file_ops::LeftSidecar {
-                model: f.id,
-                name: f.name,
+                model: id,
+                name,
                 rel_path: rel,
             })
         })

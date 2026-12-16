@@ -7,7 +7,7 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 use crate::db::Db;
 use crate::error::Result;
 use crate::grouping::ModelKind;
-use crate::identity::{Arrival, Candidate, Key, match_moves};
+use crate::identity::{Arrival, Candidate, Key, match_moves_with};
 use crate::ids::{AssetId, LibraryId, ModelId, PartId, Uuid};
 use crate::model_data::Material;
 use crate::scan::{ApplyStats, Moved, ScanWrite};
@@ -433,10 +433,11 @@ impl Db {
                     .collect(),
             })
             .collect();
-        let moved_to: HashMap<usize, &KnownModel> = match_moves(&arrivals, &candidates)
-            .into_iter()
-            .filter_map(|(a, c)| Some((arriving.get(a)?.0, *cand_rows.get(c)?)))
-            .collect();
+        let moved_to: HashMap<usize, &KnownModel> =
+            match_moves_with(&arrivals, &candidates, write.file_to_folder)
+                .into_iter()
+                .filter_map(|(a, c)| Some((arriving.get(a)?.0, *cand_rows.get(c)?)))
+                .collect();
         // Old parts of moved models, by key, to carry their ids over.
         let mut reusable: HashMap<(ModelId, Key), Vec<&KnownFile>> = HashMap::new();
         for row in moved_to.values() {
@@ -457,6 +458,7 @@ impl Db {
                     stats.moved.push(Moved {
                         model: row.id,
                         kind: group.kind,
+                        from_kind: ModelKind::from_db(&row.kind).unwrap_or(group.kind),
                         from: row.rel_path.clone(),
                         to: rel_path.to_owned(),
                     });

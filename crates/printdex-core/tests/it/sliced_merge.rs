@@ -38,6 +38,7 @@ impl Fx {
     async fn new(files: &[&str]) -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("lib");
+        fs::create_dir_all(&root).unwrap();
         for rel in files {
             write(&root, rel, rel.as_bytes());
         }
@@ -139,6 +140,59 @@ async fn legacy_model_with_id(
     id
 }
 
+/// Inserts the single-file model an older version made of the printable
+/// file `rel` under `root` (it must exist), numbered `number`, with its
+/// part row fingerprinted as a scan does.
+async fn legacy_file_model(
+    c: &mut SqliteConnection,
+    root: &Path,
+    rel: &str,
+    number: i64,
+) -> ModelId {
+    let id = ModelId::new();
+    let path = root.join(rel);
+    let meta = fs::metadata(&path).unwrap();
+    let mtime = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let fp = printdex_core::fingerprint::fingerprint_file(&path).unwrap();
+    let file = rel.rsplit('/').next().unwrap();
+    let name = file.rsplit_once('.').unwrap().0;
+    sqlx::query(
+        "INSERT INTO models (id, library_id, rel_path, name, kind, number, created_at, updated_at)
+         SELECT ?, id, ?, ?, 'file', ?, 1, 1 FROM libraries",
+    )
+    .bind(id.0.as_bytes().to_vec())
+    .bind(rel)
+    .bind(name)
+    .bind(number)
+    .execute(&mut *c)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns, fp_hash,
+                            created_at, updated_at)
+         SELECT randomblob(16), id, library_id, rel_path, 'stl', ?, ?, ?, 1, 1
+         FROM models WHERE id = ?",
+    )
+    .bind(i64::try_from(meta.len()).unwrap())
+    .bind(i64::try_from(mtime).unwrap())
+    .bind(fp.hash.cast_signed())
+    .bind(id.0.as_bytes().to_vec())
+    .execute(&mut *c)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE libraries SET next_number = max(next_number, ? + 1)")
+        .bind(number)
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    id
+}
+
 pub(crate) async fn model_at(c: &mut SqliteConnection, rel: &str) -> Option<ModelId> {
     let id: Option<Vec<u8>> = sqlx::query_scalar("SELECT id FROM models WHERE rel_path = ?")
         .bind(rel)
@@ -223,9 +277,14 @@ async fn merge_moves_prints_photos_tags() {
     e.add_tag(target, "b").await.unwrap();
     let c = e.create_collection("C").await.unwrap();
     e.add_to_collection(c.id, fake).await.unwrap();
-    // A build from before the merge already marked it missing (R1), and
-    // gave it a catalogue number.
+    // It has a catalogue number, and a build from before the merge
+    // already marked it missing (R1).
     f.scan().await;
+    sqlx::query("UPDATE models SET missing_since = 5 WHERE rel_path = ?")
+        .bind(SLICED)
+        .execute(&mut f.sql().await)
+        .await
+        .unwrap();
     let fake_detail = e.model(fake).await.unwrap().unwrap();
     assert!(fake_detail.missing_since.is_some());
     let fake_number = fake_detail.number.unwrap();
@@ -297,11 +356,31 @@ async fn merge_keeps_target_recipe_and_notes_the_other() {
     e.set_recipe(boat_fake, Some(&recipe(0.28, "fast")))
         .await
         .unwrap();
+    // The fake's recipe names a drawer filament: the note names it.
+    let mut petg = printdex_core::filament::Filament::new(printdex_core::Material::Petg);
+    petg.brand = "Prusament".into();
+    petg.name = "Galaxy Black".into();
+    let filament = e.save_filament(&petg).await.unwrap();
+    e.set_recipe(
+        fake,
+        Some(&Recipe {
+            filament: Some(filament),
+            ..recipe(0.12, "slow outer walls")
+        }),
+    )
+    .await
+    .unwrap();
 
     f.upgrade().await;
     f.scan().await;
 
     let d = e.model_data(target).await.unwrap().unwrap();
+    assert!(
+        d.notes
+            .contains("drawer filament: Prusament PETG Galaxy Black"),
+        "{}",
+        d.notes
+    );
     let kept = d.recipe.unwrap();
     assert_eq!(kept.settings.layer_mm, Some(0.2));
     assert_eq!(kept.notes[0].text, "mine");
@@ -944,4 +1023,216 @@ async fn ordinary_alias_with_fields_is_not_republished() {
         copied,
         "not republished and folded as a merged fake"
     );
+}
+
+/// The layout an older version split: a model folder holding a sliced
+/// export (`Boat/`), or a `gcode/` folder of them (`Dragon/`), counted the
+/// `.gcode.3mf` as a 3MF, so each STL became a single-file model. Now each
+/// folder is one model: the real models' data, numbers and ids must land
+/// on it, never under Missing.
+#[tokio::test]
+async fn upgrade_from_split_folders_keeps_real_models() {
+    let f = Fx::new(&[]).await;
+    let e = &f.engine;
+    for rel in [
+        "Boat/boat.stl",
+        "Boat/Boat.gcode.3mf",
+        "Dragon/body.stl",
+        "Dragon/head.stl",
+        "Dragon/gcode/Dragon.gcode.3mf",
+    ] {
+        write(&f.root, rel, rel.as_bytes());
+    }
+    // What the older version left: the STLs and the fakes as single-file
+    // models, numbered in order.
+    let mut c = f.sql().await;
+    let boat = legacy_file_model(&mut c, &f.root, "Boat/boat.stl", 1).await;
+    let body = legacy_file_model(&mut c, &f.root, "Dragon/body.stl", 3).await;
+    let head = legacy_file_model(&mut c, &f.root, "Dragon/head.stl", 4).await;
+    drop(c);
+    let boat_fake = f.fake("Boat/Boat.gcode.3mf").await;
+    let dragon_fake = f.fake("Dragon/gcode/Dragon.gcode.3mf").await;
+    for (id, n) in [(boat_fake, 2), (dragon_fake, 5)] {
+        sqlx::query("UPDATE models SET number = ? WHERE id = ?")
+            .bind(n)
+            .bind(id.0.as_bytes().to_vec())
+            .execute(&mut f.sql().await)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE libraries SET next_number = 6")
+        .execute(&mut f.sql().await)
+        .await
+        .unwrap();
+
+    // User data on the real models and on the fakes.
+    e.set_notes(boat, "Mast glued.").await.unwrap();
+    e.log_attempt(boat, &printed(1_000, "boat print"))
+        .await
+        .unwrap();
+    e.add_tag(boat, "ship").await.unwrap();
+    e.set_recipe(boat, Some(&recipe(0.2, "boat recipe")))
+        .await
+        .unwrap();
+    e.set_notes(boat_fake, "Sliced at 0.2.").await.unwrap();
+    e.log_attempt(boat_fake, &printed(2_000, "fake print"))
+        .await
+        .unwrap();
+    e.set_notes(body, "Body notes.").await.unwrap();
+    e.log_attempt(body, &printed(1_000, "body print"))
+        .await
+        .unwrap();
+    e.add_tag(body, "dragon").await.unwrap();
+    e.queue_add(
+        body,
+        &QueueOptions {
+            wanted: 2,
+            ..QueueOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    e.set_notes(head, "Head notes.").await.unwrap();
+    e.log_attempt(head, &printed(2_000, "head print"))
+        .await
+        .unwrap();
+    e.set_recipe(head, Some(&recipe(0.16, "head recipe")))
+        .await
+        .unwrap();
+    e.log_attempt(dragon_fake, &printed(3_000, "dragon slice"))
+        .await
+        .unwrap();
+    e.flush_sidecars().await;
+    let boat_side = f.root.join("Boat/.boat.stl.printdex.toml");
+    let body_side = f.root.join("Dragon/.body.stl.printdex.toml");
+    assert!(boat_side.is_file() && body_side.is_file());
+    let _trash = test_trash(&f);
+
+    f.upgrade().await;
+    f.scan().await;
+    e.flush_sidecars().await;
+
+    let missing: Vec<String> =
+        sqlx::query_scalar("SELECT rel_path FROM models WHERE missing_since IS NOT NULL")
+            .fetch_all(&mut f.sql().await)
+            .await
+            .unwrap();
+    assert_eq!(missing, Vec::<String>::new(), "nothing goes missing");
+    let paths: Vec<String> = sqlx::query_scalar("SELECT rel_path FROM models ORDER BY rel_path")
+        .fetch_all(&mut f.sql().await)
+        .await
+        .unwrap();
+    assert_eq!(paths, vec!["Boat".to_string(), "Dragon".to_string()]);
+
+    // Boat/ is the old boat.stl model: same id, number and data, plus the
+    // fake's.
+    assert_eq!(
+        f.id_at("Boat").await,
+        Some(boat),
+        "the real model carried over"
+    );
+    let m = e.model(boat).await.unwrap().unwrap();
+    assert_eq!(m.number, Some(1));
+    let d = e.model_data(boat).await.unwrap().unwrap();
+    assert_eq!(
+        d.notes,
+        "Mast glued.\n\nFrom Boat.gcode.3mf\nSliced at 0.2."
+    );
+    let mut prints: Vec<&str> = d.attempts.iter().map(|a| a.notes.as_str()).collect();
+    prints.sort_unstable();
+    assert_eq!(prints, vec!["boat print", "fake print"]);
+    assert_eq!(d.tags, vec!["ship".to_string()]);
+    assert_eq!(d.recipe.unwrap().settings.layer_mm, Some(0.2));
+
+    // Dragon/ took body.stl's and head.stl's data, and body's number (the
+    // lowest).
+    let dragon = f.id_at("Dragon").await.unwrap();
+    let m = e.model(dragon).await.unwrap().unwrap();
+    assert_eq!(m.number, Some(3), "keeps the number the user knows");
+    let d = e.model_data(dragon).await.unwrap().unwrap();
+    assert_eq!(d.notes, "Body notes.\n\nFrom head.stl\nHead notes.");
+    let mut prints: Vec<&str> = d.attempts.iter().map(|a| a.notes.as_str()).collect();
+    prints.sort_unstable();
+    assert_eq!(prints, vec!["body print", "dragon slice", "head print"]);
+    assert_eq!(d.tags, vec!["dragon".to_string()]);
+    assert_eq!(d.recipe.unwrap().settings.layer_mm, Some(0.16));
+    let q = e.queue().await.unwrap();
+    let item = q.iter().find(|i| i.hit.id == dragon).expect("queued");
+    assert_eq!(item.entry.wanted, 2);
+    for gone in [body, head, boat_fake, dragon_fake] {
+        assert_eq!(e.model(gone).await.unwrap(), None);
+    }
+
+    // The single-file sidecars went to the trash; the folders' are written.
+    assert!(!boat_side.exists() && !body_side.exists());
+    assert!(
+        f.dir
+            .path()
+            .join(".test-trash/.boat.stl.printdex.toml")
+            .is_file()
+    );
+    let side = fs::read_to_string(f.root.join("Boat/.printdex.toml")).unwrap();
+    assert!(
+        side.contains("fake print") && side.contains("boat print"),
+        "{side}"
+    );
+    let side = fs::read_to_string(f.root.join("Dragon/.printdex.toml")).unwrap();
+    assert!(
+        side.contains("head print") && side.contains("body print"),
+        "{side}"
+    );
+
+    // Settled: a later scan changes nothing, and the retired numbers stay
+    // retired.
+    f.scan().await;
+    assert_eq!(f.id_at("Boat").await, Some(boat));
+    assert_eq!(f.id_at("Dragon").await, Some(dragon));
+    write(&f.root, "Other.stl", b"other");
+    f.scan().await;
+    let other = f.id_at("Other.stl").await.unwrap();
+    let n = e.model(other).await.unwrap().unwrap().number.unwrap();
+    assert!(n >= 6, "{n} reuses a retired number");
+}
+
+/// Merged notes over the limit would be cut: the fake model is kept, with
+/// all its data, and stays present holding its own file.
+#[tokio::test]
+async fn merge_keeps_fake_whose_notes_do_not_fit() {
+    let f = Fx::new(&[TARGET, SLICED]).await;
+    let e = &f.engine;
+    let target = f.target().await;
+    let fake = f.fake(SLICED).await;
+    let mine = "m".repeat(40 * 1024);
+    let theirs = "t".repeat(40 * 1024);
+    e.set_notes(target, &mine).await.unwrap();
+    e.set_notes(fake, &theirs).await.unwrap();
+    e.log_attempt(fake, &printed(1_000, "fake print"))
+        .await
+        .unwrap();
+
+    f.upgrade().await;
+    f.scan().await;
+
+    let d = e.model_data(target).await.unwrap().unwrap();
+    assert_eq!(d.notes, mine, "nothing added, nothing cut");
+    assert!(d.attempts.is_empty(), "rolled back as a whole");
+    let kept = e.model(fake).await.unwrap().expect("kept");
+    assert_eq!(kept.missing_since, None, "kept present");
+    let k = e.model_data(fake).await.unwrap().unwrap();
+    assert_eq!(k.notes, theirs);
+    assert_eq!(k.attempts.len(), 1);
+
+    // Later scans keep it present, holding its own file, and settle.
+    f.scan().await;
+    assert_eq!(e.model(fake).await.unwrap().unwrap().missing_since, None);
+    let owner: Vec<u8> = sqlx::query_scalar("SELECT model_id FROM assets WHERE rel_path = ?")
+        .bind(SLICED)
+        .fetch_one(&mut f.sql().await)
+        .await
+        .unwrap();
+    assert_eq!(owner, fake.0.as_bytes().to_vec());
+    let applies = e.scan_applies();
+    f.scan().await;
+    assert_eq!(e.scan_applies(), applies, "settled");
+    assert_eq!(e.model(fake).await.unwrap().unwrap().missing_since, None);
 }

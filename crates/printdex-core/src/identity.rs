@@ -33,6 +33,19 @@ const MIN_SHARE: f64 = 0.8;
 /// unambiguous: one best candidate for the arrival, and no other arrival
 /// claiming the same candidate. Duplicate copies therefore never merge.
 pub fn match_moves(arrivals: &[Arrival], candidates: &[Candidate]) -> HashMap<usize, usize> {
+    match_moves_with(arrivals, candidates, false)
+}
+
+/// [`match_moves`], and with `file_to_folder` a single-file candidate may
+/// also match a folder arrival holding the same files. That is for the
+/// scans before the slicer prefill upgrade's one-time merge: a folder that
+/// held a `.gcode.3mf` was split into single-file models, and is one
+/// folder model now that the sliced export is no part (spec §5.1).
+pub fn match_moves_with(
+    arrivals: &[Arrival],
+    candidates: &[Candidate],
+    file_to_folder: bool,
+) -> HashMap<usize, usize> {
     let mut by_key: HashMap<Key, Vec<usize>> = HashMap::new();
     for (c, cand) in candidates.iter().enumerate() {
         for k in &cand.keys {
@@ -61,13 +74,17 @@ pub fn match_moves(arrivals: &[Arrival], candidates: &[Candidate]) -> HashMap<us
                 let cand = candidates.get(c).filter(|cand| {
                     cand.kind == arr.kind
                         || (cand.kind == ModelKind::Folder && arr.kind == ModelKind::SingleFile)
+                        || (file_to_folder
+                            && cand.kind == ModelKind::SingleFile
+                            && arr.kind == ModelKind::Folder)
                 })?;
                 let old_share = n as f64 / cand.keys.len() as f64;
                 let new_share = n as f64 / arr.keys.len() as f64;
                 let ok = match arr.kind {
                     // A folder model that became a project file when the
                     // grouping rule changed (2026-12): the same files, so
-                    // the same model.
+                    // the same model. And, before the sliced upgrade's
+                    // merge, the other way round.
                     _ if cand.kind != arr.kind => old_share >= MIN_SHARE && new_share >= MIN_SHARE,
                     // One file: the same file. A part in several formats
                     // matches like a folder.
@@ -211,6 +228,27 @@ mod tests {
             &[folder(&[1, 2])],
         );
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn single_file_becomes_folder_only_for_the_sliced_upgrade() {
+        // Boat/ held boat.stl and Boat.gcode.3mf (once a 3MF): boat.stl was
+        // a model of its own; now Boat/ is the model.
+        let file = || Candidate {
+            kind: ModelKind::SingleFile,
+            keys: vec![(1, 1)],
+        };
+        let boat = arrival(ModelKind::Folder, &[1]);
+        assert!(match_moves(std::slice::from_ref(&boat), &[file()]).is_empty());
+        let m = match_moves_with(std::slice::from_ref(&boat), &[file()], true);
+        assert_eq!(m.get(&0), Some(&0));
+        // A folder of two such files keeps neither: too small a share.
+        let dragon = arrival(ModelKind::Folder, &[1, 2]);
+        let head = Candidate {
+            kind: ModelKind::SingleFile,
+            keys: vec![(2, 2)],
+        };
+        assert!(match_moves_with(&[dragon], &[file(), head], true).is_empty());
     }
 
     #[test]

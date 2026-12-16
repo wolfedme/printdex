@@ -13,9 +13,10 @@ use sqlx::{Row, SqliteConnection};
 
 use crate::db::Db;
 use crate::error::Result;
-use crate::grouping::ModelGroup;
-use crate::ids::{LibraryId, ModelId};
-use crate::model_data::{Recipe, TEXT_MAX_BYTES};
+use crate::filament::Filament;
+use crate::grouping::{ModelGroup, ModelKind};
+use crate::ids::{FilamentId, LibraryId, ModelId};
+use crate::model_data::{Material, Recipe, TEXT_MAX_BYTES};
 use crate::time::now_ms;
 use crate::walk::FileEntry;
 
@@ -24,21 +25,26 @@ use crate::walk::FileEntry;
 pub struct MergeReport {
     /// Fake models whose data moved to the model their file joins.
     pub merged: u32,
-    /// Fake models no model takes, kept for their user data.
+    /// Fake models kept for their user data: no model takes them, or
+    /// their notes would not fit the target's.
     pub kept: u32,
-    /// Fake models removed (merged, or with nothing to keep): their
-    /// sidecars go to the trash.
+    /// Missing single-file models whose file is now a part of a folder
+    /// model (a folder that held a `.gcode.3mf` was split into single-file
+    /// models before): their data moved to the folder model.
+    pub folded: u32,
+    /// Models removed (merged, folded, or fake with nothing to keep):
+    /// their sidecars go to the trash.
     pub removed: Vec<RemovedFake>,
     /// Models that took data: their sidecars are owed a rewrite.
     pub targets: Vec<ModelId>,
 }
 
-/// A fake model [`Db::merge_fake_sliced_models`] removed.
+/// A model [`Db::merge_fake_sliced_models`] removed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemovedFake {
     pub id: ModelId,
     pub name: String,
-    /// The sliced file's path, relative to the library.
+    /// The model's file path, relative to the library.
     pub rel_path: String,
 }
 
@@ -68,9 +74,14 @@ impl Db {
     /// missing) to the model whose `sliced` files in `groups` hold its
     /// file, then removes it; one transaction per fake model. A fake model
     /// no group takes is kept when it holds user data and removed when it
-    /// holds none. Marks the library's merge done. `groups` and `files`
-    /// are a full scan's grouping; the target models must already be
-    /// written (run after `apply_scan`).
+    /// holds none, and so is one whose notes would not fit the target's
+    /// ([`TEXT_MAX_BYTES`]): it stays present. Before the fake models,
+    /// each missing single-file model whose file is now a part of a folder
+    /// model holding a sliced file is folded into that model the same way
+    /// (lowest number first); a folder model new since that model went
+    /// missing takes over its catalogue number. Marks the library's merge
+    /// done. `groups` and `files` are a full scan's grouping; the target
+    /// models must already be written (run after `apply_scan`).
     pub async fn merge_fake_sliced_models(
         &self,
         lib: LibraryId,
@@ -102,7 +113,7 @@ impl Db {
         for r in &rows {
             let rel_path: String = r.try_get("rel_path")?;
             if is_fake_sliced_path(&rel_path) {
-                fakes.push(Fake {
+                fakes.push(Donor {
                     id: r.try_get("id")?,
                     name: r.try_get("name")?,
                     rel_path,
@@ -123,6 +134,9 @@ impl Db {
         }
 
         let mut report = MergeReport::default();
+        // Real models first, so their numbers are the ones kept.
+        self.fold_split_models(lib, groups, files, &mut report)
+            .await?;
         for fake in fakes {
             let target = match joins.get(fake.rel_path.as_str()) {
                 Some(path) => self.present_model_at(lib, path).await?,
@@ -131,7 +145,21 @@ impl Db {
             match target {
                 Some(target) if target != fake.id => {
                     let mut tx = self.begin_write().await?;
-                    move_user_data(&mut tx, &fake, target).await?;
+                    if !move_user_data(&mut tx, &fake, target).await? {
+                        // Rolled back: kept present, holding its file
+                        // (`keep_fake_models`), so nothing is cut.
+                        tx.rollback().await?;
+                        tracing::warn!(
+                            path = %fake.rel_path,
+                            "kept a model made of a sliced file: its notes don't fit the model it joins"
+                        );
+                        sqlx::query("UPDATE models SET missing_since = NULL WHERE id = ?")
+                            .bind(fake.id)
+                            .execute(self.writer())
+                            .await?;
+                        report.kept += 1;
+                        continue;
+                    }
                     remove_fake(&mut tx, fake.id).await?;
                     tx.commit().await?;
                     report.merged += 1;
@@ -160,6 +188,98 @@ impl Db {
         Ok(report)
     }
 
+    /// Folds each missing single-file model of `lib` whose file is now a
+    /// part of a folder model holding a sliced file into that model (see
+    /// [`Db::merge_fake_sliced_models`]). Before the upgrade such a folder
+    /// counted its `.gcode.3mf` as a 3MF and was split into single-file
+    /// models; the scan carries one over as the folder model when the
+    /// files match (`match_moves_with`), and these are the rest.
+    async fn fold_split_models(
+        &self,
+        lib: LibraryId,
+        groups: &[ModelGroup<'_>],
+        files: &[FileEntry],
+        report: &mut MergeReport,
+    ) -> Result<()> {
+        // Only a folder holding a sliced file was grouped differently
+        // before: the sliced file was a 3MF then.
+        let mut folder_of: HashMap<&str, &str> = HashMap::new();
+        for g in groups {
+            if g.kind == ModelKind::Folder && !g.sliced.is_empty() {
+                for f in g.parts.iter().filter_map(|&i| files.get(i)) {
+                    folder_of.insert(f.rel_path.as_str(), g.rel_path.as_ref());
+                }
+            }
+        }
+        if folder_of.is_empty() {
+            return Ok(());
+        }
+        let rows = sqlx::query(
+            "SELECT id, rel_path, name, number, missing_since FROM models
+             WHERE library_id = ? AND kind = 'file' AND missing_since IS NOT NULL
+             ORDER BY number IS NULL, number, rel_path",
+        )
+        .bind(lib)
+        .fetch_all(self.writer())
+        .await?;
+        for r in &rows {
+            let rel_path: String = r.try_get("rel_path")?;
+            let Some(folder) = folder_of.get(rel_path.as_str()) else {
+                continue;
+            };
+            if is_fake_sliced_path(&rel_path) {
+                continue;
+            }
+            let Some(target) = self.present_model_at(lib, folder).await? else {
+                continue;
+            };
+            let gone = Donor {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                rel_path,
+                has_data: true,
+            };
+            let number: Option<i64> = r.try_get("number")?;
+            let missing_since: i64 = r.try_get("missing_since")?;
+            let mut tx = self.begin_write().await?;
+            if !move_user_data(&mut tx, &gone, target).await? {
+                // Rolled back: it stays missing with all its data (never
+                // purged while it holds some).
+                tx.rollback().await?;
+                tracing::warn!(
+                    path = %gone.rel_path,
+                    "left a model's data under Missing: its notes don't fit the folder model it is part of now"
+                );
+                continue;
+            }
+            remove_fake(&mut tx, gone.id).await?;
+            // The folder model, new since this one went missing, is this
+            // one to the user: it keeps the number they know (the lowest,
+            // when several were folded in).
+            if let Some(number) = number {
+                sqlx::query(
+                    "UPDATE models SET number = ? WHERE id = ? AND created_at >= ?
+                       AND (number IS NULL OR number > ?)",
+                )
+                .bind(number)
+                .bind(target)
+                .bind(missing_since)
+                .bind(number)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            report.folded += 1;
+            report.targets.push(target);
+            report.removed.push(RemovedFake {
+                id: gone.id,
+                name: gone.name,
+                rel_path: gone.rel_path,
+            });
+        }
+        Ok(())
+    }
+
     async fn present_model_at(&self, lib: LibraryId, rel_path: &str) -> Result<Option<ModelId>> {
         Ok(sqlx::query_scalar(
             "SELECT id FROM models WHERE library_id = ? AND rel_path = ? AND missing_since IS NULL",
@@ -171,15 +291,24 @@ impl Db {
     }
 }
 
-struct Fake {
+/// A model whose data moves to another: a fake sliced model, or a
+/// single-file model now a part of a folder model.
+struct Donor {
     id: ModelId,
     name: String,
     rel_path: String,
     has_data: bool,
 }
 
-/// Moves everything the user wrote about `fake` to `target`.
-async fn move_user_data(conn: &mut SqliteConnection, fake: &Fake, target: ModelId) -> Result<()> {
+/// Moves everything the user wrote about `fake` to `target`. Returns false,
+/// having written part of it, when the merged notes (the model's or its
+/// queue entry's) would be over [`TEXT_MAX_BYTES`]: the caller rolls the
+/// transaction back and keeps `fake`.
+async fn move_user_data(
+    conn: &mut SqliteConnection,
+    fake: &Donor,
+    target: ModelId,
+) -> Result<bool> {
     let now = now_ms();
     // Print attempts keep their ids: their photos (stored by attempt id),
     // spool uses and queue counts come along. Numbers follow the dates.
@@ -213,10 +342,16 @@ async fn move_user_data(conn: &mut SqliteConnection, fake: &Fake, target: ModelI
             .fetch_one(&mut *conn)
             .await?;
     let recipe_note = if target_has_recipe {
-        super::prints::load_recipe(conn, fake.id)
-            .await?
-            .map(|r| recipe_text(&r))
-            .filter(|t| !t.is_empty())
+        match super::prints::load_recipe(conn, fake.id).await? {
+            Some(r) => {
+                let filament = match r.filament {
+                    Some(id) => filament_name(conn, id).await?,
+                    None => None,
+                };
+                Some(recipe_text(&r, filament.as_deref())).filter(|t| !t.is_empty())
+            }
+            None => None,
+        }
     } else {
         sqlx::query("UPDATE recipes SET model_id = ? WHERE model_id = ?")
             .bind(target)
@@ -235,12 +370,14 @@ async fn move_user_data(conn: &mut SqliteConnection, fake: &Fake, target: ModelI
     .fetch_one(&mut *conn)
     .await?;
     let file_name = fake.rel_path.rsplit('/').next().unwrap_or(&fake.rel_path);
-    let notes = merged_notes(
+    let Some(notes) = merged_notes(
         &row.try_get::<String, _>("t_notes")?,
         &row.try_get::<String, _>("f_notes")?,
         recipe_note.as_deref(),
         file_name,
-    );
+    ) else {
+        return Ok(false);
+    };
     let source: Option<String> = row
         .try_get::<Option<String>, _>("t_source")?
         .or(row.try_get("f_source")?);
@@ -260,7 +397,9 @@ async fn move_user_data(conn: &mut SqliteConnection, fake: &Fake, target: ModelI
     .bind(target)
     .execute(&mut *conn)
     .await?;
-    move_queue_entry(conn, fake.id, target, file_name, now).await?;
+    if !move_queue_entry(conn, fake.id, target, file_name, now).await? {
+        return Ok(false);
+    }
     // Edits that lost to another install's stay listed with the model.
     sqlx::query("UPDATE edit_history SET model_id = ? WHERE model_id = ?")
         .bind(target)
@@ -288,27 +427,48 @@ async fn move_user_data(conn: &mut SqliteConnection, fake: &Fake, target: ModelI
     .await?;
     super::organize::refresh_fts(conn, target).await?;
     super::sync::mark_sync_dirty_in(conn, &[target]).await?;
-    Ok(())
+    Ok(true)
+}
+
+/// The drawer filament `id`'s name ("Prusament PETG Galaxy Black"), if it
+/// is still there.
+async fn filament_name(conn: &mut SqliteConnection, id: FilamentId) -> Result<Option<String>> {
+    let row = sqlx::query("SELECT brand, name, material FROM filaments WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let material: String = row.try_get("material")?;
+    let filament = Filament {
+        brand: row.try_get("brand")?,
+        name: row.try_get("name")?,
+        ..Filament::new(Material::parse(&material).unwrap_or(Material::Other(material)))
+    };
+    Ok(Some(filament.display_name()).filter(|n| !n.is_empty()))
 }
 
 /// Moves `fake`'s queue entry to `target`: as it is when the target has
 /// none, else the wanted counts add up, the counted prints join, and the
 /// fake entry's note (and its parts, when they differ) joins the target
 /// entry's note under a "From <file>" line; the target's parts stay.
+/// Returns false, having written part of it, when that note would be over
+/// [`TEXT_MAX_BYTES`].
 async fn move_queue_entry(
     conn: &mut SqliteConnection,
     fake: ModelId,
     target: ModelId,
     file_name: &str,
     now: i64,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(fake_row) =
         sqlx::query("SELECT wanted, parts, note FROM queue_entries WHERE model_id = ?")
             .bind(fake)
             .fetch_optional(&mut *conn)
             .await?
     else {
-        return Ok(());
+        return Ok(true);
     };
     let fake_wanted: i64 = fake_row.try_get("wanted")?;
     let moved = sqlx::query(
@@ -330,12 +490,14 @@ async fn move_queue_entry(
                 .fetch_one(&mut *conn)
                 .await?;
         let parts_line = parts_line(&t_parts, &fake_row.try_get::<String, _>("parts")?);
-        let note = merged_notes(
+        let Some(note) = merged_notes(
             &t_note,
             &fake_row.try_get::<String, _>("note")?,
             parts_line.as_deref(),
             file_name,
-        );
+        ) else {
+            return Ok(false);
+        };
         let max = i64::from(super::queue::WANTED_MAX);
         sqlx::query(
             "UPDATE queue_entries SET wanted = min(wanted + ?, ?), note = ?, updated_at = ?
@@ -366,7 +528,7 @@ async fn move_queue_entry(
         super::queue::reopen(conn, target, now).await?;
         super::queue::settle(conn, target, now).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Removes fake model `id` and its rows, as forgetting a model does. Its
@@ -397,15 +559,15 @@ fn parts_line(target: &str, fake: &str) -> Option<String> {
 /// The target's notes (model or queue entry) after a merge: the fake
 /// model's, and `extra` (its recipe when it could not move, or its queue
 /// parts), under a "From <file>" line. A target without notes takes the
-/// fake model's as they are when nothing else comes with them. Cut to
-/// [`TEXT_MAX_BYTES`].
-fn merged_notes(target: &str, fake: &str, extra: Option<&str>, file_name: &str) -> String {
+/// fake model's as they are when nothing else comes with them. `None` when
+/// the result would be over [`TEXT_MAX_BYTES`]: nothing is ever cut.
+fn merged_notes(target: &str, fake: &str, extra: Option<&str>, file_name: &str) -> Option<String> {
     let parts: Vec<&str> = [Some(fake.trim_end()), extra]
         .into_iter()
         .flatten()
         .filter(|s| !s.is_empty())
         .collect();
-    let mut notes = match (target.is_empty(), parts.as_slice()) {
+    let notes = match (target.is_empty(), parts.as_slice()) {
         (_, []) => target.to_owned(),
         (true, [only]) if extra.is_none() => (*only).to_owned(),
         (empty, parts) => {
@@ -417,24 +579,17 @@ fn merged_notes(target: &str, fake: &str, extra: Option<&str>, file_name: &str) 
             }
         }
     };
-    if notes.len() > TEXT_MAX_BYTES {
-        tracing::warn!(
-            bytes = notes.len(),
-            "merged notes are over the limit; cutting the end"
-        );
-        let mut cut = TEXT_MAX_BYTES;
-        while !notes.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        notes.truncate(cut);
-    }
-    notes
+    (notes.len() <= TEXT_MAX_BYTES).then_some(notes)
 }
 
-/// A recipe as plain text, one setting per line (`layer_mm: 0.12`), then
-/// its part overrides and notes.
-fn recipe_text(r: &Recipe) -> String {
+/// A recipe as plain text, one setting per line (`layer_mm: 0.12`), its
+/// drawer filament (`filament_name`, looked up by the caller), then its
+/// part overrides and notes.
+fn recipe_text(r: &Recipe, filament_name: Option<&str>) -> String {
     let mut lines = settings_lines(&r.settings, &r.required);
+    if let Some(name) = filament_name {
+        lines.push(format!("drawer filament: {name}"));
+    }
     for p in &r.parts {
         let s = settings_lines(&p.settings, &Default::default());
         if !s.is_empty() {
@@ -497,27 +652,28 @@ mod tests {
 
     #[test]
     fn notes_join_under_a_from_line() {
-        assert_eq!(merged_notes("", "", None, "B.gcode.3mf"), "");
-        assert_eq!(merged_notes("Mine.", "", None, "B.gcode.3mf"), "Mine.");
-        assert_eq!(merged_notes("", "Theirs.", None, "B.gcode.3mf"), "Theirs.");
+        let m = |t, f, e, n| merged_notes(t, f, e, n).unwrap();
+        assert_eq!(m("", "", None, "B.gcode.3mf"), "");
+        assert_eq!(m("Mine.", "", None, "B.gcode.3mf"), "Mine.");
+        assert_eq!(m("", "Theirs.", None, "B.gcode.3mf"), "Theirs.");
         assert_eq!(
-            merged_notes("Mine.", "Theirs.", None, "B.gcode.3mf"),
+            m("Mine.", "Theirs.", None, "B.gcode.3mf"),
             "Mine.\n\nFrom B.gcode.3mf\nTheirs."
         );
         assert_eq!(
-            merged_notes("", "", Some("layer_mm: 0.2"), "B.gcode.3mf"),
+            m("", "", Some("layer_mm: 0.2"), "B.gcode.3mf"),
             "From B.gcode.3mf\nlayer_mm: 0.2"
         );
         assert_eq!(
-            merged_notes("Mine.", "Theirs.", Some("layer_mm: 0.2"), "B.gcode.3mf"),
+            m("Mine.", "Theirs.", Some("layer_mm: 0.2"), "B.gcode.3mf"),
             "Mine.\n\nFrom B.gcode.3mf\nTheirs.\n\nlayer_mm: 0.2"
         );
+        // Nothing is ever cut: over the limit, there is no merged text.
         let long = "x".repeat(TEXT_MAX_BYTES);
-        assert_eq!(
-            merged_notes(&long, "é", None, "B").len(),
-            TEXT_MAX_BYTES,
-            "cut to the limit"
-        );
+        assert_eq!(merged_notes(&long, "é", None, "B"), None);
+        assert_eq!(merged_notes(&long, "", None, "B").as_deref(), Some(&*long));
+        let half = "x".repeat(TEXT_MAX_BYTES / 2);
+        assert_eq!(merged_notes(&half, &half, None, "B"), None);
     }
 
     #[test]
@@ -550,8 +706,13 @@ mod tests {
             }],
             ..Recipe::default()
         };
-        let t = recipe_text(&r);
+        let t = recipe_text(&r, Some("Prusament PETG Galaxy Black"));
         assert!(t.contains("layer_mm: 0.12 (required)"), "{t}");
+        assert!(
+            t.contains("drawer filament: Prusament PETG Galaxy Black"),
+            "{t}"
+        );
+        assert!(!recipe_text(&r, None).contains("drawer filament"));
         assert!(t.contains("material: PETG"), "{t}");
         assert!(t.ends_with("slow outer walls"), "{t}");
     }
