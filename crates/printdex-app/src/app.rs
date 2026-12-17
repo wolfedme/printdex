@@ -176,6 +176,7 @@ pub enum SettingsSection {
     Storage,
     Backup,
     Sync,
+    Presets,
     About,
 }
 
@@ -189,6 +190,8 @@ pub enum Screen {
     Filament,
     /// Printers and their maintenance.
     Printers,
+    /// Slicer presets and their history.
+    Presets,
     /// The print queue page.
     Queue,
 }
@@ -328,6 +331,8 @@ pub struct App {
     pub filament: crate::filament_ui::FilamentUi,
     /// The Printers screen: maintenance, panels and the Done toast.
     pub printers: crate::printers_ui::PrintersUi,
+    /// The Presets screen and Settings › Presets.
+    pub presets: crate::presets_ui::PresetsUi,
     /// Restore wizard, library relinks and single-model restore.
     pub restore: crate::restore_ui::RestoreUi,
     /// Watches libraries for changes and offline shares while the app runs.
@@ -444,7 +449,11 @@ impl Seen {
     fn of(app: &App) -> Seen {
         let on_library = !matches!(
             app.screen,
-            Screen::Settings | Screen::Filament | Screen::Printers | Screen::Queue
+            Screen::Settings
+                | Screen::Filament
+                | Screen::Printers
+                | Screen::Presets
+                | Screen::Queue
         );
         Seen {
             screen: app.screen,
@@ -598,6 +607,8 @@ pub enum Message {
     Filament(crate::filament_ui::Fx),
     OpenFilament,
     Printers(crate::printers_ui::Px),
+    Presets(crate::presets_ui::Pm),
+    OpenPresets,
     /// Opens a web link (http or https only) in the browser.
     OpenUrl(String),
     OpenPrinters,
@@ -737,6 +748,7 @@ impl App {
             sync: crate::sync_ui::SyncUi::default(),
             filament: crate::filament_ui::FilamentUi::default(),
             printers: crate::printers_ui::PrintersUi::default(),
+            presets: crate::presets_ui::PresetsUi::default(),
             restore: crate::restore_ui::RestoreUi::default(),
             files: crate::files::FilesUi {
                 apps,
@@ -1009,7 +1021,7 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Screen::Settings | Screen::Filament | Screen::Printers => Vec::new(),
+            Screen::Settings | Screen::Filament | Screen::Printers | Screen::Presets => Vec::new(),
             Screen::Queue => self.queue_thumbnails(),
             Screen::Library => {
                 let hits = &self.search.hits;
@@ -1057,6 +1069,7 @@ impl App {
                         Message::PresetWatchStarted,
                     )
                 };
+                engine.set_presets_enabled(self.settings.presets_enabled);
                 self.engine = Some(engine);
                 self.boot = Boot::Ready;
                 let ticket = self.search.refresh();
@@ -1074,6 +1087,8 @@ impl App {
                     self.load_filament(),
                     // The sidebar shows how many jobs are due.
                     self.load_printers_page(),
+                    // The sidebar dot shows open preset alerts.
+                    self.load_presets_page(),
                 ])
             }
             Message::Prints(Pr::OpenLog) if self.screen == Screen::Queue => {
@@ -1097,6 +1112,8 @@ impl App {
             Message::OpenFilament => self.open_filament(),
             Message::Printers(m) => self.on_printers(m),
             Message::OpenPrinters => self.open_printers(),
+            Message::Presets(m) => self.on_presets(m),
+            Message::OpenPresets => self.open_presets(),
             Message::OpenQueue => self.open_queue(),
             Message::Restore(r) => self.on_restore(r),
             Message::MonitorStarted(monitor) => {
@@ -1354,6 +1371,24 @@ impl App {
                 Task::none()
             }
             Message::Nav(mv) if self.screen == Screen::Queue => self.board_nav(mv),
+            Message::Nav(mv) if self.screen == Screen::Presets => {
+                let step = match mv {
+                    Move::Up | Move::Left => -1,
+                    Move::Down | Move::Right => 1,
+                    Move::Home => isize::MIN / 2,
+                    Move::End => isize::MAX / 2,
+                };
+                match self.presets.step(step) {
+                    Some(id) => self.on_presets(crate::presets_ui::Pm::Select(id)),
+                    None => Task::none(),
+                }
+            }
+            Message::OpenSelected if self.screen == Screen::Presets => {
+                match self.presets.open.or_else(|| self.presets.step(0)) {
+                    Some(id) => self.on_presets(crate::presets_ui::Pm::Select(id)),
+                    None => Task::none(),
+                }
+            }
             Message::Nav(_)
                 if matches!(
                     self.screen,
@@ -1447,6 +1482,9 @@ impl App {
                 self.queue.board.drag = None;
                 Task::none()
             }
+            Message::Escape if self.screen == Screen::Presets && self.presets.open.is_some() => {
+                self.on_presets(crate::presets_ui::Pm::Close)
+            }
             Message::Escape if self.screen != Screen::Library => self.update(Message::Back),
             Message::Escape if self.filter_menu => {
                 self.filter_menu = false;
@@ -1482,6 +1520,11 @@ impl App {
                     SettingsSection::Storage => self.measure_cache(),
                     SettingsSection::Backup => self.load_backup(),
                     SettingsSection::Sync => self.load_sync(),
+                    SettingsSection::Presets => {
+                        self.presets.pending_folder = None;
+                        self.presets.settings_error = None;
+                        self.on_presets(crate::presets_ui::Pm::LoadSettings)
+                    }
                     _ => Task::none(),
                 }
             }
@@ -1781,6 +1824,11 @@ impl App {
                 let mut old = self.settings;
                 self.fade_palette(|app| old = std::mem::replace(&mut app.settings, settings));
                 self.motion.reduce = settings.reduce_motion;
+                if old.presets_enabled != settings.presets_enabled
+                    && let Some(engine) = &self.engine
+                {
+                    engine.set_presets_enabled(settings.presets_enabled);
+                }
                 if old.view != settings.view {
                     // The other layout starts at the top.
                     self.viewport = None;
@@ -2152,7 +2200,8 @@ impl App {
                 Task::batch([self.load_printers_page(), self.check_newly_due()])
             }
             // The Presets page comes with #290; until then nothing shows them.
-            EngineEvent::PresetsChanged | EngineEvent::PresetAlert(_) => Task::none(),
+            EngineEvent::PresetsChanged => self.presets_changed(),
+            EngineEvent::PresetAlert(a) => self.on_presets(crate::presets_ui::Pm::Alerted(a)),
             // Badges, stars and the Favourites count follow the queue.
             EngineEvent::QueueChanged => {
                 let ticket = self.search.refresh();
@@ -2502,6 +2551,13 @@ impl App {
                     .map(|(token, p)| crate::queue_ui::PageMsg::DragPointer(token, p).into()),
             );
         }
+        // Restore waits for the slicer to close: check while the page shows.
+        if self.screen == Screen::Presets {
+            subs.push(
+                iced::time::every(crate::presets_ui::RUNNING_POLL)
+                    .map(|_| Message::Presets(crate::presets_ui::Pm::Tick)),
+            );
+        }
         if let Some(engine) = &self.engine {
             subs.push(Subscription::run_with(
                 EngineSub(engine.clone()),
@@ -2514,7 +2570,7 @@ impl App {
 
 /// `path`, or its closest ancestor that still exists (a missing model's
 /// folder is gone; its parent usually is not).
-fn nearest_existing(path: &std::path::Path) -> PathBuf {
+pub(crate) fn nearest_existing(path: &std::path::Path) -> PathBuf {
     let mut p = path.to_path_buf();
     while !p.exists() && p.pop() {}
     p

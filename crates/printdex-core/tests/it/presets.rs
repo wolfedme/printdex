@@ -758,9 +758,9 @@ mod new_computer {
         let roots = fx.engine.preset_roots().await.unwrap();
         let old = roots
             .iter()
-            .find(|r| r.presets > 0 || r.needs_choice)
+            .find(|r| r.presets > 0 || !r.choices.is_empty())
             .unwrap();
-        assert!(old.needs_choice, "{roots:?}");
+        assert_eq!(old.choices.len(), 2, "{roots:?}");
         assert_eq!(
             all(&fx.engine).await[0].deleted_at,
             None,
@@ -775,6 +775,6 @@ mod new_computer {
         assert_eq!(roots.len(), 2, "{roots:?}");
         let moved = roots.iter().find(|r| r.id == old.id).unwrap();
         assert_eq!(moved.path, flat);
-        assert!(!moved.needs_choice);
+        assert!(moved.choices.is_empty());
     }
 }

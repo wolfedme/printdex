@@ -11,6 +11,7 @@ mod grid;
 mod list;
 mod model;
 mod organize;
+mod presets;
 mod preview;
 mod printers;
 mod prints;
@@ -26,7 +27,7 @@ mod titlebar;
 mod toolbar;
 mod viewer;
 mod whats_new;
-mod widgets;
+pub(crate) mod widgets;
 
 pub use anim::Indicator;
 pub(crate) use model::part_groups;
@@ -76,6 +77,7 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         Screen::Settings => settings::view(app, p),
         Screen::Filament => filament::view(app, p),
         Screen::Printers => printers::view(app, p),
+        Screen::Presets => presets::view(app, p),
         Screen::Queue => queue::view(app, p),
         Screen::Library => library(app, p),
     };

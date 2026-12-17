@@ -65,8 +65,9 @@ pub struct PresetRootView {
     /// Presets it has now (not deleted).
     pub presets: usize,
     /// Its folder is gone and more than one detected folder of the same
-    /// slicer could take its history: the user picks one.
-    pub needs_choice: bool,
+    /// slicer could take its history: the user picks one of these.
+    /// Empty when there is nothing to choose.
+    pub choices: Vec<PathBuf>,
 }
 
 /// One version of a preset, with what changed against the one before.
@@ -628,7 +629,10 @@ impl Engine {
         let candidates = self.detected_candidates();
         let mut out = Vec::with_capacity(roots.len());
         for r in &roots {
-            let needs_choice = self.free_candidates(r, &candidates, &roots).await?.len() > 1;
+            let mut choices = self.free_candidates(r, &candidates, &roots).await?;
+            if choices.len() < 2 {
+                choices.clear();
+            }
             let r = r.clone();
             let presets = self
                 .db
@@ -645,7 +649,7 @@ impl Engine {
                 enabled: r.enabled,
                 gone: r.gone_since.is_some(),
                 presets,
-                needs_choice,
+                choices,
             });
         }
         Ok(out)

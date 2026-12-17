@@ -17,7 +17,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     // The scope is highlighted only while the library is on screen.
     let on_library = !matches!(
         app.screen,
-        Screen::Settings | Screen::Filament | Screen::Printers | Screen::Queue
+        Screen::Settings | Screen::Filament | Screen::Printers | Screen::Presets | Screen::Queue
     );
     let scope = &app.search.query.scope;
     let active = |s: &Scope| {
@@ -418,6 +418,58 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         },
     );
 
+    let on_presets = app.screen == Screen::Presets;
+    let attention = app.presets.attention();
+    let mut presets_row = row![
+        icons::icon(
+            Icon::Presets,
+            theme::ICON,
+            if on_presets {
+                p.t.accent_ink
+            } else {
+                p.n.on_rail_2
+            }
+        ),
+        text(t("sidebar-presets"))
+            .size(theme::SIZE_BODY)
+            .width(Length::Fill),
+    ]
+    .spacing(theme::ICON_GAP)
+    .align_y(Alignment::Center);
+    if attention {
+        // A dot while presets wait to be restored or dismissed.
+        presets_row = presets_row.push(
+            container(iced::widget::Space::new().width(8).height(8)).style(move |_| {
+                container::Style {
+                    background: Some(p.status.fail.into()),
+                    border: iced::Border {
+                        radius: theme::RADIUS_CHIP.into(),
+                        ..iced::Border::default()
+                    },
+                    ..container::Style::default()
+                }
+            }),
+        );
+    }
+    let presets = super::widgets::with_tip(
+        p,
+        button(presets_row)
+            .width(Length::Fill)
+            .height(theme::RAIL_ITEM_HEIGHT)
+            .padding([5, 8])
+            .style(move |_, status| p.rail_item(on_presets, status))
+            .on_press(if on_presets {
+                Message::Back
+            } else {
+                Message::OpenPresets
+            }),
+        if attention {
+            t("sidebar-presets-attention")
+        } else {
+            t("sidebar-presets-tip")
+        },
+    );
+
     let on_settings = app.screen == Screen::Settings;
     let settings = button(
         row![
@@ -452,7 +504,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     });
 
     container(
-        column![groups, foot, queue, filament, printers, settings]
+        column![groups, foot, queue, filament, printers, presets, settings]
             .spacing(theme::S4)
             .height(Length::Fill),
     )
