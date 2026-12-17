@@ -63,7 +63,7 @@ pub use filament::{
     EventKind, Filament, FilamentView, Spool, SpoolEvent, SpoolUse, SpoolView, StockRule,
 };
 pub use filament_api::PrefillRow;
-pub use file_ops::{OpKind, OpState, OpSummary};
+pub use file_ops::{CAN_RESTORE, OpKind, OpState, OpSummary};
 pub use grouping::ModelKind;
 pub use ids::{
     AssetId, AttemptId, CollectionId, DoneId, FilamentId, JobId, LibraryId, ModelId, PartId,

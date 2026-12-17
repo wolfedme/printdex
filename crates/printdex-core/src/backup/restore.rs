@@ -818,7 +818,10 @@ impl Engine {
             return Ok(());
         };
         let path = crate::sidecar::path_for(&t.root, &t.rel_path, t.kind);
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        // Capped like every other sidecar read, so a restored file of
+        // gigabytes is skipped, not read into memory (#208).
+        let read = tokio::task::spawn_blocking(move || crate::sidecar::read_capped(&path)).await;
+        let Ok(Ok((text, _))) = read else {
             return Ok(());
         };
         let Ok(file) = crate::sidecar::SidecarFile::parse(&text) else {

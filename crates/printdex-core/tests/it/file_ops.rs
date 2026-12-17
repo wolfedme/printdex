@@ -330,7 +330,18 @@ async fn planned_op_reconciled_on_start() {
     );
     let db = Db::open(&data.join("printdex.db")).await.unwrap();
     let last = db.last_op().await.unwrap().unwrap();
-    assert_eq!((last.id, last.state), (op, OpState::Done));
+    // Hook went and Vase didn't: a partial action whose journal holds
+    // only Hook, so undo puts back just that (#198).
+    assert_eq!((last.id, last.state), (op, OpState::Partial));
+    assert_eq!(last.planned, 2);
+    assert_eq!(last.steps.len(), 1);
+    assert_eq!(last.steps[0].model, id);
+    drop(db);
+    let summary = engine.last_op().await.unwrap().unwrap();
+    assert_eq!(summary.names, ["Wall hook"]);
+    engine.undo(summary.id).await.unwrap();
+    assert!(root.join("Hook/hook.stl").exists());
+    assert!(root.join("Vase/vase.stl").exists());
     let _: PathBuf = root;
 }
 
@@ -504,6 +515,44 @@ async fn rollback_that_fails_leaves_db_matching_disk() {
     assert_eq!(
         f.engine.model(vase).await.unwrap().unwrap().rel_path,
         "Vase"
+    );
+}
+
+/// A move that stops partway, with a model that could not be put back, is
+/// journaled Partial (not Done), says so in a toast event with what went,
+/// and undo puts back just that (#198).
+#[tokio::test]
+async fn stopped_partway_is_partial_and_undoable() {
+    let f = Fx::new(&["Hook/hook.stl", "Vase/vase.stl", "Storage/Bin/bin.stl"]).await;
+    let hook = f.find("Hook").await;
+    let vase = f.find("Vase").await;
+    let mut events = f.engine.subscribe();
+    let a = faults::arm(f.root(), Op::Rename, 1, Action::Fail(ErrorKind::Other));
+    let b = faults::arm(f.root(), Op::Rename, 2, Action::Fail(ErrorKind::Other));
+    let r = f
+        .engine
+        .move_models(&[hook, vase], f.lib.id, "Storage")
+        .await;
+    drop((a, b));
+    assert!(r.is_err());
+    assert_eq!(last_op_state(&f).await, OpState::Partial);
+    let mut toast = None;
+    while let Ok(e) = events.try_recv() {
+        if let printdex_core::EngineEvent::FileOpDone(op) = e {
+            toast = Some(op);
+        }
+    }
+    let toast = toast.expect("a toast for the part that went");
+    assert_eq!(toast.state, OpState::Partial);
+    assert_eq!(toast.names, ["Hook"]);
+    assert_eq!(toast.planned, 2);
+    assert!(toast.undoable);
+    f.engine.undo(toast.id).await.unwrap();
+    assert!(f.root().join("Hook/hook.stl").exists());
+    assert!(f.root().join("Vase/vase.stl").exists());
+    assert_eq!(
+        f.engine.model(hook).await.unwrap().unwrap().rel_path,
+        "Hook"
     );
 }
 

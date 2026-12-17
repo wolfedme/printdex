@@ -512,6 +512,10 @@ files-trashed-finder = { $count ->
     [one] Moved { $name } to the trash. Restore it from the Trash in Finder.
    *[other] Moved { $count } models to the trash. Restore them from the Trash in Finder.
 }
+files-moved-partial = Moved { $done } of { $count } models before it stopped. The rest stayed where they were.
+files-renamed-partial = Renamed { $done } of { $count } models before it stopped. The rest kept their names.
+files-trashed-partial = Moved { $done } of { $count } models to the trash before it stopped. The rest stayed where they were.
+files-trashed-partial-finder = Moved { $done } of { $count } models to the trash before it stopped. Restore them from the Trash in Finder.
 files-undone = Undone
 files-undo = Undo
 files-error-name = That name can't be used. Avoid / \ : * ? " < > | and names starting with a dot.

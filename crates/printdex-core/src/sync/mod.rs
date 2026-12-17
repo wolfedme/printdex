@@ -11,6 +11,7 @@ pub mod log;
 pub mod merge;
 pub mod printers;
 pub(crate) mod run;
+pub mod sanitize;
 pub mod state;
 pub mod store;
 
