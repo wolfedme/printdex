@@ -124,6 +124,13 @@ pub(crate) async fn load_attempts(
     )
     .fetch_all(&mut *conn)
     .await?;
+    let from_queue = sqlx::query_scalar!(
+        r#"SELECT q.attempt_id as "a!: AttemptId" FROM queue_printed q
+           JOIN attempts a ON a.id = q.attempt_id WHERE a.model_id = ?"#,
+        id
+    )
+    .fetch_all(&mut *conn)
+    .await?;
     let mut out: Vec<Attempt> = rows
         .into_iter()
         .enumerate()
@@ -158,6 +165,7 @@ pub(crate) async fn load_attempts(
                 .sliced_from
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok()),
+            from_queue: from_queue.contains(&r.id),
         })
         .collect();
     out.reverse();

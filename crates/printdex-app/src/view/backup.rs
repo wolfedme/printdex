@@ -96,6 +96,13 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     if app.restore.wizard.is_some() {
         return col.push(super::restore::wizard(app, p)).into();
     }
+    if let Some(r) = &app.restore.replaced {
+        col = col.push(super::restore::replaced_card(
+            p,
+            r,
+            app.restore.confirm_discard,
+        ));
+    }
     let body: Element<'_, Message> = match (&b.config, &b.form) {
         (_, Some(form)) if form.confirming => confirm_setup(app, p, form),
         (_, Some(form)) => setup(app, p, form),

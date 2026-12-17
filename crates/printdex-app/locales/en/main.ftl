@@ -92,6 +92,7 @@ status-key-move = Move
 status-key-clear = Clear
 status-key-open-model = Open
 status-key-back = Back to library
+status-key-back-queue = Back to queue
 status-key-part = Part
 status-key-open-file = Open file
 
@@ -126,7 +127,6 @@ model-where-it-was = Show where it was
 model-forget = Forget…
 model-forget-confirm = Forget { $name }? Its tags, notes, recipe and print log are deleted. No files are touched.
 model-forget-yes = Forget model
-model-back = Back to library
 
 date-short = { $day } { $month } { $year }
 month-1 = Jan
@@ -396,6 +396,7 @@ log-a-print = Log a print
 log-edit-title = Edit attempt
 log-empty = Nothing printed yet. Log a print to remember what worked and what didn’t.
 log-attempt = Attempt { $n }
+log-from-queue = Printed from the queue
 log-show-earlier = { $count ->
     [one] Show { $n } earlier attempt
    *[other] Show { $n } earlier attempts
@@ -743,10 +744,16 @@ restore-snapshot-size = { $files ->
     [one] one file
    *[other] { $files } files
 } · { $size }
-restore-replaces = This replaces Printdex’s data on this computer. The current data is kept aside until the next backup.
+restore-replaces = This replaces Printdex’s data on this computer. The current data is kept aside for 30 days.
 restore-other-warning = This backup came from another computer.
 restore-go = Restore
 restore-restoring = Restoring…
+restore-replaced-title = Data replaced by a restore
+restore-replaced-body = The restore on { $date } replaced your previous Printdex data ({ $size }). It is kept until { $until } in case the restored data is missing something, then removed automatically.
+restore-replaced-looks-right = Restored data looks right, remove it now
+restore-replaced-confirm = Remove the replaced data? This can’t be undone.
+restore-replaced-remove = Remove
+restore-replaced-keep = Keep it
 restore-done-title = Restored
 restore-done-body = Printdex restarts to finish. Afterwards it asks where each library lives now.
 restore-restart = Restart Printdex
@@ -1082,6 +1089,7 @@ queue-already = { $count ->
 }
 queue-added-and-already = { $added } · { $already }
 queue-saved = Queue entry saved
+queue-not-undone = Not undone: the entry changed since
 queue-removed = Removed from queue
 queue-removed-name = Removed { $name } from the queue
 queue-add-many = { $count ->
@@ -1108,12 +1116,14 @@ queue-place-next = Next up
 queue-place-end = At the end
 queue-place-after = After…
 queue-pop-after-tip = Choose the model it follows
+queue-pop-after-none = Nothing else is in the queue to put it after.
 queue-pop-parts = Parts
 queue-pop-note = Note
 queue-pop-note-placeholder = Optional
 queue-pop-loading = Reading the queue…
 files-favourite = Favourite
 files-unfavourite = Unfavourite
+files-key-tip = Key: { $key }
 status-key-queue = Queue
 status-key-favourite = Favourite
 
@@ -1165,6 +1175,7 @@ queue-col-left = Left
 queue-col-time = Time
 queue-time-unknown = –
 queue-no-material = No material set
+queue-group-show-all = Show all { $n }
 queue-parts = { $count ->
     [one] 1 part
    *[other] { $n } parts
@@ -1179,6 +1190,8 @@ queue-week = { $count ->
 queue-show-done = Show done
 queue-hide-done = Hide done
 queue-done-on = Done { $date }
+queue-done-today = Done today
+queue-done-yesterday = Done yesterday
 queue-again = Queue again
 queue-stock = { $count ->
     [one] 1 spool in the drawer

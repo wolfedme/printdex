@@ -171,6 +171,8 @@ pub enum Cue {
     Dialog,
     /// A menu or popover dropped from its button.
     Menu,
+    /// A list dropped from a control inside a menu or popover.
+    SubMenu,
     /// The undo toast or a short note at the bottom.
     Toast,
     /// "Attempt 4 saved".
@@ -194,7 +196,7 @@ impl Cue {
         match self {
             Cue::Screen | Cue::Section => SCREEN,
             Cue::Dialog | Cue::Toast | Cue::SavedToast | Cue::Note | Cue::SelectionBar => ARRIVE,
-            Cue::Menu | Cue::FilterBar | Cue::Banner => QUICK,
+            Cue::Menu | Cue::SubMenu | Cue::FilterBar | Cue::Banner => QUICK,
             Cue::PanelOut => PANEL_OUT,
             Cue::Entry => SLOT,
         }

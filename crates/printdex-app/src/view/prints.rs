@@ -413,6 +413,16 @@ fn entry<'a>(
         meta.push(printer.clone());
     }
 
+    // A print that came off the queue: the queue's list icon, quiet.
+    let queued: Element<'a, Message> = if a.from_queue {
+        super::widgets::with_tip(
+            p,
+            icons::icon(Icon::List, theme::ICON_DENSE, p.n.ink_3),
+            t("log-from-queue"),
+        )
+    } else {
+        Space::new().into()
+    };
     let head = row![
         icons::icon(icon, theme::ICON_DENSE, color),
         text(word)
@@ -424,6 +434,7 @@ fn entry<'a>(
             .color(p.n.ink_2)
             .wrapping(text::Wrapping::None)
             .width(Length::Fill),
+        queued,
         text(t_args(
             "log-attempt",
             &[("n", Arg::str(a.number.to_string()))]

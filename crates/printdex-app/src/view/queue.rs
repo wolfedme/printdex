@@ -10,7 +10,7 @@ use super::dropdown::dropdown;
 use super::focus::button;
 use super::preview::{Look, preview};
 use super::statusbar::hint;
-use super::widgets::{self, date, segmented, with_tip};
+use super::widgets::{self, segmented, with_tip};
 use crate::app::{App, Message};
 use crate::format::parent_path;
 use crate::i18n::{Arg, t, t_args};
@@ -18,9 +18,9 @@ use crate::icons::{self, Icon};
 use crate::log_form::format_duration;
 use crate::motion::{Cue, DROP, RISE};
 use crate::queue_ui::{
-    Board, MatGroup, PAGE_ROW_HEIGHT, PageMsg, StockLine, TIME_CAPS, board_id, dimmed, files_ok,
-    group_material, group_text, left_text, material_groups, stock_line, stock_text, summary,
-    summary_text, time_label,
+    Board, MatGroup, PAGE_ROW_HEIGHT, PageMsg, StockLine, TIME_CAPS, board_id, dimmed, done_text,
+    files_ok, group_material, group_text, left_text, material_groups, stock_line, stock_text,
+    summary, summary_text, time_label,
 };
 use crate::settings::QueueSort;
 use crate::theme::{self, Palette};
@@ -102,7 +102,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         widgets::hairline(p),
         layers,
         widgets::hairline(p),
-        status(p, sort),
+        status(p, sort, b.items.is_empty()),
     ];
     // A drag ends wherever the button goes up.
     if b.drag.is_some() {
@@ -214,18 +214,21 @@ fn time_menu<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
         .into()
 }
 
-fn status<'a>(p: Palette, sort: QueueSort) -> Element<'a, Message> {
-    let mut hints = row![hint(p, "↑↓", t("status-key-move"))]
-        .spacing(theme::S6)
-        .align_y(Alignment::Center);
-    if sort == QueueSort::InOrder {
-        hints = hints.push(hint(p, "Alt ↑↓", t("status-key-reorder")));
+/// The page's key hints; an empty queue has nothing to move, open, log
+/// or remove, so only the way back shows.
+fn status<'a>(p: Palette, sort: QueueSort, empty: bool) -> Element<'a, Message> {
+    let mut hints = row![].spacing(theme::S6).align_y(Alignment::Center);
+    if !empty {
+        hints = hints.push(hint(p, "↑↓", t("status-key-move")));
+        if sort == QueueSort::InOrder {
+            hints = hints.push(hint(p, "Alt ↑↓", t("status-key-reorder")));
+        }
+        hints = hints
+            .push(hint(p, "Enter", t("status-key-open-model")))
+            .push(hint(p, "L", t("status-key-log")))
+            .push(hint(p, "Del", t("status-key-remove")));
     }
-    hints = hints
-        .push(hint(p, "Enter", t("status-key-open-model")))
-        .push(hint(p, "L", t("status-key-log")))
-        .push(hint(p, "Del", t("status-key-remove")))
-        .push(hint(p, "Esc", t("status-key-back")));
+    hints = hints.push(hint(p, "Esc", t("status-key-back")));
     container(row![Space::new().width(Length::Fill), hints].align_y(Alignment::Center))
         .height(theme::STATUSBAR_HEIGHT)
         .padding([0.0, theme::S7])
@@ -470,44 +473,51 @@ fn table<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
     rows = rows.push(
         Space::new().height(b.items.len().saturating_sub(visible.end) as f32 * PAGE_ROW_HEIGHT),
     );
-    let rows: Element<'a, Message> = match b.drag {
-        Some(drag) => {
-            // Where the row will land: a line in the gap under the pointer.
-            let mut layers = stack![rows];
-            if let Some(slot) = drag.slot {
-                layers = layers.push(
-                    column![
-                        Space::new().height((slot as f32 * PAGE_ROW_HEIGHT - 1.0).max(0.0)),
-                        container(Space::new().width(Length::Fill).height(2)).style(move |_| {
-                            container::Style {
-                                background: Some(p.n.ink_2.into()),
-                                ..container::Style::default()
-                            }
-                        }),
-                    ]
-                    .width(Length::Fill),
-                );
-            }
-            mouse_area(layers)
-                .on_move(|pt| pm(PageMsg::DragOver(pt.y)))
-                .on_exit(pm(PageMsg::DragLeave))
-                .into()
-        }
+    let rows: Element<'a, Message> = match b.drag.and_then(|d| d.slot) {
+        // Where the row will land: a line in the gap under the pointer.
+        Some(slot) => stack![
+            rows,
+            column![
+                Space::new().height((slot as f32 * PAGE_ROW_HEIGHT - 1.0).max(0.0)),
+                container(Space::new().width(Length::Fill).height(2)).style(move |_| {
+                    container::Style {
+                        background: Some(p.n.ink_2.into()),
+                        ..container::Style::default()
+                    }
+                }),
+            ]
+            .width(Length::Fill),
+        ]
+        .into(),
         None => rows.into(),
     };
+    let content = column![
+        rows,
+        container(done_footer(app, p)).padding([theme::S5, theme::S5]),
+    ]
+    .width(Length::Fill);
+    // While a row is dragged, the footer under the rows counts as the
+    // gap after the last one (`drop_slot` stops there).
+    let content: Element<'a, Message> = if b.drag.is_some() {
+        mouse_area(content)
+            .on_move(|pt| pm(PageMsg::DragOver(pt.y)))
+            .on_exit(pm(PageMsg::DragLeave))
+            .into()
+    } else {
+        content.into()
+    };
 
-    let body = scrollable(
-        column![
-            rows,
-            container(done_footer(app, p)).padding([theme::S5, theme::S5]),
-        ]
-        .width(Length::Fill),
-    )
-    .id(board_id())
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .on_scroll(|v| pm(PageMsg::Scrolled(v.absolute_offset().y, v.bounds().height)))
-    .style(move |_, s| p.scrollbar(s));
+    let body = scrollable(content)
+        .id(board_id())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .on_scroll(|v| pm(PageMsg::Scrolled(v.absolute_offset().y, v.bounds().height)))
+        .style(move |_, s| p.scrollbar(s));
+    // Its height from the first frame, so the keyboard can scroll it
+    // before anything has scrolled.
+    let body = iced::widget::sensor(body)
+        .on_show(|size| pm(PageMsg::Viewport(size.height)))
+        .on_resize(|size| pm(PageMsg::Viewport(size.height)));
 
     container(column![header, widgets::hairline(p), body])
         .clip(true)
@@ -753,10 +763,11 @@ fn done_footer<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
 
 fn done_row<'a>(app: &'a App, p: Palette, d: &'a QueueItem) -> Element<'a, Message> {
     let id = d.entry.model;
+    let now = crate::format::now_ms();
     let when = d
         .entry
         .done_at
-        .map(|at| t_args("queue-done-on", &[("date", Arg::str(date(at)))]))
+        .map(|at| done_text(at, now))
         .unwrap_or_default();
     row![
         thumb(app, p, d, 40.0, 32.0),
@@ -785,7 +796,7 @@ fn by_material<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
     let (mut left, mut right) = (column![].spacing(theme::S6), column![].spacing(theme::S6));
     let (mut left_h, mut right_h) = (0_usize, 0_usize);
     for g in &groups {
-        let h = g.items.len() + 2;
+        let h = b.shown_in(g).len() + 2;
         if right_h < left_h {
             right = right.push(group_pane(app, p, b, g));
             right_h += h;
@@ -843,7 +854,7 @@ fn group_pane<'a>(app: &'a App, p: Palette, b: &'a Board, g: &MatGroup) -> Eleme
         col = col.push(stock_row(p, &stock_line(g.grams, stock)));
     }
     let mut panes = column![].spacing(theme::S3);
-    for &i in &g.items {
+    for &i in b.shown_in(g) {
         if let Some(item) = b.items.get(i) {
             let shown = if dimmed(item, b.time) {
                 p.faded(DIM)
@@ -852,6 +863,25 @@ fn group_pane<'a>(app: &'a App, p: Palette, b: &'a Board, g: &MatGroup) -> Eleme
             };
             panes = panes.push(model_pane(app, shown, b, item));
         }
+    }
+    let hidden = g.items.len() - b.shown_in(g).len();
+    if hidden > 0 {
+        let n = g.items.len() as u64;
+        panes = panes.push(
+            button(
+                text(t_args(
+                    "queue-group-show-all",
+                    &[
+                        ("count", Arg::count(n)),
+                        ("n", Arg::str(crate::format::group(n))),
+                    ],
+                ))
+                .size(theme::SIZE_CAPTION),
+            )
+            .padding([theme::S2, theme::S4])
+            .style(move |_, s| p.button_ghost(s))
+            .on_press(pm(PageMsg::ShowGroup(g.material.clone()))),
+        );
     }
     col.push(Space::new().height(theme::S1)).push(panes).into()
 }

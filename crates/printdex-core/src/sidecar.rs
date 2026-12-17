@@ -730,6 +730,7 @@ pub async fn import(
             // Import never counts the queue down.
             queue_count: false,
             sliced_from: a.sliced_from.clone(),
+            from_queue: false,
         };
         db.import_attempt(id, &attempt).await?;
     }

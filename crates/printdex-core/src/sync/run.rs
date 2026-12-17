@@ -2133,6 +2133,7 @@ impl WantAttempt {
             queue_count: false,
             // One the database would refuse is left out, not the attempt.
             sliced_from: self.sliced_from.clone().filter(|r| r.validate().is_ok()),
+            from_queue: false,
         })
     }
 }

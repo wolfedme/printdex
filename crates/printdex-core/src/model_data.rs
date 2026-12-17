@@ -470,6 +470,9 @@ pub struct Attempt {
     pub queue_count: bool,
     /// The sliced file its settings were filled from, if any.
     pub sliced_from: Option<SlicedRef>,
+    /// It came off the print queue, even if its entry has since been
+    /// removed or queued again (the print log marks it). Read only.
+    pub from_queue: bool,
 }
 
 /// A new attempt, as the "Log a print" form sends it.

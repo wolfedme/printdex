@@ -83,23 +83,17 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     .into()
 }
 
-fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'a, Message> {
-    let hovered = app.hovered == Some(hit.id);
+/// The card's preview well and the layers over it. Every layer is always
+/// there (empty or faded out), so the layers keep their place in the stack
+/// and their widget state whatever shows.
+fn well<'a>(
+    app: &'a App,
+    p: Palette,
+    m: &GridMetrics,
+    hit: &ModelHit,
+    picked: bool,
+) -> iced::widget::Stack<'a, Message> {
     let motion = &app.motion;
-    // One model selected: wash and ring together. Several picked: the
-    // wash and a check mark show what's picked, the ring alone shows the
-    // keyboard cursor (DESIGN.md "Model pane").
-    let picking = !app.files.picked.is_empty();
-    let picked = picking && app.picked(hit.id);
-    let (wash, ring) = if picking {
-        (
-            f32::from(u8::from(picked)),
-            f32::from(u8::from(app.selected == Some(hit.id))),
-        )
-    } else {
-        let s = motion.selection(hit.id, app.selected);
-        (s, s)
-    };
     let material = hit.preview_material;
     let inner_w = (m.pane_width - 2.0 * PANE_PADDING - 2.0 * theme::S5).max(0.0);
     let inner_h = (m.well_height - 2.0 * theme::S5).max(0.0);
@@ -122,16 +116,16 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
     ]
     .width(Length::Fill)
     .height(m.well_height);
-    if picked {
-        well = well.push(
-            container(
-                container(icons::icon(Icon::Check, theme::ICON_CHIP, p.t.on_primary))
-                    .padding(3)
-                    .style(move |_| p.check_badge()),
-            )
-            .padding(theme::S3),
-        );
-    }
+    well = well.push(if picked {
+        container(
+            container(icons::icon(Icon::Check, theme::ICON_CHIP, p.t.on_primary))
+                .padding(3)
+                .style(move |_| p.check_badge()),
+        )
+        .padding(theme::S3)
+    } else {
+        container(Space::new())
+    });
     // Bottom left: the queue pill, then the parts count.
     let mut tags = row![].spacing(theme::S2).align_y(Alignment::Center);
     if let Some(place) = hit.queue_place {
@@ -158,8 +152,6 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
             .style(move |_| p.chip()),
         );
     }
-    // Every overlay layer is always there (empty or faded out), so the
-    // buttons keep their place in the stack and their widget state.
     well = well.push(
         container(tags)
             .padding(theme::S3)
@@ -184,13 +176,34 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
     } else {
         top_right(Space::new().into())
     });
-    if shown > 0.0 {
-        well = well.push(top_right(super::queue_popover::actions(
-            app,
-            p.faded(shown),
-            hit,
-        )));
-    }
+    // Always a layer, so the ones above keep their place in the stack.
+    well = well.push(if shown > 0.0 {
+        top_right(super::queue_popover::actions(app, p.faded(shown), hit))
+    } else {
+        top_right(Space::new().into())
+    });
+
+    well
+}
+
+fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Element<'a, Message> {
+    let hovered = app.hovered == Some(hit.id);
+    let motion = &app.motion;
+    // One model selected: wash and ring together. Several picked: the
+    // wash and a check mark show what's picked, the ring alone shows the
+    // keyboard cursor (DESIGN.md "Model pane").
+    let picking = !app.files.picked.is_empty();
+    let picked = picking && app.picked(hit.id);
+    let (wash, ring) = if picking {
+        (
+            f32::from(u8::from(picked)),
+            f32::from(u8::from(app.selected == Some(hit.id))),
+        )
+    } else {
+        let s = motion.selection(hit.id, app.selected);
+        (s, s)
+    };
+    let well = well(app, p, m, hit, picked);
 
     // Name and meta read as one group under the well: the meta follows
     // the name whether it takes one line or two, and the slack a short
@@ -314,4 +327,38 @@ fn placeholder<'a>(app: &'a App, p: Palette, m: &GridMetrics, id: ModelId) -> El
         .on_enter(Message::Hover(Some(id)))
         .on_exit(Message::Hover(None))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::{app, deliver, hit};
+    use crate::queue_ui::Qu;
+    use iced::advanced::Widget;
+
+    /// How many layers a card's well has.
+    fn layers(a: &App, hit: &ModelHit, picked: bool) -> usize {
+        let m = GridMetrics::for_width(1008.0);
+        let p = a.palette();
+        let w = well(a, p, &m, hit, picked);
+        Widget::<Message, iced::Theme, iced::Renderer>::children(&w).len()
+    }
+
+    #[test]
+    fn card_layers_stay_put_whatever_shows() {
+        let mut a = app();
+        let mut h = hit("a");
+        h.favourite = true;
+        h.queue_place = Some(2);
+        let id = h.id;
+        deliver(&mut a, vec![h.clone()]);
+        let idle = layers(&a, &h, false);
+        // Picked, and with its buttons and popover showing.
+        assert_eq!(layers(&a, &h, true), idle);
+        let _ = a.update(Qu::Options(id).into());
+        assert!(a.queue.popover.is_some());
+        assert_eq!(layers(&a, &h, true), idle);
+        let plain = hit("b");
+        assert_eq!(layers(&a, &plain, false), idle);
+    }
 }

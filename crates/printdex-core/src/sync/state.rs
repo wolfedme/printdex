@@ -521,6 +521,7 @@ mod tests {
             updated_at: 60,
             queue_count: false,
             sliced_from: None,
+            from_queue: false,
         }
     }
 

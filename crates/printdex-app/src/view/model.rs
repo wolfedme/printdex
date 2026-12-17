@@ -14,7 +14,7 @@ use super::prints;
 use super::statusbar::hint;
 use super::viewer::{self, Scene};
 use super::widgets::{self, date, icon_button};
-use crate::app::{App, Message, ModelView};
+use crate::app::{App, Message, ModelView, Screen};
 use crate::files::Fx;
 use crate::format::{file_name, group, parent_path, size};
 use crate::i18n::{Arg, t, t_args};
@@ -57,7 +57,7 @@ fn tile_width(main: f32) -> f32 {
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     match &app.model {
         Some(ModelView::Loaded { detail, part }) => loaded(app, p, detail, *part),
-        Some(ModelView::Missing(_)) => missing(p),
+        Some(ModelView::Missing(_)) => missing(app, p),
         Some(ModelView::Loading(_)) | None => container(Space::new())
             .width(Length::Fill)
             .height(Length::Fill)
@@ -245,6 +245,55 @@ fn format_label(f: PrintableFormat) -> &'static str {
     }
 }
 
+/// "Back to library", or "Back to queue" for a model opened from there.
+fn back_label(app: &App) -> String {
+    t(if app.back_screen() == Screen::Queue {
+        "status-key-back-queue"
+    } else {
+        "status-key-back"
+    })
+}
+
+/// Mono digits are about this wide for their size.
+const MONO_ADVANCE: f32 = 0.62;
+
+/// The name, catalogue number and star. A long name is clipped rather
+/// than pushing the actions (and Log a print) out of the window, and it
+/// gives way first: the number and star always keep their room.
+fn title<'a>(p: Palette, d: &ModelDetail, favourite: bool) -> Element<'a, Message> {
+    let name = d.name.clone();
+    let number = d.number.map(format_number).unwrap_or_default();
+    let id = d.id;
+    // The star button is its icon and padding.
+    let star_w = theme::ICON + 2.0 * theme::S2;
+    let number_w = number.chars().count() as f32 * theme::SIZE_BODY * MONO_ADVANCE;
+    let tail = number_w + star_w + 2.0 * theme::S4;
+    iced::widget::responsive(move |size| {
+        row![
+            container(
+                text(name.clone())
+                    .size(theme::SIZE_DISPLAY)
+                    .font(theme::FONT_BOLD)
+                    .color(p.n.ink)
+                    .wrapping(text::Wrapping::None),
+            )
+            .max_width((size.width - tail).max(0.0))
+            .clip(true),
+            text(number.clone())
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_DATA)
+                .color(p.n.ink_3)
+                .wrapping(text::Wrapping::None),
+            super::queue_popover::header_star(p, id, favourite),
+        ]
+        .spacing(theme::S4)
+        .align_y(Alignment::Center)
+        .into()
+    })
+    .height(Length::Shrink)
+    .into()
+}
+
 fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Element<'a, Message> {
     let lib_name = app
         .library(d.library_id)
@@ -253,7 +302,11 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
 
     // Header: back, breadcrumb, name, actions. Every crumb opens that
     // folder in the library.
-    let back = super::toolbar::scope_title(app).0;
+    let back = if app.back_screen() == Screen::Queue {
+        t("queue-title")
+    } else {
+        super::toolbar::scope_title(app).0
+    };
     let crumbs = row![
         widgets::back_button(p, back),
         container(Space::new().width(1).height(14)).style(move |_| container::Style {
@@ -279,27 +332,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         column![
             crumbs,
             row![
-                // A long name is clipped rather than pushing the actions
-                // (and Log a print) out of the window.
-                container(
-                    row![
-                        text(d.name.clone())
-                            .size(theme::SIZE_DISPLAY)
-                            .font(theme::FONT_BOLD)
-                            .color(p.n.ink)
-                            .wrapping(text::Wrapping::None),
-                        text(d.number.map(format_number).unwrap_or_default())
-                            .size(theme::SIZE_BODY)
-                            .font(theme::FONT_DATA)
-                            .color(p.n.ink_3)
-                            .wrapping(text::Wrapping::None),
-                        super::queue_popover::header_star(p, d.id, favourite),
-                    ]
-                    .spacing(theme::S4)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .clip(true),
+                title(p, d, favourite),
                 if compact {
                     tip(p, Icon::FolderOpen, t("model-show-in-folder"), reveal)
                 } else {
@@ -551,7 +584,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     // Key hints only; the added date lives in Details. The viewer hint
     // goes first when the window narrows.
     let mut hints = row![
-        hint(p, "Esc", t("status-key-back")),
+        hint(p, "Esc", back_label(app)),
         hint(p, "←→", t("status-key-part")),
         hint(p, "O", t("status-key-open-file")),
         hint(p, "T", t("status-key-tag")),
@@ -1001,19 +1034,36 @@ pub(super) fn open_split<'a>(app: &'a App, p: Palette, o: OpenSplit) -> Element<
         p,
         Icon::ExternalLink,
         o.label,
-        Palette::button_secondary,
+        |p, s| Palette::split_half(p.button_secondary(s), true),
         o.open,
     );
+    let pressed = app.files.open_menu && enabled;
     let chevron = button(icons::icon(
         Icon::ChevronDown,
         theme::ICON_DENSE,
-        if enabled { p.n.ink_2 } else { p.n.ink_3 },
+        if pressed {
+            p.t.accent_ink
+        } else if enabled {
+            p.n.ink_2
+        } else {
+            p.n.ink_3
+        },
     ))
     .height(theme::CONTROL_HEIGHT)
     .padding([8.0, theme::S2])
-    .style(move |_, status| p.button_secondary(status))
+    // Pressed while its menu is open.
+    .style(move |_, status| {
+        Palette::split_half(
+            p.button_secondary(if pressed {
+                iced::widget::button::Status::Pressed
+            } else {
+                status
+            }),
+            false,
+        )
+    })
     .on_press_maybe(enabled.then_some(Message::Files(Fx::ToggleOpenMenu)));
-    let r = row![main, chevron].spacing(1);
+    let r = row![main, chevron];
     let menu = (app.files.open_menu && enabled).then(|| {
         let p = p.faded(app.motion.appear(Cue::Menu));
         let mut menu = column![].spacing(theme::S1);
@@ -1136,7 +1186,7 @@ fn missing_banner<'a>(
         .into()
 }
 
-fn missing<'a>(p: Palette) -> Element<'a, Message> {
+fn missing<'a>(app: &App, p: Palette) -> Element<'a, Message> {
     container(
         column![
             icons::icon(Icon::Alert, theme::S9, p.n.ink_3),
@@ -1147,7 +1197,7 @@ fn missing<'a>(p: Palette) -> Element<'a, Message> {
             text(t("model-missing-body"))
                 .size(theme::SIZE_BODY)
                 .color(p.n.ink_2),
-            button(text(t("model-back")).size(theme::SIZE_BODY))
+            button(text(back_label(app)).size(theme::SIZE_BODY))
                 .height(theme::CONTROL_HEIGHT)
                 .padding([8.0, theme::S5])
                 .style(move |_, status| p.button_secondary(status))

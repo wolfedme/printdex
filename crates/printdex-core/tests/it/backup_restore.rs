@@ -229,7 +229,7 @@ async fn full_restore_round_trip() {
 async fn restored_install_gets_new_id_with_predecessor() {
     let fx = Fx::new().await;
     fx.backup().await;
-    let (data, engine) = fx.restore_fresh().await;
+    let (_data, engine) = fx.restore_fresh().await;
     assert_ne!(engine.install_id(), fx.engine.install_id());
     let preds = engine.install_predecessors().await.unwrap();
     assert!(
@@ -242,13 +242,59 @@ async fn restored_install_gets_new_id_with_predecessor() {
     assert_eq!(cfg.targets[0].target, fx.target);
     assert!(engine.target_secrets_known(&cfg.targets[0]));
     engine.backup_now(BackupScope::Data).await.unwrap();
-    // A successful backup clears the data the restore replaced.
-    assert!(
-        !fs::read_dir(&data)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("pre-restore-"))
+}
+
+fn pre_restore_dirs(data: &Path) -> Vec<PathBuf> {
+    fs::read_dir(data)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("pre-restore-"))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// #153 F6: a backup made after a restore holds the restored state, not
+/// the replaced one, so the replaced data must outlive that backup. It is
+/// kept 30 days, then removed when Printdex next starts.
+#[tokio::test]
+async fn replaced_data_outlives_the_next_backup_for_30_days() {
+    let fx = Fx::new().await;
+    fx.backup().await;
+    let (data, engine) = fx.restore_fresh().await;
+    engine.backup_now(BackupScope::Data).await.unwrap();
+    let aside = pre_restore_dirs(&data);
+    assert_eq!(aside.len(), 1, "replaced data removed by the next backup");
+    let info = engine.replaced_data().await.unwrap().unwrap();
+    assert!(info.bytes > 0);
+    assert_eq!(
+        info.removed_at_ms - info.replaced_at_ms,
+        printdex_core::backup::PRE_RESTORE_KEEP_DAYS * 24 * 3600 * 1000
     );
+    // Still there on the next start while it is younger than 30 days.
+    engine.close().await;
+    let engine = open(&data, &fx.store).await;
+    assert_eq!(pre_restore_dirs(&data).len(), 1);
+    // 31 days old: the next start removes it.
+    engine.close().await;
+    let old_ms = info.replaced_at_ms - 31 * 24 * 3600 * 1000;
+    fs::rename(&aside[0], data.join(format!("pre-restore-{old_ms}"))).unwrap();
+    let engine = open(&data, &fx.store).await;
+    assert!(pre_restore_dirs(&data).is_empty());
+    assert_eq!(engine.replaced_data().await.unwrap(), None);
+}
+
+/// #153 F6: once the restore looks right, the user can drop the replaced
+/// data sooner.
+#[tokio::test]
+async fn replaced_data_can_be_dropped_sooner() {
+    let fx = Fx::new().await;
+    fx.backup().await;
+    let (data, engine) = fx.restore_fresh().await;
+    assert!(engine.replaced_data().await.unwrap().is_some());
+    assert!(engine.discard_replaced_data().await.unwrap());
+    assert!(pre_restore_dirs(&data).is_empty());
+    assert_eq!(engine.replaced_data().await.unwrap(), None);
+    assert!(!engine.discard_replaced_data().await.unwrap());
 }
 
 #[tokio::test]

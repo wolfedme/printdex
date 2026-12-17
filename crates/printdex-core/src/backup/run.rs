@@ -311,10 +311,6 @@ impl Engine {
         };
         // Safe because the staging folder holds only copies Printdex made for this backup.
         let _ = std::fs::remove_dir_all(&staging);
-        if out.is_ok() {
-            // A new backup exists, so the data a restore replaced can go.
-            super::restore::remove_pre_restore(&self.data_dir);
-        }
         out
     }
 
