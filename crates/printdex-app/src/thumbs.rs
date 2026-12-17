@@ -49,6 +49,12 @@ impl Thumbs {
         self.requested.clear();
     }
 
+    /// Marks every thumbnail on hand stale.
+    pub fn refresh_all(&mut self) {
+        self.stale.extend(self.known.keys().copied());
+        self.requested.clear();
+    }
+
     pub fn ready(&mut self, target: ThumbTarget, source: ThumbSource, kind: ThumbKind) {
         let handle = match source {
             ThumbSource::File(path) => image::Handle::from_path(path),

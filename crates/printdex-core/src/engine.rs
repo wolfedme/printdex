@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::{
     ChangeMode, Db, Grouping, Library, LibraryKind, ModelDetail, ModelHit, Scope, SearchFilter,
-    SmartCounts, SortOrder, Stats,
+    SearchRefs, SmartCounts, SortOrder, Stats,
 };
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
@@ -669,6 +669,28 @@ impl Engine {
         self.db
             .search_models_grouped(scope, query, filter, sort, grouping, limit)
             .await
+    }
+
+    /// Every model a search matches, in order, as ids with their folder
+    /// sections; see [`Db::search_refs`]. Load card facts per page with
+    /// [`Engine::hits`].
+    pub async fn search_refs(
+        &self,
+        scope: &Scope,
+        query: &str,
+        filter: &SearchFilter,
+        sort: SortOrder,
+        grouping: Grouping,
+    ) -> Result<SearchRefs> {
+        self.db
+            .search_refs(scope, query, filter, sort, grouping)
+            .await
+    }
+
+    /// Card facts of models `ids`, in no set order; ids of forgotten
+    /// models are left out.
+    pub async fn hits(&self, ids: &[ModelId]) -> Result<Vec<ModelHit>> {
+        self.db.hits_by_id(ids).await
     }
 
     /// Number of models a search would return without a limit.

@@ -287,10 +287,16 @@ pub fn selection_bar<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message
     Some(
         container(
             row![
-                text(t_args("files-selected", &[("count", Arg::count(n as u64))]))
-                    .size(theme::SIZE_BODY)
-                    .font(theme::FONT_STRONG)
-                    .color(p.n.ink),
+                text(t_args(
+                    "files-selected",
+                    &[
+                        ("count", Arg::count(n as u64)),
+                        ("n", Arg::str(crate::format::group(n as u64))),
+                    ],
+                ))
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_STRONG)
+                .color(p.n.ink),
                 Space::new().width(Length::Fill),
                 icon_button(
                     p,
