@@ -190,6 +190,10 @@ impl PresetsUi {
     pub fn restorable(&self) -> Option<PresetVersionId> {
         let row = self.row(self.open?)?;
         let v = self.version?;
+        // Its folder is gone: nothing to restore into.
+        if self.roots.iter().any(|r| r.id == row.root && r.gone) {
+            return None;
+        }
         let newest = self.history.last().map(|h| h.id);
         (row.deleted_at.is_some() || newest != Some(v)).then_some(v)
     }
@@ -684,6 +688,10 @@ pub fn restore_error(e: &CoreError) -> String {
             t_args("presets-close-slicer", &[("slicer", Arg::str(s.display()))])
         }
         CoreError::PresetNotFound => t("presets-error-not-found"),
+        CoreError::PresetFolderGone(path) => t_args(
+            "presets-error-folder-gone",
+            &[("path", Arg::str(path.display().to_string()))],
+        ),
         CoreError::PresetInvalid(what) => {
             t_args("presets-error-invalid", &[("what", Arg::str(*what))])
         }
@@ -810,6 +818,17 @@ mod tests {
             Some(ui.history[1].id),
             "deleted: newest too"
         );
+        ui.roots = vec![PresetRootView {
+            id: ui.rows[0].root,
+            slicer: Slicer::BambuStudio,
+            path: PathBuf::from("/c"),
+            added_by: printdex_core::db::presets::RootOrigin::User,
+            enabled: true,
+            gone: true,
+            presets: 0,
+            choices: Vec::new(),
+        }];
+        assert_eq!(ui.restorable(), None, "its folder is gone");
         ui.running.insert(Slicer::BambuStudio);
         assert_eq!(ui.blocking(), Some(Slicer::BambuStudio));
     }

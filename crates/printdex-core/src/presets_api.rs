@@ -121,6 +121,9 @@ fn walk_root(root: PresetRootId, user_dir: &Path) -> (Vec<Found>, HashMap<String
             continue;
         }
         let name = account.file_name().to_string_lossy().into_owned();
+        if let Ok(meta) = account.metadata() {
+            newest.insert(name.clone(), mtime_ms(&meta));
+        }
         for kind in PresetKind::ALL {
             let dir = account.path().join(kind.dir());
             walk_kind(&dir, &dir, &mut |rel, json, size, mtime| {
@@ -415,23 +418,21 @@ impl Engine {
                 .or_default()
                 .insert(format!("{}/{}", p.key.kind.dir(), p.name));
         }
-        let accounts: Vec<_> = names
+        let mut accounts: Vec<_> = names
             .iter()
             .map(|(a, set)| (a.clone(), newest.get(a).copied().unwrap_or(0), set.clone()))
             .collect();
+        // A new account folder with no presets yet (just signed in) is
+        // the active one too, by its folder's time. Not "default": signing
+        // out leaves the account's presets where they belong.
+        for (a, t) in newest {
+            if a != "default" && !names.contains_key(a) {
+                accounts.push((a.clone(), *t, BTreeSet::new()));
+            }
+        }
         let Some((from, to, _)) = left_behind(&accounts) else {
             return Ok(());
         };
-        let open = self.db.open_preset_alerts().await?;
-        let already = open.iter().any(|a| {
-            a.root == root
-                && a.kind == AlertKind::LeftBehind
-                && a.from_account.as_deref() == Some(from.as_str())
-                && a.to_account.as_deref() == Some(to.as_str())
-        });
-        if already {
-            return Ok(());
-        }
         let in_to = names.get(&to).cloned().unwrap_or_default();
         let ids: Vec<PresetId> = presets
             .iter()
@@ -442,6 +443,18 @@ impl Engine {
             })
             .map(|p| p.id)
             .collect();
+        // Raised once: open, or dismissed for these same presets. Only
+        // presets that weren't in it yet raise it again.
+        let earlier = self.db.preset_alerts_of(root).await?;
+        let already = earlier.iter().any(|a| {
+            a.kind == AlertKind::LeftBehind
+                && a.from_account.as_deref() == Some(from.as_str())
+                && a.to_account.as_deref() == Some(to.as_str())
+                && (a.closed_at.is_none() || ids.iter().all(|id| a.presets.contains(id)))
+        });
+        if already || ids.is_empty() {
+            return Ok(());
+        }
         self.raise_alert(
             AlertKind::LeftBehind,
             root,
@@ -1009,6 +1022,11 @@ impl Engine {
                 .await?
                 .ok_or(CoreError::PresetNotFound)?;
             let root = roots.get(&p.key.root).ok_or(CoreError::PresetNotFound)?;
+            // Writing into a vanished (uninstalled, unplugged) folder
+            // would make a stray copy of it.
+            if root.gone_since.is_some() || !root.path.join("user").is_dir() {
+                return Err(CoreError::PresetFolderGone(root.path.clone()));
+            }
             let versions = self.db.preset_versions(preset).await?;
             let v = match version {
                 Some(id) => versions.into_iter().find(|v| v.id == id),
@@ -1043,6 +1061,7 @@ impl Engine {
         let now = now_ms();
         let mut written = Vec::new();
         let mut undo = RestoreUndo::default();
+        let restored: HashSet<PresetId> = plan.iter().map(|x| x.0.id).collect();
         for (p, root, v, account, json) in plan {
             let bytes = store.get(&v.json_hash).map_err(io_err(store.dir()))?;
             let meta = parse_preset(&bytes).ok_or(CoreError::PresetInvalid("stored version"))?;
@@ -1088,7 +1107,7 @@ impl Engine {
             });
             written.push(json);
         }
-        self.close_restored_alerts(now).await?;
+        self.close_restored_alerts(&restored, now).await?;
         let _ = self.events.send(EngineEvent::PresetsChanged);
         Ok(RestoreOutcome { written, undo })
     }
@@ -1136,9 +1155,17 @@ impl Engine {
 
     /// Closes alerts a restore settled: deleted presets all back, and
     /// left-behind presets all present in the new account.
-    async fn close_restored_alerts(&self, now: i64) -> Result<()> {
+    async fn close_restored_alerts(&self, restored: &HashSet<PresetId>, now: i64) -> Result<()> {
         self.close_settled_alerts(now).await?;
         for a in self.db.open_preset_alerts().await? {
+            // Deleted presets put back, here or (on another computer) in
+            // the slicer's active account: settled.
+            if a.kind == AlertKind::Deleted {
+                if a.presets.iter().all(|id| restored.contains(id)) {
+                    self.db.close_preset_alert(a.id, now).await?;
+                }
+                continue;
+            }
             let (AlertKind::LeftBehind, Some(to)) = (a.kind, a.to_account.as_deref()) else {
                 continue;
             };
@@ -1171,6 +1198,21 @@ impl Engine {
     /// created them.
     pub async fn undo_preset_restore(&self, undo: RestoreUndo) -> Result<()> {
         let _pass = self.presets.pass.lock().await;
+        // Like a restore, nothing is written while the slicer runs.
+        let running = self.running_slicers();
+        if !running.is_empty() {
+            let roots = self.db.preset_roots().await?;
+            for e in &undo.entries {
+                let Some(p) = self.db.preset(e.preset).await? else {
+                    continue;
+                };
+                if let Some(r) = roots.iter().find(|r| r.id == p.key.root)
+                    && running.contains(&r.slicer)
+                {
+                    return Err(CoreError::SlicerRunning(r.slicer));
+                }
+            }
+        }
         let store = self.blob_store();
         let now = now_ms();
         let mut trashed = Vec::new();

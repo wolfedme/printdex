@@ -2199,7 +2199,6 @@ impl App {
             EngineEvent::PrintersChanged => {
                 Task::batch([self.load_printers_page(), self.check_newly_due()])
             }
-            // The Presets page comes with #290; until then nothing shows them.
             EngineEvent::PresetsChanged => self.presets_changed(),
             EngineEvent::PresetAlert(a) => self.on_presets(crate::presets_ui::Pm::Alerted(a)),
             // Badges, stars and the Favourites count follow the queue.

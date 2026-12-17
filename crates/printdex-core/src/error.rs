@@ -95,6 +95,10 @@ pub enum CoreError {
     /// says what, for the log).
     #[error("can't restore this preset: {0}")]
     PresetInvalid(&'static str),
+    /// The preset's config folder is gone (uninstalled, unplugged):
+    /// restoring would make a stray copy of it.
+    #[error("the slicer folder {} is gone", .0.display())]
+    PresetFolderGone(std::path::PathBuf),
     /// The database was last used by a newer Printdex (it has migrations
     /// this build doesn't know). Nothing was changed.
     #[error("the database at {} is from a newer Printdex", .0.display())]

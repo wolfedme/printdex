@@ -1375,6 +1375,7 @@ presets-empty-body = Printdex keeps a history of your own Bambu Studio and OrcaS
 presets-empty-action = Open Settings › Presets
 presets-no-match-title = No presets match
 presets-no-match-body = Try another filter or search.
+presets-error-folder-gone = The slicer folder { $path } is gone. Reinstall the slicer or plug its drive back in, then restore.
 presets-error-not-found = That preset version is no longer in the history.
 presets-error-invalid = Printdex can't restore this preset: its { $what } isn't safe to write.
 presets-add-folder-title = Choose a slicer config folder

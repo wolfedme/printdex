@@ -614,6 +614,20 @@ impl Db {
         .collect()
     }
 
+    /// Every alert of a config folder, closed ones too.
+    pub async fn preset_alerts_of(&self, root: PresetRootId) -> Result<Vec<AlertRow>> {
+        sqlx::query(
+            "SELECT id, kind, root_id, from_account, to_account, presets, raised_at, closed_at
+             FROM preset_alerts WHERE root_id = ? ORDER BY raised_at, id",
+        )
+        .bind(root)
+        .fetch_all(self.writer())
+        .await?
+        .iter()
+        .map(alert_from)
+        .collect()
+    }
+
     pub async fn close_preset_alert(&self, id: PresetAlertId, now: i64) -> Result<()> {
         sqlx::query("UPDATE preset_alerts SET closed_at = ? WHERE id = ? AND closed_at IS NULL")
             .bind(now)

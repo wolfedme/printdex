@@ -268,6 +268,71 @@ async fn account_switch_opens_left_behind() {
 }
 
 #[tokio::test]
+async fn dismissed_left_behind_stays_dismissed() {
+    let fx = fx().await;
+    for n in ["A", "B"] {
+        let f = write_preset(
+            &fx.orca(),
+            "1509812367",
+            "filament",
+            n,
+            &preset_json(n, ""),
+            None,
+        );
+        set_mtime(&f, 3600);
+    }
+    fx.engine.capture_presets().await.unwrap();
+    write_preset(
+        &fx.orca(),
+        "6b89c630-39bb-42cb-a1f0-476bef493c06",
+        "filament",
+        "A",
+        &preset_json("A", ""),
+        None,
+    );
+    fx.engine.capture_presets().await.unwrap();
+    let a = fx.engine.preset_alerts().await.unwrap().remove(0);
+    fx.engine.dismiss_preset_alert(a.id).await.unwrap();
+    fx.engine.capture_presets().await.unwrap();
+    assert!(
+        fx.engine.preset_alerts().await.unwrap().is_empty(),
+        "the same presets don't raise it again"
+    );
+}
+
+#[tokio::test]
+async fn empty_new_account_folder_opens_left_behind() {
+    let fx = fx().await;
+    for n in ["A", "B"] {
+        let f = write_preset(
+            &fx.orca(),
+            "1509812367",
+            "filament",
+            n,
+            &preset_json(n, ""),
+            None,
+        );
+        set_mtime(&f, 3600);
+    }
+    fx.engine.capture_presets().await.unwrap();
+    // Signing in to OrcaCloud makes a new, empty account folder.
+    fs::create_dir_all(
+        fx.orca()
+            .join("user/6b89c630-39bb-42cb-a1f0-476bef493c06/filament"),
+    )
+    .unwrap();
+    fx.engine.capture_presets().await.unwrap();
+    let alerts = fx.engine.preset_alerts().await.unwrap();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0].kind, AlertKind::LeftBehind);
+    assert_eq!(alerts[0].presets.len(), 2);
+    assert_eq!(
+        alerts[0].to_account.as_deref(),
+        Some("6b89c630-39bb-42cb-a1f0-476bef493c06")
+    );
+}
+
+#[tokio::test]
 async fn removed_config_folder_marks_root_gone_not_deleted() {
     let fx = fx().await;
     for n in ["A", "B", "C"] {
@@ -637,6 +702,68 @@ mod restore {
     }
 
     #[tokio::test]
+    async fn undo_refused_while_slicer_runs() {
+        let fx = fx().await;
+        let file = write_preset(
+            &fx.bambu(),
+            "123",
+            "filament",
+            "A",
+            &preset_json("A", ""),
+            None,
+        );
+        fx.engine.capture_presets().await.unwrap();
+        fs::write(&file, preset_json("A", r#","x":"2""#)).unwrap();
+        set_mtime(&file, 0);
+        fx.engine.capture_presets().await.unwrap();
+        let id = all(&fx.engine).await[0].id;
+        let first = fx.engine.preset_history(id).await.unwrap()[0].id;
+        let out = fx
+            .engine
+            .restore_preset_version(first, RestoreTarget::Original)
+            .await
+            .unwrap();
+        fx.engine.set_preset_env(PresetEnv {
+            home: Some(fx.home()),
+            appdata: None,
+            os: Os::Linux,
+            running: Some(BTreeSet::from([Slicer::BambuStudio])),
+        });
+        let err = fx.engine.undo_preset_restore(out.undo).await.unwrap_err();
+        assert!(
+            matches!(err, CoreError::SlicerRunning(Slicer::BambuStudio)),
+            "{err:?}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), preset_json("A", ""));
+    }
+
+    #[tokio::test]
+    async fn restore_into_a_gone_folder_is_refused() {
+        let fx = fx().await;
+        let file = write_preset(
+            &fx.bambu(),
+            "123",
+            "filament",
+            "A",
+            &preset_json("A", ""),
+            None,
+        );
+        fx.engine.capture_presets().await.unwrap();
+        fs::remove_dir_all(fx.bambu().join("user")).unwrap();
+        fx.engine.capture_presets().await.unwrap();
+        let id = all(&fx.engine).await[0].id;
+        let v = fx.engine.preset_history(id).await.unwrap()[0].id;
+        let err = fx
+            .engine
+            .restore_preset_version(v, RestoreTarget::Original)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::PresetFolderGone(_)), "{err:?}");
+        assert!(!file.exists());
+        assert!(!fx.bambu().join("user").exists(), "not recreated");
+    }
+
+    #[tokio::test]
     async fn odd_names_round_trip() {
         let fx = fx().await;
         let rel = "PLA @Bambu Lab X1C 0.4 nozzle (2)";
@@ -733,6 +860,54 @@ mod new_computer {
             .unwrap();
         assert!(fx.bambu().join("user/222/filament/A.json").exists());
         assert!(!fx.bambu().join("user/111").exists());
+    }
+
+    #[tokio::test]
+    async fn restore_all_into_another_account_closes_the_alert() {
+        let fx = fx().await;
+        for n in ["A", "B", "C"] {
+            write_preset(
+                &fx.bambu(),
+                "1234",
+                "filament",
+                n,
+                &preset_json(n, ""),
+                None,
+            );
+        }
+        fx.engine.capture_presets().await.unwrap();
+        fs::remove_dir_all(fx.home()).unwrap();
+        let home2 = fx.dir.path().join("home2");
+        let bambu2 = home2.join(".config/BambuStudio");
+        fs::create_dir_all(bambu2.join("user/default")).unwrap();
+        fx.engine.set_preset_env(env(home2));
+        fx.engine.capture_presets().await.unwrap();
+        let alert = fx
+            .engine
+            .preset_alerts()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.kind == AlertKind::Deleted)
+            .expect("the moved presets show as deleted");
+        fx.engine
+            .restore_deleted(
+                alert.presets.clone(),
+                printdex_core::presets_api::RestoreTarget::Original,
+            )
+            .await
+            .unwrap();
+        assert!(bambu2.join("user/default/filament/B.json").exists());
+        fx.engine.capture_presets().await.unwrap();
+        assert!(
+            fx.engine
+                .preset_alerts()
+                .await
+                .unwrap()
+                .iter()
+                .all(|a| a.id != alert.id),
+            "restored elsewhere still settles the alert"
+        );
     }
 
     #[tokio::test]

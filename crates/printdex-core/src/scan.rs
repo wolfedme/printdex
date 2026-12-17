@@ -442,6 +442,7 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
         CoreError::SlicerRunning(s) => CoreError::SlicerRunning(*s),
         CoreError::PresetNotFound => CoreError::PresetNotFound,
         CoreError::PresetInvalid(w) => CoreError::PresetInvalid(w),
+        CoreError::PresetFolderGone(p) => CoreError::PresetFolderGone(p.clone()),
         CoreError::LibraryNameInvalid => CoreError::LibraryNameInvalid,
         CoreError::TagInvalid => CoreError::TagInvalid,
         CoreError::CollectionNameInvalid => CoreError::CollectionNameInvalid,
