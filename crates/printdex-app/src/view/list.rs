@@ -2,7 +2,7 @@
 
 use iced::widget::{Space, column, container, mouse_area, row, scrollable, text};
 use iced::{Alignment, Element, Length};
-use printdex_core::{ModelHit, ThumbTarget, format_number};
+use printdex_core::{ModelHit, ModelId, ThumbTarget, format_number};
 
 use super::preview::{Look, preview};
 use super::widgets::date;
@@ -10,7 +10,8 @@ use crate::app::{App, GRID_PAD_X, GRID_PAD_Y, GridViewport, Message, grid_id};
 use crate::format::{group, parent_path};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
-use crate::list::{HEADER_HEIGHT, ROW_HEIGHT, visible_rows};
+use crate::list::{HEADER_HEIGHT, ROW_HEIGHT};
+use crate::sections::LayoutRow;
 use crate::theme::{self, Palette};
 
 const THUMB_COLUMN: f32 = 64.0;
@@ -21,16 +22,46 @@ const ADDED_COLUMN: f32 = super::queue_popover::ACTIONS_WIDTH;
 const STATUS_COLUMN: f32 = 200.0;
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
-    let hits = &app.search.hits;
+    let layout = app.layout();
     let vp = app.grid_viewport();
-    let visible = visible_rows(vp.offset, vp.height, hits.len());
+    let visible = layout.visible(vp.offset, vp.height);
 
-    let mut rows = column![Space::new().height(visible.start as f32 * ROW_HEIGHT)];
-    for hit in hits.get(visible.clone()).unwrap_or_default() {
-        rows = rows.push(list_row(app, p, hit));
+    let mut rows = column![Space::new().height(layout.top(visible.start))];
+    for (n, r) in layout
+        .rows()
+        .get(visible.clone())
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        // The space before a later section (the first row's is in the
+        // spacer above).
+        let gap = layout.gap_before(visible.start + n);
+        if n > 0 && gap > 0.0 {
+            rows = rows.push(Space::new().height(gap));
+        }
+        match r {
+            LayoutRow::Heading(s) => {
+                if let Some(section) = app.search.sections.get(*s) {
+                    let folded = app.folded.contains(&section.key);
+                    rows = rows.push(
+                        container(super::section_heading::view(app, p, section, folded))
+                            .padding([0.0, theme::S5]),
+                    );
+                }
+            }
+            LayoutRow::Items { items, .. } => {
+                for i in items.clone() {
+                    match (app.search.card(i), app.search.id(i)) {
+                        (Some(hit), _) => rows = rows.push(list_row(app, p, hit)),
+                        (None, Some(id)) => rows = rows.push(placeholder_row(app, p, id)),
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
     }
-    rows =
-        rows.push(Space::new().height(hits.len().saturating_sub(visible.end) as f32 * ROW_HEIGHT));
+    rows = rows.push(Space::new().height(layout.height() - layout.top(visible.end)));
 
     let header = container(
         row![
@@ -183,6 +214,44 @@ fn list_row<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message
 
     // One mouse area handles both: a button inside would take the press,
     // and the double click would never arrive.
+    mouse_area(column![cell, super::widgets::hairline(p)])
+        .on_press(Message::Select(id))
+        .on_double_click(Message::OpenModel(id))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .on_enter(Message::Hover(Some(id)))
+        .on_exit(Message::Hover(None))
+        .into()
+}
+
+/// A row whose facts are still being read: its thumbnail only.
+fn placeholder_row<'a>(app: &'a App, p: Palette, id: ModelId) -> Element<'a, Message> {
+    let picking = !app.files.picked.is_empty();
+    let (wash, ring) = if picking {
+        (
+            f32::from(u8::from(app.picked(id))),
+            f32::from(u8::from(app.selected == Some(id))),
+        )
+    } else {
+        (app.motion.selection(id, app.selected), 0.0)
+    };
+    let hovered = app.hovered == Some(id);
+    let well = container(preview(
+        app,
+        p,
+        ThumbTarget::Model(id),
+        Look::still(40.0 - 2.0 * theme::S2, 32.0 - 2.0 * theme::S2),
+    ))
+    .padding(theme::S2)
+    .width(40)
+    .height(32)
+    .style(move |_| p.material_well(printdex_render::Material::Unknown));
+    let cell = container(row![container(well).width(THUMB_COLUMN - theme::S5)])
+        .height(ROW_HEIGHT - 1.0)
+        .width(Length::Fill)
+        .padding([0.0, theme::S5])
+        .align_y(Alignment::Center)
+        .clip(true)
+        .style(move |_| p.list_row_look(wash, ring, hovered));
     mouse_area(column![cell, super::widgets::hairline(p)])
         .on_press(Message::Select(id))
         .on_double_click(Message::OpenModel(id))

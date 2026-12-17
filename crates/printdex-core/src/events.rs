@@ -74,6 +74,11 @@ pub enum EngineEvent {
     PrintersChanged,
     /// The print queue or a favourite changed.
     QueueChanged,
+    /// Slicer preset history changed (new versions, deletions, folders).
+    PresetsChanged,
+    /// Something happened to slicer presets the user should look at
+    /// (sent once, when the alert opens).
+    PresetAlert(crate::db::presets::AlertRow),
     /// A missing model was forgotten.
     ModelForgotten(ModelId),
     /// A file action (rename, move, trash) finished or was undone.

@@ -1,11 +1,13 @@
 //! Groups scanned files into models (v1 design §6).
 //!
 //! A model is either a folder (with all printable parts and assets in its
-//! subtree) or a single printable file. A folder model that would hold a
-//! 3MF project file is not made: each part in it becomes a single-file
-//! model instead (Max, 2026-12-02). Single-file models take in files in
-//! the same folder with the same name and another extension (`a.3mf` and
-//! `a.stl` are one part in two formats). The rule:
+//! subtree) or a single printable file. Single-file models take in files
+//! in the same folder with the same name and another extension (`a.3mf`
+//! and `a.stl` are one part in two formats). Each 3MF project file is its
+//! own single-file model, also inside a folder model: there it takes its
+//! same-name companions with it, and every other printable stays in the
+//! folder model with the folder's covers and READMEs (Max, 2026-12-03). The
+//! rule:
 //!
 //! ```text
 //! "printable dir" = a directory that directly contains ≥1 printable file
@@ -24,13 +26,16 @@
 //!           Folder model rooted at dir (whole subtree)  (*)
 //!   else (P empty):
 //!       if C non-empty and every child in C is a part folder:
-//!           Folder model rooted at dir (whole subtree)
+//!           Folder model rooted at dir (whole subtree)  (*)
 //!       else:
 //!           visit each child in C
 //! ```
 //!
-//! (*) unless the subtree holds a 3MF: then single-file models for all its
-//! printables, merged by folder and name.
+//! (*) each 3MF in the subtree, with the files beside it that share its
+//! name, is taken out as a single-file model first. The folder model keeps
+//! the rest of the printables and every asset; with no printables left it
+//! is not made (unless a printable in it could not be read this scan, so
+//! the folder model stays as it was).
 //!
 //! Non-printable files outside any folder model are ignored.
 
@@ -251,12 +256,10 @@ fn visit<'a>(
         collect(node, &mut parts, &mut assets);
         parts.sort_unstable();
         assets.sort_unstable();
-        if parts
-            .iter()
-            .any(|&i| format_of(files, i) == Some(PrintableFormat::ThreeMf))
-        {
-            // Project files are the models, not the folder.
-            single_files(&parts, files, out);
+        let (projects, parts) = split_projects(&parts, files);
+        single_files(&projects, files, out);
+        if parts.is_empty() && !hides_printables(node) {
+            // Only project files: they are the models, not the folder.
             return;
         }
         // The folder's path is the start of each of its files' paths.
@@ -287,6 +290,39 @@ fn visit<'a>(
             visit(child, &join(path, name), false, files, out);
         }
     }
+}
+
+/// Splits a folder model's parts into its project files (each 3MF, with
+/// the files in the same folder that share its name, ignoring case) and the
+/// rest. Both keep the input order.
+fn split_projects(parts: &[usize], files: &[FileEntry]) -> (Vec<usize>, Vec<usize>) {
+    let key = |i: usize| {
+        files.get(i).map(|f| {
+            let (dir, name) = f.rel_path.rsplit_once('/').unwrap_or(("", &f.rel_path));
+            (dir, stem(name).to_lowercase())
+        })
+    };
+    let projects: std::collections::HashSet<_> = parts
+        .iter()
+        .filter(|&&i| format_of(files, i) == Some(PrintableFormat::ThreeMf))
+        .filter_map(|&i| key(i))
+        .collect();
+    if projects.is_empty() {
+        return (Vec::new(), parts.to_vec());
+    }
+    parts
+        .iter()
+        .copied()
+        .partition(|&i| key(i).is_some_and(|k| projects.contains(&k)))
+}
+
+/// Whether the subtree holds a printable that could not be read this scan.
+fn hides_printables(node: &DirNode<'_>) -> bool {
+    node.phantom_printable
+        || node
+            .children
+            .values()
+            .any(|c| (c.opaque && c.has_printables) || hides_printables(c))
 }
 
 fn format_of(files: &[FileEntry], i: usize) -> Option<PrintableFormat> {
@@ -456,20 +492,74 @@ mod tests {
     }
 
     #[test]
-    fn project_files_are_models_not_their_folder() {
+    fn project_file_leaves_the_rest_as_folder_model() {
+        let f = entries(&["Box/a.3mf", "Box/a.stl", "Box/b.stl", "Box/cover.jpg"]);
+        assert_eq!(
+            summary(&group_models(&f)),
+            [
+                ("Box", "Box", Folder, 1, 1),
+                ("Box/a.3mf", "a", SingleFile, 2, 0),
+            ]
+        );
+        let g = group_models(&f);
+        assert_eq!(g[0].parts, [2]);
+        assert_eq!(g[0].assets, [3]);
+    }
+
+    #[test]
+    fn project_files_leave_parts_and_subfolders_in_folder_model() {
         let f = entries(&[
             "Benchy/benchy.3mf",
             "Benchy/Benchy.stl",
             "Benchy/flag.stl",
             "Benchy/photo.jpg",
+            "Benchy/plate 2.3MF",
+            "Benchy/stls/benchy.stl",
             "Benchy/stls/hull.stl",
         ]);
         assert_eq!(
             summary(&group_models(&f)),
             [
+                // A same-name file in another folder is not a companion.
+                ("Benchy", "Benchy", Folder, 3, 1),
                 ("Benchy/benchy.3mf", "benchy", SingleFile, 2, 0),
-                ("Benchy/flag.stl", "flag", SingleFile, 1, 0),
-                ("Benchy/stls/hull.stl", "hull", SingleFile, 1, 0),
+                ("Benchy/plate 2.3MF", "plate 2", SingleFile, 1, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn folder_of_only_project_files_is_no_folder_model() {
+        let f = entries(&[
+            "Orc/orc.3mf",
+            "Orc/orc.stl",
+            "Orc/cover.jpg",
+            "Orc/3mf/orc v2.3mf",
+        ]);
+        assert_eq!(
+            summary(&group_models(&f)),
+            [
+                ("Orc/3mf/orc v2.3mf", "orc v2", SingleFile, 1, 0),
+                ("Orc/orc.3mf", "orc", SingleFile, 2, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn unreadable_part_keeps_folder_model_beside_project() {
+        // Box/b.stl cannot be stat'ed this time.
+        let some = entries(&["Box/a.3mf", "Box/cover.jpg"]);
+        let opaque = [Opaque {
+            rel_path: "Box/b.stl".into(),
+            is_file: true,
+            had_printables: true,
+        }];
+        let g = group_models_with(&some, &opaque);
+        assert_eq!(
+            summary(&g),
+            [
+                ("Box", "Box", Folder, 0, 1),
+                ("Box/a.3mf", "a", SingleFile, 1, 0),
             ]
         );
     }

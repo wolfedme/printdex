@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use printdex_core::events::EngineEvent;
 use printdex_core::fs::{ChaosFs, Fs, RealFs};
 use printdex_core::{
-    ChangeMode, Engine, Material, PrintableFormat, Scope, SearchFilter, SortOrder,
+    ChangeMode, Engine, Grouping, Material, PrintableFormat, Scope, SearchFilter, SortOrder,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
@@ -56,10 +56,15 @@ pub struct BenchReport {
     /// 95th percentile of a whole word plus the start of another, in µs.
     #[serde(default)]
     pub search_specific_p95_us: u64,
-    /// Slowest filter chip on a blank search, as the app runs it: a page
-    /// of [`CHIP_LIMIT`] results plus the count, in ms.
+    /// Slowest filter chip on a blank search, as the app runs it: every
+    /// match as ids plus the first [`CARD_PAGE`] cards, in ms.
     #[serde(default)]
     pub chip_ms: u64,
+    /// A blank search in folder sections, as the overview runs it at All:
+    /// every match as ids with sections plus the first [`CARD_PAGE`]
+    /// cards, in ms.
+    #[serde(default)]
+    pub grouped_ms: u64,
     /// From starting the monitor to the end of its start-up scans, in ms
     /// (0 when the idle phase was skipped).
     #[serde(default)]
@@ -80,8 +85,23 @@ pub struct BenchOptions {
 /// Results per search, like a UI result page.
 const SEARCH_LIMIT: u32 = 100;
 
-/// Results per filter chip search: the app's first load.
-const CHIP_LIMIT: u32 = 5_000;
+/// Cards the app reads with a result: one page (`search::PAGE` there).
+const CARD_PAGE: usize = 100;
+
+/// A search as the app runs it: every match as ids, then the first page
+/// of cards.
+async fn app_search(
+    engine: &Engine,
+    filter: &SearchFilter,
+    grouping: Grouping,
+) -> anyhow::Result<()> {
+    let refs = engine
+        .search_refs(&Scope::All, "", filter, SortOrder::Name, grouping)
+        .await?;
+    let ids: Vec<_> = refs.refs.iter().take(CARD_PAGE).map(|r| r.id).collect();
+    engine.hits(&ids).await?;
+    Ok(())
+}
 
 /// Scans `library` twice into a fresh temporary database, rescans one
 /// model folder, reopens the engine, runs `queries` prefix searches (2–5
@@ -186,12 +206,12 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
     let mut chip_ms = 0;
     for filter in &chips {
         let t = Instant::now();
-        engine
-            .search_in(&Scope::All, "", filter, SortOrder::Name, CHIP_LIMIT)
-            .await?;
-        engine.count(&Scope::All, "", filter).await?;
+        app_search(&engine, filter, Grouping::Flat).await?;
         chip_ms = chip_ms.max(ms(t));
     }
+    let t = Instant::now();
+    app_search(&engine, &SearchFilter::default(), Grouping::Folder).await?;
+    let grouped_ms = ms(t);
 
     let (idle_cpu_pct, settle_ms) = if opts.idle.is_zero() {
         (0.0, 0)
@@ -218,6 +238,7 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
         search_broad_p95_us: percentile(&broad, 0.95),
         search_specific_p95_us: percentile(&specific, 0.95),
         chip_ms,
+        grouped_ms,
         settle_ms,
     })
 }

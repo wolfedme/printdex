@@ -514,7 +514,7 @@ pub fn many_text(added: u32, asked: u32) -> String {
 impl App {
     /// Whether `id` is starred, as far as the screen knows.
     fn is_favourite(&self, id: ModelId) -> bool {
-        if let Some(h) = self.search.hits.iter().find(|h| h.id == id) {
+        if let Some(h) = self.search.card_of(id) {
             return h.favourite;
         }
         match &self.org.data {
@@ -527,11 +527,10 @@ impl App {
     /// results (a picked model not among them counts as unstarred).
     pub fn picked_all_favourite(&self) -> bool {
         let picked = &self.files.picked;
-        let starred = self
-            .search
-            .hits
+        // Cards not read yet count as unstarred.
+        let starred = picked
             .iter()
-            .filter(|h| h.favourite && picked.contains(&h.id))
+            .filter(|&&id| self.search.card_of(id).is_some_and(|h| h.favourite))
             .count();
         !picked.is_empty() && starred == picked.len()
     }
@@ -573,16 +572,13 @@ impl App {
         {
             return page.item.as_ref().map(|i| i.place);
         }
-        self.search
-            .hits
-            .iter()
-            .find(|h| h.id == id)
-            .and_then(|h| h.queue_place)
+        self.search.card_of(id).and_then(|h| h.queue_place)
     }
 
     /// Shows the star at once; the engine's change confirms it.
     fn show_favourite(&mut self, ids: &[ModelId], on: bool) {
-        for h in self.search.hits.iter_mut().filter(|h| ids.contains(&h.id)) {
+        let set: std::collections::HashSet<&ModelId> = ids.iter().collect();
+        for h in self.search.cards_mut().filter(|h| set.contains(&h.id)) {
             h.favourite = on;
         }
         if let Some((m, d)) = &mut self.org.data
@@ -2040,9 +2036,9 @@ mod tests {
             Some(Message::Queue(Qu::ToggleFavourite(m))) if m == id
         ));
         let _ = a.update(Qu::Key(QKey::Favourite).into());
-        assert!(a.search.hits[0].favourite, "the star shows at once");
+        assert!(a.search.cards()[0].favourite, "the star shows at once");
         let _ = a.update(Qu::Key(QKey::Favourite).into());
-        assert!(!a.search.hits[0].favourite);
+        assert!(!a.search.cards()[0].favourite);
         // On the model page (no form) it stars the open model.
         let mut a = app();
         let id = model_open(&mut a);
@@ -2560,10 +2556,10 @@ mod tests {
         let id = h.id;
         deliver(&mut a, vec![h]);
         let _ = a.update(Qu::ToggleFavourite(id).into());
-        assert!(a.search.hits[0].favourite);
+        assert!(a.search.cards()[0].favourite);
         let e = Arc::new(CoreError::TextTooLong);
         let _ = a.update(Qu::FavouriteFailed(vec![id], Some(false), e).into());
-        assert!(!a.search.hits[0].favourite, "the star goes back");
+        assert!(!a.search.cards()[0].favourite, "the star goes back");
     }
 
     #[test]
@@ -2579,13 +2575,16 @@ mod tests {
         let _ = a.update(Message::Select(ids[0]));
         let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
         let _ = a.update(Qu::FavouritePicked.into());
-        assert!(a.search.hits.iter().all(|h| h.favourite), "shown at once");
+        assert!(
+            a.search.cards().iter().all(|h| h.favourite),
+            "shown at once"
+        );
         let e = Arc::new(CoreError::TextTooLong);
         let _ = a.update(Qu::FavouriteFailed(ids, None, e).into());
         // Not forced off: the results are read again and say what's true.
-        assert!(a.search.hits[0].favourite, "not guessed");
+        assert!(a.search.cards()[0].favourite, "not guessed");
         deliver(&mut a, vec![starred, plain]);
-        let stars: Vec<bool> = a.search.hits.iter().map(|h| h.favourite).collect();
+        let stars: Vec<bool> = a.search.cards().iter().map(|h| h.favourite).collect();
         assert_eq!(stars, [true, false]);
     }
 
@@ -2982,7 +2981,7 @@ mod tests {
             Some(Message::Queue(Qu::FavouritePicked))
         ));
         let _ = a.update(Qu::Key(QKey::Favourite).into());
-        let starred: Vec<bool> = a.search.hits.iter().map(|h| h.favourite).collect();
+        let starred: Vec<bool> = a.search.cards().iter().map(|h| h.favourite).collect();
         assert_eq!(starred, [true, true, false]);
     }
 

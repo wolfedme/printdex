@@ -440,6 +440,63 @@ async fn bad_batch_keeps_cursor() {
     assert_eq!(fx.a.notes("dragon").await, "B's notes");
 }
 
+/// A batch carrying a value no install would write (notes past the
+/// database's limit) still applies, bounded, instead of failing the
+/// model (#208).
+#[tokio::test]
+async fn oversized_synced_notes_are_clipped_not_refused() {
+    use printdex_core::sync::log;
+    let fx = OwnCopies::new("").await;
+    let db = fx.b.model("dragon").await;
+    fx.b.engine.set_notes(db, "short").await.unwrap();
+    fx.b.engine.log_attempt(db, &attempt("ok")).await.unwrap();
+    fx.b.sync().await;
+    let mut batches: Vec<PathBuf> = walk(&fx.space_dir())
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "chg"))
+        .filter(|p| {
+            p.to_string_lossy()
+                .contains(&fx.b.engine.install_id().to_string())
+        })
+        .collect();
+    batches.sort();
+    let newest = batches.last().unwrap().clone();
+    let mut batch = log::decode(&fs::read(&newest).unwrap(), None).unwrap();
+    let huge = "n".repeat(3 * 1024 * 1024);
+    let mut hit = 0;
+    for r in &mut batch.records {
+        match &r.key {
+            printdex_core::sync::Key::Model {
+                field: log::ModelField::Notes,
+                ..
+            } => {
+                r.value = serde_json::json!(huge);
+                hit += 1;
+            }
+            printdex_core::sync::Key::Attempt {
+                field: log::AttemptField::DurationMin,
+                ..
+            } => {
+                r.value = serde_json::json!(u32::MAX);
+                hit += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(hit, 2, "the batch holds the notes and the duration");
+    fs::write(&newest, log::encode(&batch, None).unwrap()).unwrap();
+    fx.a.sync().await;
+    let notes = fx.a.notes("dragon").await;
+    assert_eq!(notes.len(), printdex_core::model_data::TEXT_MAX_BYTES);
+    let da = fx.a.model("dragon").await;
+    let d = fx.a.engine.model_data(da).await.unwrap().unwrap();
+    assert_eq!(d.attempts.len(), 1, "the print still arrives");
+    assert_eq!(d.attempts[0].duration_min, None);
+    // Nothing to publish back: the clipped value is what A stored.
+    let queued = fx.a.engine.sync_queued().await.unwrap();
+    assert_eq!(queued, 0);
+}
+
 #[tokio::test]
 async fn steady_state_cheap() {
     let fx = OwnCopies::new("").await;

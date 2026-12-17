@@ -10,23 +10,11 @@ use crate::theme::{self, Palette};
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     let s = &app.search;
-    let models = if s.capped() {
-        t_args(
-            "status-models-capped",
-            &[
-                ("shown", Arg::str(group(s.hits.len() as u64))),
-                ("total", Arg::str(group(s.total))),
-            ],
-        )
-    } else {
-        t_args(
-            "status-models",
-            &[
-                ("count", Arg::count(s.total)),
-                ("n", Arg::str(group(s.total))),
-            ],
-        )
-    };
+    let n = s.len() as u64;
+    let models = t_args(
+        "status-models",
+        &[("count", Arg::count(n)), ("n", Arg::str(group(n)))],
+    );
     let libs = app.libraries.len() as u64;
     let libraries = t_args(
         "status-libraries",

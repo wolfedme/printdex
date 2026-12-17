@@ -11,12 +11,14 @@ mod grid;
 mod list;
 mod model;
 mod organize;
+mod presets;
 mod preview;
 mod printers;
 mod prints;
 mod queue;
 mod queue_popover;
 mod restore;
+mod section_heading;
 pub mod settings;
 mod sidebar;
 mod statusbar;
@@ -25,7 +27,7 @@ mod titlebar;
 mod toolbar;
 mod viewer;
 mod whats_new;
-mod widgets;
+pub(crate) mod widgets;
 
 pub use anim::Indicator;
 pub(crate) use model::part_groups;
@@ -76,6 +78,7 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         Screen::Settings => settings::view(app, p),
         Screen::Filament => filament::view(app, p),
         Screen::Printers => printers::view(app, p),
+        Screen::Presets => presets::view(app, p),
         Screen::Queue => queue::view(app, p),
         Screen::Library => library(app, p),
     };
@@ -125,9 +128,9 @@ fn library(app: &App, p: Palette) -> Element<'_, Message> {
     let filtered = !app.search.query.text.trim().is_empty() || !app.chips.is_empty();
     content = content.push(if no_library {
         empty::no_library(app, p)
-    } else if app.search.loaded && app.search.hits.is_empty() && filtered {
+    } else if app.search.loaded && app.search.is_empty() && filtered {
         empty::no_results(p, &app.search.query.text, !app.chips.is_empty())
-    } else if app.search.loaded && app.search.hits.is_empty() && app.scans.is_empty() {
+    } else if app.search.loaded && app.search.is_empty() && app.scans.is_empty() {
         empty::empty_scope(p, &app.search.query.scope)
     } else if app.settings.view == ViewMode::List {
         list::view(app, p)

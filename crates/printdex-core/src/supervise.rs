@@ -42,6 +42,8 @@ pub enum TaskName {
     BackupScheduler,
     /// Syncs on changes and on a timer.
     Sync,
+    /// Captures slicer presets on changes and on a timer.
+    PresetWatch,
 }
 
 /// Wait before the restart after a task's 1st, 2nd, and any later panic.

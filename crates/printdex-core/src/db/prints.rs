@@ -426,6 +426,18 @@ impl Db {
         Ok(true)
     }
 
+    /// Every stored photo file, by its rows (for the display-copy sweep).
+    pub(crate) async fn photo_files(&self) -> Result<Vec<std::path::PathBuf>> {
+        let rows: Vec<(AttemptId, String)> =
+            sqlx::query_as("SELECT attempt_id, file_name FROM attempt_photos")
+                .fetch_all(self.reader())
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(a, f)| self.photo_dir().join(a.to_string()).join(f))
+            .collect())
+    }
+
     /// Deletes an attempt. Returns its model and the photo files to remove.
     pub async fn delete_attempt(&self, id: AttemptId) -> Result<(ModelId, Vec<PhotoRef>)> {
         let mut tx = self.begin_write().await?;
