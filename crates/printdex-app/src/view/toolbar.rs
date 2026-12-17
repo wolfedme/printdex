@@ -210,6 +210,44 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         rescan.into()
     };
 
+    // The queue drawer: "Queue · 5", lit while open.
+    let drawer_on = settings.queue_drawer;
+    let mut drawer_label = row![icons::icon(
+        Icon::List,
+        theme::ICON,
+        if drawer_on { p.t.accent_ink } else { p.n.ink_2 }
+    )]
+    .spacing(theme::ICON_GAP)
+    .align_y(Alignment::Center);
+    if !compact {
+        drawer_label = drawer_label.push(
+            text(t_args(
+                "drawer-button",
+                &[("n", Arg::str(group(app.org.lists.queue)))],
+            ))
+            .size(theme::SIZE_BODY),
+        );
+    }
+    let drawer = widgets::with_tip(
+        p,
+        button(drawer_label)
+            .height(theme::CONTROL_HEIGHT)
+            .padding([8.0, if compact { theme::S4 } else { theme::S5 }])
+            .style(move |_, status| {
+                if drawer_on {
+                    p.segment(true, status)
+                } else {
+                    p.button_secondary(status)
+                }
+            })
+            .on_press(crate::drawer::DrawerMsg::Show(!drawer_on).into()),
+        t(if drawer_on {
+            "drawer-button-hide"
+        } else {
+            "drawer-button-show"
+        }),
+    );
+
     container(
         row![
             left,
@@ -225,6 +263,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                 move |view| Message::SettingsChanged(Settings { view, ..settings }),
             ),
             rescan,
+            drawer,
         ]
         .spacing(theme::S5)
         .align_y(Alignment::Center),

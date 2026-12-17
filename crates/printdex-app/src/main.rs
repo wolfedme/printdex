@@ -16,6 +16,7 @@ mod app;
 mod apps;
 mod backup_ui;
 mod chrome;
+mod drawer;
 mod filament_ui;
 mod files;
 mod filters;

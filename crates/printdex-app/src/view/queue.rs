@@ -253,7 +253,13 @@ fn in_order<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
 }
 
 /// The material well with the model's preview.
-fn thumb<'a>(app: &App, p: Palette, item: &QueueItem, w: f32, h: f32) -> Element<'a, Message> {
+pub(super) fn thumb<'a>(
+    app: &App,
+    p: Palette,
+    item: &QueueItem,
+    w: f32,
+    h: f32,
+) -> Element<'a, Message> {
     let material = item.hit.preview_material;
     container(preview(
         app,
@@ -294,7 +300,7 @@ fn number<'a>(p: Palette, item: &QueueItem) -> Option<Element<'a, Message>> {
 }
 
 /// Offline or missing, in slate with its icon and word.
-fn reach_badge<'a>(p: Palette, item: &QueueItem) -> Option<Element<'a, Message>> {
+pub(super) fn reach_badge<'a>(p: Palette, item: &QueueItem) -> Option<Element<'a, Message>> {
     if files_ok(item) {
         return None;
     }
@@ -576,7 +582,7 @@ fn material_cell<'a>(p: Palette, item: &QueueItem) -> Element<'a, Message> {
     }
 }
 
-fn time_text(item: &QueueItem) -> String {
+pub(super) fn time_text(item: &QueueItem) -> String {
     item.minutes_per_print
         .map_or_else(|| t("queue-time-unknown"), format_duration)
 }

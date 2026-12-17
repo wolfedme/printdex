@@ -77,6 +77,8 @@ pub struct Settings {
     pub sort: SortOrder,
     /// The print queue page's In order / By material switch.
     pub queue_sort: QueueSort,
+    /// The print queue drawer shows beside the library.
+    pub queue_drawer: bool,
     pub translucency: Translucency,
     /// Draw Printdex's own title bar instead of the system one.
     pub own_title_bar: bool,
@@ -103,6 +105,7 @@ impl Default for Settings {
             view: ViewMode::default(),
             sort: SortOrder::default(),
             queue_sort: QueueSort::default(),
+            queue_drawer: false,
             translucency: Translucency::default(),
             own_title_bar: OWN_TITLE_BAR_DEFAULT,
             reduce_motion: false,
@@ -294,6 +297,9 @@ impl Settings {
         if let Some(v) = table.get("reduce-motion").and_then(toml::Value::as_bool) {
             s.reduce_motion = v;
         }
+        if let Some(v) = table.get("queue-drawer").and_then(toml::Value::as_bool) {
+            s.queue_drawer = v;
+        }
         if let Some(v) = table.get("group-by-folder").and_then(toml::Value::as_bool) {
             s.group_by_folder = v;
         }
@@ -325,6 +331,7 @@ impl Settings {
         t.insert("view".into(), view_key(self.view).into());
         t.insert("sort".into(), sort_key(self.sort).into());
         t.insert("queue-sort".into(), self.queue_sort.key().into());
+        t.insert("queue-drawer".into(), self.queue_drawer.into());
         t.insert(
             "translucency".into(),
             translucency_key(self.translucency).into(),
@@ -458,6 +465,7 @@ mod tests {
             view: ViewMode::List,
             sort: SortOrder::RecentlyAdded,
             queue_sort: QueueSort::ByMaterial,
+            queue_drawer: true,
             translucency: Translucency::Off,
             own_title_bar: !OWN_TITLE_BAR_DEFAULT,
             reduce_motion: true,

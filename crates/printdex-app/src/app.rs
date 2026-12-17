@@ -926,7 +926,9 @@ impl App {
 
     /// Grid layout for the current window width.
     pub fn metrics(&self) -> GridMetrics {
-        GridMetrics::for_width(self.window.width - theme::SIDEBAR_WIDTH - 2.0 * GRID_PAD_X)
+        GridMetrics::for_width(
+            self.window.width - theme::SIDEBAR_WIDTH - self.drawer_width() - 2.0 * GRID_PAD_X,
+        )
     }
 
     /// Whether the content area is narrow enough for compact chrome.
@@ -984,11 +986,18 @@ impl App {
         let before = Seen::of(self);
         let task = self.handle(message);
         Seen::of(self).cue_changes(&before, &mut self.motion);
+        // Back on the library with the drawer: the queue may have changed
+        // while another screen showed.
+        let drawer = if self.drawer_shown() && before.screen != Screen::Library {
+            self.load_board()
+        } else {
+            Task::none()
+        };
         self.request_thumbnails();
         let viewer = self.sync_viewer();
         let photos = self.request_photos();
         let cards = self.request_cards();
-        Task::batch([task, viewer, photos, cards])
+        Task::batch([task, viewer, photos, cards, drawer])
     }
 
     /// Loads the selected part into the 3D preview, or closes the preview
@@ -1032,11 +1041,17 @@ impl App {
             },
             Screen::Settings | Screen::Filament | Screen::Printers | Screen::Presets => Vec::new(),
             Screen::Queue => self.queue_thumbnails(),
-            Screen::Library => self
-                .visible_items()
-                .filter_map(|i| self.search.id(i))
-                .map(ThumbTarget::Model)
-                .collect(),
+            Screen::Library => {
+                let mut out: Vec<ThumbTarget> = self
+                    .visible_items()
+                    .filter_map(|i| self.search.id(i))
+                    .map(ThumbTarget::Model)
+                    .collect();
+                if self.drawer_shown() {
+                    out.extend(self.drawer_thumbnails());
+                }
+                out
+            }
         }
     }
 
@@ -1130,6 +1145,12 @@ impl App {
                     self.load_printers_page(),
                     // The sidebar dot shows open preset alerts.
                     self.load_presets_page(),
+                    // The drawer, when it was left open.
+                    if self.drawer_shown() {
+                        self.load_board()
+                    } else {
+                        Task::none()
+                    },
                 ])
             }
             Message::Prints(Pr::OpenLog) if self.screen == Screen::Queue => {
@@ -1416,6 +1437,8 @@ impl App {
                 self.motion.pressed(id, std::time::Instant::now());
                 self.click_select(id);
                 self.set_selected(Some(id));
+                // With the drawer open, the press may become a drag.
+                self.card_pressed(id);
                 Task::none()
             }
             Message::Hover(id) => {
@@ -1548,6 +1571,7 @@ impl App {
                 self.filter_menu = false;
                 Task::none()
             }
+            Message::Escape if self.cancel_card_drag() => Task::none(),
             Message::Escape => {
                 if self.search.query.text.is_empty() {
                     self.set_selected(None);
@@ -2239,7 +2263,7 @@ impl App {
                 }
                 let ticket = self.search.refresh();
                 // Its entry went with it.
-                let board = if self.screen == Screen::Queue {
+                let board = if self.screen == Screen::Queue || self.drawer_shown() {
                     self.load_board()
                 } else {
                     Task::none()
@@ -2267,6 +2291,7 @@ impl App {
                 let page = match self.screen {
                     Screen::Model(id) => self.load_page_entry(id),
                     Screen::Queue => self.load_board(),
+                    Screen::Library if self.drawer_shown() => self.load_board(),
                     _ => Task::none(),
                 };
                 Task::batch([
@@ -2615,6 +2640,14 @@ impl App {
                 event::listen_with(crate::queue_ui::drag_event)
                     .with(d.token)
                     .map(|(token, p)| crate::queue_ui::PageMsg::DragPointer(token, p).into()),
+            );
+        }
+        // A card pressed with the drawer open: follow the pointer.
+        if let Some(c) = &self.queue.drawer.card {
+            subs.push(
+                event::listen_with(crate::drawer::card_event)
+                    .with(c.token)
+                    .map(|(token, p)| crate::drawer::DrawerMsg::Card(token, p).into()),
             );
         }
         // Restore waits for the slicer to close: check while the page shows.

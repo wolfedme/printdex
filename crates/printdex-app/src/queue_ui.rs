@@ -37,6 +37,8 @@ pub struct QueueUi {
     /// Edits of a popover closed by a click outside it: opening that
     /// model's popover again picks them up (Cancel and Esc discard).
     draft: Option<(ModelId, QueueOptions)>,
+    /// The side drawer on the library (#224).
+    pub drawer: crate::drawer::Drawer,
 }
 
 /// The open model's place in the queue, as last read.
@@ -456,6 +458,8 @@ pub enum Qu {
     HideToast(u64),
     /// The queue page.
     Page(PageMsg),
+    /// The side drawer on the library.
+    Drawer(crate::drawer::DrawerMsg),
 }
 
 impl From<Qu> for Message {
@@ -736,7 +740,7 @@ impl App {
         Task::batch([queue, parts])
     }
 
-    fn run_step(&self, step: Step, after: After) -> Task<Message> {
+    pub(crate) fn run_step(&self, step: Step, after: After) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
@@ -947,6 +951,7 @@ impl App {
             }
             Qu::Pop(msg) => self.on_popover(msg),
             Qu::Page(msg) => self.on_board(msg),
+            Qu::Drawer(msg) => self.on_drawer(msg),
         }
     }
 
