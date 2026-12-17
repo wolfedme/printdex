@@ -47,6 +47,7 @@ fn print(at: i64, spools: Vec<SpoolUse>) -> NewAttempt {
         parts: vec![],
         spools,
         queue_count: false,
+        sliced_from: None,
     }
 }
 
@@ -366,7 +367,7 @@ async fn prefill_matches_colour() {
     let t = e.save_filament(&teal).await.unwrap();
     let black = e.add_spools(f, 1).await.unwrap()[0].id;
     e.add_spools(t, 1).await.unwrap();
-    let rows = e.usage_prefill(m, &[]).await.unwrap();
+    let rows = e.usage_prefill(m, &[], None).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].grams, 84);
     assert_eq!(rows[0].spool, Some(black));
@@ -374,7 +375,7 @@ async fn prefill_matches_colour() {
     assert_eq!(rows[1].spool, None, "no white PLA in the drawer");
     // Only the printed parts count.
     assert!(
-        e.usage_prefill(m, &["other.stl".into()])
+        e.usage_prefill(m, &["other.stl".into()], None)
             .await
             .unwrap()
             .is_empty()

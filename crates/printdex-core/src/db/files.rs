@@ -7,7 +7,7 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 use crate::db::Db;
 use crate::error::Result;
 use crate::grouping::ModelKind;
-use crate::identity::{Arrival, Candidate, Key, match_absorbed, match_moves};
+use crate::identity::{Arrival, Candidate, Key, match_absorbed, match_moves_with};
 use crate::ids::{AssetId, LibraryId, ModelId, PartId, Uuid};
 use crate::model_data::Material;
 use crate::scan::{ApplyStats, Moved, ScanWrite};
@@ -34,6 +34,8 @@ pub struct KnownFile {
     /// Fingerprint hash the 3MF material was read at.
     pub material_fp: Option<u64>,
     pub is_part: bool,
+    /// An asset row of kind `sliced` (a sliced file attached to a model).
+    pub sliced: bool,
     /// Seen by the last scan that reached it (`missing_since IS NULL`).
     pub present: bool,
     /// The part's or the asset's id (`is_part` says which).
@@ -107,6 +109,13 @@ struct NewAsset<'a> {
     rel_path: &'a str,
     size: i64,
     mtime_ns: i64,
+    /// [`asset_kind`].
+    kind: &'static str,
+}
+
+/// The stored `assets.kind` of a sliced file or a plain one.
+fn asset_kind(sliced: bool) -> &'static str {
+    if sliced { "sliced" } else { "file" }
 }
 
 /// One planned change to an existing row.
@@ -132,6 +141,7 @@ enum Update<'a> {
         model: ModelId,
         size: i64,
         mtime_ns: i64,
+        kind: &'static str,
     },
 }
 
@@ -193,7 +203,7 @@ impl Db {
             "parts"
         );
         const ASSETS: [&str; 2] = paged!(
-            "rel_path, size, mtime_ns, missing_since, id, model_id",
+            "rel_path, size, mtime_ns, missing_since, id, model_id, kind",
             "assets"
         );
         let mut out = Vec::new();
@@ -213,12 +223,14 @@ impl Db {
                     } else {
                         (None, None, None)
                     };
+                    let sliced = !is_part && r.try_get::<&str, _>("kind")? == "sliced";
                     out.push(KnownFile {
                         rel_path: r.try_get("rel_path")?,
                         size: super::size_from_db(r.try_get("size")?),
                         mtime_ns: r.try_get("mtime_ns")?,
                         present: r.try_get::<Option<i64>, _>("missing_since")?.is_none(),
                         is_part,
+                        sliced,
                         id: r.try_get("id")?,
                         model_id: r.try_get("model_id")?,
                         fp_hash,
@@ -421,7 +433,7 @@ impl Db {
                     .collect(),
             })
             .collect();
-        let moves = match_moves(&arrivals, &candidates);
+        let moves = match_moves_with(&arrivals, &candidates, write.file_to_folder);
         let taken: HashSet<usize> = moves.values().copied().collect();
         let absorbed = match_absorbed(&arrivals, &candidates, &taken);
         let mut moved_to: HashMap<usize, &KnownModel> = moves
@@ -605,17 +617,20 @@ impl Db {
                 }
             }
 
-            for &i in &group.assets {
+            let assets = group.assets.iter().map(|&i| (i, false));
+            for (i, sliced) in assets.chain(group.sliced.iter().map(|&i| (i, true))) {
                 let Some(file) = write.files.get(i) else {
                     continue;
                 };
                 let size = super::size_to_db(file.size);
+                let kind = asset_kind(sliced);
                 match assets_by_path.get(file.rel_path.as_str()) {
                     Some(row) => {
                         seen_assets.insert(row.id);
                         let changed = row.model_id != model_id
                             || row.size != file.size
                             || row.mtime_ns != file.mtime_ns
+                            || row.sliced != sliced
                             || !row.present;
                         if changed {
                             updates.push(Update::Asset {
@@ -623,6 +638,7 @@ impl Db {
                                 model: model_id,
                                 size,
                                 mtime_ns: file.mtime_ns,
+                                kind,
                             });
                         }
                     }
@@ -632,6 +648,7 @@ impl Db {
                         rel_path: &file.rel_path,
                         size,
                         mtime_ns: file.mtime_ns,
+                        kind,
                     }),
                 }
             }
@@ -708,7 +725,7 @@ impl Db {
         for chunk in new_assets.chunks(ROWS_PER_STATEMENT) {
             let mut q = QueryBuilder::new(
                 "INSERT INTO assets (id, model_id, library_id, rel_path, size, mtime_ns,
-                                     created_at, updated_at) ",
+                                     kind, created_at, updated_at) ",
             );
             q.push_values(chunk, |mut b, a| {
                 b.push_bind(a.id)
@@ -717,6 +734,7 @@ impl Db {
                     .push_bind(a.rel_path)
                     .push_bind(a.size)
                     .push_bind(a.mtime_ns)
+                    .push_bind(a.kind)
                     .push_bind(now)
                     .push_bind(now);
             });
@@ -743,6 +761,15 @@ impl Db {
         if !superseded.is_empty() {
             let ids: Vec<ModelId> = superseded.into_iter().collect();
             self.drop_superseded(&ids).await?;
+        }
+        // Cached sliced reads of files now gone or moved. One statement,
+        // only when a file went missing or a row changed.
+        if !missing_parts.is_empty() || !missing_assets.is_empty() || !updates.is_empty() {
+            // The cache can be rebuilt, so a failed prune is not a failed scan.
+            if let Err(e) = self.prune_sliced_cache(lib).await {
+                tracing::warn!(error = %e, "pruning the sliced cache failed");
+            }
+            self.note_statements(1);
         }
         // Parts a file operation left unfilled (it failed before its own
         // fill; one that stopped the app is filled on the next open): one
@@ -848,14 +875,16 @@ async fn update_row(conn: &mut SqliteConnection, update: &Update<'_>, now: i64) 
             model,
             size,
             mtime_ns,
+            kind,
         } => {
             sqlx::query!(
-                "UPDATE assets SET model_id = ?, size = ?, mtime_ns = ?, missing_since = NULL,
-                                           updated_at = ?
+                "UPDATE assets SET model_id = ?, size = ?, mtime_ns = ?, kind = ?,
+                                           missing_since = NULL, updated_at = ?
                          WHERE id = ?",
                 model,
                 size,
                 mtime_ns,
+                kind,
                 now,
                 id
             )
@@ -955,21 +984,23 @@ async fn update_batch(conn: &mut SqliteConnection, chunk: &[Update<'_>], now: i6
                 model,
                 size,
                 mtime_ns,
-            } => Some((id, model, size, mtime_ns)),
+                kind,
+            } => Some((id, model, size, mtime_ns, kind)),
             _ => None,
         })
         .collect();
     if !assets.is_empty() {
-        let mut q = QueryBuilder::new("WITH v(id, model_id, size, mtime_ns) AS (");
-        q.push_values(&assets, |mut b, (id, model, size, mtime_ns)| {
+        let mut q = QueryBuilder::new("WITH v(id, model_id, size, mtime_ns, kind) AS (");
+        q.push_values(&assets, |mut b, (id, model, size, mtime_ns, kind)| {
             b.push_bind(*id)
                 .push_bind(*model)
                 .push_bind(*size)
-                .push_bind(*mtime_ns);
+                .push_bind(*mtime_ns)
+                .push_bind(*kind);
         });
         q.push(
             ") UPDATE assets SET model_id = v.model_id, size = v.size, mtime_ns = v.mtime_ns,
-                                 missing_since = NULL, updated_at = ",
+                                 kind = v.kind, missing_since = NULL, updated_at = ",
         );
         q.push_bind(now);
         q.push(" FROM v WHERE assets.id = v.id");

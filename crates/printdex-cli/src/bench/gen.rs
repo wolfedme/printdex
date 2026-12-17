@@ -36,6 +36,9 @@ pub struct GenReport {
     pub model_dirs: u64,
     pub parts: u64,
     pub assets: u64,
+    /// Sliced files written next to models (one per [`SLICED_EVERY`] model
+    /// folders). They attach to their model and are not parts.
+    pub sliced: u64,
     pub bytes: u64,
     /// Name vocabulary used, sorted.
     pub words: Vec<String>,
@@ -131,6 +134,10 @@ pub fn generate(root: &Path, spec: &GenSpec) -> std::io::Result<GenReport> {
         }
         let model_dir = format!("{category}/{name}");
         report.model_dirs += 1;
+        if report.model_dirs.is_multiple_of(SLICED_EVERY) {
+            report.bytes += write_sliced(root, &model_dir, &name, report.sliced)?;
+            report.sliced += 1;
+        }
 
         // A project folder: one 3MF and maybe an STL of the same stem.
         if rng.f32() < PROJECT_SHARE {
@@ -175,6 +182,37 @@ pub fn generate(root: &Path, spec: &GenSpec) -> std::io::Result<GenReport> {
     report.models = group_models(&walked.files).len() as u64;
     report.words = words_used.into_iter().collect();
     Ok(report)
+}
+
+/// One model folder in this many gets a sliced file beside its parts.
+const SLICED_EVERY: u64 = 10;
+
+/// Real slicer output from the reader's fixtures: Bambu Studio G-code, a
+/// `.gcode.3mf` and OrcaSlicer G-code, written in turn.
+const SLICED_FIXTURES: [(&str, &[u8]); 3] = [
+    (
+        "gcode",
+        include_bytes!("../../../printdex-mesh/tests/fixtures/sliced/bambu.gcode"),
+    ),
+    (
+        "gcode.3mf",
+        include_bytes!("../../../printdex-mesh/tests/fixtures/sliced/two_plates.gcode.3mf"),
+    ),
+    (
+        "gcode",
+        include_bytes!("../../../printdex-mesh/tests/fixtures/sliced/orca.gcode"),
+    ),
+];
+
+/// Writes the `n`-th sliced file into `model_dir`, named after the model.
+fn write_sliced(root: &Path, model_dir: &str, name: &str, n: u64) -> std::io::Result<u64> {
+    let (ext, bytes) = SLICED_FIXTURES
+        .iter()
+        .cycle()
+        .nth(usize::try_from(n).unwrap_or(0))
+        .copied()
+        .unwrap_or(("gcode", b""));
+    write(root, &format!("{model_dir}/{name}_PLA_0.2mm.{ext}"), bytes)
 }
 
 /// Share of model folders that are project folders (a 3MF), tuned so 3MFs
@@ -270,5 +308,14 @@ mod tests {
             .count() as f64;
         let share = threemf / report.parts as f64;
         assert!((0.06..0.14).contains(&share), "3MF share {share}");
+
+        // Sliced files sit beside models: counted, attached, never parts.
+        assert_eq!(report.sliced, report.model_dirs / SLICED_EVERY);
+        let sliced = walked
+            .files
+            .iter()
+            .filter(|f| f.rel_path.to_ascii_lowercase().contains("_pla_0.2mm."))
+            .count() as u64;
+        assert_eq!(sliced, report.sliced);
     }
 }

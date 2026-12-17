@@ -4,7 +4,8 @@
 //! Layout: `printdex.db` (from `VACUUM INTO`), `photos/`, and each extra
 //! settings file by its name. The backup settings travel inside the
 //! database (its `backup_*` tables, never secrets). Caches, logs, locks and
-//! credentials are never included.
+//! credentials are never included. The sliced-settings cache table is
+//! emptied in the staged copy (`clear_local_caches`).
 
 use std::path::Path;
 
@@ -75,6 +76,22 @@ fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
         return Ok(());
     }
     std::fs::copy(from, to).map(|_| ()).map_err(io(from))
+}
+
+/// Empties the local-only cache tables in the staged database copy at `db`
+/// (the live database is untouched), then vacuums so the pages go too.
+pub(crate) async fn clear_local_caches(db: &Path) -> Result<()> {
+    use sqlx::Connection;
+    use sqlx::sqlite::SqliteConnectOptions;
+    // `filename` takes the path as is; a `sqlite://` URL would misread `?`, `#`, `%`.
+    let mut c =
+        sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(db)).await?;
+    sqlx::query("DELETE FROM sliced_cache")
+        .execute(&mut c)
+        .await?;
+    sqlx::query("VACUUM").execute(&mut c).await?;
+    c.close().await?;
+    Ok(())
 }
 
 impl Db {

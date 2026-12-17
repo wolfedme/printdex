@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id as \"id!: AttemptId\", printed_at, result, settings, duration_min, notes, parts,\n                  updated_at\n           FROM attempts WHERE model_id = ? ORDER BY printed_at, id",
+  "query": "SELECT id as \"id!: AttemptId\", printed_at, result, settings, duration_min, notes, parts,\n                  updated_at, sliced_from\n           FROM attempts WHERE model_id = ? ORDER BY printed_at, id",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "updated_at"
           }
         }
+      },
+      {
+        "name": "sliced_from",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "sliced_from"
+          }
+        }
       }
     ],
     "parameters": {
@@ -103,8 +114,9 @@
       true,
       false,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "4b46e757d41f25f619af77d5f4954811b5365a11c23ed05794e4402df60a650f"
+  "hash": "e2832b51f3d08c489bfba3ec9f86dd428b5fcbaeb34f5893de328cf0cfadc235"
 }

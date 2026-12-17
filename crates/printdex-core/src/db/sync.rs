@@ -420,6 +420,31 @@ impl Db {
         Ok(())
     }
 
+    /// Ids of merged fake sliced models (`merged = 1`, set by the sliced
+    /// merge) that still hold published fields of their own, with the
+    /// local model their winner stands for: (alias, winner, model). An
+    /// ordinary alias left with fields (a run cut off between `set_alias`
+    /// and `merge_ids`) is not one of them.
+    pub(crate) async fn alias_leftovers(&self, space: i64) -> Result<Vec<(Uuid, Uuid, ModelId)>> {
+        let rows = sqlx::query(
+            "SELECT a.sync_id, w.sync_id, w.model_id FROM sync_models a
+             JOIN sync_models w ON w.space = a.space AND w.lib_sync_id = a.lib_sync_id
+               AND w.sync_id = a.alias_of AND w.alias_of IS NULL AND w.model_id IS NOT NULL
+             WHERE a.space = ? AND a.merged = 1
+               AND a.alias_of IS NOT NULL AND a.alias_of != a.sync_id
+               AND EXISTS (SELECT 1 FROM sync_fields f WHERE f.space = a.space
+                           AND f.model = a.sync_id)
+             ORDER BY a.sync_id",
+        )
+        .bind(space)
+        .fetch_all(self.writer())
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect())
+    }
+
     /// Sync ids (not aliases) whose model isn't on this computer.
     pub(crate) async fn parked(&self, space: i64) -> Result<Vec<(Uuid, Uuid)>> {
         let rows = sqlx::query(

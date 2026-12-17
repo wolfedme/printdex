@@ -4,8 +4,8 @@ use super::focus::button;
 use iced::widget::{Space, column, container, image, row, scrollable, stack, text};
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 use printdex_core::{
-    Detail, ModelDetail, ModelKind, PartInfo, PrintableFormat, ThumbFailure, ThumbTarget,
-    format_number,
+    AssetInfo, Detail, ModelDetail, ModelKind, PartInfo, PrintableFormat, ThumbFailure,
+    ThumbTarget, format_number,
 };
 
 use super::organize;
@@ -471,9 +471,29 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         main = main.push(e);
     }
 
-    if !d.assets.is_empty() {
+    let (others, sliced) = split_assets(&d.assets);
+    if !sliced.is_empty() {
+        let now = crate::format::now_ms();
         let mut files = column![].spacing(0);
-        for (i, a) in d.assets.iter().enumerate() {
+        for (i, a) in sliced.iter().enumerate() {
+            if i > 0 {
+                files = files.push(widgets::hairline(p));
+            }
+            files = files.push(sliced_row(app, p, a, now));
+        }
+        main = main.push(
+            column![
+                widgets::section(p, t("model-sliced-files"), None),
+                container(files)
+                    .padding([theme::S2, theme::S5])
+                    .style(move |_| p.pane(false, false)),
+            ]
+            .spacing(theme::S4),
+        );
+    }
+    if !others.is_empty() {
+        let mut files = column![].spacing(0);
+        for (i, a) in others.iter().enumerate() {
             if i > 0 {
                 files = files.push(widgets::hairline(p));
             }
@@ -766,6 +786,108 @@ fn tile<'a>(
     .style(move |_, _| p.bare())
     .radius(theme::RADIUS_PANE)
     .on_press(Message::SelectPart(shown))
+    .into()
+}
+
+/// A model's files other than parts: the plain ones, then the sliced
+/// ones (newest first, so the one to print comes first).
+pub(crate) fn split_assets(assets: &[AssetInfo]) -> (Vec<&AssetInfo>, Vec<&AssetInfo>) {
+    let (sliced, others): (Vec<_>, Vec<_>) = assets.iter().partition(|a| a.sliced);
+    let mut sliced = sliced;
+    sliced.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
+    (others, sliced)
+}
+
+/// The format pill of a sliced file: "G-code" or "Sliced 3MF".
+pub(crate) fn sliced_pill(rel: &str) -> String {
+    let gcode = rel.to_ascii_lowercase().ends_with(".gcode");
+    t(if gcode {
+        "model-sliced-gcode"
+    } else {
+        "model-sliced-3mf"
+    })
+}
+
+/// A sliced file: name, format pill, age and size, and Open in slicer
+/// with a menu for the default app and choosing the slicer.
+fn sliced_row<'a>(app: &'a App, p: Palette, a: &'a AssetInfo, now: i64) -> Element<'a, Message> {
+    let name = file_name(&a.rel_path);
+    let chosen = app.files.apps.get(PrintableFormat::ThreeMf);
+    let label = match chosen {
+        Some(c) => t_args(
+            "model-open-in",
+            &[("app", Arg::str(crate::apps::app_name(c)))],
+        ),
+        None => t("model-sliced-open"),
+    };
+    let enabled = app.model_path(&a.rel_path).is_some();
+    let rel = a.rel_path.clone();
+    let main = button(text(label).size(theme::SIZE_CAPTION))
+        .padding([2.0, theme::S4])
+        .style(move |_, status| p.button_ghost(status))
+        .on_press_maybe(enabled.then(|| Message::Files(Fx::OpenSliced(rel, false))));
+    let chevron = button(icons::icon(
+        Icon::ChevronDown,
+        theme::ICON_DENSE,
+        if enabled { p.n.ink_2 } else { p.n.ink_3 },
+    ))
+    .padding([2.0, theme::S2])
+    .style(move |_, status| p.button_ghost(status))
+    .on_press_maybe(enabled.then_some(Message::Files(Fx::ToggleSlicedMenu(a.id))));
+    let menu = (app.files.sliced_menu == Some(a.id) && enabled).then(|| {
+        let p = p.faded(app.motion.appear(Cue::Menu));
+        let mut menu = column![].spacing(theme::S1);
+        if chosen.is_some() {
+            menu = menu.push(menu_item(
+                p,
+                Icon::ExternalLink,
+                t("model-open-default"),
+                Message::Files(Fx::OpenSliced(a.rel_path.clone(), true)),
+            ));
+        }
+        menu = menu.push(menu_item(
+            p,
+            Icon::App,
+            t_args(
+                "model-open-choose",
+                &[(
+                    "format",
+                    Arg::str(format_label(PrintableFormat::ThreeMf).to_owned()),
+                )],
+            ),
+            Message::Files(Fx::ChooseApp(PrintableFormat::ThreeMf)),
+        ));
+        container(menu)
+            .padding(theme::S2)
+            .width(Length::Fill)
+            .style(move |_| p.dialog())
+            .into()
+    });
+    let open = super::dropdown::dropdown(row![main, chevron].spacing(1), menu, OPEN_MENU_WIDTH)
+        .drop(app.motion.travel(Cue::Menu, DROP))
+        .on_dismiss(Message::Files(Fx::CloseOpenMenu));
+    row![
+        icons::icon(Icon::File, theme::ICON, p.n.ink_3),
+        text(name.to_owned())
+            .size(theme::SIZE_BODY)
+            .wrapping(text::Wrapping::None)
+            .width(Length::Fill),
+        text(sliced_pill(&a.rel_path))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_2),
+        text(crate::sync_ui::ago(a.mtime_ms, now))
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_3),
+        text(size(a.size))
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_3),
+        open,
+    ]
+    .spacing(theme::S4)
+    .padding([theme::S3, 0.0])
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -1128,6 +1250,39 @@ mod tests {
         ];
         // The 3MF leads; another folder is another part.
         assert_eq!(part_groups(&parts), [vec![2, 1, 0], vec![3], vec![4]]);
+    }
+
+    fn asset(rel: &str, sliced: bool, mtime_ms: i64) -> AssetInfo {
+        AssetInfo {
+            id: printdex_core::AssetId::new(),
+            rel_path: rel.into(),
+            size: 1,
+            sliced,
+            mtime_ms,
+        }
+    }
+
+    #[test]
+    fn sliced_assets_render_in_own_group() {
+        let assets = [
+            asset("K/readme.txt", false, 5),
+            asset("K/old.gcode", true, 1),
+            asset("K/new.gcode.3mf", true, 9),
+            asset("K/photo.png", false, 2),
+        ];
+        let (others, sliced) = split_assets(&assets);
+        let names = |v: &[&AssetInfo]| v.iter().map(|a| a.rel_path.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&others), ["K/readme.txt", "K/photo.png"]);
+        // Newest first.
+        assert_eq!(names(&sliced), ["K/new.gcode.3mf", "K/old.gcode"]);
+    }
+
+    #[test]
+    fn format_pill_for_sliced() {
+        assert_eq!(sliced_pill("K/a.gcode"), "G-code");
+        assert_eq!(sliced_pill("K/A.GCODE"), "G-code");
+        assert_eq!(sliced_pill("K/a.gcode.3mf"), "Sliced 3MF");
+        assert_eq!(sliced_pill("K/a.3mf"), "Sliced 3MF");
     }
 
     #[test]

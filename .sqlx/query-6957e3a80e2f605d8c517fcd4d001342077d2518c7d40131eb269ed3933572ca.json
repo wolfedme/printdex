@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO attempts (id, model_id, printed_at, result, material, settings, duration_min, notes, parts, created_at, updated_at, sliced_from)\n         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)\n         ON CONFLICT (id) DO UPDATE SET printed_at = ?3, result = ?4, material = ?5, settings = ?6,\n           duration_min = ?7, notes = ?8, parts = ?9, updated_at = ?10, sliced_from = ?11",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 11
+    },
+    "nullable": []
+  },
+  "hash": "6957e3a80e2f605d8c517fcd4d001342077d2518c7d40131eb269ed3933572ca"
+}

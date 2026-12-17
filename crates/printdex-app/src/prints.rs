@@ -11,8 +11,9 @@ use iced::Task;
 use iced::widget::{operation, text_editor};
 use printdex_core::{
     Adhesion, AttemptId, AttemptResult, CoreError, Engine, FilamentId, ModelId, PhotoId,
-    PrefillRow, QueueLine, SpoolId, Supports,
+    PrefillRow, QueueLine, SlicedChoice, SlicedSource, SpoolId, Supports,
 };
+use printdex_mesh::SlicedSettings;
 
 use crate::app::{App, Message, Screen};
 use crate::i18n::{Arg, t, t_args};
@@ -269,15 +270,32 @@ pub enum Pr {
     HideToast(u64),
     Unmark(AttemptId),
     /// Spool rows worked out from the sliced file and the drawer.
-    Prefill(Vec<PrefillRow>),
+    Prefill(Option<SlicedChoice>, Vec<PrefillRow>),
     /// The duration to start a new log with, and where it comes from.
-    DurationPrefill(Option<(u32, printdex_core::DurationSource)>),
+    DurationPrefill(
+        Option<SlicedChoice>,
+        Option<(u32, printdex_core::DurationSource)>,
+    ),
     SpoolPick(usize, SpoolId),
     SpoolGrams(usize, String),
     AddSpoolRow,
     RemoveSpoolRow(usize),
     /// Recipe editor: the filament it is printed with.
     RecipeFilament(Option<FilamentId>),
+    /// The model's sliced files, newest first, for its open log.
+    SlicedLoaded(ModelId, Vec<SlicedSource>),
+    /// A sliced file and plate to fill the log from; `None` is "None
+    /// (use recipe)".
+    PickSliced(Option<SlicedChoice>),
+    /// "Choose file…" in the Sliced file pick.
+    ChooseSlicedFile,
+    /// The file "Choose file…" picked, if any.
+    SlicedFileChosen(Option<PathBuf>),
+    /// A sliced file read, with the user's printer its printer stands for.
+    SlicedRead(
+        SlicedChoice,
+        Result<(SlicedSettings, Option<String>), Arc<CoreError>>,
+    ),
 }
 
 impl From<Pr> for Message {
@@ -410,7 +428,7 @@ impl App {
             return Task::none();
         };
         let parts = match f.mode {
-            FormMode::Log => Vec::new(),
+            FormMode::Log => f.log_parts.clone(),
             FormMode::Edit(a) => self
                 .org
                 .data_for(id)
@@ -485,7 +503,11 @@ impl App {
                         let last = data
                             .and_then(|d| d.attempts.first())
                             .and_then(|a| a.settings.printer.as_deref());
-                        LogForm::log(recipe, last)
+                        let mut f = LogForm::log(recipe, last);
+                        f.part_names = self.part_names(id);
+                        f.last_print_ms =
+                            data.and_then(|d| d.attempts.iter().map(|a| a.printed_at).max());
+                        f
                     }
                     Pr::OpenEdit(a) => {
                         let Some(a) = data.and_then(|d| d.attempts.iter().find(|x| x.id == a))
@@ -526,20 +548,18 @@ impl App {
                 self.prints.form = Some(form);
                 self.prints.form_for = Some(id);
                 self.motion.panel_opened(std::time::Instant::now());
+                // Time and spools wait for the sliced file to be picked, so
+                // they come from the same file as the settings.
                 let prefill = match (msg_is_log, self.engine.clone()) {
-                    (true, Some(engine)) => {
-                        let e2 = engine.clone();
-                        Task::batch([
-                            Task::perform(
-                                async move { engine.usage_prefill(id, &[]).await.unwrap_or_default() },
-                                |rows| Message::Prints(Pr::Prefill(rows)),
-                            ),
-                            Task::perform(
-                                async move { e2.duration_estimate(id, &[]).await.ok().flatten() },
-                                |d| Message::Prints(Pr::DurationPrefill(d)),
-                            ),
-                        ])
-                    }
+                    (true, Some(engine)) => Task::perform(
+                        async move {
+                            engine.sliced_sources(id).await.unwrap_or_else(|e| {
+                                tracing::warn!(error = %e, "could not list sliced files");
+                                Vec::new()
+                            })
+                        },
+                        move |list| Message::Prints(Pr::SlicedLoaded(id, list)),
+                    ),
                     _ => Task::none(),
                 };
                 Task::batch([self.load_printers(), focus, prefill, line])
@@ -624,6 +644,9 @@ impl App {
                     if field == Input::Duration {
                         f.duration_from = None;
                     }
+                    if let Some(touched) = LogForm::input_field(field) {
+                        f.touch(touched);
+                    }
                     f.error = None;
                 }
                 Task::none()
@@ -634,16 +657,18 @@ impl App {
                 }
                 Task::none()
             }
-            Pr::DurationPrefill(d) => {
+            Pr::DurationPrefill(choice, d) => {
                 if let Some(f) = &mut self.prints.form {
-                    f.apply_duration(d);
+                    f.apply_duration(&choice, d);
                 }
                 Task::none()
             }
-            Pr::Prefill(rows) => {
+            Pr::Prefill(choice, rows) => {
                 if let Some(f) = &mut self.prints.form {
-                    f.apply_prefill(&rows);
-                    if let Some(spool) = f.spools.iter().find_map(|r| r.spool) {
+                    f.apply_prefill(&choice, &rows);
+                    if f.choice == choice
+                        && let Some(spool) = f.spools.iter().find_map(|r| r.spool)
+                    {
                         fill_from_spool(&self.filament, f, spool);
                     }
                 }
@@ -706,15 +731,33 @@ impl App {
             Pr::Supports(s) => {
                 if let Some(f) = &mut self.prints.form {
                     f.supports = s;
+                    f.touch(Field::Supports);
                 }
                 Task::none()
             }
             Pr::Adhesion(a) => {
                 if let Some(f) = &mut self.prints.form {
                     f.adhesion = a;
+                    f.touch(Field::Adhesion);
                 }
                 Task::none()
             }
+            Pr::SlicedLoaded(id, list) => self.sliced_loaded(id, list),
+            Pr::PickSliced(choice) => self.pick_sliced(choice),
+            Pr::ChooseSlicedFile => Task::perform(
+                async {
+                    rfd::AsyncFileDialog::new()
+                        .set_title(t("form-sliced-pick-title"))
+                        .add_filter(t("form-sliced-filter"), &["gcode", "3mf"])
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                },
+                |p| Message::Prints(Pr::SlicedFileChosen(p)),
+            ),
+            Pr::SlicedFileChosen(Some(path)) => self.pick_external(path),
+            Pr::SlicedFileChosen(None) => Task::none(),
+            Pr::SlicedRead(choice, read) => self.sliced_read(choice, read),
             Pr::ToggleRequired(name) => {
                 if let Some(f) = &mut self.prints.form
                     && !f.required.remove(name)
@@ -785,7 +828,8 @@ impl App {
                 if is_image(&path) {
                     return self.update(Message::Prints(Pr::PhotosPicked(vec![path])));
                 }
-                Task::none()
+                // A sliced file dropped on an open log is its sliced file.
+                self.pick_external(path)
             }
             Pr::RemovePendingPhoto(i) => {
                 if let Some(f) = &mut self.prints.form
@@ -907,6 +951,203 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    /// The open new log of model `id`.
+    fn log_form_of(&mut self, id: ModelId) -> Option<&mut LogForm> {
+        if self.prints.form_for != Some(id) {
+            return None;
+        }
+        self.prints
+            .form
+            .as_mut()
+            .filter(|f| f.mode == FormMode::Log)
+    }
+
+    /// The open model's recipe.
+    fn open_recipe(&self) -> Option<printdex_core::Recipe> {
+        let id = self.prints.form_for?;
+        self.org.data_for(id)?.recipe.clone()
+    }
+
+    /// The model's sliced files arrived: the first time, the newest is
+    /// picked (unless a file was dropped meanwhile); a reopened draft
+    /// reads its pick again, or drops it (and what it filled) when its file
+    /// is gone, so a saved print never names a file that isn't there.
+    /// Without a pick, time and spools prefill as before.
+    fn sliced_loaded(&mut self, id: ModelId, list: Vec<SlicedSource>) -> Task<Message> {
+        let Some(f) = self.log_form_of(id) else {
+            return Task::none();
+        };
+        let first = !f.sliced_loaded;
+        f.sliced_loaded = true;
+        let pre = crate::log_form::preselect(&list, f.last_print_ms)
+            .and_then(|(i, _)| list.get(i))
+            .map(|s| SlicedChoice {
+                source: s.path.clone(),
+                plate: None,
+            });
+        // Files picked from elsewhere stay, first.
+        let outside: Vec<SlicedSource> = f
+            .sliced
+            .drain(..)
+            .filter(|s| matches!(s.path, printdex_core::SourcePath::External(_)))
+            .collect();
+        f.sliced = outside;
+        f.sliced.extend(list);
+        let pick = match (&f.choice, first) {
+            (Some(c), _) => Some(c.clone()),
+            (None, true) => pre,
+            (None, false) => None,
+        };
+        match pick {
+            Some(c) if f.sliced.iter().any(|s| s.path == c.source) => self.pick_sliced(Some(c)),
+            // Only a kept pick can be missing from the list.
+            Some(_) => self.pick_sliced(None),
+            None => self.sliced_prefill(id),
+        }
+    }
+
+    /// Picks the sliced file (and plate) to fill from, and reads it.
+    fn pick_sliced(&mut self, choice: Option<SlicedChoice>) -> Task<Message> {
+        let Some(id) = self.prints.form_for else {
+            return Task::none();
+        };
+        let recipe = self.open_recipe();
+        let engine = self.engine.clone();
+        let Some(f) = self.log_form_of(id) else {
+            return Task::none();
+        };
+        let Some(c) = choice else {
+            let before = f.log_parts.clone();
+            f.clear_sliced(recipe.as_ref());
+            let parts_changed = before != f.log_parts;
+            return self.after_sliced(id, parts_changed);
+        };
+        f.choice = Some(c.clone());
+        f.sliced_read = None;
+        f.sliced_failed = false;
+        let Some(engine) = engine else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                let read = engine.read_sliced(&c).await.map_err(Arc::new);
+                let read = match read {
+                    Ok(s) => {
+                        let printer = match s.printer.as_deref() {
+                            Some(name) => engine.slicer_printer(name).await.unwrap_or_else(|e| {
+                                tracing::debug!(error = %e, "slicer printer not matched");
+                                None
+                            }),
+                            None => None,
+                        };
+                        Ok((s, printer))
+                    }
+                    Err(e) => Err(e),
+                };
+                (c, read)
+            },
+            |(c, read)| Message::Prints(Pr::SlicedRead(c, read)),
+        )
+    }
+
+    /// A file from outside the libraries (dropped, or "Choose file…")
+    /// becomes the open log's sliced file.
+    fn pick_external(&mut self, path: PathBuf) -> Task<Message> {
+        let Some(id) = self.prints.form_for else {
+            return Task::none();
+        };
+        let Some(f) = self.log_form_of(id) else {
+            return Task::none();
+        };
+        let Some(source) = crate::log_form::external_source(path) else {
+            return Task::none();
+        };
+        let choice = SlicedChoice {
+            source: source.path.clone(),
+            plate: None,
+        };
+        if !f.sliced.iter().any(|s| s.path == source.path) {
+            f.sliced.insert(0, source);
+        }
+        self.pick_sliced(Some(choice))
+    }
+
+    /// The picked file was read: untouched fields fill from it, then time
+    /// and spools follow.
+    fn sliced_read(
+        &mut self,
+        choice: SlicedChoice,
+        read: Result<(SlicedSettings, Option<String>), Arc<CoreError>>,
+    ) -> Task<Message> {
+        let Some(id) = self.prints.form_for else {
+            return Task::none();
+        };
+        let recipe = self.open_recipe();
+        let Some(f) = self.log_form_of(id) else {
+            return Task::none();
+        };
+        // A read for an earlier pick is dropped.
+        if f.choice.as_ref() != Some(&choice) {
+            return Task::none();
+        }
+        let before = f.log_parts.clone();
+        match read {
+            Ok((s, printer)) => {
+                f.apply_sliced(&s, recipe.as_ref(), printer);
+                f.sliced_read = Some(s);
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "sliced file not read");
+                f.sliced_failed = true;
+            }
+        }
+        let parts_changed = before != f.log_parts;
+        self.after_sliced(id, parts_changed)
+    }
+
+    /// After the sliced pick changed: time and spools again, and the
+    /// queue line when the parts logged changed.
+    fn after_sliced(&self, id: ModelId, parts_changed: bool) -> Task<Message> {
+        let line = if parts_changed {
+            self.reload_queue_line()
+        } else {
+            Task::none()
+        };
+        Task::batch([self.sliced_prefill(id), line])
+    }
+
+    /// Time and spools for the open log, from its sliced pick (if any)
+    /// and the parts logged.
+    fn sliced_prefill(&self, id: ModelId) -> Task<Message> {
+        let (Some(engine), Some(f)) = (self.engine.clone(), self.prints.form.as_ref()) else {
+            return Task::none();
+        };
+        let choice = f.choice.clone();
+        let parts = f.log_parts.clone();
+        let (e2, c2, p2) = (engine.clone(), choice.clone(), parts.clone());
+        let (t1, t2) = (choice.clone(), choice.clone());
+        Task::batch([
+            Task::perform(
+                async move {
+                    engine
+                        .usage_prefill(id, &parts, choice.as_ref())
+                        .await
+                        .unwrap_or_default()
+                },
+                move |rows| Message::Prints(Pr::Prefill(t1, rows)),
+            ),
+            Task::perform(
+                async move {
+                    e2.duration_estimate(id, &p2, c2.as_ref())
+                        .await
+                        .ok()
+                        .flatten()
+                },
+                move |d| Message::Prints(Pr::DurationPrefill(t2, d)),
+            ),
+        ])
     }
 
     fn save_form(&mut self) -> Task<Message> {
@@ -1080,6 +1321,7 @@ mod tests {
             updated_at: 0,
             spools: vec![],
             queue_count: false,
+            sliced_from: None,
             from_queue: false,
         }
     }

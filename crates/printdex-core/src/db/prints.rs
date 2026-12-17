@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use crate::ids::{AttemptId, FilamentId, ModelId, PhotoId, SpoolId};
 use crate::model_data::{
     Attempt, AttemptResult, DURATION_MIN, Material, NewAttempt, PartOverride, PhotoRef,
-    PrintSettings, Recipe, RecipeNote, TEXT_MAX_BYTES,
+    PrintSettings, Recipe, RecipeNote, SlicedRef, TEXT_MAX_BYTES,
 };
 use crate::time::now_ms;
 
@@ -36,8 +36,16 @@ fn material_key(s: &PrintSettings) -> Option<String> {
     s.material.as_ref().map(crate::model_data::Material::key)
 }
 
-fn check_attempt(settings: &PrintSettings, duration: Option<u32>, notes: &str) -> Result<()> {
+fn check_attempt(
+    settings: &PrintSettings,
+    duration: Option<u32>,
+    notes: &str,
+    sliced_from: Option<&SlicedRef>,
+) -> Result<()> {
     settings.validate()?;
+    if let Some(r) = sliced_from {
+        r.validate()?;
+    }
     if let Some(d) = duration {
         DURATION_MIN.check(f64::from(d))?;
     }
@@ -87,7 +95,7 @@ pub(crate) async fn load_attempts(
 ) -> Result<Vec<Attempt>> {
     let rows = sqlx::query!(
         r#"SELECT id as "id!: AttemptId", printed_at, result, settings, duration_min, notes, parts,
-                  updated_at
+                  updated_at, sliced_from
            FROM attempts WHERE model_id = ? ORDER BY printed_at, id"#,
         id
     )
@@ -153,6 +161,10 @@ pub(crate) async fn load_attempts(
             number: u32::try_from(i + 1).unwrap_or(u32::MAX),
             updated_at: r.updated_at,
             queue_count: counted.contains(&r.id),
+            sliced_from: r
+                .sliced_from
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
             from_queue: from_queue.contains(&r.id),
         })
         .collect();
@@ -297,7 +309,12 @@ impl Db {
 
     /// Records a print of model `id`.
     pub async fn log_attempt(&self, id: ModelId, a: &NewAttempt) -> Result<AttemptId> {
-        check_attempt(&a.settings, a.duration_min, &a.notes)?;
+        check_attempt(
+            &a.settings,
+            a.duration_min,
+            &a.notes,
+            a.sliced_from.as_ref(),
+        )?;
         let mut tx = self.begin_write().await?;
         ensure_model(&mut tx, id).await?;
         let attempt = AttemptId::new();
@@ -313,6 +330,7 @@ impl Db {
                 duration_min: a.duration_min,
                 notes: &a.notes,
                 parts: &a.parts,
+                sliced_from: a.sliced_from.as_ref(),
             },
             now,
         )
@@ -326,7 +344,12 @@ impl Db {
 
     /// Saves changes to an existing attempt. Returns its model.
     pub async fn update_attempt(&self, a: &Attempt) -> Result<ModelId> {
-        check_attempt(&a.settings, a.duration_min, &a.notes)?;
+        check_attempt(
+            &a.settings,
+            a.duration_min,
+            &a.notes,
+            a.sliced_from.as_ref(),
+        )?;
         let mut tx = self.begin_write().await?;
         let model = attempt_model(&mut tx, a.id).await?;
         let now = now_ms();
@@ -341,6 +364,7 @@ impl Db {
                 duration_min: a.duration_min,
                 notes: &a.notes,
                 parts: &a.parts,
+                sliced_from: a.sliced_from.as_ref(),
             },
             now,
         )
@@ -355,7 +379,14 @@ impl Db {
     /// Writes an imported attempt when it is new or newer than the stored
     /// one. `true` when something was written.
     pub async fn import_attempt(&self, model: ModelId, a: &Attempt) -> Result<bool> {
-        if check_attempt(&a.settings, a.duration_min, &a.notes).is_err() {
+        if check_attempt(
+            &a.settings,
+            a.duration_min,
+            &a.notes,
+            a.sliced_from.as_ref(),
+        )
+        .is_err()
+        {
             return Ok(false);
         }
         let mut tx = self.begin_write().await?;
@@ -382,6 +413,7 @@ impl Db {
                 duration_min: a.duration_min,
                 notes: &a.notes,
                 parts: &a.parts,
+                sliced_from: a.sliced_from.as_ref(),
             },
             a.updated_at,
         )
@@ -393,7 +425,14 @@ impl Db {
     /// Writes an attempt that sync merged, whatever the stored one's time.
     /// `false` when the attempt belongs to another model or is invalid.
     pub(crate) async fn apply_attempt(&self, model: ModelId, a: &Attempt) -> Result<bool> {
-        if check_attempt(&a.settings, a.duration_min, &a.notes).is_err() {
+        if check_attempt(
+            &a.settings,
+            a.duration_min,
+            &a.notes,
+            a.sliced_from.as_ref(),
+        )
+        .is_err()
+        {
             return Ok(false);
         }
         let mut tx = self.begin_write().await?;
@@ -418,6 +457,7 @@ impl Db {
                 duration_min: a.duration_min,
                 notes: &a.notes,
                 parts: &a.parts,
+                sliced_from: a.sliced_from.as_ref(),
             },
             a.updated_at,
         )
@@ -608,6 +648,7 @@ struct AttemptFields<'a> {
     duration_min: Option<u32>,
     notes: &'a str,
     parts: &'a [String],
+    sliced_from: Option<&'a SlicedRef>,
 }
 
 async fn write_attempt(
@@ -622,11 +663,12 @@ async fn write_attempt(
     let settings = json(a.settings);
     let duration = a.duration_min.map(i64::from);
     let parts = json(&a.parts);
+    let sliced_from = a.sliced_from.map(json);
     sqlx::query!(
-        "INSERT INTO attempts (id, model_id, printed_at, result, material, settings, duration_min, notes, parts, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+        "INSERT INTO attempts (id, model_id, printed_at, result, material, settings, duration_min, notes, parts, created_at, updated_at, sliced_from)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)
          ON CONFLICT (id) DO UPDATE SET printed_at = ?3, result = ?4, material = ?5, settings = ?6,
-           duration_min = ?7, notes = ?8, parts = ?9, updated_at = ?10",
+           duration_min = ?7, notes = ?8, parts = ?9, updated_at = ?10, sliced_from = ?11",
         id,
         model,
         a.printed_at,
@@ -636,7 +678,8 @@ async fn write_attempt(
         duration,
         a.notes,
         parts,
-        at
+        at,
+        sliced_from
     )
     .execute(&mut *conn)
     .await?;
@@ -694,6 +737,7 @@ mod tests {
             parts: vec![],
             spools: vec![],
             queue_count: false,
+            sliced_from: None,
         }
     }
 

@@ -29,6 +29,8 @@ mod rescan;
 mod scoped_rescan;
 mod sidecar_values;
 mod sidecars;
+mod sliced;
+mod sliced_merge;
 mod supervise;
 mod sync;
 mod thumbs;

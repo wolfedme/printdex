@@ -1486,6 +1486,7 @@ impl App {
             Message::Escape
                 if self.files.dialog.is_some()
                     || self.files.open_menu
+                    || self.files.sliced_menu.is_some()
                     || self.files.material_menu
                     || self.files.tag_menu
                     || self.files.collection_menu =>
@@ -5366,6 +5367,177 @@ pub(crate) mod tests {
             "{:?}",
             f.error
         );
+    }
+
+    fn lib_source(name: &str, mtime_ms: i64) -> printdex_core::SlicedSource {
+        printdex_core::SlicedSource {
+            path: printdex_core::SourcePath::Library(LibraryId::new(), format!("bins/{name}")),
+            file_name: name.into(),
+            kind: printdex_mesh::SlicedKind::GcodeThreeMf,
+            mtime_ms,
+            info: None,
+        }
+    }
+
+    #[test]
+    fn dropping_gcode_picks_it() {
+        use printdex_core::{SlicedChoice, SourcePath};
+        let mut a = app();
+        let id = model_open(&mut a);
+        // Nothing to pick for without the form.
+        let _ = a.update(Message::Prints(Pr::FileDropped(
+            "/tmp/Benchy.gcode.3mf".into(),
+        )));
+        assert!(a.prints.form.is_none());
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::FileDropped(
+            "/tmp/Benchy.GCODE.3mf".into(),
+        )));
+        let choice = SlicedChoice {
+            source: SourcePath::External(PathBuf::from("/tmp/Benchy.GCODE.3mf")),
+            plate: None,
+        };
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.choice.as_ref(), Some(&choice));
+        assert_eq!(f.sliced.len(), 1);
+        assert!(f.photos.is_empty());
+        // Its read fills the untouched fields.
+        let read = printdex_mesh::SlicedSettings {
+            layer_mm: Some(0.16),
+            ..printdex_mesh::SlicedSettings::default()
+        };
+        let _ = a.update(Message::Prints(Pr::SlicedRead(
+            choice.clone(),
+            Ok((read.clone(), None)),
+        )));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.layer, "0.16");
+        assert!(f.from_slicer.contains(&crate::log_form::Field::Layer));
+        // Other files are neither photos nor sliced files.
+        let _ = a.update(Message::Prints(Pr::FileDropped("/tmp/model.stl".into())));
+        assert_eq!(
+            a.prints.form.as_ref().unwrap().choice.as_ref(),
+            Some(&choice)
+        );
+        // The model's own files arriving later don't undo the drop.
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(
+            id,
+            vec![lib_source("Benchy.gcode.3mf", 5)],
+        )));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.choice.as_ref(), Some(&choice));
+        assert_eq!(f.sliced.len(), 2);
+        assert_eq!(f.sliced[0].path, choice.source, "the dropped file first");
+        // A read for an earlier pick is dropped.
+        let _ = a.update(Message::Prints(Pr::SlicedRead(
+            SlicedChoice {
+                source: SourcePath::External(PathBuf::from("/tmp/old.gcode")),
+                plate: None,
+            },
+            Ok((
+                printdex_mesh::SlicedSettings {
+                    layer_mm: Some(0.28),
+                    ..read
+                },
+                None,
+            )),
+        )));
+        assert_eq!(a.prints.form.as_ref().unwrap().layer, "0.16");
+    }
+
+    #[test]
+    fn dropping_image_still_adds_photo() {
+        let mut a = app();
+        model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::FileDropped("/tmp/a.png".into())));
+        let f = a.prints.form.as_ref().unwrap();
+        assert!(f.choice.is_none(), "an image is not a sliced file");
+        assert!(f.sliced.is_empty());
+        let _ = a.update(Message::Prints(Pr::PhotosChecked(
+            vec![PathBuf::from("/tmp/a.png")],
+            None,
+        )));
+        assert_eq!(
+            a.prints.form.as_ref().unwrap().photos,
+            vec![PathBuf::from("/tmp/a.png")]
+        );
+    }
+
+    #[test]
+    fn sliced_files_preselect_and_none_restores_the_recipe() {
+        use crate::log_form::Field;
+        let mut a = app();
+        let id = model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let newest = lib_source("new.gcode.3mf", 300);
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(
+            id,
+            vec![newest.clone(), lib_source("old.gcode.3mf", 100)],
+        )));
+        let f = a.prints.form.as_ref().unwrap();
+        let choice = f.choice.clone().expect("the newest is picked");
+        assert_eq!(choice.source, newest.path);
+        let read = printdex_mesh::SlicedSettings {
+            layer_mm: Some(0.16),
+            bed_temp: Some(80),
+            material: Some("PLA".into()),
+            ..printdex_mesh::SlicedSettings::default()
+        };
+        let _ = a.update(Message::Prints(Pr::SlicedRead(choice, Ok((read, None)))));
+        let _ = a.update(Message::Prints(Pr::Input(
+            crate::prints::Input::Bed,
+            "75".into(),
+        )));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!((f.layer.as_str(), f.material.as_str()), ("0.16", "PLA"));
+        assert!(
+            !f.from_slicer.contains(&Field::Bed),
+            "typed: not the slicer's"
+        );
+        let _ = crate::view::view(&a);
+        let _ = a.update(Message::Prints(Pr::PickSliced(None)));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.layer, "0.20", "back to the recipe");
+        assert_eq!(f.material, "PETG");
+        assert_eq!(f.bed, "75", "typed stays");
+        assert!(f.choice.is_none() && f.from_slicer.is_empty());
+        let _ = crate::view::view(&a);
+    }
+
+    #[test]
+    fn reopened_draft_drops_a_pick_whose_file_is_gone() {
+        use crate::log_form::Field;
+        let mut a = app();
+        let id = model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let file = lib_source("Benchy.gcode.3mf", 300);
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(id, vec![file.clone()])));
+        let choice = a.prints.form.as_ref().unwrap().choice.clone().unwrap();
+        let read = printdex_mesh::SlicedSettings {
+            layer_mm: Some(0.16),
+            ..printdex_mesh::SlicedSettings::default()
+        };
+        let _ = a.update(Message::Prints(Pr::SlicedRead(choice, Ok((read, None)))));
+        a.prints.form.as_mut().unwrap().outcome = Some(AttemptResult::Success);
+        assert!(a.prints.close_form(), "kept as a draft");
+
+        // Its file still there: the pick stays.
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(id, vec![file.clone()])));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.choice.as_ref().map(|c| &c.source), Some(&file.path));
+        assert!(a.prints.close_form());
+
+        // Gone (moved or deleted): the pick and what it filled go too.
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(id, Vec::new())));
+        let f = a.prints.form.as_ref().unwrap();
+        assert!(f.choice.is_none(), "no stale pick");
+        assert!(f.sliced_read.is_none());
+        assert!(!f.from_slicer.contains(&Field::Layer));
+        assert_eq!(f.layer, "0.20", "back to the recipe");
+        assert_eq!(f.outcome, Some(AttemptResult::Success), "the draft stays");
     }
 
     #[test]

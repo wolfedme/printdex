@@ -107,6 +107,10 @@ model-parts-summary = { $count ->
    *[other] { $n } files
 } · { $size }
 model-other-files = Other files
+model-sliced-files = Sliced
+model-sliced-gcode = G-code
+model-sliced-3mf = Sliced 3MF
+model-sliced-open = Open in slicer
 model-details = Details
 model-detail-library = Library
 model-detail-folder = Folder
@@ -1031,6 +1035,22 @@ form-spool-short = Needs { $need } g, about { $left } g left.
 form-error-spool-grams = Type the grams used, like 84.
 form-recipe-filament = Printed with
 form-recipe-filament-none = No filament picked
+form-sliced-file = Sliced file
+form-sliced-plate = Plate
+form-sliced-choose = Choose file…
+form-sliced-none = None (use recipe)
+form-sliced-pick-title = Choose a sliced file
+form-sliced-filter = Sliced files
+form-sliced-from = from { $slicer }
+form-sliced-stale = sliced { $date }
+form-sliced-nothing = Nothing to fill in from this file
+form-sliced-unreadable = This file can’t be read right now.
+form-sliced-for = sliced for { $printer }
+form-from-slicer = from slicer
+form-recipe-says = recipe says { $value }
+form-recipe-says-field = { $field }: recipe says { $value }
+form-settings-folded-slicer = Settings from the sliced file
+form-prefilled-slicer = Filled in from the sliced file. Change what you did differently.
 filament-empty-q = empty?
 filament-weigh-sum-scale = { $g } g on scale − { $tare } g spool = { $left } g left
 filament-weigh-sum-left = { $was } g → { $left } g

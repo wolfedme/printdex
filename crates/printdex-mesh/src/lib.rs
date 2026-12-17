@@ -26,12 +26,17 @@ mod clustered;
 mod decimate;
 mod normals;
 mod obj;
+mod sliced;
 mod stl;
 mod threemf;
 
 pub use clustered::{CLUSTER_BYTES_PER_TRIANGLE, Reduced, load_stl_reduced};
 pub use decimate::{PREVIEW_TRIANGLES, decimate};
 pub use normals::{CREASE_DEGREES, PackedNormal, corner_normals, pack, unpack};
+pub use sliced::{
+    AdhesionRead, PlateInfo, SlicedKind, SlicedSettings, Slicer, SupportsRead, has_slice_info,
+    read_sliced_3mf, read_sliced_gcode, sliced_kind,
+};
 pub use threemf::{
     FilamentUse, filament as threemf_filament, filament_usage as threemf_filament_usage,
     print_seconds as threemf_print_seconds, thumbnail as threemf_thumbnail,

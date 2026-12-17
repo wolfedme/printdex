@@ -22,7 +22,7 @@ use super::log::{
 use crate::filament::{FILAMENT_TEXT_MAX_CHARS, MAX_SPOOL_G};
 use crate::model_data::{
     COLLECTION_MAX_CHARS, DURATION_MIN, PartOverride, PrintSettings, RECIPE_MAX_NOTES, RecipeNote,
-    SETTING_TEXT_MAX_BYTES, TAG_MAX_CHARS, TEXT_MAX_BYTES,
+    SETTING_TEXT_MAX_BYTES, SlicedRef, TAG_MAX_CHARS, TEXT_MAX_BYTES,
 };
 use crate::sidecar::{ATTEMPT_FUTURE_MS, clean_settings, clip, clip_to};
 
@@ -127,6 +127,16 @@ pub fn record(mut rec: Record, now: i64) -> Option<Record> {
             AttemptField::Settings => settings(v),
             AttemptField::Notes => text(v, clip),
             AttemptField::Parts => names(v),
+            AttemptField::SlicedFrom => {
+                // Clipped as a sidecar's is.
+                if let Ok(Some(mut r)) = serde_json::from_value::<Option<SlicedRef>>(v.clone()) {
+                    clip_to(&mut r.file, usize::MAX, SETTING_TEXT_MAX_BYTES);
+                    if let Some(sl) = &mut r.slicer {
+                        clip_to(sl, usize::MAX, SETTING_TEXT_MAX_BYTES);
+                    }
+                    put(v, &r);
+                }
+            }
             AttemptField::Result | AttemptField::Deleted => {}
         },
         Key::Photo { .. } => {
@@ -385,6 +395,22 @@ mod tests {
         assert_eq!(s.layer_mm, Some(0.2));
         assert_eq!(s.printer.as_deref(), Some("MK4"));
         assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn sliced_from_text_is_clipped() {
+        let v = clean(
+            attempt(AttemptField::SlicedFrom),
+            json!({ "file": "a".repeat(SETTING_TEXT_MAX_BYTES * 2), "plate": 2 }),
+        )
+        .unwrap();
+        let r: SlicedRef = serde_json::from_value(v).unwrap();
+        assert!(r.validate().is_ok());
+        assert_eq!(r.plate, Some(2));
+        assert_eq!(
+            clean(attempt(AttemptField::SlicedFrom), Value::Null).unwrap(),
+            Value::Null
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use iced::keyboard::Modifiers;
 use iced::widget::{Id, operation};
 use indexmap::IndexSet;
 use printdex_core::{
-    CoreError, LibraryId, Material, ModelId, OpKind, OpState, OpSummary, PrintableFormat,
+    AssetId, CoreError, LibraryId, Material, ModelId, OpKind, OpState, OpSummary, PrintableFormat,
 };
 
 use crate::app::{App, Message, ModelView, Screen};
@@ -71,6 +71,8 @@ pub struct FilesUi {
     pub apps: Apps,
     /// The Open button's menu.
     pub open_menu: bool,
+    /// The Open menu of one sliced file on the model page.
+    pub sliced_menu: Option<AssetId>,
     /// A short success note in the toast's place ("PETG set on 12 models").
     pub info: Option<String>,
     /// The selection bar's "Set material" menu.
@@ -107,6 +109,11 @@ pub enum Fx {
     HideToast(u64),
     ToggleOpenMenu,
     CloseOpenMenu,
+    /// Open or close a sliced file's menu.
+    ToggleSlicedMenu(AssetId),
+    /// Open a sliced file (its path in the library) in the slicer chosen
+    /// for 3MF files, or the system default app (`default`).
+    OpenSliced(String, bool),
     /// Open the current part (or all parts) with the system default app.
     OpenDefault,
     ChooseApp(PrintableFormat),
@@ -457,6 +464,7 @@ impl App {
             Fx::Cancel => {
                 self.files.dialog = None;
                 self.files.open_menu = false;
+                self.files.sliced_menu = None;
                 self.files.material_menu = false;
                 self.files.tag_menu = false;
                 self.files.collection_menu = false;
@@ -712,7 +720,25 @@ impl App {
             }
             Fx::CloseOpenMenu => {
                 self.files.open_menu = false;
+                self.files.sliced_menu = None;
                 Task::none()
+            }
+            Fx::ToggleSlicedMenu(id) => {
+                self.files.sliced_menu = (self.files.sliced_menu != Some(id)).then_some(id);
+                Task::none()
+            }
+            Fx::OpenSliced(rel, default) => {
+                self.files.sliced_menu = None;
+                let Some(path) = self.model_path(&rel) else {
+                    return Task::none();
+                };
+                // A sliced file has no format of its own to choose an app
+                // for: the slicer chosen for 3MF files opens it.
+                let app = (!default)
+                    .then(|| self.files.apps.get(PrintableFormat::ThreeMf))
+                    .flatten()
+                    .map(std::path::Path::to_path_buf);
+                open_files(app, vec![path])
             }
             Fx::OpenDefault => {
                 self.files.open_menu = false;
@@ -723,6 +749,7 @@ impl App {
             }
             Fx::ChooseApp(format) => {
                 self.files.open_menu = false;
+                self.files.sliced_menu = None;
                 Task::perform(
                     async move {
                         rfd::AsyncFileDialog::new()

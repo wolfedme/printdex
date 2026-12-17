@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id as \"id!: AssetId\", rel_path, size FROM assets\n               WHERE model_id = ? AND (missing_since IS NULL OR ?) ORDER BY rel_path",
+  "query": "SELECT id as \"id!: AssetId\", rel_path, size, kind, mtime_ns FROM assets\n               WHERE model_id = ? AND (missing_since IS NULL OR ?) ORDER BY rel_path",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,28 @@
             "name": "size"
           }
         }
+      },
+      {
+        "name": "kind",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "assets",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "mtime_ns",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "assets",
+            "name": "mtime_ns"
+          }
+        }
       }
     ],
     "parameters": {
@@ -43,8 +65,10 @@
     "nullable": [
       true,
       false,
+      false,
+      false,
       false
     ]
   },
-  "hash": "d1314510cfbc00c48b46ad2c33db73a5a1e9218688c8081e7cfc56b1d67a18ee"
+  "hash": "04f54a0a38ef6c1b58eee8e790afddec1153a90d3bcf63fc1b74ad73450979d9"
 }

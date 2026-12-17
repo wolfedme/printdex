@@ -43,6 +43,7 @@ fn print(printer: &str, hours_ago: i64, minutes: Option<u32>) -> NewAttempt {
         parts: vec![],
         spools: vec![],
         queue_count: false,
+        sliced_from: None,
     }
 }
 
@@ -219,17 +220,21 @@ async fn duration_comes_from_the_slicer_then_the_last_print() {
         .unwrap()
         .id;
     assert_eq!(
-        e.duration_estimate(m, &[]).await.unwrap(),
+        e.duration_estimate(m, &[], None).await.unwrap(),
         Some((53, DurationSource::Slicer))
     );
     // Printing only the STL: no slicer estimate, no earlier print.
     assert_eq!(
-        e.duration_estimate(m, &["b.stl".into()]).await.unwrap(),
+        e.duration_estimate(m, &["b.stl".into()], None)
+            .await
+            .unwrap(),
         None
     );
     e.log_attempt(m, &print("MK4", 1, Some(95))).await.unwrap();
     assert_eq!(
-        e.duration_estimate(m, &["b.stl".into()]).await.unwrap(),
+        e.duration_estimate(m, &["b.stl".into()], None)
+            .await
+            .unwrap(),
         Some((95, DurationSource::LastPrint))
     );
 }

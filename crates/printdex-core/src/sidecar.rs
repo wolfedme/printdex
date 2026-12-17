@@ -33,7 +33,8 @@ use crate::ids::{AttemptId, ModelId, Uuid};
 use crate::model_data::{
     Attempt, AttemptResult, BED_TEMP, CUSTOM_KEY_MAX_BYTES, CUSTOM_MAX_ENTRIES, DURATION_MIN,
     INFILL_PCT, LAYER_MM, ModelData, NOZZLE_MM, NOZZLE_TEMP, PartOverride, PrintSettings,
-    RECIPE_MAX_NOTES, Range, Recipe, RecipeNote, SETTING_TEXT_MAX_BYTES, TEXT_MAX_BYTES, WALLS,
+    RECIPE_MAX_NOTES, Range, Recipe, RecipeNote, SETTING_TEXT_MAX_BYTES, SlicedRef, TEXT_MAX_BYTES,
+    WALLS,
 };
 use crate::supervise::{RESTART_BACKOFF, TaskName, spawn_supervised};
 use crate::time::{now_ms, system_time_to_ns};
@@ -126,6 +127,9 @@ pub struct SidecarAttempt {
     pub parts: Vec<String>,
     #[serde(default)]
     pub settings: PrintSettings,
+    /// The sliced file the settings were filled from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sliced_from: Option<SlicedRef>,
 }
 
 impl SidecarFile {
@@ -164,6 +168,7 @@ impl SidecarFile {
                     notes: a.notes.clone(),
                     parts: a.parts.clone(),
                     settings: a.settings.clone(),
+                    sliced_from: a.sliced_from.clone(),
                 })
                 .collect(),
         }
@@ -355,6 +360,12 @@ pub(crate) fn sanitize_at(mut file: SidecarFile, model_key: &str, now: i64) -> S
             .filter(|d| in_range(DURATION_MIN, f64::from(*d)));
         clip(&mut a.notes);
         clean_settings(&mut a.settings);
+        if let Some(r) = &mut a.sliced_from {
+            clip_to(&mut r.file, usize::MAX, SETTING_TEXT_MAX_BYTES);
+            if let Some(sl) = &mut r.slicer {
+                clip_to(sl, usize::MAX, SETTING_TEXT_MAX_BYTES);
+            }
+        }
         attempts.push(a);
     }
     keep_newest_attempts(&mut attempts);
@@ -718,6 +729,7 @@ pub async fn import(
             updated_at: a.updated_at,
             // Import never counts the queue down.
             queue_count: false,
+            sliced_from: a.sliced_from.clone(),
             from_queue: false,
         };
         db.import_attempt(id, &attempt).await?;
@@ -1023,6 +1035,7 @@ mod tests {
             notes: String::new(),
             parts: vec![],
             settings: PrintSettings::default(),
+            sliced_from: None,
         }
     }
 
@@ -1214,6 +1227,7 @@ mod tests {
                     nozzle_mm: Some(0.4),
                     ..PrintSettings::default()
                 },
+                sliced_from: None,
             }],
         }
     }
