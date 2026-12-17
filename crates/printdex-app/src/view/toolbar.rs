@@ -355,7 +355,7 @@ pub fn header(app: &App, p: Palette) -> Element<'_, Message> {
         t_args(
             "header-match",
             &[
-                ("shown", Arg::str(group(app.search.total))),
+                ("shown", Arg::str(group(app.search.len() as u64))),
                 ("total", Arg::str(group(in_scope))),
             ],
         )

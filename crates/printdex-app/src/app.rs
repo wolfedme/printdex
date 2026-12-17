@@ -25,7 +25,7 @@ use crate::motion::{Cue, Motion};
 use crate::nav::{self, Move};
 use crate::org::{Org, OrgState};
 use crate::prints::{Pr, PrintsUi};
-use crate::search::{SEARCH_LIMIT, SearchState, Ticket};
+use crate::search::{CardPage, Found, PAGE, SearchState, Ticket};
 use crate::sections::{Layout, SECTION_GAP, SECTION_HEADING};
 use crate::settings::{Settings, ThemeMode, Translucency, ViewMode};
 use crate::theme::{self, ColorTheme, Mode, Palette, Surface};
@@ -176,6 +176,7 @@ pub enum SettingsSection {
     Storage,
     Backup,
     Sync,
+    Presets,
     About,
 }
 
@@ -189,6 +190,8 @@ pub enum Screen {
     Filament,
     /// Printers and their maintenance.
     Printers,
+    /// Slicer presets and their history.
+    Presets,
     /// The print queue page.
     Queue,
 }
@@ -328,10 +331,14 @@ pub struct App {
     pub filament: crate::filament_ui::FilamentUi,
     /// The Printers screen: maintenance, panels and the Done toast.
     pub printers: crate::printers_ui::PrintersUi,
+    /// The Presets screen and Settings › Presets.
+    pub presets: crate::presets_ui::PresetsUi,
     /// Restore wizard, library relinks and single-model restore.
     pub restore: crate::restore_ui::RestoreUi,
     /// Watches libraries for changes and offline shares while the app runs.
     pub monitor: Option<Arc<printdex_core::Monitor>>,
+    /// Keeps slicer preset history while the app runs.
+    pub preset_watch: Option<Arc<printdex_core::presets_api::PresetWatch>>,
     pub boot: Boot,
     /// Where a damaged database was set aside: shown once the engine opens,
     /// beside the stopped-task toasts, until dismissed.
@@ -442,7 +449,11 @@ impl Seen {
     fn of(app: &App) -> Seen {
         let on_library = !matches!(
             app.screen,
-            Screen::Settings | Screen::Filament | Screen::Printers | Screen::Queue
+            Screen::Settings
+                | Screen::Filament
+                | Screen::Printers
+                | Screen::Presets
+                | Screen::Queue
         );
         Seen {
             screen: app.screen,
@@ -555,6 +566,7 @@ pub(crate) fn task_stopped_text(task: TaskName, libraries: &[Library]) -> String
         }
         TaskName::BackupScheduler => t("task-backup"),
         TaskName::Sync => t("task-sync"),
+        TaskName::PresetWatch => t("task-presets"),
     };
     t_args("task-stopped", &[("task", Arg::str(label))])
 }
@@ -580,6 +592,7 @@ pub enum Message {
     /// Hide the "damaged database kept at …" note.
     DismissBootNote,
     MonitorStarted(Arc<printdex_core::Monitor>),
+    PresetWatchStarted(Arc<printdex_core::presets_api::PresetWatch>),
     Files(crate::files::Fx),
     CrashNotice(CrashUx),
     /// Hide the "stopped after repeated errors" toast of this task.
@@ -594,6 +607,8 @@ pub enum Message {
     Filament(crate::filament_ui::Fx),
     OpenFilament,
     Printers(crate::printers_ui::Px),
+    Presets(crate::presets_ui::Pm),
+    OpenPresets,
     /// Opens a web link (http or https only) in the browser.
     OpenUrl(String),
     OpenPrinters,
@@ -612,7 +627,9 @@ pub enum Message {
     SearchSettled(u64),
     /// Escape or "Clear search": clears the text and searches at once.
     ClearSearch,
-    Results(Ticket, Result<(Vec<ModelHit>, u64), Arc<CoreError>>),
+    Results(Ticket, Result<Found, Arc<CoreError>>),
+    /// Card facts of one page of the results (see [`crate::search::PAGE`]).
+    Cards(CardPage, Result<Vec<ModelHit>, Arc<CoreError>>),
     SelectScope(Scope),
     /// A sort picked inside a collection (not saved).
     QuerySort(SortOrder),
@@ -726,12 +743,14 @@ impl App {
             options,
             engine: None,
             monitor: None,
+            preset_watch: None,
             updates: crate::updates::Updates::default(),
             whats_new: None,
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
             filament: crate::filament_ui::FilamentUi::default(),
             printers: crate::printers_ui::PrintersUi::default(),
+            presets: crate::presets_ui::PresetsUi::default(),
             restore: crate::restore_ui::RestoreUi::default(),
             files: crate::files::FilesUi {
                 apps,
@@ -929,7 +948,7 @@ impl App {
             ViewMode::List => (1, crate::list::ROW_HEIGHT),
         };
         if self.search.query.grouping == Grouping::Flat {
-            Layout::flat(self.search.hits.len(), columns, stride)
+            Layout::flat(self.search.len(), columns, stride)
         } else {
             Layout::build(
                 &self.search.sections,
@@ -944,7 +963,7 @@ impl App {
 
     pub fn selected_index(&self) -> Option<usize> {
         let id = self.selected?;
-        self.search.hits.iter().position(|h| h.id == id)
+        self.search.position(id)
     }
 
     pub fn library(&self, id: LibraryId) -> Option<&Library> {
@@ -962,7 +981,8 @@ impl App {
         self.request_thumbnails();
         let viewer = self.sync_viewer();
         let photos = self.request_photos();
-        Task::batch([task, viewer, photos])
+        let cards = self.request_cards();
+        Task::batch([task, viewer, photos, cards])
     }
 
     /// Loads the selected part into the 3D preview, or closes the preview
@@ -1004,23 +1024,55 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Screen::Settings | Screen::Filament | Screen::Printers => Vec::new(),
+            Screen::Settings | Screen::Filament | Screen::Printers | Screen::Presets => Vec::new(),
             Screen::Queue => self.queue_thumbnails(),
-            Screen::Library => {
-                let hits = &self.search.hits;
-                let vp = self.grid_viewport();
-                let pad = match self.settings.view {
-                    ViewMode::Grid => GRID_PAD_Y,
-                    ViewMode::List => 0.0,
-                };
-                let layout = self.layout();
-                layout
-                    .items(layout.visible(vp.offset - pad, vp.height))
-                    .filter_map(|i| hits.get(i))
-                    .map(|h| ThumbTarget::Model(h.id))
-                    .collect()
-            }
+            Screen::Library => self
+                .visible_items()
+                .filter_map(|i| self.search.id(i))
+                .map(ThumbTarget::Model)
+                .collect(),
         }
+    }
+
+    /// Indexes of the results the grid or list shows now, in order.
+    fn visible_items(&self) -> std::vec::IntoIter<usize> {
+        let vp = self.grid_viewport();
+        let pad = match self.settings.view {
+            ViewMode::Grid => GRID_PAD_Y,
+            ViewMode::List => 0.0,
+        };
+        let layout = self.layout();
+        layout
+            .items(layout.visible(vp.offset - pad, vp.height))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// Starts reading the cards of results on screen (and a page each
+    /// side) that weren't read for the current results yet.
+    fn request_cards(&mut self) -> Task<Message> {
+        if self.screen != Screen::Library {
+            return Task::none();
+        }
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let mut items = self.visible_items();
+        let Some(first) = items.next() else {
+            return Task::none();
+        };
+        let last = items.last().unwrap_or(first);
+        let pages = self.search.want(first..last + 1);
+        Task::batch(pages.into_iter().map(|page| {
+            let engine = engine.clone();
+            Task::perform(
+                async move {
+                    let r = engine.hits(&page.ids).await.map_err(Arc::new);
+                    (page, r)
+                },
+                |(page, r)| Message::Cards(page, r),
+            )
+        }))
     }
 
     /// Tells the engine what is on screen without a thumbnail, when that
@@ -1045,11 +1097,20 @@ impl App {
                         Message::MonitorStarted,
                     )
                 };
+                let preset_watch = {
+                    let engine = engine.clone();
+                    Task::perform(
+                        async move { Arc::new(engine.start_preset_watch()) },
+                        Message::PresetWatchStarted,
+                    )
+                };
+                engine.set_presets_enabled(self.settings.presets_enabled);
                 self.engine = Some(engine);
                 self.boot = Boot::Ready;
                 let ticket = self.search.refresh();
                 Task::batch([
                     monitor,
+                    preset_watch,
                     self.load_libraries(),
                     self.run_search(ticket),
                     self.apply_cache_limit(),
@@ -1061,6 +1122,8 @@ impl App {
                     self.load_filament(),
                     // The sidebar shows how many jobs are due.
                     self.load_printers_page(),
+                    // The sidebar dot shows open preset alerts.
+                    self.load_presets_page(),
                 ])
             }
             Message::Prints(Pr::OpenLog) if self.screen == Screen::Queue => {
@@ -1084,10 +1147,16 @@ impl App {
             Message::OpenFilament => self.open_filament(),
             Message::Printers(m) => self.on_printers(m),
             Message::OpenPrinters => self.open_printers(),
+            Message::Presets(m) => self.on_presets(m),
+            Message::OpenPresets => self.open_presets(),
             Message::OpenQueue => self.open_queue(),
             Message::Restore(r) => self.on_restore(r),
             Message::MonitorStarted(monitor) => {
                 self.monitor = Some(monitor);
+                Task::none()
+            }
+            Message::PresetWatchStarted(watch) => {
+                self.preset_watch = Some(watch);
                 Task::none()
             }
             Message::Booted(Err(e)) => {
@@ -1211,21 +1280,32 @@ impl App {
                 Some(ticket) => self.run_search(ticket),
                 None => Task::none(),
             },
-            Message::Results(ticket, Ok((hits, total))) => {
+            Message::Results(ticket, Ok(found)) => {
                 if !self.search.loaded {
                     tracing::info!(
                         ms = self.started.elapsed().as_millis(),
-                        models = total,
+                        models = found.refs.refs.len(),
                         "library browsable"
                     );
                 }
-                if self.search.accept(&ticket, hits, total) {
+                if self.search.accept(&ticket, found) {
                     if self.selected_index().is_none() {
                         self.selected = None;
                     }
                     self.sync_picked();
                     return self.queue_results();
                 }
+                Task::none()
+            }
+            Message::Cards(page, Ok(cards)) => {
+                self.search.accept_cards(page.generation, page.page, cards);
+                Task::none()
+            }
+            Message::Cards(page, Err(e)) => {
+                // Placeholders stay; the page is read again when next on
+                // screen.
+                tracing::warn!(error = %e, page = page.page, "reading cards failed");
+                self.search.cards_failed(page.generation, page.page);
                 Task::none()
             }
             Message::SelectScope(scope) => {
@@ -1337,6 +1417,24 @@ impl App {
                 Task::none()
             }
             Message::Nav(mv) if self.screen == Screen::Queue => self.board_nav(mv),
+            Message::Nav(mv) if self.screen == Screen::Presets => {
+                let step = match mv {
+                    Move::Up | Move::Left => -1,
+                    Move::Down | Move::Right => 1,
+                    Move::Home => isize::MIN / 2,
+                    Move::End => isize::MAX / 2,
+                };
+                match self.presets.step(step) {
+                    Some(id) => self.on_presets(crate::presets_ui::Pm::Select(id)),
+                    None => Task::none(),
+                }
+            }
+            Message::OpenSelected if self.screen == Screen::Presets => {
+                match self.presets.open.or_else(|| self.presets.step(0)) {
+                    Some(id) => self.on_presets(crate::presets_ui::Pm::Select(id)),
+                    None => Task::none(),
+                }
+            }
             Message::Nav(_)
                 if matches!(
                     self.screen,
@@ -1431,6 +1529,9 @@ impl App {
                 self.queue.board.drag = None;
                 Task::none()
             }
+            Message::Escape if self.screen == Screen::Presets && self.presets.open.is_some() => {
+                self.on_presets(crate::presets_ui::Pm::Close)
+            }
             Message::Escape if self.screen != Screen::Library => self.update(Message::Back),
             Message::Escape if self.filter_menu => {
                 self.filter_menu = false;
@@ -1466,6 +1567,11 @@ impl App {
                     SettingsSection::Storage => self.measure_cache(),
                     SettingsSection::Backup => self.load_backup(),
                     SettingsSection::Sync => self.load_sync(),
+                    SettingsSection::Presets => {
+                        self.presets.pending_folder = None;
+                        self.presets.settings_error = None;
+                        self.on_presets(crate::presets_ui::Pm::LoadSettings)
+                    }
                     _ => Task::none(),
                 }
             }
@@ -1765,6 +1871,11 @@ impl App {
                 let mut old = self.settings;
                 self.fade_palette(|app| old = std::mem::replace(&mut app.settings, settings));
                 self.motion.reduce = settings.reduce_motion;
+                if old.presets_enabled != settings.presets_enabled
+                    && let Some(engine) = &self.engine
+                {
+                    engine.set_presets_enabled(settings.presets_enabled);
+                }
                 if old.view != settings.view {
                     // The other layout starts at the top.
                     self.viewport = None;
@@ -1904,7 +2015,7 @@ impl App {
         let ticket = self.search.refresh();
         let mut targets: Vec<ThumbTarget> = ids.iter().map(|&id| ThumbTarget::Model(id)).collect();
         if everything {
-            targets.extend(self.search.hits.iter().map(|h| ThumbTarget::Model(h.id)));
+            self.thumbs.refresh_all();
         }
         let mut tasks = vec![self.run_search(ticket), self.load_lists()];
         let open = self.model.as_ref().map(ModelView::id);
@@ -2035,8 +2146,10 @@ impl App {
                 if self.skips_open == Some(id) {
                     self.skips_open = None;
                 }
-                let selected_there = self.selected_index().and_then(|i| self.search.hits.get(i));
-                if selected_there.is_some_and(|h| h.library_id == id) {
+                let selected_there = self
+                    .selected_index()
+                    .and_then(|i| self.search.refs().get(i));
+                if selected_there.is_some_and(|r| r.library_id == id) {
                     self.set_selected(None);
                 }
                 let ticket = self.search.refresh();
@@ -2135,6 +2248,8 @@ impl App {
             EngineEvent::PrintersChanged => {
                 Task::batch([self.load_printers_page(), self.check_newly_due()])
             }
+            EngineEvent::PresetsChanged => self.presets_changed(),
+            EngineEvent::PresetAlert(a) => self.on_presets(crate::presets_ui::Pm::Alerted(a)),
             // Badges, stars and the Favourites count follow the queue.
             EngineEvent::QueueChanged => {
                 let ticket = self.search.refresh();
@@ -2242,10 +2357,10 @@ impl App {
         let Some(index) = nav::step_in(&layout, self.selected_index(), mv) else {
             return Task::none();
         };
-        let Some(hit) = self.search.hits.get(index) else {
+        let Some(id) = self.search.id(index) else {
             return Task::none();
         };
-        self.set_selected(Some(hit.id));
+        self.set_selected(Some(id));
         let Some(row) = layout.row_of_item(index) else {
             return Task::none();
         };
@@ -2420,26 +2535,33 @@ impl App {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
+        // The first page, and the pages on screen now: a refresh keeps its
+        // place, so its cards show without a blank frame.
+        let mut wanted = vec![0];
+        if self.screen == Screen::Library {
+            let items: Vec<usize> = self.visible_items().collect();
+            if let (Some(&a), Some(&b)) = (items.first(), items.last()) {
+                wanted.extend(crate::search::pages_of(a..b + 1));
+            }
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
         Task::perform(
             async move {
                 let result = async {
                     let q = &ticket.query;
-                    let hits = engine
-                        .search_grouped(
-                            &q.scope,
-                            &q.text,
-                            &q.filter,
-                            q.sort,
-                            q.grouping,
-                            SEARCH_LIMIT,
-                        )
+                    let refs = engine
+                        .search_refs(&q.scope, &q.text, &q.filter, q.sort, q.grouping)
                         .await?;
-                    let total = if hits.len() < SEARCH_LIMIT as usize {
-                        hits.len() as u64
-                    } else {
-                        engine.count(&q.scope, &q.text, &q.filter).await?
-                    };
-                    Ok::<_, CoreError>((hits, total))
+                    let last = refs.refs.len().div_ceil(PAGE);
+                    let pages: Vec<usize> = wanted.into_iter().filter(|&p| p < last).collect();
+                    let ids: Vec<ModelId> = pages
+                        .iter()
+                        .flat_map(|&p| refs.refs.iter().skip(p * PAGE).take(PAGE))
+                        .map(|r| r.id)
+                        .collect();
+                    let cards = engine.hits(&ids).await?;
+                    Ok::<_, CoreError>(Found { refs, pages, cards })
                 }
                 .await;
                 (ticket, result.map_err(Arc::new))
@@ -2484,6 +2606,13 @@ impl App {
                     .map(|(token, p)| crate::queue_ui::PageMsg::DragPointer(token, p).into()),
             );
         }
+        // Restore waits for the slicer to close: check while the page shows.
+        if self.screen == Screen::Presets {
+            subs.push(
+                iced::time::every(crate::presets_ui::RUNNING_POLL)
+                    .map(|_| Message::Presets(crate::presets_ui::Pm::Tick)),
+            );
+        }
         if let Some(engine) = &self.engine {
             subs.push(Subscription::run_with(
                 EngineSub(engine.clone()),
@@ -2496,7 +2625,7 @@ impl App {
 
 /// `path`, or its closest ancestor that still exists (a missing model's
 /// folder is gone; its parent usually is not).
-fn nearest_existing(path: &std::path::Path) -> PathBuf {
+pub(crate) fn nearest_existing(path: &std::path::Path) -> PathBuf {
     let mut p = path.to_path_buf();
     while !p.exists() && p.pop() {}
     p
@@ -3082,8 +3211,8 @@ pub(crate) mod tests {
     /// Delivers `hits` as the results of a fresh run of the current query.
     pub(crate) fn deliver(app: &mut App, hits: Vec<ModelHit>) {
         let ticket = app.search.refresh();
-        let total = hits.len() as u64;
-        let _ = app.update(Message::Results(ticket, Ok((hits, total))));
+        let found = Found::of(hits, &ticket.query);
+        let _ = app.update(Message::Results(ticket, Ok(found)));
     }
 
     fn four(a: &mut App) -> Vec<ModelId> {
@@ -3158,6 +3287,55 @@ pub(crate) mod tests {
         assert_eq!(a.viewport.map(|v| v.offset), Some(500.0));
     }
 
+    /// Results of `n` models in library `lib` whose cards weren't read.
+    fn deliver_bare(a: &mut App, lib: LibraryId, n: usize) -> Vec<ModelId> {
+        let ticket = a.search.refresh();
+        let refs: Vec<printdex_core::ModelRef> = (0..n)
+            .map(|_| printdex_core::ModelRef {
+                id: ModelId::new(),
+                library_id: lib,
+            })
+            .collect();
+        let ids = refs.iter().map(|r| r.id).collect();
+        let found = Found {
+            refs: printdex_core::SearchRefs {
+                refs,
+                sections: Vec::new(),
+            },
+            ..Found::default()
+        };
+        let _ = a.update(Message::Results(ticket, Ok(found)));
+        ids
+    }
+
+    #[test]
+    fn select_all_picks_every_match_not_only_read_cards() {
+        let mut a = app();
+        let mut lib = library("Big");
+        lib.read_only = true;
+        a.libraries.push(lib.clone());
+        let ids = deliver_bare(&mut a, lib.id, 12_000);
+        assert_eq!(a.search.len(), 12_000);
+        assert!(a.search.card(11_999).is_none());
+        let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
+        assert_eq!(a.files.picked.len(), 12_000);
+        assert_eq!(a.action_targets().last(), Some(&ids[11_999]));
+        // The library is known from the ids alone.
+        assert!(a.targets_read_only());
+        // Not starred as far as the screen knows: the action stars them.
+        assert!(!a.picked_all_favourite());
+    }
+
+    #[test]
+    fn arrows_move_over_cards_not_read_yet() {
+        let mut a = app();
+        a.search.query.grouping = Grouping::Flat;
+        let ids = deliver_bare(&mut a, LibraryId::new(), 500);
+        a.set_selected(Some(ids[0]));
+        let _ = a.update(Message::Nav(Move::Down));
+        assert!(a.selected_index().is_some_and(|i| i > 0));
+    }
+
     #[test]
     fn ctrl_click_toggles_selection() {
         let mut a = app();
@@ -3226,8 +3404,31 @@ pub(crate) mod tests {
             kind: printdex_core::OpKind::Rename,
             state: printdex_core::OpState::Done,
             names: vec!["Wall hook".into()],
+            planned: 1,
             undoable: true,
         }
+    }
+
+    #[tokio::test]
+    async fn partial_action_toast_says_what_went_and_offers_undo() {
+        let mut a = app();
+        let op = printdex_core::OpSummary {
+            id: 9,
+            kind: printdex_core::OpKind::Move,
+            state: printdex_core::OpState::Partial,
+            names: vec!["a".into(), "b".into(), "c".into()],
+            planned: 5,
+            undoable: true,
+        };
+        let _ = a.update(Message::Engine(EngineEvent::FileOpDone(op)));
+        let (op, _) = a.files.toast.clone().unwrap();
+        assert_eq!(
+            crate::files::toast_text(&op),
+            "Moved 3 of 5 models before it stopped. The rest stayed where they were."
+        );
+        assert!(op.undoable);
+        let _ = a.update(Message::Files(crate::files::Fx::Undo(9)));
+        assert!(a.files.toast.is_none());
     }
 
     #[tokio::test]
@@ -3535,11 +3736,9 @@ pub(crate) mod tests {
         };
         let _ = a.update(Message::SearchSettled(old.generation));
         let _ = a.update(Message::SearchChanged("dr".into()));
-        let _ = a.update(Message::Results(
-            old.clone(),
-            Ok((vec![hit("Dog"), hit("Dragon")], 2)),
-        ));
-        assert!(a.search.hits.is_empty());
+        let found = Found::of(vec![hit("Dog"), hit("Dragon")], &old.query);
+        let _ = a.update(Message::Results(old.clone(), Ok(found)));
+        assert!(a.search.is_empty());
         assert!(a.search.loading);
         // A stale failure neither shows nor stops the newer query.
         let _ = a.update(Message::Results(
@@ -4208,7 +4407,7 @@ pub(crate) mod tests {
         in_ro.library_id = ro.id;
         in_rw.library_id = rw.id;
         a.libraries = vec![ro, rw];
-        a.search.hits = vec![in_ro.clone(), in_rw.clone()];
+        deliver(&mut a, vec![in_ro.clone(), in_rw.clone()]);
         a.selected = Some(in_rw.id);
         assert!(!a.targets_read_only());
         a.selected = Some(in_ro.id);
@@ -4249,7 +4448,7 @@ pub(crate) mod tests {
         assert!(a.offline.contains_key(&lib.id));
         assert!(a.scans.is_empty(), "no scan of an offline library");
         assert_eq!(a.libraries.len(), 1);
-        assert_eq!(a.search.hits, vec![h]);
+        assert_eq!(a.search.cards(), vec![&h]);
         assert_eq!(a.error, None);
     }
 
@@ -4706,11 +4905,11 @@ pub(crate) mod tests {
         );
         assert_eq!(a.libraries[1].change_mode, printdex_core::ChangeMode::Auto);
         assert_eq!(
-            crate::view::settings::change_summary(&a.libraries[0]),
+            crate::view::settings::change_summary(&a.libraries[0], &a.libraries),
             "Network share, checked every 60 minutes"
         );
         assert_eq!(
-            crate::view::settings::change_summary(&a.libraries[1]),
+            crate::view::settings::change_summary(&a.libraries[1], &a.libraries),
             "Local folder, watched for changes"
         );
         let shares = Library {
@@ -4718,7 +4917,7 @@ pub(crate) mod tests {
             ..other
         };
         assert_eq!(
-            crate::view::settings::change_summary(&shares),
+            crate::view::settings::change_summary(&shares, std::slice::from_ref(&shares)),
             "Network share, checked every 15 minutes"
         );
         assert_eq!(

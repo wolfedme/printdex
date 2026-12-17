@@ -20,7 +20,7 @@
 - G-code reads are bounded: the first 64 KiB plus a tail window of at most 2 MiB. ZIP entries use the existing `MAX_CONFIG` cap and EOCD checks.
 - `.gcode.3mf` and `.gcode` (ignoring ASCII case) are `FileKind::Sliced`: never parts, never thumbnailed, never a model.
 - Sliced files take no part in model identity or fingerprints.
-- Migration `0019_sliced.sql`. When queries change: `DATABASE_URL=sqlite://$PWD/target/dev.db` (set it in every command), then `cargo sqlx prepare --workspace`.
+- Migration `0022_sliced.sql`. When queries change: `DATABASE_URL=sqlite://$PWD/target/dev.db` (set it in every command), then `cargo sqlx prepare --workspace`.
 - Every user-visible string goes through Fluent (`i18n.rs`, `en` file). Light and dark. Theme tokens only.
 - Feature PRs target `dev`. Attach screenshots to the PR (Max's rule).
 
@@ -78,11 +78,11 @@ Exported from `lib.rs` as-is. Material stays a string here; core maps it with it
 
 ### Task 2: Classify and attach sliced files (`printdex-core` scan)
 
-**Files:** Modify `walk.rs` (`FileKind::Sliced`, `classify`), `grouping.rs` (attach pass), `scan.rs` (`unchanged_files` etc.: treat `Sliced` like `Other`), `db/files.rs` (`NewAsset.kind`, read/write `assets.kind`), `db/models.rs` (`AssetInfo.sliced: bool`). Create `migrations/0019_sliced.sql`. Test in `grouping.rs`/`walk.rs` unit tests and `tests/it/rescan.rs`.
+**Files:** Modify `walk.rs` (`FileKind::Sliced`, `classify`), `grouping.rs` (attach pass), `scan.rs` (`unchanged_files` etc.: treat `Sliced` like `Other`), `db/files.rs` (`NewAsset.kind`, read/write `assets.kind`), `db/models.rs` (`AssetInfo.sliced: bool`). Create `migrations/0022_sliced.sql`. Test in `grouping.rs`/`walk.rs` unit tests and `tests/it/rescan.rs`.
 
 **Interfaces (Produces):** `FileKind::Sliced`. `ModelGroup.sliced: Vec<usize>` (indexes into the files, ascending; stored as assets with `kind='sliced'`). `AssetInfo { id, rel_path, size, sliced: bool }`.
 
-Migration `0019_sliced.sql` (all for Tasks 2–4):
+Migration `0022_sliced.sql` (all for Tasks 2–4):
 ```sql
 ALTER TABLE assets ADD COLUMN kind TEXT NOT NULL DEFAULT 'file';
 CREATE TABLE sliced_cache (library_id BLOB NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,

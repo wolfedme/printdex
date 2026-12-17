@@ -1186,9 +1186,10 @@ async fn upgrade_from_split_folders_keeps_real_models() {
     assert_eq!(d.tags, vec!["ship".to_string()]);
     assert_eq!(d.recipe.unwrap().settings.layer_mm, Some(0.2));
 
-    // Dragon/ took body.stl's and head.stl's data, and body's number (the
-    // lowest).
+    // Dragon/ is the old body.stl model (the first with user data, #219's
+    // carry-over), with head.stl's data too.
     let dragon = f.id_at("Dragon").await.unwrap();
+    assert_eq!(dragon, body, "the real model carried over");
     let m = e.model(dragon).await.unwrap().unwrap();
     assert_eq!(m.number, Some(3), "keeps the number the user knows");
     let d = e.model_data(dragon).await.unwrap().unwrap();
@@ -1201,18 +1202,14 @@ async fn upgrade_from_split_folders_keeps_real_models() {
     let q = e.queue().await.unwrap();
     let item = q.iter().find(|i| i.hit.id == dragon).expect("queued");
     assert_eq!(item.entry.wanted, 2);
-    for gone in [body, head, boat_fake, dragon_fake] {
+    for gone in [head, boat_fake, dragon_fake] {
         assert_eq!(e.model(gone).await.unwrap(), None);
     }
 
-    // The single-file sidecars went to the trash; the folders' are written.
+    // The single-file sidecars are gone: each carried-over model's became
+    // its folder's, which is written again from the database.
     assert!(!boat_side.exists() && !body_side.exists());
-    assert!(
-        f.dir
-            .path()
-            .join(".test-trash/.boat.stl.printdex.toml")
-            .is_file()
-    );
+    assert!(!f.root.join("Dragon/.head.stl.printdex.toml").exists());
     let side = fs::read_to_string(f.root.join("Boat/.printdex.toml")).unwrap();
     assert!(
         side.contains("fake print") && side.contains("boat print"),
@@ -1297,6 +1294,7 @@ async fn upgrade_with_unreadable_folder_finishes_when_readable() {
         .unwrap();
     assert_eq!(paths, vec!["Boat".to_string(), "Dragon".to_string()]);
     let dragon = f.id_at("Dragon").await.unwrap();
+    assert_eq!(dragon, body, "the real model carried over");
     assert_eq!(e.model(dragon).await.unwrap().unwrap().number, Some(3));
     let d = e.model_data(dragon).await.unwrap().unwrap();
     assert_eq!(d.notes, "Body notes.\n\nFrom head.stl\nHead notes.");
@@ -1305,7 +1303,7 @@ async fn upgrade_with_unreadable_folder_finishes_when_readable() {
     assert_eq!(prints, vec!["body print", "dragon slice", "head print"]);
     assert_eq!(d.tags, vec!["dragon".to_string()]);
     assert_eq!(d.recipe.unwrap().settings.layer_mm, Some(0.16));
-    for gone in [body, head, dragon_fake] {
+    for gone in [head, dragon_fake] {
         assert_eq!(e.model(gone).await.unwrap(), None);
     }
     // Boat was not merged twice.

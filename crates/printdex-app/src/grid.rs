@@ -62,8 +62,11 @@ impl GridMetrics {
 pub fn columns_for_width(width: f32) -> usize {
     let n = ((width + COLUMN_GAP) / (MIN_PANE_WIDTH + COLUMN_GAP)).floor();
     if n.is_finite() && n >= 1.0 {
-        // Truncation is intended: n is a small positive whole number.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "n is a small positive whole number"
+        )]
         let n = n as usize;
         n
     } else {
@@ -79,7 +82,11 @@ pub fn visible_range(offset: f32, height: f32, stride: f32, rows: usize) -> Rang
     }
     let offset = offset.max(0.0);
     let to_row = |y: f32| -> usize {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "y and stride are positive; float-to-int `as` saturates"
+        )]
         let r = (y / stride) as usize;
         r
     };

@@ -28,6 +28,7 @@ mod log_form;
 mod motion;
 mod nav;
 mod org;
+mod presets_ui;
 mod printers_ui;
 mod prints;
 mod queue_ui;

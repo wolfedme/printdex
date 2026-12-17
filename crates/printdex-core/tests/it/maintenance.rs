@@ -210,7 +210,15 @@ async fn duration_comes_from_the_slicer_then_the_last_print() {
     let e = Engine::open(&dir.path().join("data")).await.unwrap();
     let lib = e.add_library(&dir.path().join("lib"), None).await.unwrap();
     e.rescan(lib.id, CancellationToken::new()).await.unwrap();
-    let m = e.search("clip", 1).await.unwrap()[0].id;
+    // The 3MF is its own model beside the folder model "Clip" (b.stl).
+    let m = e
+        .search("clip", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.name == "clip")
+        .unwrap()
+        .id;
     assert_eq!(
         e.duration_estimate(m, &[], None).await.unwrap(),
         Some((53, DurationSource::Slicer))

@@ -10,6 +10,10 @@
 use std::path::Path;
 
 use crate::db::Db;
+
+/// Where the slicer preset history sits in the data folder and in a data
+/// snapshot.
+pub(crate) const PRESET_BLOBS: &str = "presets/blobs";
 use crate::error::{CoreError, Result};
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> CoreError + '_ {
@@ -19,12 +23,17 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> CoreError + '_ {
     }
 }
 
-/// Links (or, across volumes, copies) `photos` and `extras` into `staging`.
+/// Links (or, across volumes, copies) `photos`, the slicer preset history
+/// in `preset_blobs` and `extras` into `staging`.
 pub(crate) fn stage_files(
     staging: &Path,
     photos: &Path,
+    preset_blobs: &Path,
     extras: &[std::path::PathBuf],
 ) -> Result<()> {
+    if preset_blobs.is_dir() {
+        link_tree(preset_blobs, &staging.join(PRESET_BLOBS), None)?;
+    }
     if photos.is_dir() {
         // Display copies are a cache, remade on demand: not backed up.
         link_tree(

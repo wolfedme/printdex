@@ -259,3 +259,99 @@ async fn moved_folder_sidecar_follows() {
     let side = fs::read_to_string(f.root().join("Wyrm/.printdex.toml")).unwrap();
     assert!(side.contains(&id.to_string()), "{side}");
 }
+
+#[tokio::test]
+async fn project_file_leaves_a_folder_model_beside_it() {
+    let f = Fx::new(&[
+        ("Box/a.3mf", "PK project"),
+        ("Box/a.stl", "a"),
+        ("Box/b.stl", "b"),
+        ("Box/cover.jpg", "jpg"),
+    ])
+    .await;
+    let project = f.find("a").await.unwrap();
+    assert_eq!(f.rel_path(project).await.as_deref(), Some("Box/a.3mf"));
+    assert_eq!(
+        f.engine.model(project).await.unwrap().unwrap().parts.len(),
+        2
+    );
+    let folder = f.find("Box").await.unwrap();
+    let m = f.engine.model(folder).await.unwrap().unwrap();
+    assert_eq!(m.parts.len(), 1);
+    assert_eq!(m.parts[0].rel_path, "Box/b.stl");
+    assert_eq!(m.assets.len(), 1);
+}
+
+#[tokio::test]
+async fn single_files_becoming_a_folder_model_keep_their_data() {
+    // Box holds loose files beside a model folder, so each is its own card.
+    let f = Fx::new(&[
+        ("Box/b.stl", "b"),
+        ("Box/c.stl", "c"),
+        ("Box/Sub/x.stl", "x"),
+    ])
+    .await;
+    let b = f.find("b").await.unwrap();
+    let c = f.find("c").await.unwrap();
+    f.decorate(c).await;
+
+    // Without the subfolder, Box is one folder model of b and c.
+    fs::remove_dir_all(f.root().join("Box/Sub")).unwrap();
+    let s = f.scan().await;
+    assert_eq!(s.models_added, 0);
+    assert_eq!(s.models_moved, 1);
+    // Sub went missing; the data-less card b was taken in, not lost.
+    assert_eq!(s.models_missing, 1);
+
+    assert_eq!(f.find("Box").await, Some(c));
+    assert_eq!(f.rel_path(c).await.as_deref(), Some("Box"));
+    assert_eq!(f.engine.model(c).await.unwrap().unwrap().parts.len(), 2);
+    f.assert_decorated(c).await;
+    assert!(f.engine.model(b).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn single_file_becoming_a_folder_model_keeps_its_data() {
+    let f = Fx::new(&[("Box/b.stl", "b"), ("Box/Sub/x.stl", "x")]).await;
+    let b = f.find("b").await.unwrap();
+    f.decorate(b).await;
+    f.engine.flush_sidecars().await;
+    assert!(f.root().join("Box/.b.stl.printdex.toml").exists());
+
+    fs::remove_dir_all(f.root().join("Box/Sub")).unwrap();
+    f.scan().await;
+    f.engine.flush_sidecars().await;
+    assert_eq!(f.find("Box").await, Some(b));
+    f.assert_decorated(b).await;
+    // The sidecar follows the model's new kind.
+    assert!(!f.root().join("Box/.b.stl.printdex.toml").exists());
+    let side = fs::read_to_string(f.root().join("Box/.printdex.toml")).unwrap();
+    assert!(side.contains(&b.to_string()), "{side}");
+}
+
+#[tokio::test]
+async fn second_written_about_card_stays_under_missing() {
+    let f = Fx::new(&[
+        ("Box/b.stl", "b"),
+        ("Box/c.stl", "c"),
+        ("Box/Sub/x.stl", "x"),
+    ])
+    .await;
+    let b = f.find("b").await.unwrap();
+    let c = f.find("c").await.unwrap();
+    f.decorate(b).await;
+    f.engine.add_tag(c, "also").await.unwrap();
+
+    fs::remove_dir_all(f.root().join("Box/Sub")).unwrap();
+    let s = f.scan().await;
+    // Sub, and c with its tag (nothing is thrown away).
+    assert_eq!(s.models_missing, 2);
+    assert_eq!(f.find("Box").await, Some(b));
+    f.assert_decorated(b).await;
+    let c_now = f.engine.model(c).await.unwrap().unwrap();
+    assert!(c_now.missing_since.is_some());
+    assert_eq!(
+        f.engine.model_data(c).await.unwrap().unwrap().tags,
+        ["also"]
+    );
+}

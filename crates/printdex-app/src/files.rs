@@ -165,6 +165,20 @@ pub fn toast_text(op: &OpSummary) -> String {
     let args = [("count", Arg::count(n)), ("name", Arg::str(first))];
     match (op.kind, op.state) {
         (_, OpState::Undone) => t("files-undone"),
+        (kind, OpState::Partial) => {
+            let args = [
+                ("done", Arg::count(n)),
+                ("count", Arg::count(op.planned as u64)),
+            ];
+            match kind {
+                OpKind::Rename => t_args("files-renamed-partial", &args),
+                OpKind::Move => t_args("files-moved-partial", &args),
+                OpKind::Trash if printdex_core::CAN_RESTORE => {
+                    t_args("files-trashed-partial", &args)
+                }
+                OpKind::Trash => t_args("files-trashed-partial-finder", &args),
+            }
+        }
         (OpKind::Rename, _) => t_args("files-renamed", &args),
         (OpKind::Move, _) => t_args("files-moved", &args),
         (OpKind::Trash, _) if op.undoable => t_args("files-trashed", &args),
@@ -249,9 +263,9 @@ impl App {
             && !self.files.picked.is_empty()
             && self
                 .search
-                .hits
+                .refs()
                 .iter()
-                .any(|h| ro.contains(&h.library_id) && self.files.picked.contains(&h.id));
+                .any(|r| ro.contains(&r.library_id) && self.files.picked.contains(&r.id));
     }
 
     pub(crate) fn name_of(&self, id: ModelId) -> String {
@@ -261,9 +275,7 @@ impl App {
             return detail.name.clone();
         }
         self.search
-            .hits
-            .iter()
-            .find(|h| h.id == id)
+            .card_of(id)
             .map(|h| h.name.clone())
             .or_else(|| self.queue.board.item(id).map(|i| i.hit.name.clone()))
             .unwrap_or_default()
@@ -276,10 +288,10 @@ impl App {
             return Some(detail.library_id);
         }
         self.search
-            .hits
+            .refs()
             .iter()
-            .find(|h| h.id == id)
-            .map(|h| h.library_id)
+            .find(|r| r.id == id)
+            .map(|r| r.library_id)
     }
 
     /// A click on card `id`, with the current modifier keys: Ctrl/Cmd
@@ -303,7 +315,7 @@ impl App {
             false
         } else if m.shift() {
             let anchor = self.files.anchor.or(self.selected).unwrap_or(id);
-            let pos = |x: ModelId| self.search.hits.iter().position(|h| h.id == x);
+            let pos = |x: ModelId| self.search.position(x);
             if let (Some(a), Some(b)) = (pos(anchor), pos(id)) {
                 let (lo, hi) = (a.min(b), a.max(b));
                 // Only models on show: a folded section in between stays out.
@@ -311,7 +323,7 @@ impl App {
                 let ids: Vec<ModelId> = layout
                     .items(0..layout.rows().len())
                     .filter(|i| (lo..=hi).contains(i))
-                    .filter_map(|i| self.search.hits.get(i).map(|h| h.id))
+                    .filter_map(|i| self.search.id(i))
                     .collect();
                 self.set_picked(ids);
             }
@@ -332,7 +344,8 @@ impl App {
             }
             Fx::SelectAll => {
                 if self.screen == Screen::Library {
-                    let ids: Vec<ModelId> = self.search.hits.iter().map(|h| h.id).collect();
+                    // Every match, not only the cards read so far.
+                    let ids: Vec<ModelId> = self.search.refs().iter().map(|r| r.id).collect();
                     self.set_picked(ids);
                 }
                 Task::none()

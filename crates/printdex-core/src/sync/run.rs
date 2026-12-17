@@ -989,18 +989,26 @@ impl Engine {
         // An install whose clock runs far ahead would win every concurrent
         // edit and drag this clock along with it: its stamps are held to at
         // most a day ahead of ours (#154 F7).
-        let limit = crate::time::now_ms().saturating_add(crate::sync::log::MAX_CLOCK_LEAD_MS);
+        let now = crate::time::now_ms();
+        let limit = now.saturating_add(crate::sync::log::MAX_CLOCK_LEAD_MS);
+        // Values are bounded like a hand-edited sidecar's before anything
+        // is stored (#208).
         let records: Vec<Record> = batch
             .records
             .iter()
-            .map(|r| {
+            .filter_map(|r| {
                 if r.stamp.wall_ms > limit {
                     tracing::warn!(install = %r.stamp.install, "a change from another install is stamped far in the future; holding it to a day ahead");
                 }
-                Record {
+                let rec = Record {
                     stamp: r.stamp.clamped(limit),
                     ..r.clone()
+                };
+                let clean = super::sanitize::record(rec, now);
+                if clean.is_none() {
+                    tracing::warn!(install = %r.stamp.install, "skipping a synced change no data could hold");
                 }
+                clean
             })
             .collect();
         for r in &records {
@@ -1411,6 +1419,10 @@ impl Engine {
                         ..l.filament.clone()
                     } == f
                 });
+            if f.validate().is_err() {
+                tracing::debug!(id = %id, "synced filament not applied: out of range");
+                continue;
+            }
             if !same {
                 changed |= self.db.apply_drawer(DrawerApply::Filament(&f)).await?;
             }
@@ -1449,6 +1461,10 @@ impl Engine {
                     ..l.clone()
                 } == s
             });
+            if s.validate().is_err() {
+                tracing::debug!(id = %id, "synced spool not applied: out of range");
+                continue;
+            }
             if !same {
                 changed |= self.db.apply_drawer(DrawerApply::Spool(&s)).await?;
             }

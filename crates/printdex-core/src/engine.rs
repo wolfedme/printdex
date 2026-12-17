@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::{
     ChangeMode, Db, Grouping, Library, LibraryKind, ModelDetail, ModelHit, Scope, SearchFilter,
-    SmartCounts, SortOrder, Stats,
+    SearchRefs, SmartCounts, SortOrder, Stats,
 };
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
@@ -86,6 +86,8 @@ pub struct Engine {
     /// Grams per print of queued models, read from their 3MFs, until the
     /// entry's parts or the files change.
     pub(crate) grams_cache: Arc<Mutex<crate::queue_api::GramsCache>>,
+    /// Slicer preset capture: where to look, and the pass lock.
+    pub(crate) presets: Arc<crate::presets_api::PresetState>,
 }
 
 /// Removes a library from the "scanning" set on every exit path. Holds the
@@ -337,11 +339,13 @@ impl Engine {
                 crate::photos::DISPLAY_DECODES as usize,
             )),
             grams_cache: Arc::default(),
+            presets: Arc::default(),
         };
         match engine.reconcile_ops().await {
             Ok(names) => *engine.recovered.lock().unwrap_or_else(|p| p.into_inner()) = names,
             Err(e) => tracing::warn!(error = %e, "could not check interrupted file actions"),
         }
+        engine.sweep_display_copies().await;
         let cutoff = crate::time::now_ms() - crate::queue::DONE_KEEP_MS;
         if let Err(e) = engine.db.purge_done_queue(cutoff).await {
             tracing::warn!(error = %e, "could not drop old finished queue entries");
@@ -669,6 +673,28 @@ impl Engine {
         self.db
             .search_models_grouped(scope, query, filter, sort, grouping, limit)
             .await
+    }
+
+    /// Every model a search matches, in order, as ids with their folder
+    /// sections; see [`Db::search_refs`]. Load card facts per page with
+    /// [`Engine::hits`].
+    pub async fn search_refs(
+        &self,
+        scope: &Scope,
+        query: &str,
+        filter: &SearchFilter,
+        sort: SortOrder,
+        grouping: Grouping,
+    ) -> Result<SearchRefs> {
+        self.db
+            .search_refs(scope, query, filter, sort, grouping)
+            .await
+    }
+
+    /// Card facts of models `ids`, in no set order; ids of forgotten
+    /// models are left out.
+    pub async fn hits(&self, ids: &[ModelId]) -> Result<Vec<ModelHit>> {
+        self.db.hits_by_id(ids).await
     }
 
     /// Number of models a search would return without a limit.

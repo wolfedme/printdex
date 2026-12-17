@@ -7,7 +7,7 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 use crate::db::Db;
 use crate::error::Result;
 use crate::grouping::ModelKind;
-use crate::identity::{Arrival, Candidate, Key, match_moves_with};
+use crate::identity::{Arrival, Candidate, Key, match_absorbed, match_moves_with};
 use crate::ids::{AssetId, LibraryId, ModelId, PartId, Uuid};
 use crate::model_data::Material;
 use crate::scan::{ApplyStats, Moved, ScanWrite};
@@ -433,17 +433,63 @@ impl Db {
                     .collect(),
             })
             .collect();
-        let moved_to: HashMap<usize, &KnownModel> =
-            match_moves_with(&arrivals, &candidates, write.file_to_folder)
-                .into_iter()
-                .filter_map(|(a, c)| Some((arriving.get(a)?.0, *cand_rows.get(c)?)))
+        let moves = match_moves_with(&arrivals, &candidates, write.file_to_folder);
+        let taken: HashSet<usize> = moves.values().copied().collect();
+        let absorbed = match_absorbed(&arrivals, &candidates, &taken);
+        let mut moved_to: HashMap<usize, &KnownModel> = moves
+            .into_iter()
+            .filter_map(|(a, c)| Some((arriving.get(a)?.0, *cand_rows.get(c)?)))
+            .collect();
+        // Folder models made of former single-file models: one of those
+        // models carries on as the folder (the one the user wrote about,
+        // if any). The others hand over their parts; those without user
+        // data are dropped, the rest stay under Missing with what they hold.
+        let mut absorbed_into: Vec<(ModelId, ModelId)> = Vec::new();
+        let mut superseded: HashSet<ModelId> = HashSet::new();
+        if !absorbed.is_empty() {
+            let ids: Vec<ModelId> = absorbed
+                .values()
+                .flatten()
+                .filter_map(|&c| cand_rows.get(c).map(|m| m.id))
                 .collect();
+            let with_data = self.which_have_user_data(&ids).await?;
+            let mut groups: Vec<_> = absorbed.into_iter().collect();
+            groups.sort_unstable();
+            for (a, cands) in groups {
+                let rows: Vec<&KnownModel> = cands
+                    .iter()
+                    .filter_map(|&c| cand_rows.get(c).copied())
+                    .collect();
+                let Some(primary) = rows
+                    .iter()
+                    .find(|m| with_data.contains(&m.id))
+                    .or(rows.first())
+                    .copied()
+                else {
+                    continue;
+                };
+                let Some(&(g, _)) = arriving.get(a) else {
+                    continue;
+                };
+                moved_to.insert(g, primary);
+                for m in rows.into_iter().filter(|m| m.id != primary.id) {
+                    absorbed_into.push((m.id, primary.id));
+                    if !with_data.contains(&m.id) {
+                        superseded.insert(m.id);
+                    }
+                }
+            }
+        }
         // Old parts of moved models, by key, to carry their ids over.
         let mut reusable: HashMap<(ModelId, Key), Vec<&KnownFile>> = HashMap::new();
-        for row in moved_to.values() {
-            for p in parts_of.get(&row.id).into_iter().flatten() {
+        let carried = moved_to
+            .values()
+            .map(|row| (row.id, row.id))
+            .chain(absorbed_into.iter().copied());
+        for (from, to) in carried {
+            for p in parts_of.get(&from).into_iter().flatten() {
                 if let Some(k) = key_of(p) {
-                    reusable.entry((row.id, k)).or_default().push(p);
+                    reusable.entry((to, k)).or_default().push(p);
                 }
             }
         }
@@ -611,7 +657,9 @@ impl Db {
         let kept = |path: &str| write.keep.iter().any(|k| overlaps(path, k));
         for m in models {
             if m.missing_since.is_none() && !seen_models.contains(&m.id) && !kept(&m.rel_path) {
-                stats.models_missing += 1;
+                if !superseded.contains(&m.id) {
+                    stats.models_missing += 1;
+                }
                 missing_models.push(m.id);
             }
         }
@@ -710,6 +758,10 @@ impl Db {
         mark_missing(&mut w, "parts", &missing_parts, now).await?;
         mark_missing(&mut w, "assets", &missing_assets, now).await?;
         w.finish().await?;
+        if !superseded.is_empty() {
+            let ids: Vec<ModelId> = superseded.into_iter().collect();
+            self.drop_superseded(&ids).await?;
+        }
         // Cached sliced reads of files now gone or moved. One statement,
         // only when a file went missing or a row changed.
         if !missing_parts.is_empty() || !missing_assets.is_empty() || !updates.is_empty() {

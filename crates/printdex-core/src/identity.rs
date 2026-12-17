@@ -1,9 +1,11 @@
 //! Model identity across moves and renames: a model that disappeared from
 //! one path and appeared at another keeps its id (and with it tags, notes,
 //! recipe, print log, catalogue number and thumbnails), matched by the
-//! fingerprints of its parts.
+//! fingerprints of its parts. A folder model that came back after its
+//! files were single-file models (a grouping rule change) takes over those
+//! models ([`match_absorbed`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::grouping::ModelKind;
 
@@ -119,6 +121,91 @@ pub fn match_moves_with(
     best
 }
 
+/// Pairs folder arrivals with the single-file candidates whose files they
+/// now hold: the files of one model each (a 3MF beside a folder's other
+/// parts was split into one card per file by the 2026-12-02 rule; since
+/// 2026-12-03 those parts are one folder model again). Returns
+/// `arrival index → candidate indices`, ascending. A candidate counts when
+/// most of its parts are in the arrival; the arrival must be made up
+/// mostly of such candidates' parts. Candidates in `taken` (already
+/// matched by [`match_moves`]) and candidates two arrivals want are left
+/// alone.
+pub fn match_absorbed(
+    arrivals: &[Arrival],
+    candidates: &[Candidate],
+    taken: &HashSet<usize>,
+) -> HashMap<usize, Vec<usize>> {
+    let mut by_key: HashMap<Key, Vec<usize>> = HashMap::new();
+    for (c, cand) in candidates.iter().enumerate() {
+        if cand.kind != ModelKind::SingleFile || taken.contains(&c) {
+            continue;
+        }
+        for k in &cand.keys {
+            let list = by_key.entry(*k).or_default();
+            if list.last() != Some(&c) {
+                list.push(c);
+            }
+        }
+    }
+    if by_key.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut wanted: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (a, arr) in arrivals.iter().enumerate() {
+        if arr.kind != ModelKind::Folder
+            || arr.keys.is_empty()
+            || arr.keys.iter().any(Option::is_none)
+        {
+            continue;
+        }
+        let mut hits: HashMap<usize, usize> = HashMap::new();
+        for k in arr.keys.iter().flatten() {
+            for &c in by_key.get(k).map(Vec::as_slice).unwrap_or_default() {
+                *hits.entry(c).or_default() += 1;
+            }
+        }
+        let mut inside: Vec<usize> = hits
+            .into_iter()
+            .filter(|&(c, n)| {
+                candidates
+                    .get(c)
+                    .is_some_and(|cand| n as f64 / cand.keys.len() as f64 >= MIN_SHARE)
+            })
+            .map(|(c, _)| c)
+            .collect();
+        inside.sort_unstable();
+        if !inside.is_empty() {
+            wanted.insert(a, inside);
+        }
+    }
+
+    let mut claims: HashMap<usize, usize> = HashMap::new();
+    for c in wanted.values().flatten() {
+        *claims.entry(*c).or_default() += 1;
+    }
+    wanted
+        .into_iter()
+        .filter_map(|(a, mut cands)| {
+            cands.retain(|c| claims.get(c) == Some(&1));
+            let arr = arrivals.get(a)?;
+            let held: HashSet<Key> = cands
+                .iter()
+                .filter_map(|&c| candidates.get(c))
+                .flat_map(|cand| cand.keys.iter().copied())
+                .collect();
+            let covered = arr
+                .keys
+                .iter()
+                .flatten()
+                .filter(|k| held.contains(k))
+                .count();
+            (!cands.is_empty() && covered as f64 / arr.keys.len() as f64 >= MIN_SHARE)
+                .then_some((a, cands))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +313,50 @@ mod tests {
                 arrival(ModelKind::SingleFile, &[2]),
             ],
             &[folder(&[1, 2])],
+        );
+        assert!(m.is_empty());
+    }
+
+    fn file(keys: &[u64]) -> Candidate {
+        Candidate {
+            kind: ModelKind::SingleFile,
+            keys: keys.iter().map(|&k| (k, k)).collect(),
+        }
+    }
+
+    #[test]
+    fn folder_takes_back_its_split_parts() {
+        // Box/b.stl and Box/c.stl were cards of their own; now Box is.
+        let arrivals = [arrival(ModelKind::Folder, &[2, 3])];
+        let cands = [file(&[1]), file(&[2]), file(&[3])];
+        assert!(match_moves(&arrivals, &cands).is_empty());
+        let m = match_absorbed(&arrivals, &cands, &HashSet::new());
+        assert_eq!(m.get(&0), Some(&vec![1, 2]));
+        // One of them already went elsewhere.
+        let m = match_absorbed(&arrivals, &cands, &HashSet::from([2]));
+        assert!(m.is_empty(), "half the folder is not enough: {m:?}");
+    }
+
+    #[test]
+    fn absorbing_needs_most_of_the_folder() {
+        let m = match_absorbed(
+            &[arrival(ModelKind::Folder, &[1, 2, 3, 4, 5])],
+            &[file(&[1])],
+            &HashSet::new(),
+        );
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn absorbing_skips_contested_and_other_kinds() {
+        let m = match_absorbed(
+            &[
+                arrival(ModelKind::Folder, &[1]),
+                arrival(ModelKind::Folder, &[1]),
+                arrival(ModelKind::SingleFile, &[2]),
+            ],
+            &[file(&[1]), file(&[2]), folder(&[1])],
+            &HashSet::new(),
         );
         assert!(m.is_empty());
     }

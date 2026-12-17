@@ -38,6 +38,8 @@ pub mod model_data;
 pub mod monitor;
 pub mod paths;
 pub mod photos;
+pub mod presets;
+pub mod presets_api;
 pub mod queue;
 mod queue_api;
 pub mod scan;
@@ -54,8 +56,8 @@ pub mod walk;
 
 pub use db::{
     AssetInfo, ChangeMode, FolderCount, Grouping, Library, LibraryKind, ModelDetail, ModelHit,
-    PartInfo, RecipeFacts, Scope, SearchFilter, SkippedFile, Smart, SmartCounts, SortOrder, Stats,
-    format_number, preview_ramp,
+    ModelRef, PartInfo, RecipeFacts, Scope, SearchFilter, SearchRefs, Section, SkippedFile, Smart,
+    SmartCounts, SortOrder, Stats, format_number, preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
 pub use error::{BackupError, CoreError, Result, SyncError};
@@ -64,7 +66,7 @@ pub use filament::{
     EventKind, Filament, FilamentView, Spool, SpoolEvent, SpoolUse, SpoolView, StockRule,
 };
 pub use filament_api::PrefillRow;
-pub use file_ops::{OpKind, OpState, OpSummary};
+pub use file_ops::{CAN_RESTORE, OpKind, OpState, OpSummary};
 pub use grouping::ModelKind;
 pub use ids::{
     AssetId, AttemptId, CollectionId, DoneId, FilamentId, JobId, LibraryId, ModelId, PartId,

@@ -1,5 +1,6 @@
 //! The library monitor: watching, timers and offline detection.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -500,6 +501,105 @@ fn watch_limit_preflight_picks_timer_mode() {
         too_many.to_string().contains("801") && too_many.to_string().contains("1000"),
         "the logged reason names both: {too_many}"
     );
+}
+
+#[test]
+fn watch_limit_is_shared_by_all_watched_libraries() {
+    use printdex_core::monitor::{WatchMode, watch_modes};
+    let lib = |folders: Option<u64>, mode: ChangeMode, kind: LibraryKind| Library {
+        id: printdex_core::LibraryId::new(),
+        path: PathBuf::from("/x"),
+        display_name: "x".into(),
+        kind,
+        change_mode: mode,
+        sidecar_enabled: true,
+        last_full_scan_at: None,
+        read_only: false,
+        folder_count: folders,
+    };
+    // Oldest first: ids are UUID v7.
+    let a = lib(Some(500), ChangeMode::Auto, LibraryKind::Local);
+    let share = lib(Some(5000), ChangeMode::Auto, LibraryKind::Network);
+    let b = lib(Some(400), ChangeMode::Watch, LibraryKind::Local);
+    let c = lib(Some(300), ChangeMode::Watch, LibraryKind::Network);
+    let fresh = lib(None, ChangeMode::Auto, LibraryKind::Local);
+    let libs = [
+        fresh.clone(),
+        c.clone(),
+        b.clone(),
+        share.clone(),
+        a.clone(),
+    ];
+    let modes = watch_modes(&libs, Some(1000));
+    // 500 fits; 500 + 400 is over 800; 500 + 300 fits; unscanned takes none.
+    assert_eq!(modes[&a.id], WatchMode::Watch);
+    assert_eq!(
+        modes[&b.id],
+        WatchMode::TooManyFolders {
+            folders: 900,
+            limit: 1000
+        }
+    );
+    assert_eq!(
+        modes[&c.id],
+        WatchMode::Watch,
+        "a share set to Watch counts"
+    );
+    assert_eq!(modes[&fresh.id], WatchMode::Watch);
+    assert!(
+        !modes.contains_key(&share.id),
+        "a share on a timer takes none"
+    );
+    assert_eq!(modes.len(), 4);
+    // Each alone would fit, as the old per-library check had it.
+    assert!(
+        watch_modes(&libs, None)
+            .values()
+            .all(|m| *m == WatchMode::Watch)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_library_past_the_shared_limit_is_checked_on_a_timer() {
+    let f = Fixture::new(ChangeMode::Watch, LibraryKind::Local, Arc::new(RealFs)).await;
+    // A second watched library of the same size, added later.
+    let root2 = f.root.parent().unwrap().join("lib2");
+    touch(&root2, "Gear/gear.stl");
+    touch(&root2, "Nut/nut.stl");
+    let lib2 = f.engine.add_library(&root2, None).await.unwrap();
+    f.engine
+        .rescan(lib2.id, CancellationToken::new())
+        .await
+        .unwrap();
+    let libs = f.engine.libraries().await.unwrap();
+    let count = |id| libs.iter().find(|l| l.id == id).unwrap().folder_count;
+    assert_eq!(count(f.lib.id), Some(3), "the root, Hook and Bin");
+    assert_eq!(count(lib2.id), Some(3));
+    let mut rx = f.engine.subscribe();
+    // 3 of 4 fits in 80 %; the second library's 3 more would not. It is
+    // checked every "minute" (50 ms here) instead; the first stays quiet.
+    let monitor = f.engine.start_monitor_with(MonitorConfig {
+        max_watches: Some(4),
+        ..fast()
+    });
+    let mut scans = HashMap::<printdex_core::LibraryId, usize>::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while let Ok(Ok(e)) = tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        rx.recv(),
+    )
+    .await
+    {
+        if let EngineEvent::ScanFinished { library, summary } = e {
+            assert!(!summary.partial);
+            *scans.entry(library).or_default() += 1;
+        }
+    }
+    monitor.stop().await;
+    let first = scans.get(&f.lib.id).copied().unwrap_or(0);
+    let second = scans.get(&lib2.id).copied().unwrap_or(0);
+    assert_eq!(first, 1, "the watched library only catches up: {scans:?}");
+    assert!(second >= 3, "the second runs on its timer: {scans:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

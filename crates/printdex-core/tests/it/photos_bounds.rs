@@ -175,6 +175,34 @@ async fn photo_display_is_bounded() {
     assert!(!shown.exists());
 }
 
+/// A display copy made for a pick never saved (the form was closed) is
+/// swept once no photo row claims it; a saved photo's copy stays (#208).
+#[tokio::test]
+async fn sweep_removes_copies_of_unsaved_picks_only() {
+    let (d, engine, a) = fx().await;
+    let saved_src = d.path().join("saved.png");
+    write_png(&saved_src, 3000, 2000);
+    let photo = engine.add_photo(a, &saved_src).await.unwrap();
+    let saved = engine.photo_display(&photo.path).await.unwrap();
+    // The form shows a picked file before saving it.
+    let picked = d.path().join("picked.png");
+    write_png(&picked, 3000, 2000);
+    let orphan = engine.photo_display(&picked).await.unwrap();
+    assert_ne!(orphan, picked);
+    // Within the grace an open form's copy stays.
+    let day = std::time::Duration::from_secs(24 * 3600);
+    assert_eq!(engine.sweep_display_copies_now(day).await.unwrap(), 0);
+    assert_eq!(
+        engine
+            .sweep_display_copies_now(std::time::Duration::ZERO)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!orphan.exists());
+    assert!(saved.exists());
+}
+
 #[tokio::test]
 async fn photo_display_of_small_photo_is_original() {
     let (d, engine, a) = fx().await;
