@@ -52,6 +52,8 @@ pub struct Budgets {
     #[serde(default)]
     pub chip_ms: Option<u64>,
     #[serde(default)]
+    pub grouped_ms: Option<u64>,
+    #[serde(default)]
     pub settle_ms: Option<u64>,
 }
 
@@ -103,7 +105,7 @@ pub fn compare(report: &BenchReport, b: &Baseline) -> Vec<Finding> {
     );
     budget("idle_cpu_pct", report.idle_cpu_pct, bu.idle_cpu_pct, " %");
     budget("rss_mb", report.rss_mb as f64, bu.rss_mb as f64, " MB");
-    let later: [(&'static str, u64, Option<u64>, &str); 6] = [
+    let later: [(&'static str, u64, Option<u64>, &str); 7] = [
         ("rss_scan_mb", report.rss_scan_mb, bu.rss_scan_mb, " MB"),
         (
             "rss_scan_peak_mb",
@@ -124,6 +126,7 @@ pub fn compare(report: &BenchReport, b: &Baseline) -> Vec<Finding> {
             " µs",
         ),
         ("chip_ms", report.chip_ms, bu.chip_ms, " ms"),
+        ("grouped_ms", report.grouped_ms, bu.grouped_ms, " ms"),
         ("settle_ms", report.settle_ms, bu.settle_ms, " ms"),
     ];
     for (metric, value, limit, unit) in later {
@@ -216,6 +219,7 @@ mod tests {
                 rss_rescan_peak_mb: None,
                 search_broad_p95_us: None,
                 chip_ms: Some(100),
+                grouped_ms: None,
                 settle_ms: None,
             },
             tolerance: 0.2,

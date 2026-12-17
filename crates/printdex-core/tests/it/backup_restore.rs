@@ -495,6 +495,47 @@ async fn model_restore_trashes_changed_files_only() {
     assert!(other.join("Bin/b.stl").is_file());
 }
 
+/// A restored sidecar over the size cap is not read into the model's
+/// data, as a scan wouldn't (#208).
+#[tokio::test]
+async fn model_restore_skips_an_oversized_sidecar() {
+    let fx = Fx::new().await;
+    let hook = Fx::model(&fx.engine, "hook").await;
+    let side = fx.root().join(".hook.stl.printdex.toml");
+    // A sidecar of normal size is imported on restore.
+    write(
+        &fx.root(),
+        ".hook.stl.printdex.toml",
+        "schema = 1\nnotes = \"small\"\n",
+    );
+    fx.backup().await;
+    let snaps = fx.engine.model_snapshots(hook).await.unwrap();
+    fx.engine
+        .restore_model(hook, &snaps[0].id, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    let data = fx.engine.model_data(hook).await.unwrap().unwrap();
+    assert_eq!(data.notes, "small");
+    // The import's own sidecar write lands first, not over the next file.
+    fx.engine.flush_sidecars().await;
+    let huge = "x".repeat(2 * 1024 * 1024);
+    write(
+        &fx.root(),
+        ".hook.stl.printdex.toml",
+        &format!("schema = 1\nnotes = \"{huge}\"\n"),
+    );
+    fx.backup().await;
+    let snaps = fx.engine.model_snapshots(hook).await.unwrap();
+    assert!(!snaps.is_empty());
+    fx.engine
+        .restore_model(hook, &snaps[0].id, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    assert!(side.exists());
+    let data = fx.engine.model_data(hook).await.unwrap().unwrap();
+    assert!(data.notes == "small", "an oversized sidecar was imported");
+}
+
 /// Restoring a model's changed file fails while the restored copy is
 /// written (another drive, disk full): the user's file is still there,
 /// untouched and not in the trash, and no temporary file is left.
@@ -687,15 +728,49 @@ async fn restore_overwrites_nfc_file_for_nfd_snapshot_file() {
         .unwrap();
     let f = diff.iter().find(|d| d.rel.contains("ller")).unwrap();
     assert_eq!(f.change, FileChange::Changed, "same file, other spelling");
+    // The system trash is stood in for, so what went there can be checked.
+    let trash = fx.dir.path().join(".test-trash");
+    let trashed = {
+        use printdex_core::fsx::faults::{self, Action, Op};
+        let trash = trash.clone();
+        faults::arm(
+            &fx.root(),
+            Op::Trash,
+            0,
+            Action::Instead(Box::new(move |p| {
+                fs::create_dir_all(&trash)?;
+                let name = p.file_name().unwrap_or_default().to_owned();
+                fs::rename(p, trash.join(name))
+            })),
+        )
+    };
     fx.engine
         .restore_model(model, &snap.id, ModelRestoreDest::Original)
         .await
         .unwrap();
+    assert_eq!(trashed.fired(), 1, "the changed file went to the trash");
     let names = spellings(&fx.root().join("Bin"), nfc);
     assert_eq!(names.len(), 1, "no second spelling is created: {names:?}");
     assert_eq!(
         fs::read_to_string(fx.root().join("Bin").join(&names[0])).unwrap(),
         "solid old\nendsolid old\n"
+    );
+    // The trash holds the live file with the new contents, and only it.
+    // (Under either spelling: APFS keeps a name as first created.)
+    let in_trash: Vec<_> = fs::read_dir(&trash)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(in_trash.len(), 1, "{in_trash:?}");
+    let name = in_trash[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(name == nfc || name == nfd, "{name:?}");
+    assert_eq!(
+        fs::read_to_string(&in_trash[0]).unwrap(),
+        "solid new\nendsolid new\n"
     );
 }
 
@@ -833,4 +908,39 @@ mod swap {
         check_done(&data, &new_id).await;
         check_done(&data, &new_id).await;
     }
+}
+
+/// Slicer preset history travels in the data snapshot and comes back
+/// with a full restore, merged with what the new data folder had.
+#[tokio::test]
+async fn data_backup_carries_preset_history() {
+    use printdex_core::db::presets::PresetFilter;
+    let fx = Fx::new().await;
+    let home = fx.dir.path().join("home");
+    let env = printdex_core::presets::PresetEnv {
+        home: Some(home.clone()),
+        appdata: None,
+        os: printdex_core::presets::Os::Linux,
+        running: Some(Default::default()),
+    };
+    write(
+        &home.join(".config/BambuStudio/user/default/filament"),
+        "My PLA.json",
+        r#"{"name":"My PLA","version":"1"}"#,
+    );
+    fx.engine.set_preset_env(env.clone());
+    fx.engine.capture_presets().await.unwrap();
+    fx.backup().await;
+    let blobs = fs::read_dir(fx.dir.path().join("data/presets/blobs"))
+        .unwrap()
+        .count();
+    assert_eq!(blobs, 1);
+
+    let (data, engine) = fx.restore_fresh().await;
+    assert_eq!(fs::read_dir(data.join("presets/blobs")).unwrap().count(), 1);
+    let rows = engine.presets(&PresetFilter::default()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let history = engine.preset_history(rows[0].id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].total_changes, 2, "the stored version reads back");
 }

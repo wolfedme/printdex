@@ -38,9 +38,12 @@ pub mod model_data;
 pub mod monitor;
 pub mod paths;
 pub mod photos;
+pub mod presets;
+pub mod presets_api;
 pub mod queue;
 mod queue_api;
 pub mod scan;
+pub mod sections;
 pub mod sidecar;
 mod supervise;
 pub mod sync;
@@ -51,9 +54,9 @@ pub mod volume;
 pub mod walk;
 
 pub use db::{
-    AssetInfo, ChangeMode, FolderCount, Library, LibraryKind, ModelDetail, ModelHit, PartInfo,
-    RecipeFacts, Scope, SearchFilter, SkippedFile, Smart, SmartCounts, SortOrder, Stats,
-    format_number, preview_ramp,
+    AssetInfo, ChangeMode, FolderCount, Grouping, Library, LibraryKind, ModelDetail, ModelHit,
+    ModelRef, PartInfo, RecipeFacts, Scope, SearchFilter, SearchRefs, Section, SkippedFile, Smart,
+    SmartCounts, SortOrder, Stats, format_number, preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
 pub use error::{BackupError, CoreError, Result, SyncError};
@@ -62,7 +65,7 @@ pub use filament::{
     EventKind, Filament, FilamentView, Spool, SpoolEvent, SpoolUse, SpoolView, StockRule,
 };
 pub use filament_api::PrefillRow;
-pub use file_ops::{OpKind, OpState, OpSummary};
+pub use file_ops::{CAN_RESTORE, OpKind, OpState, OpSummary};
 pub use grouping::ModelKind;
 pub use ids::{
     AssetId, AttemptId, CollectionId, DoneId, FilamentId, JobId, LibraryId, ModelId, PartId,
@@ -80,6 +83,7 @@ pub use monitor::{Monitor, MonitorConfig, WatchMode};
 pub use queue::{DONE_KEEP_MS, Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued};
 pub use queue_api::{MaterialStock, QueueItem, QueueLine};
 pub use scan::ScanSummary;
+pub use sections::{SectionKey, natural_cmp, scope_root, section_key};
 pub use supervise::TaskName;
 pub use thumbs::{
     DEFAULT_CACHE_LIMIT, Detail, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure, ThumbKind,

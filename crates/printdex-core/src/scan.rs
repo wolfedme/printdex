@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::cpu::run_cpu;
-use crate::db::{Db, KnownFile, KnownModel, Library, LibraryKind, SkippedFile};
+use crate::db::{ChangeMode, Db, KnownFile, KnownModel, Library, LibraryKind, SkippedFile};
 use crate::error::{CoreError, Result};
 use crate::events::{EngineEvent, ScanPhase};
 use crate::fingerprint::{Fingerprint, fingerprint_with};
@@ -21,7 +21,9 @@ use crate::model_data::Material;
 use crate::paths::fold_key;
 use crate::time::now_ms;
 use crate::walk::PrintableFormat;
-use crate::walk::{FileEntry, FileKind, SkipReason, WalkOutput, root_readable, walk_from};
+use crate::walk::{
+    FileEntry, FileKind, SkipReason, WalkOptions, WalkOutput, root_readable, walk_from_with,
+};
 
 /// Files fingerprinted per CPU-pool job (one progress event each).
 const FINGERPRINT_CHUNK: usize = 256;
@@ -58,7 +60,11 @@ pub struct ApplyStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Moved {
     pub model: crate::ids::ModelId,
+    /// What the model is now.
     pub kind: crate::grouping::ModelKind,
+    /// What it was: differs when a folder model became a project file or
+    /// single files became a folder model.
+    pub from_kind: crate::grouping::ModelKind,
     pub from: String,
     pub to: String,
 }
@@ -82,24 +88,30 @@ pub struct ScanSummary {
 }
 
 /// Removes stale temporary files (left by a crashed write) from each folder
-/// holding a sidecar the scan walked. Runs on the blocking pool.
-async fn sweep_sidecar_folders(root: &Path, sidecars: &[(String, i64)]) {
-    if sidecars.is_empty() {
+/// holding a sidecar the scan walked. `temps` are the temporary files the
+/// walk listed, so no folder is listed a second time (#154). Runs on the
+/// blocking pool.
+async fn sweep_sidecar_folders(root: &Path, sidecars: &[(String, i64)], temps: Vec<String>) {
+    if sidecars.is_empty() || temps.is_empty() {
         return;
     }
-    let root = root.to_path_buf();
-    let folders: std::collections::BTreeSet<String> = sidecars
+    let folder = |rel: &str| rel.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+    let folders: std::collections::HashSet<String> =
+        sidecars.iter().map(|(rel, _)| folder(rel)).collect();
+    let paths: Vec<std::path::PathBuf> = temps
         .iter()
-        .map(|(rel, _)| rel.rsplit_once('/').map_or("", |(d, _)| d).to_owned())
-        .collect();
-    let _ = tokio::task::spawn_blocking(move || {
-        for rel in folders {
-            let dir = rel
-                .split('/')
+        .filter(|rel| folders.contains(&folder(rel)))
+        .map(|rel| {
+            rel.split('/')
                 .filter(|s| !s.is_empty())
-                .fold(root.clone(), |p, s| p.join(s));
-            crate::fsx::sweep_temp_files(&dir, std::time::Duration::from_secs(3600));
-        }
+                .fold(root.to_path_buf(), |p, s| p.join(s))
+        })
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::fsx::sweep_listed_temp_files(&paths, std::time::Duration::from_secs(3600));
     })
     .await;
 }
@@ -439,6 +451,10 @@ pub(crate) fn clone_error(e: &CoreError) -> CoreError {
         CoreError::TargetOffline => CoreError::TargetOffline,
         CoreError::TrashUnavailable(lib) => CoreError::TrashUnavailable(*lib),
         CoreError::UndoUnavailable => CoreError::UndoUnavailable,
+        CoreError::SlicerRunning(s) => CoreError::SlicerRunning(*s),
+        CoreError::PresetNotFound => CoreError::PresetNotFound,
+        CoreError::PresetInvalid(w) => CoreError::PresetInvalid(w),
+        CoreError::PresetFolderGone(p) => CoreError::PresetFolderGone(p.clone()),
         CoreError::LibraryNameInvalid => CoreError::LibraryNameInvalid,
         CoreError::TagInvalid => CoreError::TagInvalid,
         CoreError::CollectionNameInvalid => CoreError::CollectionNameInvalid,
@@ -516,11 +532,27 @@ async fn run_scan_with(
             (Some(scope), walked, known)
         }
         _ => {
-            let walked = walk(&fs, &root, vec![String::new()], lib.kind, &walk_cancel).await?;
+            // A watched library's count must cover every folder the
+            // watcher takes, also those the walk skips (#222).
+            let opts = WalkOptions {
+                count_unlisted: lib.change_mode.resolve(lib.kind) == ChangeMode::Watch,
+            };
+            let walked = walk(
+                &fs,
+                &root,
+                vec![String::new()],
+                lib.kind,
+                opts,
+                &walk_cancel,
+            )
+            .await?;
             (None, walked, db.known_files(lib.id, None).await?)
         }
     };
-    let folders = walked.dirs;
+    // Folders a watch of the whole library takes: one per folder, the
+    // root included (only counted in full for a watched library).
+    let folders = walked.dirs + walked.unlisted_dirs;
+    let temps = walked.temps;
     let mut files = walked.files;
     let files_seen = files.len();
     after_walk(&files);
@@ -636,7 +668,7 @@ async fn run_scan_with(
         return Err(CoreError::LibraryOffline(lib.path.clone()));
     }
     let mut sidecar_files = walked_sidecars;
-    sweep_sidecar_folders(&lib.path, &sidecar_files).await;
+    sweep_sidecar_folders(&lib.path, &sidecar_files, temps).await;
     // Paths that could not be read this time keep their old shape in the
     // grouping, so a flaky share never re-roots a model.
     let opaque: Vec<Opaque> = keep
@@ -679,6 +711,11 @@ async fn run_scan_with(
         )
         .await?
     };
+    let skipped_count = skip_rows
+        .iter()
+        .map(|s| s.path.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len() as u64;
     // The scan itself is done; a failed list update must not undo that.
     if let Err(e) = db
         .replace_skips(lib.id, walked_scope.as_deref(), &skip_rows)
@@ -711,19 +748,20 @@ async fn run_scan_with(
     for m in &stats.moved {
         tracing::info!(from = %m.from, to = %m.to, "model moved; keeping its data");
     }
-    // A moved single-file model's sidecar is named after its file: write
-    // it again under the new name.
+    // A moved single-file model's sidecar is named after its file, and one
+    // that changed kind needs the other kind's name: write it again under
+    // the new name.
     if let Some(ctx) = sidecar_ctx
         && lib.sidecar_enabled
     {
         for m in &stats.moved {
             ctx.writer.queue(m.model);
-            if m.kind == crate::grouping::ModelKind::SingleFile {
+            if m.kind == crate::grouping::ModelKind::SingleFile || m.from_kind != m.kind {
                 // The sidecar under the old name follows the file (never
                 // replacing one already there), so an edit made to it
                 // outside Printdex is still imported below; the writer
                 // then rewrites it.
-                let old = crate::sidecar::path_for(&lib.path, &m.from, m.kind);
+                let old = crate::sidecar::path_for(&lib.path, &m.from, m.from_kind);
                 let new = crate::sidecar::path_for(&lib.path, &m.to, m.kind);
                 let (o, n) = (old.clone(), new.clone());
                 let moved =
@@ -783,7 +821,9 @@ async fn run_scan_with(
     Ok(ScanSummary {
         files_seen: files_seen as u64,
         fingerprinted: fingerprinted as u64,
-        skipped: (walked.skipped.len() + failed.len()) as u64,
+        // As many as the skipped list holds: two entries with one display
+        // path are one row there (#198).
+        skipped: skipped_count,
         models_added: stats.models_added,
         models_missing: stats.models_missing,
         models_returned: stats.models_returned,
@@ -800,15 +840,18 @@ async fn walk(
     root: &Path,
     subtrees: Vec<String>,
     kind: LibraryKind,
+    opts: WalkOptions,
     cancel: &CancellationToken,
 ) -> Result<WalkOutput> {
     let (walk_fs, walk_root, cancel) = (fs.clone(), root.to_path_buf(), cancel.clone());
-    tokio::task::spawn_blocking(move || walk_from(&*walk_fs, &walk_root, &subtrees, kind, &cancel))
-        .await
-        .map_err(|e| CoreError::Io {
-            path: root.to_path_buf(),
-            source: std::io::Error::other(e.to_string()),
-        })?
+    tokio::task::spawn_blocking(move || {
+        walk_from_with(&*walk_fs, &walk_root, &subtrees, kind, opts, &cancel)
+    })
+    .await
+    .map_err(|e| CoreError::Io {
+        path: root.to_path_buf(),
+        source: std::io::Error::other(e.to_string()),
+    })?
 }
 
 /// The folder `path` is in (`""` for the root).
@@ -947,7 +990,15 @@ async fn scoped_walk(
         dirs.push(dir);
     }
     let mut scope = outermost(dirs.iter().cloned().chain(tops.iter().cloned()).collect());
-    let mut walked = walk(fs, &lib.path, scope.clone(), lib.kind, cancel).await?;
+    let mut walked = walk(
+        fs,
+        &lib.path,
+        scope.clone(),
+        lib.kind,
+        WalkOptions::default(),
+        cancel,
+    )
+    .await?;
     if walked
         .skipped
         .iter()
@@ -956,7 +1007,15 @@ async fn scoped_walk(
     {
         let top = |d: &String| d.split('/').next().unwrap_or_default().to_owned();
         scope = outermost(dirs.iter().map(top).chain(tops).collect());
-        walked = walk(fs, &lib.path, scope.clone(), lib.kind, cancel).await?;
+        walked = walk(
+            fs,
+            &lib.path,
+            scope.clone(),
+            lib.kind,
+            WalkOptions::default(),
+            cancel,
+        )
+        .await?;
     }
     let known = db.known_files(lib.id, Some(&scope)).await?;
     Ok((scope, walked, known))
@@ -1018,9 +1077,46 @@ fn on_disk_spelling(
 fn rel_lossy(rel: &Path) -> String {
     let parts: Vec<_> = rel
         .components()
-        .map(|c| c.as_os_str().to_string_lossy())
+        .map(|c| display_name(c.as_os_str()))
         .collect();
     parts.join("/")
+}
+
+/// A file or folder name for display. Bytes that aren't valid UTF-8 are
+/// shown as `\xFF` escapes (unpaired UTF-16 surrogates on Windows as
+/// `\u{D800}`) instead of all as U+FFFD, so two names differing only in
+/// those bytes stay two entries in the skipped list (#198).
+fn display_name(name: &std::ffi::OsStr) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write as _;
+    if let Some(s) = name.to_str() {
+        return s.into();
+    }
+    let mut out = String::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        for chunk in name.as_bytes().utf8_chunks() {
+            out.push_str(chunk.valid());
+            for b in chunk.invalid() {
+                let _ = write!(out, "\\x{b:02X}");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        for c in char::decode_utf16(name.encode_wide()) {
+            match c {
+                Ok(c) => out.push(c),
+                Err(e) => {
+                    let _ = write!(out, "\\u{{{:04X}}}", e.unpaired_surrogate());
+                }
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    out.push_str(&name.to_string_lossy());
+    out.into()
 }
 
 /// `/`-joined UTF-8 relative path, or `None` if not representable.

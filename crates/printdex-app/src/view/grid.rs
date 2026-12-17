@@ -2,7 +2,7 @@
 
 use iced::widget::{Space, column, container, mouse_area, row, scrollable, stack, text};
 use iced::{Alignment, Element, Length};
-use printdex_core::{ModelHit, ThumbTarget, format_number};
+use printdex_core::{ModelHit, ModelId, ThumbTarget, format_number};
 
 use crate::app::{App, GRID_PAD_X, GRID_PAD_Y, GridViewport, Message, grid_id};
 use crate::format::{group, parent_path};
@@ -11,29 +11,59 @@ use crate::grid::{
 };
 use crate::i18n::{Arg, t_args};
 use crate::icons::{self, Icon};
+use crate::sections::LayoutRow;
 use crate::theme::{self, Palette};
 
 use super::preview::{Look, preview};
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     let m = app.metrics();
-    let hits = &app.search.hits;
+    let layout = app.layout();
     let vp = app.grid_viewport();
-    let total_rows = m.rows(hits.len());
-    let visible = m.visible_rows(vp.offset - GRID_PAD_Y, vp.height, hits.len());
-    let stride = m.stride();
+    let visible = layout.visible(vp.offset - GRID_PAD_Y, vp.height);
 
-    let mut col = column![Space::new().height(GRID_PAD_Y + visible.start as f32 * stride)];
-    for r in visible.clone() {
-        let items = crate::grid::item_range(r..r + 1, m.columns, hits.len());
-        let mut panes = row![].spacing(COLUMN_GAP);
-        for hit in hits.get(items).unwrap_or_default() {
-            panes = panes.push(pane(app, p, &m, hit));
+    let mut col = column![Space::new().height(GRID_PAD_Y + layout.top(visible.start))];
+    for (n, r) in layout
+        .rows()
+        .get(visible.clone())
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        // The space before a later section (the first row's is in the
+        // spacer above).
+        let gap = layout.gap_before(visible.start + n);
+        if n > 0 && gap > 0.0 {
+            col = col.push(Space::new().height(gap));
         }
-        col = col.push(container(panes).height(stride).align_y(Alignment::Start));
+        match r {
+            LayoutRow::Heading(s) => {
+                if let Some(section) = app.search.sections.get(*s) {
+                    let folded = app.folded.contains(&section.key);
+                    col = col.push(super::section_heading::view(app, p, section, folded));
+                }
+            }
+            LayoutRow::Items { items, .. } => {
+                let mut panes = row![].spacing(COLUMN_GAP);
+                for i in items.clone() {
+                    panes = panes.push(match app.search.card(i) {
+                        Some(hit) => pane(app, p, &m, hit),
+                        None => match app.search.id(i) {
+                            Some(id) => placeholder(app, p, &m, id),
+                            None => Space::new().into(),
+                        },
+                    });
+                }
+                col = col.push(
+                    container(panes)
+                        .height(m.stride())
+                        .align_y(Alignment::Start),
+                );
+            }
+        }
     }
-    let below = total_rows.saturating_sub(visible.end) as f32 * stride;
-    col = col.push(Space::new().height(below - ROW_GAP + GRID_PAD_Y));
+    let below = layout.height() - layout.top(visible.end);
+    col = col.push(Space::new().height((below - ROW_GAP).max(0.0) + GRID_PAD_Y));
 
     scrollable(
         container(col)
@@ -236,6 +266,47 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
 
     // One mouse area handles both: a button inside would take the press,
     // and the double click would never arrive.
+    mouse_area(card)
+        .on_press(Message::Select(id))
+        .on_double_click(Message::OpenModel(id))
+        .interaction(iced::mouse::Interaction::Pointer)
+        .on_enter(Message::Hover(Some(id)))
+        .on_exit(Message::Hover(None))
+        .into()
+}
+
+/// A card whose facts are still being read (see `search::PAGE`): the
+/// pane and its preview, no text yet. Selects and opens like a card.
+fn placeholder<'a>(app: &'a App, p: Palette, m: &GridMetrics, id: ModelId) -> Element<'a, Message> {
+    let picking = !app.files.picked.is_empty();
+    let (wash, ring) = if picking {
+        (
+            f32::from(u8::from(app.picked(id))),
+            f32::from(u8::from(app.selected == Some(id))),
+        )
+    } else {
+        let s = app.motion.selection(id, app.selected);
+        (s, s)
+    };
+    let hovered = app.hovered == Some(id);
+    let inner_w = (m.pane_width - 2.0 * PANE_PADDING - 2.0 * theme::S5).max(0.0);
+    let inner_h = (m.well_height - 2.0 * theme::S5).max(0.0);
+    let well = container(preview(
+        app,
+        p,
+        ThumbTarget::Model(id),
+        Look::still(inner_w, inner_h),
+    ))
+    .padding(theme::S5)
+    .width(Length::Fill)
+    .height(m.well_height)
+    .style(move |_| p.material_well(printdex_render::Material::Unknown));
+    let card = container(column![well])
+        .padding(theme::S4)
+        .width(m.pane_width)
+        .height(m.row_height)
+        .clip(true)
+        .style(move |_| p.pane_look(wash, ring, hovered));
     mouse_area(card)
         .on_press(Message::Select(id))
         .on_double_click(Message::OpenModel(id))

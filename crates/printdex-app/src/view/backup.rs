@@ -933,8 +933,10 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
     };
     let state: Element<'_, Message> = match b.running {
         Some(r) => {
-            // Progress is a ratio for display only.
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a progress ratio for display only"
+            )]
             let ratio = if r.total == 0 {
                 0.0
             } else {

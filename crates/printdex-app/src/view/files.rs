@@ -172,7 +172,8 @@ pub fn toast(app: &App, p: Palette) -> Option<Element<'_, Message>> {
             if op.undoable {
                 r = r.push(undo_button(p, Message::Files(Fx::Undo(op.id))));
             }
-            (r.into(), true)
+            // Stopped partway: the alert mark, since not everything went.
+            (r.into(), op.state != printdex_core::OpState::Partial)
         }
         (None, None) if app.visible_printers_toast().is_some() => {
             let d = app.visible_printers_toast()?;
@@ -190,6 +191,34 @@ pub fn toast(app: &App, p: Palette) -> Option<Element<'_, Message>> {
                 ));
             }
             (r.into(), true)
+        }
+        (None, None) if app.visible_presets_toast().is_some() => {
+            let d = app.visible_presets_toast()?;
+            let mut r = row![
+                text(d.text.clone())
+                    .size(theme::SIZE_CAPTION)
+                    .width(Length::Fill),
+            ]
+            .spacing(theme::S4)
+            .align_y(Alignment::Center);
+            match d.action {
+                Some(crate::presets_ui::ToastAction::Undo) => {
+                    r = r.push(undo_button(
+                        p,
+                        Message::Presets(crate::presets_ui::Pm::Undo),
+                    ));
+                }
+                Some(crate::presets_ui::ToastAction::Review) => {
+                    r = r.push(
+                        super::focus::button(text(t("presets-review")).size(theme::SIZE_CAPTION))
+                            .padding([3.0, theme::S4])
+                            .style(move |_, s| p.button_secondary(s))
+                            .on_press(Message::OpenPresets),
+                    );
+                }
+                None => {}
+            }
+            (r.into(), !d.alert)
         }
         (None, None) => match app.visible_queue_toast() {
             Some(q) => {
@@ -287,10 +316,16 @@ pub fn selection_bar<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message
     Some(
         container(
             row![
-                text(t_args("files-selected", &[("count", Arg::count(n as u64))]))
-                    .size(theme::SIZE_BODY)
-                    .font(theme::FONT_STRONG)
-                    .color(p.n.ink),
+                text(t_args(
+                    "files-selected",
+                    &[
+                        ("count", Arg::count(n as u64)),
+                        ("n", Arg::str(crate::format::group(n as u64))),
+                    ],
+                ))
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_STRONG)
+                .color(p.n.ink),
                 Space::new().width(Length::Fill),
                 icon_button(
                     p,

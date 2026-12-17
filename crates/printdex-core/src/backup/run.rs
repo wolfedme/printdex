@@ -325,7 +325,8 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let staging = staging.to_path_buf();
-        tokio::task::spawn_blocking(move || data::stage_files(&staging, &photos, &extras))
+        let blobs = self.data_dir.join(data::PRESET_BLOBS);
+        tokio::task::spawn_blocking(move || data::stage_files(&staging, &photos, &blobs, &extras))
             .await
             .map_err(|e| BackupError::Repository(e.to_string()))?
     }

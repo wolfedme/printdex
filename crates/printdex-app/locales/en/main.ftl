@@ -65,6 +65,15 @@ scan-skip-unreadable = Printdex could not read it
 toolbar-search = Search models
 toolbar-rescan = Rescan
 
+section-loose = In { $name }
+section-count = { $count ->
+    [one] 1 model
+   *[other] { $n } models
+}
+section-fold = Fold
+section-unfold = Unfold
+toolbar-group-by-folder = Group by folder
+
 pane-parts = { $count ->
     [one] 1 part
    *[other] { $n } parts
@@ -74,7 +83,6 @@ status-models = { $count ->
     [one] 1 model
    *[other] { $n } models
 }
-status-models-capped = Showing { $shown } of { $total } models
 status-libraries = { $count ->
     [one] 1 library
    *[other] { $n } libraries
@@ -188,6 +196,9 @@ sidebar-filament = Filament
 sidebar-filament-tip = Your spools and how much is left
 sidebar-printers = Printers
 sidebar-printers-tip = Your printers and their maintenance
+sidebar-presets = Presets
+sidebar-presets-tip = Slicer presets and their history
+sidebar-presets-attention = Presets were deleted or left behind
 sidebar-printers-due = { $n ->
     [one] 1 maintenance job due
    *[other] { $n } maintenance jobs due
@@ -460,7 +471,7 @@ files-read-only = This library is read-only
 files-clear = Clear selection
 files-selected = { $count ->
     [one] 1 model selected
-   *[other] { $count } models selected
+   *[other] { $n } models selected
 }
 files-set-material = Set material
 files-clear-material = No material
@@ -504,6 +515,10 @@ files-trashed-finder = { $count ->
     [one] Moved { $name } to the trash. Restore it from the Trash in Finder.
    *[other] Moved { $count } models to the trash. Restore them from the Trash in Finder.
 }
+files-moved-partial = Moved { $done } of { $count } models before it stopped. The rest stayed where they were.
+files-renamed-partial = Renamed { $done } of { $count } models before it stopped. The rest kept their names.
+files-trashed-partial = Moved { $done } of { $count } models to the trash before it stopped. The rest stayed where they were.
+files-trashed-partial-finder = Moved { $done } of { $count } models to the trash before it stopped. Restore them from the Trash in Finder.
 files-undone = Undone
 files-undo = Undo
 files-error-name = That name can't be used. Avoid / \ : * ? " < > | and names starting with a dot.
@@ -766,6 +781,7 @@ restore-model-pick = Restore a copy into…
 ## Sync
 
 settings-sync = Sync
+settings-presets = Presets
 sync-body = Keep tags, collections, notes, recipes and the print log the same on all your computers. Model files are never copied: share them with your NAS, Syncthing or Dropbox.
 sync-loading = Loading…
 sync-on = Sync
@@ -893,6 +909,7 @@ task-library-watch = Watching { $library } for changes
 task-library-unknown = a removed library
 task-backup = Scheduled backups
 task-sync = Sync
+task-presets = Slicer preset history
 
 ## Filament drawer
 
@@ -1302,3 +1319,89 @@ printers-error-interval = Give at least one of print hours, days or filament.
 printers-error-link = Links start with http:// or https://.
 printers-error-date = Type a date like 2026-12-05.
 printers-error-hours = Type the hours, like 1086.
+
+## Presets page (slicer preset history)
+
+presets-title = Presets
+presets-all-slicers = All slicers
+presets-kind-machine = Printer
+presets-kind-filament = Filament
+presets-kind-process = Process
+presets-deleted = Deleted
+presets-deleted-n = Deleted { $n }
+presets-search = Search presets
+presets-account-default = Not signed in
+presets-account-bambu = Bambu Cloud account
+presets-account-orca = OrcaCloud account
+presets-col-name = Name
+presets-col-based-on = Based on
+presets-col-changed = Changed
+presets-col-versions = Versions
+presets-deleted-tag = deleted
+presets-today = today
+presets-today-at = Today { $time }
+presets-yesterday-at = Yesterday { $time }
+presets-date-at = { $date }, { $time }
+presets-based-on = based on { $name }
+presets-deleted-at = Deleted { $when }. Its history is kept.
+presets-restore-version = Restore this version
+presets-reveal = Reveal in folder
+presets-restoring = Restoring…
+presets-close-slicer = Close { $slicer } to restore
+presets-tag-current = current
+presets-tag-restored = restored
+presets-tag-first = first seen
+presets-settings-n = { $n ->
+    [one] 1 setting
+   *[other] { $n } settings
+}
+presets-no-changes = no changes
+presets-more-changes = { $n ->
+    [one] and 1 more change
+   *[other] and { $n } more changes
+}
+presets-restore-all = Restore all { $n }
+presets-dismiss = Dismiss
+presets-review = Review
+presets-restored = { $n ->
+    [one] Restored 1 preset. Start the slicer to see it.
+   *[other] Restored { $n } presets. Start the slicer to see them.
+}
+presets-alert-deleted = { $n ->
+    [one] 1 { $slicer } preset was deleted
+   *[other] { $n } { $slicer } presets were deleted
+}
+presets-alert-deleted-body = { $when }, { $account } · probably a cloud sync
+presets-alert-left = { $n ->
+    [one] 1 preset stayed behind in { $account }
+   *[other] { $n } presets stayed behind in { $account }
+}
+presets-alert-left-body = { $slicer } now uses { $account }. Restore copies them there.
+presets-alert-gone = { $slicer }'s config folder is gone
+presets-alert-gone-body = since { $when }. Its history is kept.
+presets-empty-title = No slicer presets yet
+presets-empty-body = Printdex keeps a history of your own Bambu Studio and OrcaSlicer presets, so a cloud sync or a new computer can't lose them. None were found in the usual folders. Add the slicer's config folder in Settings.
+presets-empty-action = Open Settings › Presets
+presets-no-match-title = No presets match
+presets-no-match-body = Try another filter or search.
+presets-error-folder-gone = The slicer folder { $path } is gone. Reinstall the slicer or plug its drive back in, then restore.
+presets-error-not-found = That preset version is no longer in the history.
+presets-error-invalid = Printdex can't restore this preset: its { $what } isn't safe to write.
+presets-add-folder-title = Choose a slicer config folder
+
+settings-presets-title = Slicer presets
+settings-presets-keep = Keep preset history
+settings-presets-keep-body = Saves a version of your own Bambu Studio and OrcaSlicer presets each time they change. Data backups carry the history.
+settings-presets-folders = Config folders
+settings-presets-folders-body = Found by themselves, or added here. Turn one off to stop watching it.
+settings-presets-add = Add folder…
+settings-presets-which = Which slicer is { $path } for?
+settings-presets-none = No slicer config folder found yet.
+settings-presets-gone = Folder gone
+settings-presets-count = { $n ->
+    [one] 1 preset
+   *[other] { $n } presets
+}
+settings-presets-choose = This history came from another computer. Pick the folder it belongs to here:
+settings-presets-usage = History uses { $size }
+settings-presets-keys-note = Printer presets can hold printer access codes and API keys. They go into data backups like everything else, so turn on backup encryption if your backups leave this computer.

@@ -10,6 +10,7 @@ mod missing;
 mod models;
 pub(crate) mod numbers;
 pub(crate) mod organize;
+pub mod presets;
 mod prints;
 pub(crate) mod queue;
 mod search;
@@ -54,8 +55,8 @@ pub use numbers::{NumberQuery, format_number, parse_number_query};
 pub use organize::Organize;
 pub use prints::MAX_PHOTOS;
 pub use search::{
-    FolderCount, ModelHit, RecipeFacts, Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats,
-    WEEK_MS, to_fts_query,
+    FolderCount, Grouping, ModelHit, ModelRef, RecipeFacts, Scope, SearchFilter, SearchRefs,
+    Section, Smart, SmartCounts, SortOrder, Stats, WEEK_MS, to_fts_query,
 };
 pub use sidecars::{SidecarState, SidecarTarget};
 pub use skips::SkippedFile;
@@ -137,7 +138,9 @@ impl Db {
                 SqliteSynchronous::Full
             })
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(5))
+            // Folder sections sort "Part 2" before "Part 10".
+            .collation("NATURAL_ORDER", crate::sections::natural_cmp);
 
         let writer = SqlitePoolOptions::new()
             .max_connections(1)
