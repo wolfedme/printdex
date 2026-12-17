@@ -112,7 +112,7 @@ New reader in `printdex-mesh` (next to `threemf.rs`, for example `sliced.rs`), p
 
 ## 8. Engine
 
-- **Scan:** `FileKind::Sliced` files are stored as assets with a new `kind` column (`'file'` default, `'sliced'`). That is migration `0019_sliced_assets.sql`, plus the grouping pass in §6. No file is opened during a scan.
+- **Scan:** `FileKind::Sliced` files are stored as assets with a new `kind` column (`'file'` default, `'sliced'`). That is migration `0023_sliced.sql`, plus the grouping pass in §6. No file is opened during a scan.
 - `Engine::sliced_sources(model) -> Vec<SlicedSource>`: the model's sliced assets plus its 3MF parts that hold slice info, newest mtime first. Each entry has path, kind, mtime and, once cached, slicer and plates. Whether a 3MF part has slice info is found on the first call and cached in `sliced_cache`.
 - `Engine::read_sliced(source, plate) -> SlicedSettings`. A source is a library-relative path, or an absolute path for "Choose file…" and dropped files. Runs in `spawn_blocking` and uses the cache for library files.
 - The existing `duration_estimate` and spool prefill (`PrefillRow`) read the chosen sliced source and plate, so time, grams and settings all come from the same file. Their current fallbacks stay: summed 3MF estimates, last print, the drawer.
