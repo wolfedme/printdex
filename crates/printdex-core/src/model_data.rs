@@ -438,6 +438,9 @@ pub struct Attempt {
     /// It took one off its model's queue entry. Install-wide, like the
     /// queue: never in sidecars. On save, "Takes one off the queue".
     pub queue_count: bool,
+    /// It came off the print queue, even if its entry has since been
+    /// removed or queued again (the print log marks it). Read only.
+    pub from_queue: bool,
 }
 
 /// A new attempt, as the "Log a print" form sends it.

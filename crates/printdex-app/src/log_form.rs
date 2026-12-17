@@ -885,6 +885,7 @@ mod tests {
             updated_at: 0,
             spools: vec![],
             queue_count: false,
+            from_queue: false,
         };
         let mut f = LogForm::edit(&a);
         assert_eq!(f.duration, "1 h 30 m");
@@ -1110,6 +1111,7 @@ mod tests {
             updated_at: 0,
             spools: vec![],
             queue_count: false,
+            from_queue: false,
         };
         let mut f = LogForm::edit(&a);
         f.set_queue(Some(line(true)));

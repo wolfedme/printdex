@@ -1080,6 +1080,7 @@ mod tests {
             updated_at: 0,
             spools: vec![],
             queue_count: false,
+            from_queue: false,
         }
     }
 

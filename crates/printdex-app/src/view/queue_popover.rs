@@ -19,6 +19,12 @@ use crate::theme::{self, Palette};
 
 /// Width of the entry popover.
 pub const POPOVER_WIDTH: f32 = 300.0;
+/// The card's Queue / "In queue" button: one width for both labels, so the
+/// star beside it never moves when the label changes.
+pub const QUEUE_BUTTON_WIDTH: f32 = 92.0;
+/// The star and Queue buttons together (the list keeps this much room
+/// for them, hovered or not).
+pub const ACTIONS_WIDTH: f32 = theme::CONTROL_SMALL + theme::S2 + QUEUE_BUTTON_WIDTH;
 /// Tallest the "After…" list gets before it scrolls.
 const AFTER_LIST_HEIGHT: f32 = 240.0;
 
@@ -94,15 +100,20 @@ pub fn actions<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Mess
         (Icon::ListPlus, t("queue-button"), p.t.on_primary)
     };
     let queue = button(
-        row![
-            icons::icon(icon, theme::ICON_DENSE, fg),
-            text(label)
-                .size(theme::SIZE_CAPTION)
-                .font(theme::FONT_STRONG),
-        ]
-        .spacing(theme::S3)
-        .align_y(Alignment::Center),
+        container(
+            row![
+                icons::icon(icon, theme::ICON_DENSE, fg),
+                text(label)
+                    .size(theme::SIZE_CAPTION)
+                    .font(theme::FONT_STRONG)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(theme::S3)
+            .align_y(Alignment::Center),
+        )
+        .center_x(Length::Fill),
     )
+    .width(QUEUE_BUTTON_WIDTH)
     .height(theme::CONTROL_SMALL)
     .padding([theme::S2, theme::S4])
     .style(move |_, status| {
@@ -122,7 +133,8 @@ pub fn actions<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Mess
         .map(|pop| view(app, p, pop));
     let queue = dropdown(queue, menu, POPOVER_WIDTH)
         .drop(app.motion.travel(Cue::Menu, DROP))
-        .on_dismiss(Message::Queue(Qu::Pop(PopMsg::Close)));
+        .on_dismiss(Message::Queue(Qu::Pop(PopMsg::Dismiss)))
+        .capture_dismiss();
     row![star, queue]
         .spacing(theme::S2)
         .align_y(Alignment::Center)
@@ -239,7 +251,13 @@ pub fn view<'a>(app: &App, p: Palette, pop: &QueuePopover) -> Element<'a, Messag
     );
     let mut place = column![segments].spacing(theme::S3);
     if let Some(name) = pop.after_name() {
-        place = place.push(after_select(p, pop, name));
+        place = place.push(after_select(app, p, pop, name));
+    } else if pop.after_none {
+        place = place.push(
+            text(t("queue-pop-after-none"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        );
     }
 
     let mut body = column![
@@ -322,16 +340,26 @@ pub fn view<'a>(app: &App, p: Palette, pop: &QueuePopover) -> Element<'a, Messag
         .push(cancel)
         .push(save);
     body = body.push(actions);
-    container(body)
-        .padding(theme::S5)
-        .width(Length::Fill)
-        .style(move |_| p.dialog())
-        .into()
+    // On a short window the popover gets only the room there is and
+    // scrolls (the dropdown keeps it on screen).
+    container(
+        scrollable(container(body).padding(theme::S5))
+            .height(Length::Shrink)
+            .style(move |_, s| p.scrollbar(s)),
+    )
+    .width(Length::Fill)
+    .style(move |_| p.dialog())
+    .into()
 }
 
 /// "After: Wall hook ▾": the entry it follows, with the list of queued
 /// models to pick from.
-fn after_select<'a>(p: Palette, pop: &QueuePopover, name: String) -> Element<'a, Message> {
+fn after_select<'a>(
+    app: &App,
+    p: Palette,
+    pop: &QueuePopover,
+    name: String,
+) -> Element<'a, Message> {
     let open = pop.after_open;
     let anchor = with_tip(
         p,
@@ -360,6 +388,7 @@ fn after_select<'a>(p: Palette, pop: &QueuePopover, name: String) -> Element<'a,
         t("queue-pop-after-tip"),
     );
     let menu = open.then(|| {
+        let p = p.faded(app.motion.appear(Cue::SubMenu));
         let current = match pop.opts.place {
             Place::After(m) => Some(m),
             _ => None,
@@ -405,6 +434,7 @@ fn after_select<'a>(p: Palette, pop: &QueuePopover, name: String) -> Element<'a,
         .into()
     });
     dropdown(anchor, menu, POPOVER_WIDTH - 2.0 * theme::S5)
+        .drop(app.motion.travel(Cue::SubMenu, DROP))
         .on_dismiss(Message::Queue(Qu::Pop(PopMsg::AfterList(false))))
         .into()
 }
@@ -465,11 +495,14 @@ pub fn header_button<'a>(
         .height(theme::CONTROL_HEIGHT)
         .padding([8.0, theme::S5])
         .style(move |_, status| {
-            if queued {
-                p.button_secondary(iced::widget::button::Status::Pressed)
-            } else {
-                p.button_secondary(status)
-            }
+            Palette::split_half(
+                if queued {
+                    p.button_secondary(iced::widget::button::Status::Pressed)
+                } else {
+                    p.button_secondary(status)
+                },
+                true,
+            )
         })
         .on_press(Message::Queue(Qu::Quick(id)));
     let main: Element<'a, Message> = if compact && !queued {
@@ -477,23 +510,39 @@ pub fn header_button<'a>(
     } else {
         main.into()
     };
+    let pressed = open.is_some();
     let chevron = with_tip(
         p,
-        button(icons::icon(Icon::ChevronDown, theme::ICON_DENSE, p.n.ink_2))
-            .height(theme::CONTROL_HEIGHT)
-            .padding([8.0, theme::S2])
-            .style(move |_, status| p.button_secondary(status))
-            .on_press(if open.is_some() {
-                Message::Queue(Qu::Pop(PopMsg::Close))
-            } else {
-                Message::Queue(Qu::Options(id))
-            }),
+        button(icons::icon(
+            Icon::ChevronDown,
+            theme::ICON_DENSE,
+            if pressed { p.t.accent_ink } else { p.n.ink_2 },
+        ))
+        .height(theme::CONTROL_HEIGHT)
+        .padding([8.0, theme::S2])
+        // Pressed while its popover is open.
+        .style(move |_, status| {
+            Palette::split_half(
+                p.button_secondary(if pressed {
+                    iced::widget::button::Status::Pressed
+                } else {
+                    status
+                }),
+                false,
+            )
+        })
+        .on_press(if open.is_some() {
+            Message::Queue(Qu::Pop(PopMsg::Dismiss))
+        } else {
+            Message::Queue(Qu::Options(id))
+        }),
         t("queue-header-options"),
     );
     let menu = open.map(|pop| view(app, p, pop));
-    dropdown(row![main, chevron].spacing(1), menu, POPOVER_WIDTH)
+    dropdown(row![main, chevron], menu, POPOVER_WIDTH)
         .drop(app.motion.travel(Cue::Menu, DROP))
-        .on_dismiss(Message::Queue(Qu::Pop(PopMsg::Close)))
+        .on_dismiss(Message::Queue(Qu::Pop(PopMsg::Dismiss)))
+        .capture_dismiss()
         .into()
 }
 
