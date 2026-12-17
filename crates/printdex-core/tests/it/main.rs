@@ -22,6 +22,7 @@ mod monitor;
 mod open;
 mod part_columns;
 mod photos_bounds;
+mod presets;
 mod prints;
 mod queue;
 mod rescan;

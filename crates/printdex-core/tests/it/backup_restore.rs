@@ -863,3 +863,38 @@ mod swap {
         check_done(&data, &new_id).await;
     }
 }
+
+/// Slicer preset history travels in the data snapshot and comes back
+/// with a full restore, merged with what the new data folder had.
+#[tokio::test]
+async fn data_backup_carries_preset_history() {
+    use printdex_core::db::presets::PresetFilter;
+    let fx = Fx::new().await;
+    let home = fx.dir.path().join("home");
+    let env = printdex_core::presets::PresetEnv {
+        home: Some(home.clone()),
+        appdata: None,
+        os: printdex_core::presets::Os::Linux,
+        running: Some(Default::default()),
+    };
+    write(
+        &home.join(".config/BambuStudio/user/default/filament"),
+        "My PLA.json",
+        r#"{"name":"My PLA","version":"1"}"#,
+    );
+    fx.engine.set_preset_env(env.clone());
+    fx.engine.capture_presets().await.unwrap();
+    fx.backup().await;
+    let blobs = fs::read_dir(fx.dir.path().join("data/presets/blobs"))
+        .unwrap()
+        .count();
+    assert_eq!(blobs, 1);
+
+    let (data, engine) = fx.restore_fresh().await;
+    assert_eq!(fs::read_dir(data.join("presets/blobs")).unwrap().count(), 1);
+    let rows = engine.presets(&PresetFilter::default()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let history = engine.preset_history(rows[0].id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].total_changes, 2, "the stored version reads back");
+}

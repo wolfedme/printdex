@@ -374,6 +374,7 @@ pub(crate) fn apply_staged(data_dir: &Path) -> Result<bool> {
         let to = data_dir.join(name);
         resume_move(&staged, &to).map_err(|e| io_err(&staged, e))?;
     }
+    merge_preset_blobs(&staging, data_dir)?;
     // Safe because everything staged has moved in: what is left is SWAP,
     // READY and the snapshot's settings.toml/apps.toml, which the app
     // copies into its config folder right after the restore, before the
@@ -381,6 +382,25 @@ pub(crate) fn apply_staged(data_dir: &Path) -> Result<bool> {
     std::fs::remove_dir_all(&staging).map_err(|e| io_err(&staging, e))?;
     tracing::info!(previous = %old.display(), "applied a restored backup");
     Ok(true)
+}
+
+/// Adds the snapshot's slicer preset history to this data folder's. Blobs
+/// are named by their content, so the live ones are kept and only missing
+/// ones move in (repeatable after an interruption).
+fn merge_preset_blobs(staging: &Path, data_dir: &Path) -> Result<()> {
+    let from = staging.join(super::data::PRESET_BLOBS);
+    let Ok(entries) = std::fs::read_dir(&from) else {
+        return Ok(());
+    };
+    let to = data_dir.join(super::data::PRESET_BLOBS);
+    std::fs::create_dir_all(&to).map_err(|e| io_err(&to, e))?;
+    for e in entries.flatten() {
+        let dest = to.join(e.file_name());
+        if !dest.exists() {
+            resume_move(&e.path(), &dest).map_err(|err| io_err(&dest, err))?;
+        }
+    }
+    Ok(())
 }
 
 /// Deletes the data a restore replaced (once a new backup exists).
