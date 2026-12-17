@@ -739,10 +739,16 @@ restore-snapshot-size = { $files ->
     [one] one file
    *[other] { $files } files
 } · { $size }
-restore-replaces = This replaces Printdex’s data on this computer. The current data is kept aside until the next backup.
+restore-replaces = This replaces Printdex’s data on this computer. The current data is kept aside for 30 days.
 restore-other-warning = This backup came from another computer.
 restore-go = Restore
 restore-restoring = Restoring…
+restore-replaced-title = Data replaced by a restore
+restore-replaced-body = The restore on { $date } replaced your previous Printdex data ({ $size }). It is kept until { $until } in case the restored data is missing something, then removed automatically.
+restore-replaced-looks-right = Restored data looks right, remove it now
+restore-replaced-confirm = Remove the replaced data? This can’t be undone.
+restore-replaced-remove = Remove
+restore-replaced-keep = Keep it
 restore-done-title = Restored
 restore-done-body = Printdex restarts to finish. Afterwards it asks where each library lives now.
 restore-restart = Restart Printdex

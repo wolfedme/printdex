@@ -106,7 +106,7 @@ Secrets (remote passwords/keys, and the passphrase if the user lets Printdex rem
 
 - **Store once**: restic content-defined chunking deduplicates across files, folders, libraries and snapshots. A model present in 100 snapshots is stored once.
 - **Compression**: repository format v2 with zstd, on by default (default level). STL/OBJ compress well; already-zipped 3MF gains little.
-- **Snapshot thinning** *(Claude's call, user-adjustable)*: keep the last 7 daily, 4 weekly and 12 monthly snapshots per tag; older ones are forgotten. A deleted model stays restorable until its last snapshot ages out (about a year with defaults).
+- **Snapshot thinning** *(Claude's call, user-adjustable)*: keep every snapshot from the last 24 hours, then the last 7 daily, 4 weekly and 12 monthly snapshots per tag; older ones are forgotten (24-hour window added for #153, Max 2026-12-15). A deleted model stays restorable until its last snapshot ages out (about a year with defaults).
 - **Prune** (actually freeing space) runs after forgetting, at most weekly, in the background. *(Claude's call)*
 - **Space shown** in Backup settings: total repository size and per-library model size, plus the estimate before enabling models for a library.
 
@@ -182,7 +182,7 @@ Restores never delete or overwrite user files silently, consistent with v1 §8.
 - Model files default on for local/removable, off for network libraries.
 - Encryption default on for remote targets, off for folders; remember passphrase in OS credential store by default.
 - One target in MVP (config shaped as a list).
-- Retention 7 daily / 4 weekly / 12 monthly; weekly prune; monthly sample integrity check.
+- Retention: everything from the last 24 h, then 7 daily / 4 weekly / 12 monthly; weekly prune; monthly sample integrity check.
 - Data backup 5 min after last change and at least daily; model backup daily; only while the app is open.
 - "Needs attention" after 3 days without a successful data backup, or 14 days without a model backup for a library that has it on.
 - Restored installs get a new install id with the old one recorded as predecessor; thinning by host + tag.

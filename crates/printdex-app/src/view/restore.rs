@@ -6,7 +6,7 @@ use super::focus::toggler;
 use iced::widget::{Space, column, container, row, text};
 use iced::{Alignment, Element, Length};
 use printdex_core::ModelDetail;
-use printdex_core::backup::{FileChange, SnapshotInfo};
+use printdex_core::backup::{FileChange, ReplacedData, SnapshotInfo};
 
 use super::backup::{check, input, kind_label, sub_heading, when, when_full};
 use super::settings::{setting, small_button};
@@ -602,5 +602,69 @@ pub fn model_panel<'a>(
             .width(Length::Fill)
             .style(move |_| p.bar())
             .into(),
+    )
+}
+
+/// Settings › Backup: the data a restore replaced, kept 30 days, with
+/// "Remove it now" once the restored data looks right (#153).
+pub fn replaced_card<'a>(p: Palette, r: &ReplacedData, confirming: bool) -> Element<'a, Message> {
+    let body = t_args(
+        "restore-replaced-body",
+        &[
+            ("date", Arg::str(widgets::date(r.replaced_at_ms))),
+            ("size", Arg::str(size(r.bytes))),
+            ("until", Arg::str(widgets::date(r.removed_at_ms))),
+        ],
+    );
+    let actions: Element<'a, Message> = if confirming {
+        row![
+            text(t("restore-replaced-confirm"))
+                .size(theme::SIZE_BODY)
+                .color(p.n.ink)
+                .width(Length::Fill),
+            icon_button(
+                p,
+                Icon::Remove,
+                t("restore-replaced-remove"),
+                Palette::button_danger,
+                Some(msg(Rx::DiscardConfirm)),
+            ),
+            icon_button(
+                p,
+                Icon::Close,
+                t("restore-replaced-keep"),
+                Palette::button_secondary,
+                Some(msg(Rx::DiscardCancel)),
+            ),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        row![icon_button(
+            p,
+            Icon::Check,
+            t("restore-replaced-looks-right"),
+            Palette::button_secondary,
+            Some(msg(Rx::Discard)),
+        )]
+        .into()
+    };
+    card(
+        p,
+        column![
+            row![
+                icons::icon(Icon::Undo, theme::ICON, p.n.ink_2),
+                text(t("restore-replaced-title"))
+                    .size(theme::SIZE_SECTION)
+                    .font(theme::FONT_BOLD)
+                    .color(p.n.ink),
+            ]
+            .spacing(theme::S3)
+            .align_y(Alignment::Center),
+            text(body).size(theme::SIZE_BODY).color(p.n.ink_2),
+            actions,
+        ]
+        .spacing(theme::S4),
     )
 }

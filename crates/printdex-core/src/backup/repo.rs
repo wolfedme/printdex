@@ -250,13 +250,19 @@ impl SnapshotFilter {
 /// How many snapshots to keep per host and tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Keep {
+    /// Every snapshot younger than this many hours is kept, however many
+    /// were taken that day: a model deleted between two backups on the
+    /// same day exists only in the earlier one (#153).
+    pub recent_hours: u32,
     pub daily: u32,
     pub weekly: u32,
     pub monthly: u32,
 }
 
-/// The spec's retention: 7 daily, 4 weekly, 12 monthly.
+/// The spec's retention: everything from the last 24 hours, then 7 daily,
+/// 4 weekly, 12 monthly.
 pub const KEEP: Keep = Keep {
+    recent_hours: 24,
     daily: 7,
     weekly: 4,
     monthly: 12,
@@ -907,6 +913,13 @@ impl Repo {
             .keep_monthly(i32::try_from(keep.monthly).unwrap_or(i32::MAX));
         let now = rustic_core::jiff::Zoned::now();
         let mut decided = opts.apply(snaps, &now).map_err(classify)?;
+        let recent = i64::from(keep.recent_hours) * 3600;
+        let now_s = now.timestamp().as_second();
+        for d in &mut decided {
+            if now_s - d.snapshot.time.timestamp().as_second() < recent {
+                d.keep = true;
+            }
+        }
         // An unmounted share can look like an empty folder and back up as
         // an empty snapshot, again and again: the newest snapshot that
         // holds files is kept whatever the policy says.

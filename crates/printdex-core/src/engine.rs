@@ -107,6 +107,7 @@ async fn sweep_data_dir(data_dir: &Path) {
         let hour = std::time::Duration::from_secs(3600);
         crate::fsx::sweep_temp_files(&data_dir, hour);
         crate::photos::prune_deleted(&data_dir, crate::time::now_ms());
+        crate::backup::restore::remove_pre_restore(&data_dir, crate::time::now_ms(), false);
         if let Ok(rd) = std::fs::read_dir(data_dir.join("photos")) {
             for e in rd.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
