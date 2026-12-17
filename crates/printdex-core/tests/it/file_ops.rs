@@ -1364,3 +1364,42 @@ async fn project_trash_and_undo_take_all_formats() {
     assert!(f.root().join("Kit/arm.3mf").exists());
     assert!(f.root().join("Kit/arm.obj").exists());
 }
+
+/// A project file inside a folder model is a model of its own: it can be
+/// renamed in place, and moves with the folder.
+#[tokio::test]
+async fn project_file_inside_folder_model_moves_with_it() {
+    let f = Fx::new(&["Box/a.3mf", "Box/a.stl", "Box/b.stl", "Storage/Bin/bin.stl"]).await;
+    let project = f.find("a").await;
+    let folder = f.find("Box").await;
+    let number = f.engine.model(project).await.unwrap().unwrap().number;
+
+    f.engine.rename_model(project, "Plate").await.unwrap();
+    assert!(f.root().join("Box/Plate.3mf").exists());
+    assert!(f.root().join("Box/Plate.stl").exists());
+
+    f.engine
+        .move_models(&[folder], f.lib.id, "Storage")
+        .await
+        .unwrap();
+    assert!(f.root().join("Storage/Box/Plate.3mf").exists());
+    let m = f.engine.model(project).await.unwrap().unwrap();
+    assert_eq!(m.rel_path, "Storage/Box/Plate.3mf");
+    assert_eq!(m.number, number);
+    let mut parts: Vec<String> = m.parts.into_iter().map(|p| p.rel_path).collect();
+    parts.sort();
+    assert_eq!(parts, ["Storage/Box/Plate.3mf", "Storage/Box/Plate.stl"]);
+
+    // A rescan agrees: nothing moved, nothing new.
+    let s = f
+        .engine
+        .rescan(f.lib.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        (s.models_added, s.models_missing, s.models_moved),
+        (0, 0, 0)
+    );
+    assert_eq!(f.find("Plate").await, project);
+    assert_eq!(f.find("Box").await, folder);
+}

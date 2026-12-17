@@ -273,18 +273,24 @@ impl Db {
     }
 
     /// Whether a model row (present or missing) of `lib` sits at `rel`, inside
-    /// it, or around it: moving there would mix two models.
+    /// it, or around it: moving there would mix two models. A 3MF project
+    /// file may sit inside a folder model, and a folder model around
+    /// project files (they stay models of their own).
     pub async fn path_taken(&self, lib: LibraryId, rel: &str, except: ModelId) -> Result<bool> {
+        let project = rel.to_ascii_lowercase().ends_with(".3mf");
         let n: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM models
              WHERE library_id = ?1 AND id != ?2
                AND (rel_path = ?3
-                    OR substr(rel_path, 1, length(?3) + 1) = ?3 || '/'
-                    OR substr(?3, 1, length(rel_path) + 1) = rel_path || '/')",
+                    OR (substr(rel_path, 1, length(?3) + 1) = ?3 || '/'
+                        AND NOT (kind = 'file' AND lower(rel_path) LIKE '%.3mf'))
+                    OR (substr(?3, 1, length(rel_path) + 1) = rel_path || '/'
+                        AND NOT (?4 AND kind = 'folder')))",
         )
         .bind(lib)
         .bind(except)
         .bind(rel)
+        .bind(project)
         .fetch_one(self.reader())
         .await?;
         Ok(n > 0)
@@ -303,6 +309,34 @@ impl Db {
     ) -> Result<()> {
         let now = now_ms();
         let mut tx = self.begin_write().await?;
+        // Project files inside a folder model are models of their own that
+        // move with the folder.
+        let nested: Vec<ModelId> = sqlx::query_scalar(
+            "SELECT n.id FROM models m JOIN models n
+               ON n.library_id = m.library_id AND n.id != m.id
+              AND substr(n.rel_path, 1, length(?2) + 1) = ?2 || '/'
+             WHERE m.id = ?1 AND m.kind = 'folder' AND m.rel_path = ?2",
+        )
+        .bind(id)
+        .bind(from_rel)
+        .fetch_all(&mut *tx)
+        .await?;
+        for &n in &nested {
+            sqlx::query(
+                "UPDATE models SET
+                   number = CASE WHEN library_id = ?1 THEN number ELSE NULL END,
+                   library_id = ?1, rel_path = ?2 || substr(rel_path, length(?3) + 1),
+                   updated_at = ?4
+                 WHERE id = ?5",
+            )
+            .bind(to_lib)
+            .bind(to_rel)
+            .bind(from_rel)
+            .bind(now)
+            .bind(n)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query(
             "UPDATE models SET
                number = CASE WHEN library_id = ?1 THEN number ELSE NULL END,
@@ -316,23 +350,25 @@ impl Db {
         .bind(id)
         .execute(&mut *tx)
         .await?;
-        for sql in [
-            "UPDATE parts SET
+        for model in std::iter::once(id).chain(nested) {
+            for sql in [
+                "UPDATE parts SET
                library_id = ?1, rel_path = ?2 || substr(rel_path, length(?3) + 1), updated_at = ?4,
                path_material = NULL
              WHERE model_id = ?5 AND (rel_path = ?3 OR substr(rel_path, 1, length(?3) + 1) = ?3 || '/')",
-            "UPDATE assets SET
+                "UPDATE assets SET
                library_id = ?1, rel_path = ?2 || substr(rel_path, length(?3) + 1), updated_at = ?4
              WHERE model_id = ?5 AND (rel_path = ?3 OR substr(rel_path, 1, length(?3) + 1) = ?3 || '/')",
-        ] {
-            sqlx::query(sql)
-            .bind(to_lib)
-            .bind(to_rel)
-            .bind(from_rel)
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+            ] {
+                sqlx::query(sql)
+                    .bind(to_lib)
+                    .bind(to_rel)
+                    .bind(from_rel)
+                    .bind(now)
+                    .bind(model)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         // A single file's other formats (`a.3mf` with `a.stl` beside it)
         // follow its new name and folder, keeping their own extension.

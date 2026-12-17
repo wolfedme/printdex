@@ -60,7 +60,11 @@ pub struct ApplyStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Moved {
     pub model: crate::ids::ModelId,
+    /// What the model is now.
     pub kind: crate::grouping::ModelKind,
+    /// What it was: differs when a folder model became a project file or
+    /// single files became a folder model.
+    pub from_kind: crate::grouping::ModelKind,
     pub from: String,
     pub to: String,
 }
@@ -744,19 +748,20 @@ async fn run_scan_with(
     for m in &stats.moved {
         tracing::info!(from = %m.from, to = %m.to, "model moved; keeping its data");
     }
-    // A moved single-file model's sidecar is named after its file: write
-    // it again under the new name.
+    // A moved single-file model's sidecar is named after its file, and one
+    // that changed kind needs the other kind's name: write it again under
+    // the new name.
     if let Some(ctx) = sidecar_ctx
         && lib.sidecar_enabled
     {
         for m in &stats.moved {
             ctx.writer.queue(m.model);
-            if m.kind == crate::grouping::ModelKind::SingleFile {
+            if m.kind == crate::grouping::ModelKind::SingleFile || m.from_kind != m.kind {
                 // The sidecar under the old name follows the file (never
                 // replacing one already there), so an edit made to it
                 // outside Printdex is still imported below; the writer
                 // then rewrites it.
-                let old = crate::sidecar::path_for(&lib.path, &m.from, m.kind);
+                let old = crate::sidecar::path_for(&lib.path, &m.from, m.from_kind);
                 let new = crate::sidecar::path_for(&lib.path, &m.to, m.kind);
                 let (o, n) = (old.clone(), new.clone());
                 let moved =
