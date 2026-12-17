@@ -608,8 +608,10 @@ fn scan_block<'a>(app: &App, p: Palette, id: LibraryId, scan: &ScanState) -> Ele
             ],
         )
     };
-    // Progress is a ratio for display only.
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a progress ratio for display only"
+    )]
     let ratio = if scan.total == 0 {
         0.0
     } else {

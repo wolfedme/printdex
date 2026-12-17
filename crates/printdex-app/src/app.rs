@@ -4830,11 +4830,11 @@ pub(crate) mod tests {
         );
         assert_eq!(a.libraries[1].change_mode, printdex_core::ChangeMode::Auto);
         assert_eq!(
-            crate::view::settings::change_summary(&a.libraries[0]),
+            crate::view::settings::change_summary(&a.libraries[0], &a.libraries),
             "Network share, checked every 60 minutes"
         );
         assert_eq!(
-            crate::view::settings::change_summary(&a.libraries[1]),
+            crate::view::settings::change_summary(&a.libraries[1], &a.libraries),
             "Local folder, watched for changes"
         );
         let shares = Library {
@@ -4842,7 +4842,7 @@ pub(crate) mod tests {
             ..other
         };
         assert_eq!(
-            crate::view::settings::change_summary(&shares),
+            crate::view::settings::change_summary(&shares, std::slice::from_ref(&shares)),
             "Network share, checked every 15 minutes"
         );
         assert_eq!(
