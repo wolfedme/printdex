@@ -43,7 +43,8 @@ pub struct ScanWrite<'a> {
     /// `None` for a full scan.
     pub scope: Option<Vec<String>>,
     /// Whether a single-file model may move into a folder model holding
-    /// its files: only until the library's one-time sliced merge has run
+    /// its files: only until the library's one-time sliced merge is done,
+    /// which takes a full scan that read every folder holding a model
     /// (see [`crate::identity::match_moves_with`]).
     pub file_to_folder: bool,
 }
@@ -668,9 +669,13 @@ async fn run_scan_with(
     let merge_pending = !db.sliced_merge_done(lib.id).await?;
     keep_fake_models(&mut groups, &files, &models, merge_pending);
     // The one-time merge of fake sliced models needs the whole library's
-    // grouping, so only a full scan runs it.
+    // grouping, so only a full scan runs it. It is done only once a full
+    // scan read every folder that held a model's file: one that held none
+    // (say a share's locked system folder) hides nothing to merge, and
+    // must not keep it pending forever.
     let merge_groups = if subtrees.is_none() && merge_pending {
-        Some(groups.clone())
+        let whole = opaque.iter().all(|o| !o.had_printables);
+        Some((groups.clone(), whole))
     } else {
         None
     };
@@ -815,8 +820,8 @@ async fn run_scan_with(
 
     // After the sidecars were read back, so edits made to them outside
     // Printdex move along.
-    if let Some(groups) = merge_groups {
-        merge_fake_models(db, lib, &groups, &files, sidecar_ctx).await;
+    if let Some((groups, whole)) = merge_groups {
+        merge_fake_models(db, lib, &groups, &files, whole, sidecar_ctx).await;
     }
 
     // New models get catalogue numbers after sidecars had a chance to
@@ -901,15 +906,20 @@ fn keep_fake_models<'a>(
 /// Runs the one-time merge of fake sliced models of `lib` (see
 /// [`Db::merge_fake_sliced_models`]), then sends the removed models'
 /// sidecars to the trash (journaled) and queues the targets' sidecar
-/// rewrites. A failure is logged and leaves the merge for the next scan.
+/// rewrites. A failure is logged and leaves the merge for the next scan,
+/// and so does a scan that could not read the `whole` library.
 async fn merge_fake_models(
     db: &Db,
     lib: &Library,
     groups: &[ModelGroup<'_>],
     files: &[FileEntry],
+    whole: bool,
     sidecar_ctx: Option<SidecarCtx<'_>>,
 ) {
-    let report = match db.merge_fake_sliced_models(lib.id, groups, files).await {
+    let report = match db
+        .merge_fake_sliced_models(lib.id, groups, files, whole)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "could not merge models made of sliced files; trying again next scan");

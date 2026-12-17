@@ -79,14 +79,22 @@ impl Db {
     /// each missing single-file model whose file is now a part of a folder
     /// model holding a sliced file is folded into that model the same way
     /// (lowest number first); a folder model new since that model went
-    /// missing takes over its catalogue number. Marks the library's merge
-    /// done. `groups` and `files` are a full scan's grouping; the target
-    /// models must already be written (run after `apply_scan`).
+    /// missing takes over its catalogue number. `groups` and `files` are a
+    /// full scan's grouping; the target models must already be written
+    /// (run after `apply_scan`).
+    ///
+    /// Marks the library's merge done only when the scan read `whole` the
+    /// library (every path that held a model's file). A folder it could
+    /// not read has no groups, so nothing under it was merged or folded:
+    /// the merge stays pending (and with it the scan's single-file →
+    /// folder carry-over) for the next full scan. What this pass merged is
+    /// gone by then, so that scan only does the rest.
     pub async fn merge_fake_sliced_models(
         &self,
         lib: LibraryId,
         groups: &[ModelGroup<'_>],
         files: &[FileEntry],
+        whole: bool,
     ) -> Result<MergeReport> {
         // User data as `purge_missing` and file actions count it, plus a
         // star and a queue entry.
@@ -181,10 +189,12 @@ impl Db {
                 rel_path: fake.rel_path,
             });
         }
-        sqlx::query("UPDATE libraries SET sliced_merge_done = 1 WHERE id = ?")
-            .bind(lib)
-            .execute(self.writer())
-            .await?;
+        if whole {
+            sqlx::query("UPDATE libraries SET sliced_merge_done = 1 WHERE id = ?")
+                .bind(lib)
+                .execute(self.writer())
+                .await?;
+        }
         Ok(report)
     }
 

@@ -5,8 +5,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use printdex_core::db::Db;
+use printdex_core::fs::ChaosFs;
 use printdex_core::fsx::faults::{self, Action, FaultGuard, Op};
 use printdex_core::grouping::group_models;
 use printdex_core::walk::{FileEntry, FileKind, PrintableFormat};
@@ -28,6 +30,8 @@ fn write(root: &Path, rel: &str, bytes: &[u8]) {
 struct Fx {
     dir: tempfile::TempDir,
     root: PathBuf,
+    /// Scans read through it: transparent until a test unmounts a path.
+    fs: Arc<ChaosFs>,
     engine: Engine,
     lib: Library,
 }
@@ -43,13 +47,15 @@ impl Fx {
             write(&root, rel, rel.as_bytes());
         }
         let data = dir.path().join("data");
-        let engine = Engine::open_with_cache(&data, &data.join("cache"))
+        let fs = Arc::new(ChaosFs::new());
+        let engine = Engine::open_with_fs(&data, &data.join("cache"), fs.clone())
             .await
             .unwrap();
         let lib = engine.add_library(&root, None).await.unwrap();
         let f = Fx {
             dir,
             root,
+            fs,
             engine,
             lib,
         };
@@ -83,6 +89,13 @@ impl Fx {
             .execute(&mut self.sql().await)
             .await
             .unwrap();
+    }
+
+    async fn merge_done(&self) -> bool {
+        sqlx::query_scalar::<_, bool>("SELECT sliced_merge_done != 0 FROM libraries")
+            .fetch_one(&mut self.sql().await)
+            .await
+            .unwrap()
     }
 
     async fn id_at(&self, rel: &str) -> Option<ModelId> {
@@ -651,7 +664,7 @@ async fn no_target_keeps_fake_model() {
     ];
     let groups = group_models(&files);
     let report = db
-        .merge_fake_sliced_models(f.lib.id, &groups, &files)
+        .merge_fake_sliced_models(f.lib.id, &groups, &files, true)
         .await
         .unwrap();
     assert_eq!((report.merged, report.kept), (0, 1));
@@ -1025,14 +1038,18 @@ async fn ordinary_alias_with_fields_is_not_republished() {
     );
 }
 
-/// The layout an older version split: a model folder holding a sliced
-/// export (`Boat/`), or a `gcode/` folder of them (`Dragon/`), counted the
-/// `.gcode.3mf` as a 3MF, so each STL became a single-file model. Now each
-/// folder is one model: the real models' data, numbers and ids must land
-/// on it, never under Missing.
-#[tokio::test]
-async fn upgrade_from_split_folders_keeps_real_models() {
-    let f = Fx::new(&[]).await;
+/// The models and data an older version left for the split layout of
+/// [`upgrade_from_split_folders_keeps_real_models`]: the STLs and the fakes
+/// as single-file models, numbered 1 to 5.
+struct Split {
+    boat: ModelId,
+    body: ModelId,
+    head: ModelId,
+    boat_fake: ModelId,
+    dragon_fake: ModelId,
+}
+
+async fn old_split_layout(f: &Fx) -> Split {
     let e = &f.engine;
     for rel in [
         "Boat/boat.stl",
@@ -1103,6 +1120,31 @@ async fn upgrade_from_split_folders_keeps_real_models() {
         .await
         .unwrap();
     e.flush_sidecars().await;
+    Split {
+        boat,
+        body,
+        head,
+        boat_fake,
+        dragon_fake,
+    }
+}
+
+/// The layout an older version split: a model folder holding a sliced
+/// export (`Boat/`), or a `gcode/` folder of them (`Dragon/`), counted the
+/// `.gcode.3mf` as a 3MF, so each STL became a single-file model. Now each
+/// folder is one model: the real models' data, numbers and ids must land
+/// on it, never under Missing.
+#[tokio::test]
+async fn upgrade_from_split_folders_keeps_real_models() {
+    let f = Fx::new(&[]).await;
+    let e = &f.engine;
+    let Split {
+        boat,
+        body,
+        head,
+        boat_fake,
+        dragon_fake,
+    } = old_split_layout(&f).await;
     let boat_side = f.root.join("Boat/.boat.stl.printdex.toml");
     let body_side = f.root.join("Dragon/.body.stl.printdex.toml");
     assert!(boat_side.is_file() && body_side.is_file());
@@ -1192,6 +1234,84 @@ async fn upgrade_from_split_folders_keeps_real_models() {
     let other = f.id_at("Other.stl").await.unwrap();
     let n = e.model(other).await.unwrap().unwrap().number.unwrap();
     assert!(n >= 6, "{n} reuses a retired number");
+}
+
+/// A folder the upgrade scan could not read had no groups, so its split
+/// models were not folded: the merge stays pending (and a single-file
+/// model may still carry over as a folder model) until a full scan reads
+/// every folder that held a model's file, which then folds them; what the
+/// first pass merged is not merged again.
+#[tokio::test]
+async fn upgrade_with_unreadable_folder_finishes_when_readable() {
+    let f = Fx::new(&[]).await;
+    let e = &f.engine;
+    let Split {
+        boat,
+        body,
+        head,
+        boat_fake,
+        dragon_fake,
+    } = old_split_layout(&f).await;
+    let _trash = test_trash(&f);
+    let dragon_dir = f.root.join("Dragon");
+    f.fs.unmount(&dragon_dir);
+    // Never readable, but it never held a model: it doesn't hold the
+    // merge up.
+    write(&f.root, "Locked/readme.txt", b"no models here");
+    f.fs.unmount(&f.root.join("Locked"));
+
+    f.upgrade().await;
+    f.scan().await;
+    e.flush_sidecars().await;
+
+    assert!(!f.merge_done().await, "still pending");
+    let missing: Vec<String> =
+        sqlx::query_scalar("SELECT rel_path FROM models WHERE missing_since IS NOT NULL")
+            .fetch_all(&mut f.sql().await)
+            .await
+            .unwrap();
+    assert_eq!(missing, Vec::<String>::new(), "nothing goes missing");
+    // The readable folder is done.
+    assert_eq!(f.id_at("Boat").await, Some(boat));
+    assert_eq!(e.model(boat_fake).await.unwrap(), None);
+    let boat_notes = "Mast glued.\n\nFrom Boat.gcode.3mf\nSliced at 0.2.";
+    assert_eq!(e.model_data(boat).await.unwrap().unwrap().notes, boat_notes);
+    // The unreadable one is as it was.
+    for kept in [body, head, dragon_fake] {
+        assert!(e.model(kept).await.unwrap().is_some());
+    }
+
+    // A scan while it is still unreadable changes nothing more.
+    f.scan().await;
+    assert!(!f.merge_done().await);
+    assert_eq!(e.model_data(boat).await.unwrap().unwrap().notes, boat_notes);
+
+    f.fs.remount(&dragon_dir);
+    f.scan().await;
+    e.flush_sidecars().await;
+
+    assert!(f.merge_done().await, "done now");
+    let paths: Vec<String> = sqlx::query_scalar("SELECT rel_path FROM models ORDER BY rel_path")
+        .fetch_all(&mut f.sql().await)
+        .await
+        .unwrap();
+    assert_eq!(paths, vec!["Boat".to_string(), "Dragon".to_string()]);
+    let dragon = f.id_at("Dragon").await.unwrap();
+    assert_eq!(e.model(dragon).await.unwrap().unwrap().number, Some(3));
+    let d = e.model_data(dragon).await.unwrap().unwrap();
+    assert_eq!(d.notes, "Body notes.\n\nFrom head.stl\nHead notes.");
+    let mut prints: Vec<&str> = d.attempts.iter().map(|a| a.notes.as_str()).collect();
+    prints.sort_unstable();
+    assert_eq!(prints, vec!["body print", "dragon slice", "head print"]);
+    assert_eq!(d.tags, vec!["dragon".to_string()]);
+    assert_eq!(d.recipe.unwrap().settings.layer_mm, Some(0.16));
+    for gone in [body, head, dragon_fake] {
+        assert_eq!(e.model(gone).await.unwrap(), None);
+    }
+    // Boat was not merged twice.
+    let d = e.model_data(boat).await.unwrap().unwrap();
+    assert_eq!(d.notes, boat_notes);
+    assert_eq!(d.attempts.len(), 2);
 }
 
 /// Merged notes over the limit would be cut: the fake model is kept, with
