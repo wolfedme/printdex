@@ -17,6 +17,7 @@ use crate::app::{App, Message};
 use crate::format::group;
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::Motion;
 use crate::printers_ui::{
     AddForm, Confirm, CounterForm, DoneForm, JobForm, JobInput, Panel, PrintersUi, Px, RenameForm,
     every_text, kg_text, left_text, panel_input_id, state_text,
@@ -49,7 +50,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     }
     let open = ui.open.and_then(|id| ui.printer(id));
     match open {
-        Some(pv) => body = body.push(detail(ui, p, pv)),
+        Some(pv) => body = body.push(detail(ui, &app.motion, p, pv)),
         None => {
             for u in &ui.page.unadded {
                 body = body.push(unadded_band(p, u));
@@ -59,7 +60,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                 body = body.push(empty(p));
             }
             for pv in &ui.page.printers {
-                body = body.push(printer_pane(p, pv));
+                body = body.push(printer_pane(&app.motion, p, pv));
             }
             if !ui.page.archived.is_empty() {
                 body = body.push(archived(ui, p));
@@ -302,14 +303,27 @@ fn state_color(p: Palette, s: State) -> Color {
     }
 }
 
+/// The key a job's progress eases under.
+fn job_key(id: printdex_core::JobId) -> u64 {
+    crate::motion::value_key("job", id)
+}
+
+/// How far through its interval job `jv` shows now: after Done, the bar
+/// drains back to the start instead of jumping.
+fn shown_progress(m: &Motion, jv: &JobView) -> f32 {
+    #[expect(clippy::cast_possible_truncation, reason = "a fraction for drawing")]
+    let v = m.value(job_key(jv.job.id), jv.status.progress) as f32;
+    v
+}
+
 /// How far through its interval a job is, as a thin bar.
-fn bar<'a>(p: Palette, jv: &JobView, width: f32) -> Element<'a, Message> {
+fn bar<'a>(m: &Motion, p: Palette, jv: &JobView, width: f32) -> Element<'a, Message> {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "clamped to 0..=1000"
     )]
-    let on = (jv.status.progress.clamp(0.0, 1.0) * 1000.0).round() as u16;
+    let on = (shown_progress(m, jv).clamp(0.0, 1.0) * 1000.0).round() as u16;
     let c = state_color(p, jv.status.state);
     let track = p.n.rule;
     let mut r = row![].width(width).height(5);
@@ -359,7 +373,7 @@ fn done_button<'a>(p: Palette, jv: &JobView) -> Element<'a, Message> {
 }
 
 /// One due or coming-up job: state, title, what's left, bar, Done.
-fn job_line<'a>(p: Palette, jv: &'a JobView) -> Element<'a, Message> {
+fn job_line<'a>(m: &Motion, p: Palette, jv: &'a JobView) -> Element<'a, Message> {
     row![
         container(state_pill(p, jv.status.state)).width(64),
         button(
@@ -376,7 +390,7 @@ fn job_line<'a>(p: Palette, jv: &'a JobView) -> Element<'a, Message> {
             .size(theme::SIZE_CAPTION)
             .font(theme::FONT_DATA)
             .color(p.n.ink_2),
-        bar(p, jv, 110.0),
+        bar(m, p, jv, 110.0),
         done_button(p, jv),
     ]
     .spacing(theme::S5)
@@ -385,7 +399,7 @@ fn job_line<'a>(p: Palette, jv: &'a JobView) -> Element<'a, Message> {
 }
 
 /// One printer on the overview: name, hours, rail, due jobs, the rest.
-fn printer_pane<'a>(p: Palette, pv: &'a PrinterView) -> Element<'a, Message> {
+fn printer_pane<'a>(m: &Motion, p: Palette, pv: &'a PrinterView) -> Element<'a, Message> {
     let id = pv.printer.id;
     let model = pv
         .printer
@@ -427,7 +441,7 @@ fn printer_pane<'a>(p: Palette, pv: &'a PrinterView) -> Element<'a, Message> {
     if !urgent.is_empty() {
         let mut list = column![].spacing(theme::S3);
         for jv in urgent {
-            list = list.push(job_line(p, jv));
+            list = list.push(job_line(m, p, jv));
         }
         col = col.push(widgets::hairline(p)).push(list);
     }
@@ -646,7 +660,12 @@ fn rail<'a>(p: Palette, pv: &PrinterView) -> Element<'a, Message> {
 }
 
 /// One printer in full: every job, its history and its settings.
-fn detail<'a>(ui: &'a PrintersUi, p: Palette, pv: &'a PrinterView) -> Element<'a, Message> {
+fn detail<'a>(
+    ui: &'a PrintersUi,
+    m: &Motion,
+    p: Palette,
+    pv: &'a PrinterView,
+) -> Element<'a, Message> {
     let id = pv.printer.id;
     let model = pv.printer.model.as_deref().and_then(presets::get);
     let mut actions = row![
@@ -726,7 +745,7 @@ fn detail<'a>(ui: &'a PrintersUi, p: Palette, pv: &'a PrinterView) -> Element<'a
         ]
         .spacing(theme::S3);
         for jv in jobs {
-            group = group.push(job_card(p, jv));
+            group = group.push(job_card(m, p, jv));
         }
         col = col.push(group);
     }
@@ -742,7 +761,7 @@ fn detail<'a>(ui: &'a PrintersUi, p: Palette, pv: &'a PrinterView) -> Element<'a
 }
 
 /// A job in the detail: what to do, how often, where it stands.
-fn job_card<'a>(p: Palette, jv: &'a JobView) -> Element<'a, Message> {
+fn job_card<'a>(m: &Motion, p: Palette, jv: &'a JobView) -> Element<'a, Message> {
     let j = &jv.job;
     let mut info = column![
         row![
@@ -803,7 +822,7 @@ fn job_card<'a>(p: Palette, jv: &'a JobView) -> Element<'a, Message> {
                     .font(theme::FONT_DATA)
                     .color(p.n.ink_2),
             )
-            .push(bar(p, jv, 90.0));
+            .push(bar(m, p, jv, 90.0));
     }
     r = r
         .push(done_button(p, jv))

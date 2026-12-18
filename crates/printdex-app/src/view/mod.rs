@@ -174,7 +174,19 @@ fn library(app: &App, p: Palette) -> Element<'_, Message> {
         row![
             content,
             container(Space::new().width(1).height(Length::Fill)).style(move |_| p.hairline()),
-            drawer::view(app, p),
+            // The drawer slides in from the window edge while the grid
+            // makes room at once (DESIGN.md "Bars and banners").
+            anim::shift(
+                anim::veil(
+                    drawer::view(app, p),
+                    p.t.ground,
+                    1.0 - app.motion.appear(Cue::Drawer),
+                ),
+                iced::Vector::new(
+                    app.motion.travel(Cue::Drawer, crate::motion::PANEL_SLIDE),
+                    0.0
+                ),
+            ),
         ]
         .into()
     } else {

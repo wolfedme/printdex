@@ -723,3 +723,198 @@ pub fn veil<'a>(
     ]
     .into()
 }
+
+// ------------------------------------------------- Grow and Shift (driven)
+
+/// The slot for `content`, `amount` (`0..=1`) of its full height, opening
+/// (DESIGN.md "Log a print"): it pushes what is below down, and the content
+/// shows once it is fully open. The content is laid out at full size, so
+/// its own layout never jumps. At 1 it is the content as is.
+pub fn grow<'a>(content: impl Into<Element<'a, Message>>, amount: f32) -> Element<'a, Message> {
+    let content = content.into();
+    if amount >= 1.0 {
+        return content;
+    }
+    Element::new(Driven {
+        content,
+        grow: amount.clamp(0.0, 1.0),
+        shift: Vector::ZERO,
+    })
+}
+
+/// `content` drawn `offset` away from its place, without moving anything
+/// around it: panels sliding in, a card nudged. Clicks land where it is
+/// laid out, which is where it ends up a moment later.
+pub fn shift<'a>(content: impl Into<Element<'a, Message>>, offset: Vector) -> Element<'a, Message> {
+    let content = content.into();
+    if offset == Vector::ZERO {
+        return content;
+    }
+    Element::new(Driven {
+        content,
+        grow: 1.0,
+        shift: offset,
+    })
+}
+
+struct Driven<'a> {
+    content: Element<'a, Message>,
+    grow: f32,
+    shift: Vector,
+}
+
+#[expect(
+    clippy::indexing_slicing,
+    reason = "iced builds this widget's tree from `children()`, so child 0 is always the content"
+)]
+impl Widget<Message, iced::Theme, iced::Renderer> for Driven<'_> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let child = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
+        if self.grow >= 1.0 {
+            return child;
+        }
+        let full = child.size();
+        layout::Node::with_children(
+            Size::new(full.width, (full.height * self.grow).floor()),
+            vec![child],
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let layout = self.inner(layout);
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let layout = self.inner(layout);
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            self.inner(layout),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        let inner = self.inner(layout);
+        let draw = |r: &mut iced::Renderer| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                r,
+                theme,
+                style,
+                inner,
+                cursor,
+                viewport,
+            );
+        };
+        // An opening slot stays empty: clipping can't hold the content in
+        // (iced's nested clip layers, such as a `clip(true)` row, don't stay
+        // inside an outer one), and the entry fades in once its slot is open.
+        if self.grow >= 1.0 {
+            renderer.with_translation(self.shift, draw);
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        let layout = self.inner(layout);
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation + self.shift,
+        )
+    }
+}
+
+impl Driven<'_> {
+    /// The content's layout: the only child while growing, else our own.
+    fn inner<'l>(&self, layout: Layout<'l>) -> Layout<'l> {
+        if self.grow < 1.0 {
+            layout.children().next().unwrap_or(layout)
+        } else {
+            layout
+        }
+    }
+}

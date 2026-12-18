@@ -286,10 +286,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                         theme::FONT_BODY
                     })
                     .width(Length::Fill),
-                text(group(app.org.lists.queue))
-                    .size(theme::SIZE_CAPTION)
-                    .font(theme::FONT_MEDIUM)
-                    .color(p.n.on_rail_2),
+                queue_count(app, p, p.n.on_rail_2),
             ]
             .spacing(theme::ICON_GAP)
             .align_y(Alignment::Center),
@@ -667,8 +664,12 @@ fn scan_block<'a>(app: &App, p: Palette, id: LibraryId, scan: &ScanState) -> Ele
     let ratio = if scan.total == 0 {
         0.0
     } else {
-        scan.done as f32 / scan.total as f32
+        scan.done as f64 / scan.total as f64
     };
+    #[expect(clippy::cast_possible_truncation, reason = "a ratio for display")]
+    let ratio = app
+        .motion
+        .value(crate::motion::value_key("scan", id), ratio) as f32;
     container(
         column![
             text(t_args("sidebar-scanning", &[("library", Arg::str(name))]))
@@ -692,6 +693,17 @@ fn scan_block<'a>(app: &App, p: Palette, id: LibraryId, scan: &ScanState) -> Ele
     .width(Length::Fill)
     .style(move |_| p.scan_badge())
     .into()
+}
+
+/// The queue count: when something joins the queue it hops up and lights
+/// in the accent for a moment (only the light under Reduce motion).
+pub(super) fn queue_count<'a>(app: &App, p: Palette, ink: iced::Color) -> Element<'a, Message> {
+    let (rise, flash) = app.motion.bump();
+    let label = text(group(app.org.lists.queue))
+        .size(theme::SIZE_CAPTION)
+        .font(theme::FONT_MEDIUM)
+        .color(crate::theme::lerp(ink, p.t.accent_ink, flash));
+    super::anim::shift(label, iced::Vector::new(0.0, rise))
 }
 
 #[cfg(test)]

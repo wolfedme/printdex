@@ -50,13 +50,14 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                     );
                 }
             }
-            LayoutRow::Items { items, .. } => {
+            LayoutRow::Items { section, items } => {
                 for i in items.clone() {
-                    match (app.search.card(i), app.search.id(i)) {
-                        (Some(hit), _) => rows = rows.push(list_row(app, p, hit)),
-                        (None, Some(id)) => rows = rows.push(placeholder_row(app, p, id)),
-                        (None, None) => {}
-                    }
+                    let row = match (app.search.card(i), app.search.id(i)) {
+                        (Some(hit), _) => list_row(app, p, hit),
+                        (None, Some(id)) => placeholder_row(app, p, id),
+                        (None, None) => continue,
+                    };
+                    rows = rows.push(super::grid::unfolding(app, p, *section, i, 1, row));
                 }
             }
         }

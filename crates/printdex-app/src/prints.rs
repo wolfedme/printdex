@@ -865,9 +865,11 @@ impl App {
                     Task::perform(tokio::time::sleep(TOAST), move |()| {
                         Message::Prints(Pr::HideToast(seq))
                     }),
-                    Task::perform(tokio::time::sleep(Duration::from_millis(1400)), move |()| {
-                        Message::Prints(Pr::Unmark(attempt))
-                    }),
+                    // Once its ring has faded (DESIGN.md "Log a print").
+                    Task::perform(
+                        tokio::time::sleep(crate::motion::RING_HOLD + crate::motion::RING_FADE),
+                        move |()| Message::Prints(Pr::Unmark(attempt)),
+                    ),
                 ])
             }
             Pr::Saved(Err(e)) => {

@@ -43,7 +43,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                     col = col.push(super::section_heading::view(app, p, section, folded));
                 }
             }
-            LayoutRow::Items { items, .. } => {
+            LayoutRow::Items { section, items } => {
                 let mut panes = row![].spacing(COLUMN_GAP);
                 for i in items.clone() {
                     panes = panes.push(match app.search.card(i) {
@@ -54,11 +54,10 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                         },
                     });
                 }
-                col = col.push(
-                    container(panes)
-                        .height(m.stride())
-                        .align_y(Alignment::Start),
-                );
+                let panes = container(panes)
+                    .height(m.stride())
+                    .align_y(Alignment::Start);
+                col = col.push(unfolding(app, p, *section, items.start, m.columns, panes));
             }
         }
     }
@@ -327,6 +326,28 @@ fn placeholder<'a>(app: &'a App, p: Palette, m: &GridMetrics, id: ModelId) -> El
         .on_enter(Message::Hover(Some(id)))
         .on_exit(Message::Hover(None))
         .into()
+}
+
+/// A row of section `section` whose first hit is `first`: when the section
+/// was just unfolded, its rows come up out of the ground one after another.
+pub(super) fn unfolding<'a>(
+    app: &'a App,
+    p: Palette,
+    section: usize,
+    first: usize,
+    per_row: usize,
+    row: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let Some(s) = app.search.sections.get(section) else {
+        return row.into();
+    };
+    let n = first.saturating_sub(s.start) / per_row.max(1);
+    let shown = app.motion.unfolded_row(&s.key, n);
+    if shown >= 1.0 {
+        row.into()
+    } else {
+        super::anim::veil(row, p.t.ground, 1.0 - shown)
+    }
 }
 
 #[cfg(test)]

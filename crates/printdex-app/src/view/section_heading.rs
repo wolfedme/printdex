@@ -21,14 +21,19 @@ pub fn view<'a>(app: &'a App, p: Palette, section: &Section, folded: bool) -> El
     let key = section.key.clone();
     let library = app.library(key.library_id);
     let library_name = library.map(|l| l.display_name.clone()).unwrap_or_default();
-    let (chevron, tip) = if folded {
-        (Icon::Chevron, t("section-unfold"))
+    let tip = if folded {
+        t("section-unfold")
     } else {
-        (Icon::ChevronDown, t("section-fold"))
+        t("section-fold")
     };
+    // One chevron that turns between down (open) and right (folded).
+    let turn = app.motion.chevron(&key, folded);
+    let chevron = icons::icon(Icon::ChevronDown, theme::ICON_DENSE, p.n.ink_2).rotation(
+        iced::Rotation::Floating(iced::Radians(-std::f32::consts::FRAC_PI_2 * turn)),
+    );
     let fold = super::widgets::with_tip(
         p,
-        button(icons::icon(chevron, theme::ICON_DENSE, p.n.ink_2))
+        button(chevron)
             .padding([5.0, theme::S2])
             .style(move |_, status| p.button_ghost(status))
             .on_press(Message::ToggleSection(key.clone())),

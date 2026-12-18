@@ -1865,9 +1865,22 @@ impl App {
 
     fn board_loaded(&mut self, r: Result<PageData, Arc<CoreError>>) -> Task<Message> {
         let b = &mut self.queue.board;
+        let was_loaded = b.loaded;
         b.loaded = true;
         match r {
             Ok(data) => {
+                // One model newly on the queue (dropped on the drawer,
+                // added from a card) slots in; a whole new list just shows.
+                if was_loaded && b.items.len() + 1 == data.items.len() {
+                    let new = data
+                        .items
+                        .iter()
+                        .find(|n| !b.items.iter().any(|o| o.entry.model == n.entry.model));
+                    if let Some(n) = new {
+                        self.motion
+                            .queue_arrived(n.entry.model, std::time::Instant::now());
+                    }
+                }
                 b.items = data.items;
                 b.stock = data.stock;
                 b.done = data.done;
