@@ -1205,6 +1205,21 @@ queue-time-under = Under { $time }
 queue-loading = Reading the queue…
 queue-empty-title = Nothing in the queue yet
 queue-empty-body = Press Q on a model, or its Queue button, to plan what to print next.
+drawer-button = Queue · { $n }
+drawer-button-show = Show the print queue beside the library
+drawer-button-hide = Hide the print queue
+drawer-close = Close the queue
+drawer-empty-body = Drag a card here, or press Q on a model.
+drawer-drop-here = Drop it here to queue it.
+drawer-hint = Drop a card here to queue it. Open the full page for notes and parts.
+drawer-remove = Remove from queue
+drawer-open-page = Open full page
+drawer-log-first = Log #1
+drawer-log-tip = Log a print of { $name }
+drawer-drag-many = { $count ->
+    [one] { $n } model
+   *[other] { $n } models
+}
 status-key-reorder = Reorder
 status-key-remove = Remove
 

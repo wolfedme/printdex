@@ -2,6 +2,7 @@
 
 mod anim;
 mod backup;
+mod drawer;
 mod dropdown;
 mod empty;
 mod filament;
@@ -62,13 +63,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
         Boot::Failed { dir, reason } => centered(p, boot_failed(p, dir, *reason)),
         Boot::Ready => shell(app, p),
     };
-    if !app.settings.own_title_bar {
-        return body;
-    }
-    let framed = column![titlebar::view(app, p), body];
-    match titlebar::resize_edges(app) {
-        Some(edges) => stack![framed, edges].into(),
-        None => framed.into(),
+    let framed: Element<'_, Message> = if app.settings.own_title_bar {
+        let framed = column![titlebar::view(app, p), body];
+        match titlebar::resize_edges(app) {
+            Some(edges) => stack![framed, edges].into(),
+            None => framed.into(),
+        }
+    } else {
+        body
+    };
+    // A card dragged toward the queue drawer follows the pointer, in
+    // window coordinates.
+    match drawer::ghost(app, p) {
+        Some(ghost) => stack![framed, ghost].into(),
+        None => framed,
     }
 }
 
@@ -158,13 +166,21 @@ fn library(app: &App, p: Palette) -> Element<'_, Message> {
             ))
             .push(hairline(p));
     }
-    let mut col = column![
-        top,
-        container(content)
-            .height(Length::Fill)
-            .style(move |_| p.ground()),
-        hairline(p),
-    ];
+    let content = container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| p.ground());
+    let middle: Element<'_, Message> = if app.drawer_shown() && !no_library {
+        row![
+            content,
+            container(Space::new().width(1).height(Length::Fill)).style(move |_| p.hairline()),
+            drawer::view(app, p),
+        ]
+        .into()
+    } else {
+        content.into()
+    };
+    let mut col = column![top, middle, hairline(p)];
     if let Some(bar) = files::selection_bar(app, p) {
         col = col
             .push(anim::veil(
