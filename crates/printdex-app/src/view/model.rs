@@ -157,8 +157,12 @@ fn preview_well<'a>(
     } else {
         Space::new().into()
     };
-    let shader =
-        viewer::shader_view(Some(Scene::new(loaded, v.view, v.material))).map(Message::Viewer);
+    let shader = viewer::shader_view(Some(Scene::new(
+        loaded,
+        app.motion.camera(v.view),
+        v.material,
+    )))
+    .map(Message::Viewer);
     let mut actions = row![Space::new().width(Length::Fill)].spacing(theme::S3);
     if loaded.decimated && loaded.detail == Detail::Preview {
         actions = actions.push(small_button(

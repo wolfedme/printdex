@@ -495,6 +495,28 @@ impl App {
             }
             Px::Loaded(r) => match r {
                 Ok(m) => {
+                    // Jobs whose progress changed (Done, undo, a print)
+                    // ease to it on screen.
+                    if ui.loaded {
+                        let now = std::time::Instant::now();
+                        for jv in m.printers.iter().flat_map(|pv| pv.jobs.iter()) {
+                            let was = ui
+                                .page
+                                .printers
+                                .iter()
+                                .flat_map(|pv| pv.jobs.iter())
+                                .find(|o| o.job.id == jv.job.id);
+                            if let Some(was) = was
+                                && (was.status.progress - jv.status.progress).abs() > 0.001
+                            {
+                                self.motion.value_changed(
+                                    crate::motion::value_key("job", jv.job.id),
+                                    was.status.progress,
+                                    now,
+                                );
+                            }
+                        }
+                    }
                     ui.page = m;
                     ui.loaded = true;
                     if ui.open.is_some_and(|id| ui.printer(id).is_none()) {

@@ -579,22 +579,32 @@ fn entry<'a>(
         }
     }
     let fresh = app.prints.fresh == Some(a.id);
-    let entry = container(col)
-        .padding(if fresh { theme::S3 } else { 0.0 })
-        .style(move |_| {
-            if fresh {
-                p.pane(true, false)
-            } else {
-                container::Style::default()
-            }
-        });
-    // The new entry slots in: it comes up out of the ground (280ms).
-    let veil = if fresh {
-        1.0 - app.motion.appear(crate::motion::Cue::Entry)
+    // The new entry wears the accent ring while it lands, then the ring
+    // fades and it settles in with the others.
+    let ring = if fresh {
+        app.motion.ring() * app.motion.entry_fade()
     } else {
         0.0
     };
-    super::anim::veil(entry, p.t.ground, veil)
+    // The ring's inset goes with it, so the entry eases into line with
+    // the others instead of jumping.
+    let entry = container(col).padding(theme::S3 * ring).style(move |_| {
+        if ring > 0.0 {
+            p.faded(ring).pane(true, false)
+        } else {
+            container::Style::default()
+        }
+    });
+    if !fresh {
+        return entry.into();
+    }
+    // The slot opens at the top (280ms), then the entry comes up out of
+    // the ground.
+    let veil = 1.0 - app.motion.entry_fade();
+    super::anim::grow(
+        super::anim::veil(entry, p.t.ground, veil),
+        app.motion.slot(),
+    )
 }
 
 /// A labelled field.

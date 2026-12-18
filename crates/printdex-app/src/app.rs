@@ -445,6 +445,8 @@ struct Seen {
     nav: Option<Scope>,
     /// The open model's tags.
     tags: Option<(ModelId, Vec<String>)>,
+    /// The queue drawer beside the library.
+    drawer: bool,
 }
 
 impl Seen {
@@ -488,6 +490,7 @@ impl Seen {
             error: app.error.is_some(),
             nav: on_library.then(|| app.search.query.scope.clone()),
             tags: app.org.data.as_ref().map(|(id, d)| (*id, d.tags.clone())),
+            drawer: app.drawer_shown() && app.screen == Screen::Library,
         }
     }
 
@@ -543,6 +546,11 @@ impl Seen {
         }
         if self.error && !before.error {
             motion.cue(Cue::Banner, now);
+        }
+        // Opened on the library (not arriving with a screen change, which
+        // brings its own fade).
+        if self.drawer && !before.drawer && self.screen == before.screen {
+            motion.cue(Cue::Drawer, now);
         }
         // A tag added to the model on show pops in.
         if let (Some((id, tags)), Some((was_id, was))) = (&self.tags, &before.tags)
@@ -1274,6 +1282,9 @@ impl App {
                 }
             }
             Message::ToggleSection(key) => {
+                let folding = !self.folded.contains(&key);
+                self.motion
+                    .section_toggled(key.clone(), folding, std::time::Instant::now());
                 if !self.folded.remove(&key) {
                     let selected_there = self.selected_index().is_some_and(|i| {
                         self.search
@@ -1952,10 +1963,38 @@ impl App {
                 };
                 Task::batch([search, cache, title_bar, self.save_settings()])
             }
-            Message::Viewer(msg) => self
-                .viewer
-                .update(self.engine.as_ref(), msg)
-                .map(Message::Viewer),
+            Message::Viewer(msg) => {
+                // The GPU viewer glides: a model that just loaded turns into
+                // place, Reset swings back. The CPU picture (no GPU) would
+                // have to render every step, so it doesn't.
+                let now = std::time::Instant::now();
+                let before = self.viewer.view;
+                let was_ready = matches!(self.viewer.load, viewer::Load::Ready(_));
+                let kind = match &msg {
+                    viewer::Msg::Reset => Some(true),
+                    viewer::Msg::Orbit(..) | viewer::Msg::Pan(..) | viewer::Msg::Zoom(_) => {
+                        Some(false)
+                    }
+                    _ => None,
+                };
+                let task = self
+                    .viewer
+                    .update(self.engine.as_ref(), msg)
+                    .map(Message::Viewer);
+                // A first load, not the full-detail swap of the same part.
+                let ready = matches!(
+                    &self.viewer.load,
+                    viewer::Load::Ready(l) if l.detail == printdex_core::Detail::Preview
+                );
+                if self.viewer.software || kind == Some(false) {
+                    self.motion.camera_stop();
+                } else if kind == Some(true) {
+                    self.motion.camera_glide(before, now);
+                } else if ready && !was_ready && !self.viewer.touched {
+                    self.motion.camera_settle(self.viewer.view, now);
+                }
+                task
+            }
             Message::SettingsSaved(Ok(())) => Task::none(),
             Message::SettingsSaved(Err(e)) => {
                 tracing::warn!(error = %e, "could not save settings");
@@ -2201,7 +2240,27 @@ impl App {
                 done,
                 total,
             } => {
-                self.scans.insert(library, ScanState { phase, done, total });
+                // The bar glides between progress reports instead of
+                // jumping in steps.
+                let ratio = |s: &ScanState| {
+                    if s.total == 0 {
+                        0.0
+                    } else {
+                        s.done as f64 / s.total as f64
+                    }
+                };
+                let new = ScanState { phase, done, total };
+                if let Some(old) = self.scans.get(&library)
+                    && old.total == total
+                    && ratio(old) < ratio(&new)
+                {
+                    self.motion.value_changed(
+                        crate::motion::value_key("scan", library),
+                        ratio(old),
+                        std::time::Instant::now(),
+                    );
+                }
+                self.scans.insert(library, new);
                 Task::none()
             }
             EngineEvent::ScanFinished { library, summary } => {

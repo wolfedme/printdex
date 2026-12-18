@@ -374,13 +374,22 @@ fn entry<'a>(
             ..Padding::ZERO
         })
         .align_y(Alignment::Center)
-        .clip(true)
-        .style(move |_| p.list_row_look(0.0, 0.0, hovered));
-    mouse_area(column![cell, widgets::hairline(p)])
+        .clip(true);
+    // A model just put on the queue: its slot opens, then the row fades
+    // in wearing the accent ring for a moment, like a new print-log entry.
+    let (slot, fade, ring) = app.motion.arrival(id);
+    let ring = ring * fade;
+    let cell = cell.style(move |_| p.list_row_look(0.0, ring, hovered));
+    let row = mouse_area(column![cell, widgets::hairline(p)])
         .on_double_click(Message::OpenModel(id))
         .on_enter(Message::Hover(Some(id)))
-        .on_exit(Message::Hover(None))
-        .into()
+        .on_exit(Message::Hover(None));
+    if fade < 1.0 {
+        // Out of the drawer's own surface, not the window ground.
+        super::anim::grow(super::anim::veil(row, p.t.surface, 1.0 - fade), slot)
+    } else {
+        row.into()
+    }
 }
 
 /// "Open full page" and "Log #1".
