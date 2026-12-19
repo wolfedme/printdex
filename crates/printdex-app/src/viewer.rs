@@ -283,6 +283,7 @@ mod tests {
     fn preview() -> Preview {
         let mesh = Mesh {
             positions: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 5.0]],
+            ..Mesh::default()
         };
         Preview {
             mesh,

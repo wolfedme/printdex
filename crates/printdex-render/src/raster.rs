@@ -880,7 +880,10 @@ pub(crate) mod tests {
     /// Meshes a malformed file can produce (the loaders drop non-finite
     /// triangles, but a `Mesh` can be built by hand).
     fn degenerate_meshes() -> Vec<(&'static str, Mesh)> {
-        let mesh = |positions: Vec<[f32; 3]>| Mesh { positions };
+        let mesh = |positions: Vec<[f32; 3]>| Mesh {
+            positions,
+            ..Mesh::default()
+        };
         vec![
             ("empty", Mesh::default()),
             ("three equal points", mesh(vec![[1.0, 2.0, 3.0]; 3])),
@@ -947,6 +950,7 @@ pub(crate) mod tests {
                 [0.0, 0.0, 0.0],
                 [2.0, 0.0, 0.0],
             ],
+            ..Mesh::default()
         };
         let s = Sphere::of(&m).unwrap();
         assert_eq!(s.center, Vec3::new(1.0, 0.0, 0.0));
@@ -954,17 +958,20 @@ pub(crate) mod tests {
         // Nothing finite: no sphere.
         let m = Mesh {
             positions: vec![[f32::NAN; 3], [f32::NEG_INFINITY; 3]],
+            ..Mesh::default()
         };
         assert_eq!(Sphere::of(&m), None);
         // Huge but finite: centre and radius stay finite.
         let m = Mesh {
             positions: vec![[f32::MAX; 3], [-f32::MAX; 3]],
+            ..Mesh::default()
         };
         let s = Sphere::of(&m).unwrap();
         assert!(s.center.is_finite() && s.radius.is_finite(), "{s:?}");
         // A point: the smallest radius.
         let m = Mesh {
             positions: vec![[5.0; 3]; 3],
+            ..Mesh::default()
         };
         assert_eq!(Sphere::of(&m).unwrap().radius, 1e-3);
     }
