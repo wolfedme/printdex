@@ -346,6 +346,8 @@ pub struct App {
     pub libraries: Vec<Library>,
     pub counts: HashMap<LibraryId, u64>,
     pub scans: HashMap<LibraryId, ScanState>,
+    /// Parts still waiting to be measured (0 when idle or switched off).
+    pub measuring_left: u64,
     /// Libraries whose first scan is running (just added), so its
     /// summary says what was found rather than what changed.
     pub first_scans: std::collections::HashSet<LibraryId>,
@@ -775,6 +777,7 @@ impl App {
             libraries: Vec::new(),
             counts: HashMap::new(),
             scans: HashMap::new(),
+            measuring_left: 0,
             first_scans: Default::default(),
             search,
             selected: None,
@@ -1134,6 +1137,8 @@ impl App {
                     )
                 };
                 engine.set_presets_enabled(self.settings.presets_enabled);
+                // The engine starts with measuring off.
+                engine.set_background_measuring(self.settings.measure_in_background);
                 self.engine = Some(engine);
                 self.boot = Boot::Ready;
                 let ticket = self.search.refresh();
@@ -1923,6 +1928,14 @@ impl App {
                 {
                     engine.set_presets_enabled(settings.presets_enabled);
                 }
+                if old.measure_in_background != settings.measure_in_background
+                    && let Some(engine) = &self.engine
+                {
+                    engine.set_background_measuring(settings.measure_in_background);
+                    if !settings.measure_in_background {
+                        self.measuring_left = 0;
+                    }
+                }
                 if old.view != settings.view {
                     // The other layout starts at the top.
                     self.viewport = None;
@@ -2230,6 +2243,15 @@ impl App {
                 let ticket = self.search.refresh();
                 Task::batch([self.load_libraries(), self.run_search(ticket)])
             }
+            EngineEvent::Measured { left, .. } => {
+                // Cards refresh in a later step; the status bar shows progress.
+                self.measuring_left = if self.settings.measure_in_background {
+                    left
+                } else {
+                    0
+                };
+                Task::none()
+            }
             EngineEvent::ScanStarted { library } => {
                 self.scans.insert(library, scan_starting());
                 Task::none()
@@ -2418,8 +2440,6 @@ impl App {
             | EngineEvent::SyncFinished { .. }
             | EngineEvent::SyncFailed { .. }
             | EngineEvent::SyncParked { .. }) => self.on_sync_event(event),
-            // Background measuring progress: not shown yet.
-            EngineEvent::Measured { .. } => Task::none(),
             EngineEvent::TaskStopped(task) => {
                 if !self.stopped.contains(&task) {
                     self.stopped.push(task);
@@ -3874,6 +3894,49 @@ pub(crate) mod tests {
             summary: ScanSummary::default(),
         }));
         assert!(a.scans.is_empty());
+    }
+
+    #[test]
+    fn measured_event_sets_progress_until_zero() {
+        let mut a = app();
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![],
+            left: 40,
+        }));
+        assert_eq!(a.measuring_left, 40);
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![],
+            left: 0,
+        }));
+        assert_eq!(a.measuring_left, 0);
+    }
+
+    #[tokio::test]
+    async fn settings_switch_calls_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.engine = Some(printdex_core::Engine::open(dir.path()).await.unwrap());
+        a.measuring_left = 5;
+        let off = Settings {
+            measure_in_background: false,
+            ..a.settings
+        };
+        let _ = a.update(Message::SettingsChanged(off));
+        assert!(!a.settings.measure_in_background);
+        // Switching off drops the progress line at once.
+        assert_eq!(a.measuring_left, 0);
+        // A late event doesn't bring it back while off.
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![],
+            left: 3,
+        }));
+        assert_eq!(a.measuring_left, 0);
+        let on = Settings {
+            measure_in_background: true,
+            ..a.settings
+        };
+        let _ = a.update(Message::SettingsChanged(on));
+        assert!(a.settings.measure_in_background);
     }
 
     #[tokio::test]
