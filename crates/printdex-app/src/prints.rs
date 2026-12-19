@@ -11,7 +11,7 @@ use iced::Task;
 use iced::widget::{operation, text_editor};
 use printdex_core::{
     Adhesion, AttemptId, AttemptResult, CoreError, Engine, FilamentId, ModelId, PhotoId,
-    PrefillRow, QueueLine, SlicedChoice, SlicedSource, SpoolId, Supports,
+    PrefillRow, PrintSettings, QueueLine, SlicedChoice, SlicedSource, SpoolId, Supports,
 };
 use printdex_mesh::SlicedSettings;
 
@@ -125,6 +125,20 @@ pub struct PrintsUi {
     pub back_to: Option<Screen>,
     /// The log form opens once this model's data is read.
     log_pending: Option<ModelId>,
+    /// Recipe settings the open model's newest sliced file suggests,
+    /// while its recipe has none (recipe autofill spec, goal 1).
+    pub suggestion: Option<Suggestion>,
+    /// Counts suggestion reads, so a late one is dropped.
+    suggest_seq: u64,
+}
+
+/// What the empty recipe card offers: settings read from a sliced file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suggestion {
+    pub model: ModelId,
+    /// The sliced file's name ("Benchy_PLA.gcode.3mf").
+    pub file: String,
+    pub settings: PrintSettings,
 }
 
 impl PrintsUi {
@@ -296,6 +310,10 @@ pub enum Pr {
         SlicedChoice,
         Result<(SlicedSettings, Option<String>), Arc<CoreError>>,
     ),
+    /// A suggestion read for the empty recipe card (with its read count).
+    Suggested(u64, Option<Suggestion>),
+    /// "Use as recipe" on the empty recipe card.
+    UseSuggestion,
 }
 
 impl From<Pr> for Message {
@@ -443,15 +461,45 @@ impl App {
     /// The model's data arrived: a log asked for from another screen
     /// opens now.
     pub fn data_arrived(&mut self, id: ModelId, found: bool) -> Task<Message> {
+        let suggest = self.load_suggestion(id, found);
         if self.prints.log_pending != Some(id) {
-            return Task::none();
+            return suggest;
         }
         self.prints.log_pending = None;
         if found {
-            self.update(Message::Prints(Pr::OpenLog))
+            Task::batch([suggest, self.update(Message::Prints(Pr::OpenLog))])
         } else {
-            Task::none()
+            suggest
         }
+    }
+
+    /// Reads what the newest sliced file of model `id` suggests for its
+    /// recipe, when the recipe has no settings. A suggestion for the same
+    /// model stays shown while it is read again (data arrives after every
+    /// edit; the engine caches the read).
+    fn load_suggestion(&mut self, id: ModelId, found: bool) -> Task<Message> {
+        let empty = found
+            && self
+                .org
+                .data_for(id)
+                .is_some_and(|d| d.recipe.as_ref().is_none_or(|r| r.settings.is_empty()));
+        self.prints.suggest_seq += 1;
+        if self
+            .prints
+            .suggestion
+            .as_ref()
+            .is_some_and(|s| s.model != id)
+            || !empty
+        {
+            self.prints.suggestion = None;
+        }
+        let (true, Some(engine)) = (empty, self.engine.clone()) else {
+            return Task::none();
+        };
+        let seq = self.prints.suggest_seq;
+        Task::perform(async move { suggestion_for(&engine, id).await }, move |s| {
+            Message::Prints(Pr::Suggested(seq, s))
+        })
     }
 
     /// Loads printer names for suggestions.
@@ -758,6 +806,30 @@ impl App {
             Pr::SlicedFileChosen(Some(path)) => self.pick_external(path),
             Pr::SlicedFileChosen(None) => Task::none(),
             Pr::SlicedRead(choice, read) => self.sliced_read(choice, read),
+            Pr::Suggested(seq, s) => {
+                if seq == self.prints.suggest_seq {
+                    self.prints.suggestion = s.filter(|s| self.open_model_id() == Some(s.model));
+                }
+                Task::none()
+            }
+            Pr::UseSuggestion => {
+                let Some(s) = self.prints.suggestion.clone() else {
+                    return Task::none();
+                };
+                if self.open_model_id() != Some(s.model) {
+                    return Task::none();
+                }
+                let existing = self.org.data_for(s.model).and_then(|d| d.recipe.clone());
+                let Some(recipe) =
+                    crate::log_form::recipe_with_settings(existing.as_ref(), s.settings)
+                else {
+                    return Task::none();
+                };
+                self.prints.suggestion = None;
+                run(engine, move |e| async move {
+                    e.set_recipe(s.model, Some(&recipe)).await
+                })
+            }
             Pr::ToggleRequired(name) => {
                 if let Some(f) = &mut self.prints.form
                     && !f.required.remove(name)
@@ -1230,6 +1302,40 @@ impl App {
         self.prints.saving = true;
         task
     }
+}
+
+/// How many of a model's newest sliced files the recipe card tries before
+/// it gives up: a file that gives no settings is passed over.
+const SUGGEST_TRIES: usize = 3;
+
+/// What model `id`'s newest sliced file that gives settings suggests for
+/// its recipe; `None` when no file does. Read errors only skip a file.
+async fn suggestion_for(engine: &Engine, id: ModelId) -> Option<Suggestion> {
+    let sources = engine.sliced_sources(id).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "could not list sliced files");
+        Vec::new()
+    });
+    for src in sources.into_iter().take(SUGGEST_TRIES) {
+        let choice = SlicedChoice {
+            source: src.path.clone(),
+            plate: None,
+        };
+        let Ok(read) = engine.read_sliced(&choice).await else {
+            continue;
+        };
+        let printer = match read.printer.as_deref() {
+            Some(name) => engine.slicer_printer(name).await.ok().flatten(),
+            None => None,
+        };
+        if let Some(settings) = crate::log_form::suggested_settings(&read, printer) {
+            return Some(Suggestion {
+                model: id,
+                file: src.file_name,
+                settings,
+            });
+        }
+    }
+    None
 }
 
 /// Fills the print's material and filament from a picked spool, where

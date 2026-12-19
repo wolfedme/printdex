@@ -17,7 +17,9 @@ use crate::app::{App, Message};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
 use crate::log_form::{Field, FormMode, LogForm, REQUIRABLE, format_duration};
-use crate::prints::{Input, Pr, SHOWN_ATTEMPTS, has_error, note_input_id, printer_input_id};
+use crate::prints::{
+    Input, Pr, SHOWN_ATTEMPTS, Suggestion, has_error, note_input_id, printer_input_id,
+};
 use crate::theme::{self, Palette};
 
 const PHOTO: f32 = 56.0;
@@ -185,7 +187,16 @@ fn pane<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Element<'a,
 }
 
 /// The recipe card at the top of the side column.
-pub fn recipe_card<'a>(p: Palette, data: &'a ModelData) -> Element<'a, Message> {
+pub fn recipe_card<'a>(
+    p: Palette,
+    data: &'a ModelData,
+    suggestion: Option<&'a Suggestion>,
+) -> Element<'a, Message> {
+    if let Some(s) = suggestion
+        && data.recipe.as_ref().is_none_or(|r| r.settings.is_empty())
+    {
+        return suggestion_card(p, data, s);
+    }
     let Some(r) = &data.recipe else {
         return pane(
             p,
@@ -225,6 +236,53 @@ pub fn recipe_card<'a>(p: Palette, data: &'a ModelData) -> Element<'a, Message> 
     ));
 
     let rows = recipe_rows(&r.settings);
+    let grid = settings_grid(p, &rows);
+    let mut col = column![head].spacing(theme::S5);
+    if !rows.is_empty() {
+        col = col.push(grid);
+    }
+    recipe_extras(p, r, col)
+}
+
+/// The recipe card while the recipe has no settings but a sliced file
+/// does: its settings, where they come from, and one click to keep them
+/// (recipe autofill spec, goal 1). Nothing is saved until then.
+fn suggestion_card<'a>(p: Palette, data: &'a ModelData, s: &'a Suggestion) -> Element<'a, Message> {
+    let caption = t_args("recipe-suggest-from", &[("file", Arg::str(s.file.clone()))]);
+    let rows = recipe_rows(&s.settings);
+    let col = column![
+        section_head(p, Icon::Notes, t("recipe-title"), Some(caption)),
+        text(t("recipe-suggest-body"))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_2),
+        settings_grid(p, &rows),
+        row![
+            widgets::icon_button(
+                p,
+                Icon::Check,
+                t("recipe-suggest-use"),
+                Palette::button_primary,
+                Some(pr(Pr::UseSuggestion)),
+            ),
+            widgets::icon_button(
+                p,
+                Icon::Rename,
+                t("recipe-write"),
+                Palette::button_secondary,
+                Some(pr(Pr::OpenRecipe)),
+            ),
+        ]
+        .spacing(theme::S3),
+    ]
+    .spacing(theme::S5);
+    match &data.recipe {
+        Some(r) => recipe_extras(p, r, col),
+        None => pane(p, col),
+    }
+}
+
+/// Recipe settings in rows of three: label over value.
+fn settings_grid<'a>(p: Palette, rows: &[(String, String, bool)]) -> Element<'a, Message> {
     let mut grid = column![].spacing(theme::S4);
     for chunk in rows.chunks(3) {
         let mut line = row![].spacing(theme::S4);
@@ -250,10 +308,16 @@ pub fn recipe_card<'a>(p: Palette, data: &'a ModelData) -> Element<'a, Message> 
         }
         grid = grid.push(line);
     }
-    let mut col = column![head].spacing(theme::S5);
-    if !rows.is_empty() {
-        col = col.push(grid);
-    }
+    grid.into()
+}
+
+/// The rest of a recipe card under its settings: required fields, notes
+/// and part settings.
+fn recipe_extras<'a>(
+    p: Palette,
+    r: &'a printdex_core::Recipe,
+    mut col: iced::widget::Column<'a, Message>,
+) -> Element<'a, Message> {
     if !r.required.is_empty() {
         let names: Vec<String> = REQUIRABLE
             .iter()

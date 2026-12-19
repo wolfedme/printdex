@@ -986,6 +986,29 @@ fn sliced_print_settings(s: &SlicedSettings) -> PrintSettings {
     }
 }
 
+/// The recipe settings a sliced file suggests (recipe autofill spec,
+/// goal 1): what Log a print would fill, plus the user's printer the
+/// file's printer stands for. `None` when the file gives no settings.
+pub fn suggested_settings(read: &SlicedSettings, printer: Option<String>) -> Option<PrintSettings> {
+    let mut s = sliced_print_settings(read);
+    s.printer = printer.filter(|p| !p.trim().is_empty());
+    (!s.is_empty()).then_some(s)
+}
+
+/// `existing` with `settings` as its whole-model settings, for a recipe
+/// filled automatically. `None` when `existing` already has settings:
+/// those are never replaced without the user editing them. Notes,
+/// required fields, part settings and filament stay.
+pub fn recipe_with_settings(existing: Option<&Recipe>, settings: PrintSettings) -> Option<Recipe> {
+    let mut r = existing.cloned().unwrap_or_default();
+    if !r.settings.is_empty() {
+        return None;
+    }
+    r.settings = settings;
+    r.from_attempt = None;
+    Some(r)
+}
+
 /// The text the form shows for `field` of `s` (text fields only).
 fn field_text(s: &PrintSettings, field: Field) -> Option<String> {
     let v = match field {
@@ -1846,6 +1869,29 @@ mod tests {
         let mut r = LogForm::recipe(Some(&recipe()), &[]);
         r.apply_sliced(&sliced(), Some(&recipe()), None);
         assert_eq!(r.bed, "85");
+    }
+
+    #[test]
+    fn suggestion_from_sliced_file() {
+        assert_eq!(suggested_settings(&SlicedSettings::default(), None), None);
+        let s = suggested_settings(&sliced(), Some("Voron".into())).unwrap();
+        assert_eq!(s.layer_mm, Some(0.16));
+        assert_eq!(s.bed_temp, Some(80));
+        assert_eq!(s.printer.as_deref(), Some("Voron"));
+        // A recipe with settings is never replaced.
+        assert_eq!(recipe_with_settings(Some(&recipe()), s.clone()), None);
+        // Notes-only recipes count as having none; the notes stay.
+        let notes = Recipe {
+            notes: vec![RecipeNote {
+                material: None,
+                text: "Brim helps".into(),
+            }],
+            ..Recipe::default()
+        };
+        let r = recipe_with_settings(Some(&notes), s.clone()).unwrap();
+        assert_eq!(r.notes.len(), 1);
+        assert_eq!(r.settings, s);
+        assert_eq!(recipe_with_settings(None, s.clone()).unwrap().settings, s);
     }
 
     #[test]

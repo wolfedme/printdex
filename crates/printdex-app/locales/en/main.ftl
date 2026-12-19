@@ -386,6 +386,9 @@ recipe-whole-model = Whole model
 recipe-parts-caption = Pick a part to give it settings that differ from the rest.
 recipe-part-caption = Only what differs for { $part }. Empty fields use the whole model's value.
 recipe-part-clear = Same as whole model
+recipe-suggest-from = from { $file }
+recipe-suggest-body = Read from the newest sliced file. Keep it as the recipe, or write your own.
+recipe-suggest-use = Use as recipe
 log-title = Print log
 log-count = { $count ->
     [one] { $n } attempt
