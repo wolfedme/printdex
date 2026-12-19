@@ -170,6 +170,9 @@ P3C from Bambu's wiki or spec pages. Generic has none.
   fits A1 mini · too big for …", or just "Fits all your printers". Nothing
   when unknown. In the parts list, a file that's too big for a printer gets
   a small "Too big for A1 mini" note.
+- The model page is being redesigned in parallel (issue #297, "Split
+  stage" layout). Put the fit line and the part notes wherever size and
+  files live in whichever layout is on `dev` when this gets built.
 - Every new string goes in i18n. Screenshots of each go in the PR (dark +
   light).
 
