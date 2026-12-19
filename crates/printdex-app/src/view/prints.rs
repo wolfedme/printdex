@@ -808,7 +808,16 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
     } else {
         Vec::new()
     };
-    let mark = |field: Field| slicer_mark(p, f, field, &hints);
+    // While a part is shown, the fields are the part's: a sliced file
+    // only ever filled the whole model's.
+    let whole = !(is_recipe && f.scope.is_some());
+    let mark = |field: Field| {
+        if whole {
+            slicer_mark(p, f, field, &hints)
+        } else {
+            None
+        }
+    };
 
     if is_log && !f.sliced.is_empty() {
         body = body.push(sliced_row(p, f));
@@ -816,6 +825,9 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
 
     if is_recipe && f.has_part_choice() {
         body = body.push(part_picker(p, f));
+    }
+    if is_recipe && whole && !f.sliced.is_empty() {
+        body = body.push(sliced_row(p, f));
     }
 
     if !is_recipe {
@@ -1657,7 +1669,8 @@ enum SlicedPick {
     /// A file, with its label ("Benchy.gcode.3mf · 2 days ago").
     File(SourcePath, String),
     Choose,
-    Off,
+    /// No file: "None (use recipe)" in a log, "None" in the recipe editor.
+    Off(bool),
 }
 
 impl std::fmt::Display for SlicedPick {
@@ -1665,7 +1678,8 @@ impl std::fmt::Display for SlicedPick {
         match self {
             SlicedPick::File(_, label) => out.write_str(label),
             SlicedPick::Choose => out.write_str(&t("form-sliced-choose")),
-            SlicedPick::Off => out.write_str(&t("form-sliced-none")),
+            SlicedPick::Off(false) => out.write_str(&t("form-sliced-none")),
+            SlicedPick::Off(true) => out.write_str(&t("recipe-fill-none")),
         }
     }
 }
@@ -1701,6 +1715,7 @@ fn shorten_middle(name: &str, max: usize) -> String {
 /// the settings, time and grams come from, and what it says.
 fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
     let now = crate::format::now_ms();
+    let in_recipe = f.mode == FormMode::Recipe;
     let mut picks: Vec<SlicedPick> = f
         .sliced
         .iter()
@@ -1723,17 +1738,17 @@ fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
             .iter()
             .find(|x| matches!(x, SlicedPick::File(path, _) if *path == c.source))
             .cloned(),
-        None => Some(SlicedPick::Off),
+        None => Some(SlicedPick::Off(in_recipe)),
     };
     picks.push(SlicedPick::Choose);
-    picks.push(SlicedPick::Off);
+    picks.push(SlicedPick::Off(in_recipe));
     let file_pick = pick_list(picks, selected, |x| match x {
         SlicedPick::File(source, _) => pr(Pr::PickSliced(Some(SlicedChoice {
             source,
             plate: None,
         }))),
         SlicedPick::Choose => pr(Pr::ChooseSlicedFile),
-        SlicedPick::Off => pr(Pr::PickSliced(None)),
+        SlicedPick::Off(_) => pr(Pr::PickSliced(None)),
     })
     .width(Length::Fill)
     .text_size(theme::SIZE_BODY)
@@ -1742,9 +1757,13 @@ fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
     .menu_style(move |_| p.pick_menu());
     let mut line = row![
         column![
-            text(t("form-sliced-file"))
-                .size(theme::SIZE_DATA)
-                .color(p.n.ink_2),
+            text(t(if in_recipe {
+                "recipe-fill-from"
+            } else {
+                "form-sliced-file"
+            }))
+            .size(theme::SIZE_DATA)
+            .color(p.n.ink_2),
             file_pick,
         ]
         .spacing(theme::S1)
@@ -1799,13 +1818,20 @@ fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
         if let Some(c) = caption {
             col = col.push(text(c).size(theme::SIZE_CAPTION).color(p.n.ink_3));
         }
-        if let Some(at) = f.sliced_stale() {
+        if !in_recipe && let Some(at) = f.sliced_stale() {
             col = col.push(note_line(
                 Icon::Recent,
                 p.n.ink_2,
                 t_args("form-sliced-stale", &[("date", Arg::str(date(at)))]),
             ));
         }
+    }
+    if in_recipe && f.choice.is_none() {
+        col = col.push(
+            text(t("recipe-fill-caption"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        );
     }
     col.into()
 }

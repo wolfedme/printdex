@@ -1285,6 +1285,10 @@ impl LogForm {
         recipe: Option<&Recipe>,
         printer: Option<String>,
     ) {
+        if self.mode == FormMode::Recipe {
+            self.fill_recipe_from_sliced(s, printer);
+            return;
+        }
         if self.mode != FormMode::Log {
             return;
         }
@@ -1365,6 +1369,66 @@ impl LogForm {
             }
         }
         self.prefilled = self.recipe_prefilled || !self.from_slicer.is_empty();
+    }
+
+    /// Recipe editor, "Fill from sliced file" (recipe autofill spec, goal
+    /// 3): fills the whole model's fields that are empty or that an earlier
+    /// file filled, never one the user typed in; a field the file doesn't
+    /// say that an earlier file filled goes back to empty. Nothing happens
+    /// while a part is shown.
+    fn fill_recipe_from_sliced(&mut self, s: &SlicedSettings, printer: Option<String>) {
+        if self.scope.is_some() {
+            return;
+        }
+        let read = sliced_print_settings(s);
+        for field in SLICED_FIELDS {
+            let was = self.from_slicer.contains(&field);
+            if self.touched.contains(&field) {
+                continue;
+            }
+            let filled = match field {
+                Field::Supports => {
+                    let open = was || self.supports.is_none();
+                    if open {
+                        self.supports = read.supports;
+                    }
+                    open && read.supports.is_some()
+                }
+                Field::Adhesion => {
+                    let open = was || self.adhesion.is_none();
+                    if open {
+                        self.adhesion = read.adhesion;
+                    }
+                    open && read.adhesion.is_some()
+                }
+                _ => {
+                    let v = field_text(&read, field);
+                    match self.text_slot(field) {
+                        Some(slot) if was || slot.trim().is_empty() => {
+                            let has = v.is_some();
+                            *slot = v.unwrap_or_default();
+                            has
+                        }
+                        _ => false,
+                    }
+                }
+            };
+            if filled {
+                self.from_slicer.insert(field);
+            } else {
+                self.from_slicer.remove(&field);
+            }
+        }
+        let was = self.from_slicer.contains(&Field::Printer);
+        if !self.touched.contains(&Field::Printer) && (was || self.printer.trim().is_empty()) {
+            let has = printer.is_some();
+            self.printer = printer.unwrap_or_default();
+            if has {
+                self.from_slicer.insert(Field::Printer);
+            } else {
+                self.from_slicer.remove(&Field::Printer);
+            }
+        }
     }
 
     /// "None (use recipe)": the fields the sliced file filled go back to
@@ -1886,7 +1950,7 @@ mod tests {
         assert_eq!(f.material, "PETG");
         assert_eq!(f.filament, "Bambu PETG HF");
         assert!(f.prefilled && f.settings_folded());
-        // Edit and recipe forms are never filled.
+        // A recipe's own values stay (only empty fields fill).
         let mut r = LogForm::recipe(Some(&recipe()), &[]);
         r.apply_sliced(&sliced(), Some(&recipe()), None);
         assert_eq!(r.bed, "85");
@@ -1945,6 +2009,47 @@ mod tests {
         assert_eq!(r.notes.len(), 1);
         assert_eq!(r.settings, s);
         assert_eq!(recipe_with_settings(None, s.clone()).unwrap().settings, s);
+    }
+
+    #[test]
+    fn recipe_fill_only_empty_fields() {
+        let mut r = LogForm::recipe(Some(&recipe()), &[]);
+        r.infill = "20".into();
+        r.touch(Field::Infill);
+        r.apply_sliced(&sliced(), Some(&recipe()), Some("Voron".into()));
+        assert_eq!(r.bed, "85", "the recipe's value stays");
+        assert_eq!(r.layer, "0.20");
+        assert_eq!(r.printer, "MK4");
+        assert_eq!(r.infill, "20", "typed stays");
+        assert_eq!(r.walls, "3", "empty fills");
+        assert_eq!(r.supports, Some(Supports::Tree));
+        assert!(r.from_slicer.contains(&Field::Walls));
+        assert!(!r.from_slicer.contains(&Field::Bed));
+        let saved = r.to_recipe().unwrap().unwrap();
+        assert_eq!(saved.settings.walls, Some(3));
+        assert_eq!(saved.settings.bed_temp, Some(85));
+    }
+
+    #[test]
+    fn recipe_fill_none_restores_empty() {
+        let mut r = LogForm::recipe(None, &[]);
+        r.apply_sliced(&sliced(), None, Some("Voron".into()));
+        assert_eq!(r.layer, "0.16");
+        assert_eq!(r.printer, "Voron");
+        r.clear_sliced(None);
+        assert_eq!(r.layer, "");
+        assert_eq!(r.printer, "");
+        assert_eq!(r.supports, None);
+        assert!(r.from_slicer.is_empty());
+    }
+
+    #[test]
+    fn recipe_fill_ignored_while_part_shown() {
+        let mut r = LogForm::recipe(None, &["a.stl".into(), "b.stl".into()]);
+        r.select_scope(Some("a.stl".into())).unwrap();
+        r.apply_sliced(&sliced(), None, None);
+        assert_eq!(r.layer, "");
+        assert!(r.from_slicer.is_empty());
     }
 
     #[test]
