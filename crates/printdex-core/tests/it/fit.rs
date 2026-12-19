@@ -273,3 +273,25 @@ async fn detail_lists_per_printer_state_and_too_big_parts() {
     assert_eq!(d.parts[1].fit, Some([400.0, 300.0, 10.0]));
     assert_eq!(d.parts[1].too_big_for, ["MK4"]);
 }
+
+#[tokio::test]
+async fn unmeasured_in_counts_models_with_a_part_to_measure() {
+    let (fx, p) = three_models().await;
+    let count = |f: SearchFilter| {
+        let e = &fx.engine;
+        async move { e.unmeasured_in(&Scope::All, "", &f).await.unwrap() }
+    };
+    // Only "Unmeasured" has a part without a size; a fits filter doesn't narrow it.
+    assert_eq!(count(SearchFilter::default()).await, 1);
+    assert_eq!(count(on(p, [250, 210, 220])).await, 1);
+    // A part measured for an older version of its file counts again.
+    fx.exec(
+        "UPDATE parts SET measured_fp = coalesce(fp_hash, 0) + 1 WHERE rel_path = 'Fits/a.stl'",
+        &[],
+    )
+    .await;
+    assert_eq!(count(SearchFilter::default()).await, 2);
+    let none = SearchFilter::default();
+    let narrowed = fx.engine.unmeasured_in(&Scope::All, "unmeasured", &none);
+    assert_eq!(narrowed.await.unwrap(), 1);
+}

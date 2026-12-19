@@ -48,7 +48,7 @@ const COLLECTION_SORTS: [SortChoice; 3] = [
 ];
 
 /// "Format" / "STL" for a chip.
-fn chip_text(chip: Chip) -> (String, String) {
+fn chip_text(app: &App, chip: Chip) -> (String, String) {
     match chip {
         Chip::Format(f) => (
             t("filter-format"),
@@ -62,6 +62,13 @@ fn chip_text(chip: Chip) -> (String, String) {
         Chip::MultiPart(false) => (t("filter-parts"), t("filter-single")),
         Chip::MultiPart(true) => (t("filter-parts"), t("filter-multi")),
         Chip::Material(m) => (t("filter-material"), m.material().label().to_owned()),
+        Chip::FitsOn(id) => (
+            t("filter-fits-on"),
+            app.printers
+                .printer(id)
+                .map(|v| v.printer.name.clone())
+                .unwrap_or_default(),
+        ),
     }
 }
 
@@ -101,7 +108,12 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     let mut left = row![search].spacing(theme::S4).align_y(Alignment::Center);
     // Material chips show as the lit pills beside the heading instead.
     for chip in app.chips.iter().filter(|c| !matches!(c, Chip::Material(_))) {
-        left = left.push(active_chip(p, *chip, app.motion.chip_scale(*chip)));
+        left = left.push(active_chip(
+            p,
+            chip_text(app, *chip),
+            *chip,
+            app.motion.chip_scale(*chip),
+        ));
     }
     let menu_open = app.filter_menu;
     left = left.push(
@@ -277,8 +289,12 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
 
 /// An active chip; `scale` is its scale-in (sizes scale, as iced 0.14
 /// cannot transform a widget smaller).
-fn active_chip<'a>(p: Palette, chip: Chip, scale: f32) -> Element<'a, Message> {
-    let (key, value) = chip_text(chip);
+fn active_chip<'a>(
+    p: Palette,
+    (key, value): (String, String),
+    chip: Chip,
+    scale: f32,
+) -> Element<'a, Message> {
     let size = theme::SIZE_CAPTION * scale;
     container(
         row![
@@ -308,8 +324,9 @@ fn active_chip<'a>(p: Palette, chip: Chip, scale: f32) -> Element<'a, Message> {
 pub fn filter_bar(app: &App, p: Palette) -> Element<'_, Message> {
     let mut r = row![].spacing(theme::S3).align_y(Alignment::Center);
     let mut last_key = String::new();
-    for chip in filters::MENU {
-        let (key, value) = chip_text(chip);
+    let fits = filters::fits_menu(&app.fit_printers());
+    for chip in filters::MENU.into_iter().chain(fits) {
+        let (key, value) = chip_text(app, chip);
         if key != last_key {
             if !last_key.is_empty() {
                 r = r.push(Space::new().width(theme::S6));
@@ -428,6 +445,17 @@ pub fn header(app: &App, p: Palette) -> Element<'_, Message> {
             .wrapping(text::Wrapping::None)
             .into(),
     };
+    let mut caption = caption;
+    if app.unmeasured_here > 0 && !app.search.query.filter.fits_on.is_empty() {
+        caption.push(' ');
+        caption.push_str(&t_args(
+            "header-unmeasured",
+            &[
+                ("count", Arg::count(app.unmeasured_here)),
+                ("n", Arg::str(group(app.unmeasured_here))),
+            ],
+        ));
+    }
     let mut r = row![
         title,
         text(caption).size(theme::SIZE_CAPTION).color(p.n.ink_2),

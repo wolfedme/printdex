@@ -232,6 +232,14 @@ pub struct PrintersUi {
     pub volume: Option<VolumeDraft>,
 }
 
+/// Each printer that counts for fit, with its volume.
+fn fit_set(m: &Maintenance) -> Vec<(PrinterId, Volume)> {
+    m.printers
+        .iter()
+        .filter_map(|v| v.printer.build_volume.map(|vol| (v.printer.id, vol)))
+        .collect()
+}
+
 impl PrintersUi {
     pub fn printer(&self, id: PrinterId) -> Option<&PrinterView> {
         self.page.printers.iter().find(|p| p.printer.id == id)
@@ -571,6 +579,24 @@ impl App {
         })
     }
 
+    /// The printers that count for fit changed (a volume typed, one
+    /// archived): "Fits on" chips of printers that no longer count go, and
+    /// the results and their cards are read again against the new volumes.
+    fn fit_printers_changed(&mut self) -> Task<Message> {
+        if !self.search.loaded {
+            return Task::none();
+        }
+        let printers = self.fit_printers();
+        self.chips
+            .retain(|c| crate::filters::is_valid(*c, &printers));
+        let filter = crate::filters::to_filter(&self.chips, &printers);
+        let ticket = self
+            .search
+            .update(|q| q.filter = filter)
+            .unwrap_or_else(|| self.search.refresh());
+        self.run_search(ticket)
+    }
+
     pub fn on_printers(&mut self, msg: Px) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
@@ -608,10 +634,15 @@ impl App {
                             }
                         }
                     }
+                    let before = fit_set(&ui.page);
+                    let after = fit_set(&m);
                     ui.page = m;
                     ui.loaded = true;
                     if ui.open.is_some_and(|id| ui.printer(id).is_none()) {
                         ui.open = None;
+                    }
+                    if before != after {
+                        return self.fit_printers_changed();
                     }
                 }
                 Err(e) => ui.error = Some(crate::app::error_text(&e)),

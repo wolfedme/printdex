@@ -352,7 +352,7 @@ fn up_next<'a>(app: &'a App, p: Palette, item: &'a QueueItem, more: bool) -> Ele
         title,
     ]
     .spacing(theme::S2);
-    if let Some(chips) = super::prints::card_chips(p, &item.hit) {
+    if let Some(chips) = super::prints::card_chips(p, &item.hit, false) {
         info = info.push(chips);
     }
     let mut meta_row = row![

@@ -348,6 +348,9 @@ pub struct App {
     pub scans: HashMap<LibraryId, ScanState>,
     /// Parts still waiting to be measured (0 when idle or switched off).
     pub measuring_left: u64,
+    /// With a "Fits on" chip: models of the results with a part not
+    /// measured yet (they can't show as fitting or not).
+    pub unmeasured_here: u64,
     /// Libraries whose first scan is running (just added), so its
     /// summary says what was found rather than what changed.
     pub first_scans: std::collections::HashSet<LibraryId>,
@@ -637,6 +640,8 @@ pub enum Message {
     EventsLagged(u64),
     /// [`CHANGE_WINDOW`] closed: show the model changes gathered in it.
     ChangesSettled,
+    /// How many models of the results (this query) wait to be measured.
+    Unmeasured(crate::search::Query, u64),
     SearchChanged(String),
     /// [`crate::search::SEARCH_DEBOUNCE`] passed after the keystroke that
     /// started this query run.
@@ -778,6 +783,7 @@ impl App {
             counts: HashMap::new(),
             scans: HashMap::new(),
             measuring_left: 0,
+            unmeasured_here: 0,
             first_scans: Default::default(),
             search,
             selected: None,
@@ -1095,11 +1101,16 @@ impl App {
         };
         let last = items.last().unwrap_or(first);
         let pages = self.search.want(first..last + 1);
+        let scope = filters::fits_scope(&self.search.query.filter);
         Task::batch(pages.into_iter().map(|page| {
             let engine = engine.clone();
+            let scope = scope.clone();
             Task::perform(
                 async move {
-                    let r = engine.hits(&page.ids).await.map_err(Arc::new);
+                    let r = engine
+                        .hits_for(&page.ids, scope.as_deref())
+                        .await
+                        .map_err(Arc::new);
                     (page, r)
                 },
                 |(page, r)| Message::Cards(page, r),
@@ -1342,7 +1353,13 @@ impl App {
                         self.selected = None;
                     }
                     self.sync_picked();
-                    return self.queue_results();
+                    return Task::batch([self.queue_results(), self.load_unmeasured()]);
+                }
+                Task::none()
+            }
+            Message::Unmeasured(query, n) => {
+                if query == self.search.query {
+                    self.unmeasured_here = n;
                 }
                 Task::none()
             }
@@ -1764,7 +1781,8 @@ impl App {
             }
             Message::ClearChips => {
                 self.chips.clear();
-                match self.search.update(|q| q.filter = filters::to_filter(&[])) {
+                let filter = filters::to_filter(&[], &[]);
+                match self.search.update(|q| q.filter = filter) {
                     Some(ticket) => self.run_search(ticket),
                     None => Task::none(),
                 }
@@ -1774,7 +1792,7 @@ impl App {
                 if self.chips.contains(&chip) {
                     self.motion.chip_added(chip, std::time::Instant::now());
                 }
-                let filter = filters::to_filter(&self.chips);
+                let filter = filters::to_filter(&self.chips, &self.fit_printers());
                 match self.search.update(|q| q.filter = filter) {
                     Some(ticket) => self.run_search(ticket),
                     None => Task::none(),
@@ -2206,6 +2224,39 @@ impl App {
         )
     }
 
+    /// The printers that count for fit (kept on the Printers page).
+    pub fn fit_printers(&self) -> Vec<printdex_core::maintenance::Printer> {
+        self.printers
+            .page
+            .printers
+            .iter()
+            .map(|v| v.printer.clone())
+            .collect()
+    }
+
+    /// With a "Fits on" chip, counts the models of the results that still
+    /// wait to be measured; without one there is nothing to count.
+    fn load_unmeasured(&mut self) -> Task<Message> {
+        let query = self.search.query.clone();
+        if query.filter.fits_on.is_empty() {
+            self.unmeasured_here = 0;
+            return Task::none();
+        }
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                let n = engine
+                    .unmeasured_in(&query.scope, &query.text, &query.filter)
+                    .await
+                    .unwrap_or(0);
+                (query, n)
+            },
+            |(query, n)| Message::Unmeasured(query, n),
+        )
+    }
+
     fn on_engine_event(&mut self, event: EngineEvent) -> Task<Message> {
         match event {
             EngineEvent::LibraryAdded(_) => Task::none(),
@@ -2243,14 +2294,15 @@ impl App {
                 let ticket = self.search.refresh();
                 Task::batch([self.load_libraries(), self.run_search(ticket)])
             }
-            EngineEvent::Measured { left, .. } => {
-                // Cards refresh in a later step; the status bar shows progress.
+            EngineEvent::Measured { models, left } => {
                 self.measuring_left = if self.settings.measure_in_background {
                     left
                 } else {
                     0
                 };
-                Task::none()
+                // Their sizes are new: cards on screen are read again.
+                self.search.drop_cards(&models);
+                Task::batch([self.request_cards(), self.load_unmeasured()])
             }
             EngineEvent::ScanStarted { library } => {
                 self.scans.insert(library, scan_starting());
@@ -2678,7 +2730,9 @@ impl App {
                         .flat_map(|&p| refs.refs.iter().skip(p * PAGE).take(PAGE))
                         .map(|r| r.id)
                         .collect();
-                    let cards = engine.hits(&ids).await?;
+                    let cards = engine
+                        .hits_for(&ids, filters::fits_scope(&q.filter).as_deref())
+                        .await?;
                     Ok::<_, CoreError>(Found { refs, pages, cards })
                 }
                 .await;
@@ -3334,6 +3388,7 @@ pub(crate) mod tests {
             favourite: false,
             queue_place: None,
             fit: printdex_core::FitState::Unknown,
+            fit_largest: None,
         }
     }
 
@@ -3909,6 +3964,19 @@ pub(crate) mod tests {
             left: 0,
         }));
         assert_eq!(a.measuring_left, 0);
+    }
+
+    #[test]
+    fn measured_event_refreshes_cached_cards() {
+        let mut a = app();
+        let ids = four(&mut a);
+        assert!(a.search.card_of(ids[0]).is_some());
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![ids[0]],
+            left: 3,
+        }));
+        assert!(a.search.card_of(ids[0]).is_none(), "read again");
+        assert!(a.search.card_of(ids[1]).is_some(), "others stay");
     }
 
     #[tokio::test]

@@ -98,6 +98,9 @@ pub struct ModelHit {
     /// How it fits the printers; `Unknown` until [`crate::Engine::hits_for`]
     /// judges it.
     pub fit: FitState,
+    /// The longest side of its biggest measured part, in mm; set along
+    /// with `fit`.
+    pub fit_largest: Option<f32>,
 }
 
 /// One model of an ordered search result, without its card facts.
@@ -691,6 +694,7 @@ fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
             .try_get::<Option<i64>, _>("queue_place")?
             .and_then(|n| u32::try_from(n).ok()),
         fit: FitState::Unknown,
+        fit_largest: None,
     })
 }
 
@@ -1019,6 +1023,30 @@ impl Db {
         let text = text_query(input);
         let mut q = QueryBuilder::<Sqlite>::new("");
         push_count(&mut q, scope, &text, filter);
+        let n: i64 = q.build_query_scalar().fetch_one(self.reader()).await?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// How many present models a search matches (ignoring its `fits_on`)
+    /// that have a present part not measured yet, or measured for an older
+    /// version of its file.
+    pub async fn count_unmeasured(
+        &self,
+        scope: &Scope,
+        input: &str,
+        filter: &SearchFilter,
+    ) -> Result<u64> {
+        let text = text_query(input);
+        let filter = SearchFilter {
+            fits_on: Vec::new(),
+            ..filter.clone()
+        };
+        let mut q = QueryBuilder::<Sqlite>::new("");
+        push_count(&mut q, scope, &text, &filter);
+        q.push(
+            " AND EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
+             AND (p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash))",
+        );
         let n: i64 = q.build_query_scalar().fetch_one(self.reader()).await?;
         Ok(u64::try_from(n).unwrap_or(0))
     }

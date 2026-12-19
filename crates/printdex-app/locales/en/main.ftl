@@ -1471,3 +1471,19 @@ printers-volume-y = Y
 printers-volume-z = Z
 printers-volume-mm = mm
 printers-volume-from-preset = from preset
+
+# Fits my printer
+filter-fits-on = Fits on
+header-unmeasured = · { $count ->
+    [one] 1 not measured yet
+   *[other] { $n } not measured yet
+}
+card-too-big = Too big
+card-too-big-tip = Larger than every printer (largest side { $mm } mm)
+card-partly-fits = Partly fits
+model-fit-all = Fits all your printers
+model-fit-fits = fits { $names }
+model-fit-partly = partly fits { $names }
+model-fit-too-big = too big for { $names }
+model-fit-sep = { " · " }
+model-part-too-big = Too big for { $names }

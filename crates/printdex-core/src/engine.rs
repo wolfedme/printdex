@@ -754,6 +754,7 @@ impl Engine {
                 .map(|(_, _, vol)| model_state(parts, vol))
                 .collect();
             hit.fit = summary(&per);
+            hit.fit_largest = parts.iter().flatten().map(|f| f[0]).max_by(f32::total_cmp);
         }
         Ok(hits)
     }
@@ -761,6 +762,17 @@ impl Engine {
     /// Number of models a search would return without a limit.
     pub async fn count(&self, scope: &Scope, query: &str, filter: &SearchFilter) -> Result<u64> {
         self.db.count_models(scope, query, filter).await
+    }
+
+    /// How many models a search matches, whatever its `fits_on`, that still
+    /// have a part to measure (see [`Db::count_unmeasured`]).
+    pub async fn unmeasured_in(
+        &self,
+        scope: &Scope,
+        query: &str,
+        filter: &SearchFilter,
+    ) -> Result<u64> {
+        self.db.count_unmeasured(scope, query, filter).await
     }
 
     /// Model `id` with its present files (a missing model: the files it

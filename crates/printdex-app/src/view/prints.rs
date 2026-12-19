@@ -1460,21 +1460,95 @@ pub fn toast<'a>(p: Palette, msg: &str) -> Element<'a, Message> {
     .into()
 }
 
-/// Card chips, at most two: the recipe material, then "Supports" when the
-/// recipe needs supports, else the layer height.
-pub fn card_chips<'a>(p: Palette, hit: &printdex_core::ModelHit) -> Option<Element<'a, Message>> {
-    let r = hit.recipe.as_ref()?;
-    let mut chips: Vec<Element<'a, Message>> = Vec::new();
-    if let Some(m) = &r.material {
-        chips.push(material_chip(p, m));
+/// The fit chip of a card, if it has one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FitChip {
+    /// No part fits any printer; the model's longest side in mm.
+    TooBig(Option<f32>),
+    /// Some parts fit, some don't (shown with a "Fits on" filter only).
+    Partly,
+}
+
+/// Which fit chip `hit` shows. "Too big" always (it is only judged for
+/// models measured end to end); "Partly fits" only while a fits filter is
+/// active, as the filter also keeps those.
+pub fn fit_chip(hit: &printdex_core::ModelHit, fits_filter: bool) -> Option<FitChip> {
+    match hit.fit {
+        printdex_core::FitState::TooBig => Some(FitChip::TooBig(hit.fit_largest)),
+        printdex_core::FitState::Partly if fits_filter => Some(FitChip::Partly),
+        _ => None,
     }
-    match (r.supports, r.layer_mm) {
-        (Some(Supports::Normal | Supports::Tree), _) => {
-            chips.push(chip(p, t("card-supports"), false));
+}
+
+/// A chip in the warning tone.
+fn warning_chip<'a>(p: Palette, s: String) -> Element<'a, Message> {
+    container(
+        text(s)
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_MEDIUM)
+            .color(p.status.partial)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([1.0, 6.0])
+    .style(move |_| container::Style {
+        background: Some(p.status.partial_soft.into()),
+        ..p.chip()
+    })
+    .into()
+}
+
+fn fit_chip_element<'a>(p: Palette, chip: FitChip) -> Element<'a, Message> {
+    match chip {
+        FitChip::Partly => self::chip(p, t("card-partly-fits"), false),
+        FitChip::TooBig(mm) => {
+            let label = warning_chip(p, t("card-too-big"));
+            let Some(mm) = mm else {
+                return label;
+            };
+            iced::widget::tooltip(
+                label,
+                container(
+                    text(t_args(
+                        "card-too-big-tip",
+                        &[("mm", Arg::str(format!("{mm:.0}")))],
+                    ))
+                    .size(theme::SIZE_CAPTION),
+                )
+                .padding([3.0, theme::S3])
+                .style(move |_| p.tooltip()),
+                iced::widget::tooltip::Position::Bottom,
+            )
+            .into()
         }
-        (_, Some(l)) => chips.push(chip(p, layer_text(l), true)),
-        _ => {}
     }
+}
+
+/// Card chips, at most two: "Too big" or "Partly fits" when `hit` has
+/// one (see [`fit_chip`]), the recipe material, then "Supports" when the
+/// recipe needs supports, else the layer height. Models without a recipe
+/// still get the fit chip.
+pub fn card_chips<'a>(
+    p: Palette,
+    hit: &printdex_core::ModelHit,
+    fits_filter: bool,
+) -> Option<Element<'a, Message>> {
+    let mut chips: Vec<Element<'a, Message>> = Vec::new();
+    if let Some(f) = fit_chip(hit, fits_filter) {
+        chips.push(fit_chip_element(p, f));
+    }
+    if let Some(r) = &hit.recipe {
+        if let Some(m) = &r.material {
+            chips.push(material_chip(p, m));
+        }
+        match (r.supports, r.layer_mm) {
+            (Some(Supports::Normal | Supports::Tree), _) => {
+                chips.push(chip(p, t("card-supports"), false));
+            }
+            (_, Some(l)) => chips.push(chip(p, layer_text(l), true)),
+            _ => {}
+        }
+    }
+    chips.truncate(2);
     if chips.is_empty() {
         return None;
     }
@@ -1976,7 +2050,34 @@ fn recipe_tick<'a>(p: Palette, f: &LogForm) -> Element<'a, Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::shorten_middle;
+    use super::{FitChip, card_chips, fit_chip, shorten_middle};
+    use crate::theme::{ColorTheme, Mode, Palette, Surface};
+    use printdex_core::{FitState, ModelHit};
+
+    fn hit(fit: FitState) -> ModelHit {
+        let mut h = crate::search::test_hit("Big");
+        h.fit = fit;
+        h.fit_largest = Some(412.0);
+        h
+    }
+
+    #[test]
+    fn card_shows_too_big_without_recipe() {
+        let p = Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid);
+        let big = hit(FitState::TooBig);
+        assert!(big.recipe.is_none());
+        assert_eq!(fit_chip(&big, false), Some(FitChip::TooBig(Some(412.0))));
+        assert!(card_chips(p, &big, false).is_some());
+        assert!(card_chips(p, &hit(FitState::Fits), false).is_none());
+        assert!(card_chips(p, &hit(FitState::Unknown), true).is_none());
+    }
+
+    #[test]
+    fn partly_chip_only_with_fits_filter() {
+        let partly = hit(FitState::Partly);
+        assert_eq!(fit_chip(&partly, false), None);
+        assert_eq!(fit_chip(&partly, true), Some(FitChip::Partly));
+    }
 
     #[test]
     fn long_names_lose_their_middle_and_keep_the_extension() {
