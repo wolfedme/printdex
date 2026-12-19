@@ -964,9 +964,13 @@ fn build_preview(
     })
 }
 
-/// A loaded mesh's fit size; a reduced STL (no object boundaries kept) is
-/// one object, so its bounds sorted.
+/// A loaded mesh's fit size. Without object boundaries (STL, OBJ, a reduced
+/// STL) the part is one object, so the exact `bounds` sorted: a reduced
+/// mesh's own positions can be smaller. Per-object sizes only for 3MF.
 fn fit_of(mesh: &printdex_mesh::Mesh, bounds: &printdex_mesh::Bounds) -> [f32; 3] {
+    if mesh.object_starts.is_empty() {
+        return printdex_mesh::sorted_size(bounds.size());
+    }
     printdex_mesh::fit_size(mesh).unwrap_or_else(|| printdex_mesh::sorted_size(bounds.size()))
 }
 
@@ -1316,6 +1320,20 @@ mod tests {
 
     fn m(n: u8) -> ThumbTarget {
         ThumbTarget::Model(ModelId(uuid::Uuid::from_bytes([n; 16])))
+    }
+
+    #[test]
+    fn fit_of_uses_exact_bounds_without_object_boundaries() {
+        // A reduced STL: the mesh is smaller than the true bounds.
+        let mesh = printdex_mesh::Mesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            object_starts: Vec::new(),
+        };
+        let bounds = printdex_mesh::Bounds {
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 30.0, 20.0],
+        };
+        assert_eq!(fit_of(&mesh, &bounds), [30.0, 20.0, 10.0]);
     }
 
     #[test]
