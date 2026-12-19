@@ -1008,7 +1008,10 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let before = Seen::of(self);
-        let task = self.handle(message);
+        let mut task = self.handle(message);
+        if before.screen == Screen::Printers && self.screen != Screen::Printers {
+            task = Task::batch([task, self.leave_printers()]);
+        }
         Seen::of(self).cue_changes(&before, &mut self.motion);
         // Back on the library with the drawer: the queue may have changed
         // while another screen showed.
@@ -1362,10 +1365,8 @@ impl App {
                     self.sync_picked();
                     let counted = if self.unmeasured_for.as_ref() == Some(&self.search.query) {
                         // Same query again: the debounced count.
-                        {
-                            let plan = self.count_gate.request(std::time::Instant::now());
-                            self.plan_count(plan)
-                        }
+                        let plan = self.count_gate.request(std::time::Instant::now());
+                        self.plan_count(plan)
                     } else {
                         self.load_unmeasured()
                     };

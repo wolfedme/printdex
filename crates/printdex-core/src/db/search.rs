@@ -1028,8 +1028,9 @@ impl Db {
     }
 
     /// How many present models a search matches (ignoring its `fits_on`)
-    /// that have a present part not measured yet, or measured for an older
-    /// version of its file.
+    /// that have a present part waiting to be measured: not measured yet,
+    /// or measured for an older version of its file, and not already
+    /// failed for this version (as [`Db::unmeasured_count`] counts parts).
     pub async fn count_unmeasured(
         &self,
         scope: &Scope,
@@ -1045,7 +1046,8 @@ impl Db {
         push_count(&mut q, scope, &text, &filter);
         q.push(
             " AND EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
-             AND (p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash))",
+             AND (p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) \
+             AND p.measure_failed_fp IS NOT p.fp_hash)",
         );
         let n: i64 = q.build_query_scalar().fetch_one(self.reader()).await?;
         Ok(u64::try_from(n).unwrap_or(0))
@@ -1808,10 +1810,10 @@ mod tests {
         assert_eq!(f.db.count_models(&Scope::All, "", &multi).await.unwrap(), 1);
     }
 
-    /// The triggers keeping `models.part_count` and `models.formats` cost
-    /// O(1) per changed part: a 20k-part model going missing and coming
-    /// back (one statement each, as a scan writes them) stays fast, and
-    /// the columns stay right part by part.
+    /// The triggers keeping `models.fit_max_*` (migration 0025) follow a
+    /// 20k-part model changed one statement at a time (going missing,
+    /// coming back, sizes going stale and fresh, parts deleted): the
+    /// maxima stay right and the whole run stays fast.
     #[tokio::test]
     async fn fit_maxima_follow_a_big_model_in_one_pass() {
         let f = fx().await;
@@ -1856,6 +1858,10 @@ mod tests {
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
+    /// The triggers keeping `models.part_count` and `models.formats` cost
+    /// O(1) per changed part: a 20k-part model going missing and coming
+    /// back (one statement each, as a scan writes them) stays fast, and
+    /// the columns stay right part by part.
     #[tokio::test]
     async fn part_columns_follow_a_big_model_in_constant_time() {
         let f = fx().await;

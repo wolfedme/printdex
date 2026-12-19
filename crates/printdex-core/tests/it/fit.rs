@@ -294,4 +294,12 @@ async fn unmeasured_in_counts_models_with_a_part_to_measure() {
     let none = SearchFilter::default();
     let narrowed = fx.engine.unmeasured_in(&Scope::All, "unmeasured", &none);
     assert_eq!(narrowed.await.unwrap(), 1);
+    // A part that failed to measure for this version no longer waits.
+    fx.exec(
+        "UPDATE parts SET measure_failed_fp = fp_hash WHERE rel_path = 'Unmeasured/a.stl'",
+        &[],
+    )
+    .await;
+    assert_eq!(count(SearchFilter::default()).await, 1);
+    assert_eq!(fx.engine.measure_left().await.unwrap(), 1, "agrees");
 }

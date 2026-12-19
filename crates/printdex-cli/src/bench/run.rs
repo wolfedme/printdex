@@ -327,6 +327,7 @@ async fn fits_times(engine: &Engine, data: &Path, vol: Volume) -> anyhow::Result
 /// Rounds of the interleaved fits timing (medians are reported).
 const FITS_REPEATS: usize = 7;
 
+/// One search of a result page, in µs.
 async fn timed_search(engine: &Engine, query: &str) -> anyhow::Result<u64> {
     let t = Instant::now();
     engine.search(query, SEARCH_LIMIT).await?;

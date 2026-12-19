@@ -152,9 +152,11 @@ pub enum Px {
     // Build volume on the printer's page.
     /// Typing in one of the three fields (X, Y, Z).
     VolumeInput(usize, String),
-    /// Enter, or leaving the printer: saves a valid volume.
+    /// Enter: saves a valid volume (leaving the printer or the page does
+    /// too).
     VolumeCommit,
-    VolumeSaved(Result<(), Arc<CoreError>>),
+    /// The volume of this printer was saved, or not.
+    VolumeSaved(PrinterId, Result<(), Arc<CoreError>>),
 }
 
 /// The build volume fields while they are being edited. Invalid text stays
@@ -230,6 +232,9 @@ pub struct PrintersUi {
     pub toast: Option<DoneToast>,
     /// The build volume being typed on the open printer.
     pub volume: Option<VolumeDraft>,
+    /// Volumes sent to the engine to save, for tests.
+    #[cfg(test)]
+    pub volume_saves: Vec<(PrinterId, Option<Volume>)>,
 }
 
 /// Each printer that counts for fit, with its volume.
@@ -539,10 +544,24 @@ impl App {
             return Task::none();
         };
         p.build_volume = volume;
+        #[cfg(test)]
+        ui.volume_saves.push((id, volume));
         let engine = engine.clone();
-        Task::perform(async move { arc(engine.update_printer(&p).await) }, |r| {
-            Message::Printers(Px::VolumeSaved(r))
-        })
+        Task::perform(
+            async move { arc(engine.update_printer(&p).await) },
+            move |r| Message::Printers(Px::VolumeSaved(id, r)),
+        )
+    }
+
+    /// Leaving the printers page (for another screen) saves a volume typed
+    /// but not confirmed; invalid text is dropped.
+    pub(crate) fn leave_printers(&mut self) -> Task<Message> {
+        let commit = match self.engine.clone() {
+            Some(engine) => self.commit_volume(&engine),
+            None => Task::none(),
+        };
+        self.printers.volume = None;
+        commit
     }
 
     fn printers_job<F>(&mut self, job: F) -> Task<Message>
@@ -634,6 +653,9 @@ impl App {
                             }
                         }
                     }
+                    // The first load (at launch) is what the search
+                    // already reads with.
+                    let first = !ui.loaded;
                     let before = fit_set(&ui.page);
                     let after = fit_set(&m);
                     ui.page = m;
@@ -641,7 +663,7 @@ impl App {
                     if ui.open.is_some_and(|id| ui.printer(id).is_none()) {
                         ui.open = None;
                     }
-                    if before != after {
+                    if !first && before != after {
                         return self.fit_printers_changed();
                     }
                 }
@@ -649,8 +671,7 @@ impl App {
             },
             Px::Open(id) => {
                 // Leaving the printer saves a volume typed but not confirmed.
-                let commit = self.commit_volume(&engine);
-                self.printers.volume = None;
+                let commit = self.leave_printers();
                 let ui = &mut self.printers;
                 ui.open = id;
                 ui.panel = None;
@@ -867,11 +888,14 @@ impl App {
                 }
             }
             Px::VolumeCommit => return self.commit_volume(&engine),
-            Px::VolumeSaved(r) => {
+            Px::VolumeSaved(id, r) => {
                 match r {
                     Ok(()) => {
                         ui.error = None;
-                        ui.volume = None;
+                        // Another printer's draft may be open by now.
+                        if ui.volume.as_ref().is_some_and(|d| d.printer == id) {
+                            ui.volume = None;
+                        }
                     }
                     Err(e) => ui.error = Some(crate::app::error_text(&e)),
                 }
@@ -1079,6 +1103,119 @@ pub fn state_text(s: State) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::tests::app;
+
+    /// An app with an engine holding one MK4 (250×210×220), its printers
+    /// page loaded and the printer open.
+    async fn printer_open() -> (tempfile::TempDir, App, PrinterId) {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = printdex_core::Engine::open(dir.path()).await.unwrap();
+        let id = engine
+            .add_printer("MK4", Some("prusa-mk4"), LastMaintained::Today)
+            .await
+            .unwrap();
+        let page = engine.maintenance().await.unwrap();
+        let mut a = app();
+        a.engine = Some(engine);
+        let _ = a.update(Message::Printers(Px::Loaded(Ok(page))));
+        let _ = a.update(Message::OpenPrinters);
+        let _ = a.update(Message::Printers(Px::Open(Some(id))));
+        assert_eq!(a.screen, Screen::Printers);
+        (dir, a, id)
+    }
+
+    fn type_volume(a: &mut App, sides: [&str; 3]) {
+        for (axis, v) in sides.iter().enumerate() {
+            let _ = a.update(Message::Printers(Px::VolumeInput(axis, (*v).into())));
+        }
+    }
+
+    /// The first printers load at launch doesn't search again; a later
+    /// load with another volume does.
+    #[tokio::test]
+    async fn first_printers_load_does_not_search_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = printdex_core::Engine::open(dir.path()).await.unwrap();
+        let id = engine
+            .add_printer("MK4", Some("prusa-mk4"), LastMaintained::Today)
+            .await
+            .unwrap();
+        let page = engine.maintenance().await.unwrap();
+        let mut a = app();
+        a.engine = Some(engine.clone());
+        a.search.loaded = true;
+        let _ = a.update(Message::Printers(Px::Loaded(Ok(page))));
+        assert!(a.search_runs.is_empty(), "{:?}", a.search_runs);
+        let mut p = a.printers.printer(id).unwrap().printer.clone();
+        p.build_volume = Some(Volume([300, 300, 300]));
+        engine.update_printer(&p).await.unwrap();
+        let page = engine.maintenance().await.unwrap();
+        let _ = a.update(Message::Printers(Px::Loaded(Ok(page))));
+        assert_eq!(a.search_runs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_volume_saves_nothing() {
+        let (_d, mut a, _) = printer_open().await;
+        type_volume(&mut a, ["0", "210", "220"]);
+        let _ = a.update(Message::Printers(Px::VolumeCommit));
+        assert!(a.printers.volume_saves.is_empty());
+        let draft = a.printers.volume.as_ref().unwrap();
+        assert_eq!(draft.invalid, [true, false, false], "marked, kept");
+    }
+
+    #[tokio::test]
+    async fn unchanged_volume_is_a_no_op() {
+        let (_d, mut a, _) = printer_open().await;
+        type_volume(&mut a, ["250", "210", "220"]);
+        let _ = a.update(Message::Printers(Px::VolumeCommit));
+        assert!(a.printers.volume_saves.is_empty());
+        assert!(a.printers.volume.is_none());
+    }
+
+    #[tokio::test]
+    async fn valid_volume_saves() {
+        let (_d, mut a, id) = printer_open().await;
+        type_volume(&mut a, ["300", "300", "310"]);
+        let _ = a.update(Message::Printers(Px::VolumeCommit));
+        assert_eq!(
+            a.printers.volume_saves,
+            [(id, Some(Volume([300, 300, 310])))]
+        );
+    }
+
+    #[tokio::test]
+    async fn leaving_the_page_saves_the_typed_volume() {
+        let (_d, mut a, id) = printer_open().await;
+        type_volume(&mut a, ["300", "300", "310"]);
+        let _ = a.update(Message::OpenSettings);
+        assert_ne!(a.screen, Screen::Printers);
+        assert_eq!(
+            a.printers.volume_saves,
+            [(id, Some(Volume([300, 300, 310])))]
+        );
+        assert!(a.printers.volume.is_none(), "no stale draft comes back");
+    }
+
+    #[tokio::test]
+    async fn opening_another_printer_saves_the_typed_volume() {
+        let (_d, mut a, id) = printer_open().await;
+        type_volume(&mut a, ["", "", ""]);
+        let _ = a.update(Message::Printers(Px::Open(None)));
+        assert_eq!(a.printers.volume_saves, [(id, None)]);
+        assert!(a.printers.volume.is_none());
+    }
+
+    #[tokio::test]
+    async fn saved_volume_clears_only_its_own_draft() {
+        let (_d, mut a, id) = printer_open().await;
+        let other = PrinterId::new();
+        type_volume(&mut a, ["300", "300", "310"]);
+        let _ = a.update(Message::Printers(Px::VolumeSaved(other, Ok(()))));
+        assert!(a.printers.volume.is_some(), "another printer's save");
+        let _ = a.update(Message::Printers(Px::VolumeSaved(id, Ok(()))));
+        assert!(a.printers.volume.is_none());
+    }
 
     #[test]
     fn volume_field_saves_valid_input() {
