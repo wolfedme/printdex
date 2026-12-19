@@ -10,6 +10,9 @@ use crate::ids::{AttemptId, DoneId, JobId, PrinterId, ReadingId};
 use crate::maintenance::{Done, Intervals, Job, PrintUse, Printer, Reading, name_key, presets};
 use crate::time::now_ms;
 
+/// `meta` key set once the preset volumes were filled in at open.
+const PRESET_VOLUMES_FILLED: &str = "preset_volumes_filled";
+
 fn opt_u32(v: Option<i64>) -> Option<u32> {
     v.and_then(|v| u32::try_from(v).ok())
 }
@@ -292,13 +295,24 @@ impl Db {
         Ok(())
     }
 
-    /// Gives printers that have a preset but no build volume the preset's
-    /// volume. Returns how many were filled.
+    /// Once per database: gives printers that have a preset but no build
+    /// volume the preset's volume (printers from before build volumes;
+    /// later ones get it when added or when their model changes). A
+    /// volume cleared afterwards stays cleared. Returns how many were
+    /// filled.
     pub async fn fill_preset_volumes(&self) -> Result<u64> {
+        let mut tx = self.writer().begin().await?;
+        let done: Option<String> = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+            .bind(PRESET_VOLUMES_FILLED)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if done.is_some() {
+            return Ok(0);
+        }
         let rows: Vec<(PrinterId, String)> = sqlx::query_as(
             "SELECT id, model FROM printers WHERE model IS NOT NULL AND build_x IS NULL",
         )
-        .fetch_all(self.reader())
+        .fetch_all(&mut *tx)
         .await?;
         let now = now_ms();
         let mut filled = 0;
@@ -315,10 +329,15 @@ impl Db {
             .bind(i64::from(v[2]))
             .bind(now)
             .bind(id)
-            .execute(self.writer())
+            .execute(&mut *tx)
             .await?;
             filled += done.rows_affected();
         }
+        sqlx::query("INSERT INTO meta (key, value) VALUES (?, '1')")
+            .bind(PRESET_VOLUMES_FILLED)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(filled)
     }
 

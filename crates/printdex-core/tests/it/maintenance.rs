@@ -389,26 +389,43 @@ async fn changing_model_keeps_custom_volume() {
     assert!(e.update_printer(&q).await.is_err());
 }
 
+/// Runs `sql` on the database in `data`, with no engine open.
+async fn raw_sql(data: &std::path::Path, sql: &'static str) {
+    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(data.join("printdex.db"));
+    let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+    sqlx::query(sql).execute(&pool).await.unwrap();
+    pool.close().await;
+}
+
 #[tokio::test]
-async fn open_backfills_preset_volume() {
+async fn open_backfills_preset_volume_once() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let id = {
         let e = Engine::open(&data).await.unwrap();
-        let id = e
-            .add_printer("MK4", Some("prusa-mk4"), LastMaintained::Today)
+        e.add_printer("MK4", Some("prusa-mk4"), LastMaintained::Today)
             .await
-            .unwrap();
+            .unwrap()
+    };
+    // As a database from before build volumes: no volume, never filled.
+    raw_sql(
+        &data,
+        "UPDATE printers SET build_x = NULL, build_y = NULL, build_z = NULL;
+         DELETE FROM meta WHERE key = 'preset_volumes_filled';",
+    )
+    .await;
+    {
+        let e = Engine::open(&data).await.unwrap();
         let mut p = printer_of(&e, id).await;
+        assert_eq!(p.build_volume, Some(Volume([250, 210, 220])));
+        // The user clears it.
         p.build_volume = None;
         e.update_printer(&p).await.unwrap();
-        // The model didn't change, so nothing refilled it.
-        assert_eq!(printer_of(&e, id).await.build_volume, None);
-        id
-    };
+    }
     let e = Engine::open(&data).await.unwrap();
     assert_eq!(
         printer_of(&e, id).await.build_volume,
-        Some(Volume([250, 210, 220]))
+        None,
+        "a cleared volume stays cleared"
     );
 }
