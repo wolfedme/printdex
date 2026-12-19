@@ -546,36 +546,9 @@ pub fn header_button<'a>(
         .into()
 }
 
-/// The side column's "In the queue" pane: place, prints left, parts,
-/// note, and Edit (the entry popover).
-pub fn side_pane<'a>(p: Palette, item: &QueueItem, width: f32) -> Element<'a, Message> {
-    let row_of = |label: String, value: Element<'a, Message>| -> Element<'a, Message> {
-        row![
-            text(label)
-                .size(theme::SIZE_CAPTION)
-                .color(p.n.ink_3)
-                .width(110),
-            container(value).width(Length::Fill),
-        ]
-        .spacing(theme::S4)
-        .align_y(Alignment::Center)
-        .into()
-    };
-    let value = |s: String, mono: bool| -> Element<'a, Message> {
-        text(s)
-            .size(if mono {
-                theme::SIZE_DATA
-            } else {
-                theme::SIZE_BODY
-            })
-            .font(if mono {
-                theme::FONT_DATA
-            } else {
-                theme::FONT_MEDIUM
-            })
-            .color(p.n.ink)
-            .into()
-    };
+/// The side column's "In the queue" strip: place, prints left and parts
+/// in one line, the note under it, and Edit (the entry popover).
+pub fn side_strip<'a>(p: Palette, item: &QueueItem) -> Element<'a, Message> {
     // A pencil, like the recipe card's edit.
     let edit = super::widgets::ghost_icon(
         p,
@@ -584,48 +557,46 @@ pub fn side_pane<'a>(p: Palette, item: &QueueItem, width: f32) -> Element<'a, Me
         Message::Queue(Qu::Options(item.entry.model)),
     );
     let parts = if item.entry.parts.is_empty() {
-        value(t("queue-pane-whole"), false)
+        t("queue-pane-whole")
     } else {
-        value(item.entry.parts.join(", "), true)
+        item.entry.parts.join(", ")
     };
+    let left = t_args(
+        "queue-pane-left",
+        &[
+            ("left", Arg::str(item.left.to_string())),
+            ("wanted", Arg::str(item.entry.wanted.to_string())),
+        ],
+    );
+    let facts = format!("{} · {left} · {parts}", place_text(item.place));
     let mut col = column![
         row![
             icons::icon(Icon::List, theme::ICON, p.n.ink_2),
             text(t("queue-pane-title"))
-                .size(theme::SIZE_SECTION)
+                .size(theme::SIZE_BODY)
                 .font(theme::FONT_BOLD)
-                .color(p.n.ink),
-            Space::new().width(Length::Fill),
+                .color(p.n.ink)
+                .wrapping(text::Wrapping::None),
+            text(facts)
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_2)
+                .width(Length::Fill),
             edit,
         ]
         .spacing(theme::S3)
         .align_y(Alignment::Center),
-        row_of(t("queue-pane-place"), value(place_text(item.place), true)),
-        row_of(
-            t("queue-pop-amount"),
-            value(
-                t_args(
-                    "queue-pane-left",
-                    &[
-                        ("left", Arg::str(item.left.to_string())),
-                        ("wanted", Arg::str(item.entry.wanted.to_string())),
-                    ],
-                ),
-                false,
-            ),
-        ),
-        row_of(t("queue-pane-parts"), parts),
     ]
-    .spacing(theme::S4);
+    .spacing(theme::S2);
     if !item.entry.note.trim().is_empty() {
-        col = col.push(row_of(
-            t("queue-pane-note"),
-            value(item.entry.note.clone(), false),
-        ));
+        col = col.push(
+            text(item.entry.note.clone())
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        );
     }
     container(col)
-        .padding(theme::S6)
-        .width(width)
+        .padding([theme::S3, theme::S6])
+        .width(Length::Fill)
         .style(move |_| p.pane(false, false))
         .into()
 }
