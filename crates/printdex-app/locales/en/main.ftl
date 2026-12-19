@@ -106,6 +106,10 @@ model-parts-summary = { $count ->
     [one] 1 file
    *[other] { $n } files
 } · { $size }
+model-parts-count = { $count ->
+    [one] 1 part
+   *[other] { $n } parts
+}
 model-other-files = Other files
 model-files = Files
 model-sliced-files = Sliced

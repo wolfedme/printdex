@@ -39,11 +39,11 @@ const PAIR_FROM: f32 = 900.0;
 const THUMB_W: f32 = 64.0;
 const THUMB_H: f32 = 52.0;
 /// The header without extras: padding, crumbs, title row.
-const HEADER_BASE: f32 = 2.0 * theme::S5 + 24.0 + theme::S2 + theme::CONTROL_HEIGHT;
+const HEADER_BASE: f32 = 2.0 * theme::S5 + 24.0 + theme::S3 + theme::CONTROL_HEIGHT;
 /// The chip row under the title.
 const CHIP_ROW: f32 = theme::S3 + 26.0;
 /// The caption under the well, with its gap.
-const CAPTION_ROW: f32 = theme::S4 + 15.0;
+const CAPTION_ROW: f32 = theme::S4 + 18.0;
 /// Side gutter of the header, body and status bar; the same as the
 /// library's toolbar and grid, so content keeps its left edge.
 const GUTTER: f32 = theme::S7;
@@ -584,11 +584,18 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     let side = super::anim::veil(side, p.t.ground, 1.0 - app.motion.appear(Cue::PanelOut));
 
     let content: Element<'a, Message> = if lay.stacked {
-        column![preview, side, below].spacing(GROUP_GAP).into()
+        // With Log a print open, the form comes first so it is in view.
+        if app.prints.form.is_some() {
+            column![side, preview, below].spacing(GROUP_GAP).into()
+        } else {
+            column![preview, side, below].spacing(GROUP_GAP).into()
+        }
     } else {
-        column![
-            row![container(preview).width(Length::Fill), side].spacing(GROUP_GAP),
-            below,
+        row![
+            column![preview, below]
+                .spacing(GROUP_GAP)
+                .width(Length::Fill),
+            side,
         ]
         .spacing(GROUP_GAP)
         .into()
@@ -757,13 +764,34 @@ fn part_strip<'a>(
             iced::widget::tooltip::Position::Top,
         ));
     }
-    scrollable(thumbs)
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new().width(4).scroller_width(4),
+    let n = groups.len() as u64;
+    let count = container(
+        text(t_args(
+            "model-parts-count",
+            &[("count", Arg::count(n)), ("n", Arg::str(group(n)))],
         ))
-        .spacing(theme::S2)
-        .style(move |_, status| p.scrollbar(status))
-        .into()
+        .size(theme::SIZE_DATA)
+        .font(theme::FONT_DATA)
+        .color(p.n.ink_2)
+        .wrapping(text::Wrapping::None),
+    )
+    .padding([2.0, theme::S3])
+    .style(move |_| p.chip());
+    row![
+        container(
+            scrollable(thumbs)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                ))
+                .spacing(theme::S2)
+                .style(move |_, status| p.scrollbar(status)),
+        )
+        .max_width((THUMB_W + theme::S3) * n as f32),
+        count,
+    ]
+    .spacing(theme::S4)
+    .align_y(Alignment::End)
+    .into()
 }
 
 /// When the selected part is saved in several formats, a pill per format
