@@ -76,7 +76,8 @@ pub struct BenchReport {
 }
 
 /// Blank search times in ms, as the app runs it (ids plus the first page
-/// of cards), with and without a fits filter, flat and in folder sections.
+/// of cards), with and without a fits filter, flat and in folder sections:
+/// medians of interleaved repeats.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FitsTimes {
     pub flat_ms: u64,
@@ -232,15 +233,16 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
     app_search(&engine, &SearchFilter::default(), Grouping::Folder).await?;
     let grouped_ms = ms(t);
 
-    let fits = match opts.fits {
-        Some(vol) => Some(fits_times(&engine, data.path(), vol).await?),
-        None => None,
-    };
-
     let (idle_cpu_pct, settle_ms) = if opts.idle.is_zero() {
         (0.0, 0)
     } else {
         idle_cpu(&engine, opts.idle).await?
+    };
+
+    // After the idle phase: the synthetic fit sizes alter the data.
+    let fits = match opts.fits {
+        Some(vol) => Some(fits_times(&engine, data.path(), vol).await?),
+        None => None,
     };
 
     Ok(BenchReport {
@@ -286,7 +288,7 @@ async fn fits_times(engine: &Engine, data: &Path, vol: Volume) -> anyhow::Result
         ..SearchFilter::default()
     };
     let none = SearchFilter::default();
-    let t = |filter: &SearchFilter, grouping| {
+    let search = |filter: &SearchFilter, grouping| {
         let filter = filter.clone();
         async move {
             let t = Instant::now();
@@ -294,16 +296,31 @@ async fn fits_times(engine: &Engine, data: &Path, vol: Volume) -> anyhow::Result
             anyhow::Ok(ms(t))
         }
     };
+    // Interleaved, so drift in the machine's speed hits all four alike.
+    let (mut flat, mut flat_fits, mut grouped, mut grouped_fits) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..FITS_REPEATS {
+        flat.push(search(&none, Grouping::Flat).await?);
+        flat_fits.push(search(&on, Grouping::Flat).await?);
+        grouped.push(search(&none, Grouping::Folder).await?);
+        grouped_fits.push(search(&on, Grouping::Folder).await?);
+    }
+    let median = |mut v: Vec<u64>| {
+        v.sort_unstable();
+        percentile(&v, 0.5)
+    };
     Ok(FitsTimes {
-        flat_ms: t(&none, Grouping::Flat).await?,
-        flat_fits_ms: t(&on, Grouping::Flat).await?,
-        grouped_ms: t(&none, Grouping::Folder).await?,
-        grouped_fits_ms: t(&on, Grouping::Folder).await?,
+        flat_ms: median(flat),
+        flat_fits_ms: median(flat_fits),
+        grouped_ms: median(grouped),
+        grouped_fits_ms: median(grouped_fits),
         kept: engine.count(&Scope::All, "", &on).await?,
     })
 }
 
-/// One search of a result page, in µs.
+/// Rounds of the interleaved fits timing (medians are reported).
+const FITS_REPEATS: usize = 7;
+
 async fn timed_search(engine: &Engine, query: &str) -> anyhow::Result<u64> {
     let t = Instant::now();
     engine.search(query, SEARCH_LIMIT).await?;

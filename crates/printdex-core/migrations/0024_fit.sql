@@ -17,6 +17,3 @@ UPDATE parts SET
 WHERE format <> '3mf' AND dim_x IS NOT NULL AND dim_y IS NOT NULL AND dim_z IS NOT NULL;
 -- Feeds the idle measuring lane with parts that have no fit size yet.
 CREATE INDEX parts_unfit ON parts(fit_a) WHERE fit_a IS NULL AND missing_since IS NULL;
--- Lets the "Fits on" filter answer from the index, without reading parts.
-CREATE INDEX parts_fit ON parts(model_id, fit_a, fit_b, fit_c, measured_fp, fp_hash)
-  WHERE missing_since IS NULL AND fit_a IS NOT NULL;

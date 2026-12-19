@@ -429,6 +429,15 @@ fn push_from_where_with(
                 q.push(" OR ");
             }
             let [a, b, c] = vol.sorted().map(|v| f64::from(v) + f64::from(EPSILON));
+            // Every part fits whole (the model row's maxima, migration 0025)
+            // before the per-part check, which runs only for the rest.
+            q.push("(m.fit_max_a <= ")
+                .push_bind(a)
+                .push(" AND m.fit_max_b <= ")
+                .push_bind(b)
+                .push(" AND m.fit_max_c <= ")
+                .push_bind(c)
+                .push(") OR ");
             q.push(
                 "EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
                  AND p.measured_fp IS p.fp_hash AND p.fit_a <= ",
@@ -969,6 +978,30 @@ impl Db {
                  WHEN 'tpu' THEN 16 WHEN 'pa' THEN 32 WHEN 'pc' THEN 64 ELSE 128 END)
                FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL
                  AND coalesce(p.file_material, nullif(p.path_material, '')) IS NOT NULL), 0)",
+        )
+        .fetch_one(self.reader())
+        .await
+        .unwrap_or(-1)
+    }
+
+    /// Models whose stored fit maxima (migration 0025) differ from their
+    /// present parts: the largest fit size per position, NULL when a part
+    /// is unmeasured or there are none.
+    #[cfg(test)]
+    pub(crate) async fn fit_columns_drift(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM models m WHERE m.fit_max_a IS NOT (SELECT CASE WHEN count(*) = 0
+                   OR sum(p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) > 0
+                   THEN NULL ELSE max(p.fit_a) END
+                 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL)
+             OR m.fit_max_b IS NOT (SELECT CASE WHEN count(*) = 0
+                   OR sum(p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) > 0
+                   THEN NULL ELSE max(p.fit_b) END
+                 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL)
+             OR m.fit_max_c IS NOT (SELECT CASE WHEN count(*) = 0
+                   OR sum(p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) > 0
+                   THEN NULL ELSE max(p.fit_c) END
+                 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL)",
         )
         .fetch_one(self.reader())
         .await
@@ -1751,6 +1784,50 @@ mod tests {
     /// O(1) per changed part: a 20k-part model going missing and coming
     /// back (one statement each, as a scan writes them) stays fast, and
     /// the columns stay right part by part.
+    #[tokio::test]
+    async fn fit_maxima_follow_a_big_model_in_one_pass() {
+        let f = fx().await;
+        let m = f.model("M", "M", false).await;
+        let db = f.db.writer();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+             INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns, fp_hash,
+                                measured_fp, fit_a, fit_b, fit_c, created_at, updated_at)
+             SELECT randomblob(16), ?1, ?2, 'M/p' || i, 'stl', 1, 1, i, i, i, i, i, 1, 1 FROM n",
+        )
+        .bind(m)
+        .bind(f.lib)
+        .execute(db)
+        .await
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        let max_a = || async move {
+            sqlx::query_scalar::<_, Option<f64>>("SELECT fit_max_a FROM models WHERE id = ?")
+                .bind(m)
+                .fetch_one(db)
+                .await
+                .unwrap()
+        };
+        assert_eq!(max_a().await, Some(20_000.0));
+        let set = |sql: &'static str| async move {
+            sqlx::query(sql).bind(m).execute(db).await.unwrap();
+        };
+        set("UPDATE parts SET missing_since = 9 WHERE model_id = ?").await;
+        assert_eq!(max_a().await, None);
+        set("UPDATE parts SET missing_since = NULL WHERE model_id = ?").await;
+        assert_eq!(max_a().await, Some(20_000.0));
+        set("UPDATE parts SET measured_fp = NULL WHERE model_id = ?").await;
+        assert_eq!(max_a().await, None);
+        set("UPDATE parts SET measured_fp = fp_hash WHERE model_id = ?").await;
+        assert_eq!(max_a().await, Some(20_000.0));
+        set("DELETE FROM parts WHERE model_id = ? AND fit_a > 19000").await;
+        assert_eq!(max_a().await, Some(19_000.0));
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
     #[tokio::test]
     async fn part_columns_follow_a_big_model_in_constant_time() {
         let f = fx().await;

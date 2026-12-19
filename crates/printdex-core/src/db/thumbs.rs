@@ -274,7 +274,10 @@ mod tests {
             .unwrap();
         let all = sqlx::migrate!("./migrations");
         let (before, after): (Vec<_>, Vec<_>) = all.iter().cloned().partition(|m| m.version < 24);
-        assert_eq!(after.len(), 1, "0024 is the newest migration");
+        assert!(
+            after.iter().any(|m| m.version == 24),
+            "0024 is in the second half"
+        );
         let mk = |ms: Vec<sqlx::migrate::Migration>| sqlx::migrate::Migrator {
             migrations: ms.into(),
             ..sqlx::migrate::Migrator::DEFAULT
