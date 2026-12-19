@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id as \"id!: PartId\", rel_path, format, size, mtime_ns, fp_hash, file_material\n               FROM parts\n               WHERE model_id = ? AND missing_since IS NULL ORDER BY rel_path",
+  "query": "SELECT id as \"id!: PartId\", library_id as \"library_id!: LibraryId\", rel_path,\n                      format, size, mtime_ns, fp_hash, file_material\n               FROM parts\n               WHERE model_id = ? AND missing_since IS NULL ORDER BY rel_path",
   "describe": {
     "columns": [
       {
@@ -15,8 +15,19 @@
         }
       },
       {
-        "name": "rel_path",
+        "name": "library_id!: LibraryId",
         "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "library_id"
+          }
+        }
+      },
+      {
+        "name": "rel_path",
+        "ordinal": 2,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -27,7 +38,7 @@
       },
       {
         "name": "format",
-        "ordinal": 2,
+        "ordinal": 3,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -38,7 +49,7 @@
       },
       {
         "name": "size",
-        "ordinal": 3,
+        "ordinal": 4,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -49,7 +60,7 @@
       },
       {
         "name": "mtime_ns",
-        "ordinal": 4,
+        "ordinal": 5,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -60,7 +71,7 @@
       },
       {
         "name": "fp_hash",
-        "ordinal": 5,
+        "ordinal": 6,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -71,7 +82,7 @@
       },
       {
         "name": "file_material",
-        "ordinal": 6,
+        "ordinal": 7,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -90,9 +101,10 @@
       false,
       false,
       false,
+      false,
       true,
       true
     ]
   },
-  "hash": "59aa89db1f3c9054cfd4bf8ef8130d07d5b3a4a990b718a20d7a73045c25d77b"
+  "hash": "83294022197f2006eb4046344baf9d3e7f37cd44d67b2c4daa8507ab43eab86e"
 }

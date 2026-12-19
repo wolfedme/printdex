@@ -9,7 +9,7 @@
 
 use crate::db::Db;
 use crate::error::Result;
-use crate::ids::{LibraryId, ModelId, PartId};
+use crate::ids::{LibraryId, PartId};
 
 /// Where a pass through the waiting parts has got to: local libraries
 /// first, then the others, each newest first; `after` is the last part
@@ -110,22 +110,13 @@ impl Db {
         .await?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
-
-    /// The model part `id` belongs to; `None` when unknown.
-    pub(crate) async fn model_of_part(&self, id: PartId) -> Result<Option<ModelId>> {
-        Ok(sqlx::query_scalar!(
-            r#"SELECT model_id as "m!: ModelId" FROM parts WHERE id = ?"#,
-            id
-        )
-        .fetch_optional(self.reader())
-        .await?)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::{Library, LibraryKind};
+    use crate::ids::ModelId;
 
     struct Fx {
         _dir: tempfile::TempDir,

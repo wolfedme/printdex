@@ -448,7 +448,8 @@ impl Engine {
     }
 
     /// Switches measuring every part in the background on or off (the
-    /// Settings › Storage switch; on when the engine opens).
+    /// Settings › Storage switch). Off when the engine opens: the app
+    /// calls this at boot with its setting.
     pub fn set_background_measuring(&self, on: bool) {
         self.thumbs.set_measuring(on);
     }
@@ -667,6 +668,7 @@ impl Engine {
 
     /// Searches models; see [`Db::search_models`].
     pub async fn search(&self, query: &str, limit: u32) -> Result<Vec<ModelHit>> {
+        self.thumbs.note_activity();
         self.db.search_models(query, limit).await
     }
 
@@ -679,6 +681,7 @@ impl Engine {
         sort: SortOrder,
         limit: u32,
     ) -> Result<Vec<ModelHit>> {
+        self.thumbs.note_activity();
         self.db
             .search_models_in(scope, query, filter, sort, limit)
             .await
@@ -694,6 +697,7 @@ impl Engine {
         grouping: Grouping,
         limit: u32,
     ) -> Result<Vec<ModelHit>> {
+        self.thumbs.note_activity();
         self.db
             .search_models_grouped(scope, query, filter, sort, grouping, limit)
             .await
@@ -710,6 +714,7 @@ impl Engine {
         sort: SortOrder,
         grouping: Grouping,
     ) -> Result<SearchRefs> {
+        self.thumbs.note_activity();
         self.db
             .search_refs(scope, query, filter, sort, grouping)
             .await
@@ -729,6 +734,7 @@ impl Engine {
         ids: &[ModelId],
         fits_scope: Option<&[PrinterId]>,
     ) -> Result<Vec<ModelHit>> {
+        self.thumbs.note_activity();
         let mut hits = self.db.hits_by_id(ids).await?;
         let mut printers = self.db.fit_printers().await?;
         if let Some(scope) = fits_scope {

@@ -261,6 +261,12 @@ impl Queue {
         self.idle.extend(ids);
     }
 
+    /// Puts a part whose measuring job did not start back at the front of
+    /// the idle lane.
+    pub fn requeue_idle(&mut self, id: PartId) {
+        self.idle.push_front(id);
+    }
+
     /// Drops the parts waiting in the idle lane (a running job finishes).
     pub fn clear_idle(&mut self) {
         self.idle.clear();
@@ -436,8 +442,26 @@ where
     T: Send + 'static,
     F: Fn(printdex_mesh::Limits) -> Result<T, ThumbFailure> + Send + Sync + 'static,
 {
+    budgeted_within(budget, weight, BUDGET_MIB, max_triangles, per_triangle, job).await
+}
+
+/// [`budgeted`] holding at most `max_mib` of the budget, the retry
+/// included: a file that needs more fails `TooLarge`.
+async fn budgeted_within<T, F>(
+    budget: &Arc<Semaphore>,
+    weight: u32,
+    max_mib: u32,
+    max_triangles: u64,
+    per_triangle: u64,
+    job: F,
+) -> Result<T, ThumbFailure>
+where
+    T: Send + 'static,
+    F: Fn(printdex_mesh::Limits) -> Result<T, ThumbFailure> + Send + Sync + 'static,
+{
     let job = Arc::new(job);
-    let mut mib = permit_for(weight, per_triangle);
+    let max_mib = max_mib.clamp(1, BUDGET_MIB);
+    let mut mib = permit_for(weight, per_triangle).min(max_mib);
     loop {
         let Ok(permit) = budget.clone().acquire_many_owned(mib).await else {
             return Err(ThumbFailure::Unreadable);
@@ -455,13 +479,13 @@ where
         .await;
         match result {
             Err(ThumbFailure::TooLarge)
-                if mib < BUDGET_MIB
-                    && budget_limits(BUDGET_MIB, max_triangles, per_triangle) != limits =>
+                if mib < max_mib
+                    && budget_limits(max_mib, max_triangles, per_triangle) != limits =>
             {
                 // The semaphore is FIFO: this waits until every load
                 // queued ahead of it has finished, and loads queued after
                 // it wait for this one.
-                mib = BUDGET_MIB;
+                mib = max_mib;
             }
             other => return other,
         }
@@ -504,6 +528,9 @@ struct Inner {
     offline: Mutex<Vec<LibraryId>>,
     /// What measuring did since the last `Measured` event.
     measured: Mutex<MeasuredSince>,
+    /// When the user last asked for something (thumbnails on screen, a
+    /// search): measuring waits `MEASURE_QUIET` after it.
+    activity: Mutex<Option<tokio::time::Instant>>,
 }
 
 /// Whether background measuring may run.
@@ -530,6 +557,10 @@ struct MeasuredSince {
     jobs: u64,
     /// When the last event was sent.
     sent: Option<tokio::time::Instant>,
+    /// Parts left to measure: counted at the first event of a pass and
+    /// when it drains, one less for each part measured or marked failed
+    /// between.
+    left: Option<u64>,
 }
 
 /// Keeps background measuring paused while alive (see
@@ -549,7 +580,9 @@ impl Drop for MeasurePause {
             m.pauses == 0
         };
         if resumed {
-            // What a scan or restore changed is looked at again.
+            // What a scan or restore changed is looked at again, once the
+            // app has shown its results (a quiet spell, as after a search).
+            *lock_activity(&self.inner.activity) = Some(tokio::time::Instant::now());
             self.inner.restart_feed();
         }
     }
@@ -652,12 +685,16 @@ impl ThumbnailService {
             fs,
             feed: Notify::new(),
             new_pass: AtomicBool::new(true),
+            // Off until the app switches it on from its setting.
             measuring: Mutex::new(MeasureControl {
-                on: true,
+                on: false,
                 pauses: 0,
             }),
             offline: Mutex::new(Vec::new()),
             measured: Mutex::new(MeasuredSince::default()),
+            // Opening is busy (the first search, the first screen of
+            // thumbnails): measuring starts once that has settled.
+            activity: Mutex::new(Some(tokio::time::Instant::now())),
         });
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         // One more for the measuring job, which runs one at a time, so
@@ -673,13 +710,22 @@ impl ThumbnailService {
     /// Makes `targets` (on screen, most important first) the work to do.
     /// Returns at once; results arrive as events.
     pub fn request_visible(&self, targets: impl IntoIterator<Item = ThumbTarget>) {
+        self.note_activity();
         lock(&self.inner.queue).set_visible(targets);
         self.inner.wake.notify_waiters();
     }
 
-    /// Switches background measuring on or off (Settings › Storage; on
-    /// when the engine opens). Off, the parts waiting in the idle lane are
-    /// dropped; a job already running finishes.
+    /// Notes that the user just asked for something (a search, a page of
+    /// cards): background measuring waits until they have been quiet for
+    /// `MEASURE_QUIET`.
+    pub(crate) fn note_activity(&self) {
+        *lock_activity(&self.inner.activity) = Some(tokio::time::Instant::now());
+    }
+
+    /// Switches background measuring on or off (Settings › Storage; off
+    /// when the engine opens, until the app applies its setting). Off,
+    /// the parts waiting in the idle lane are dropped; a job already
+    /// running finishes.
     pub fn set_measuring(&self, on: bool) {
         {
             let mut m = lock_measuring(&self.inner.measuring);
@@ -861,6 +907,12 @@ fn lock_offline(m: &Mutex<Vec<LibraryId>>) -> std::sync::MutexGuard<'_, Vec<Libr
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+fn lock_activity(
+    m: &Mutex<Option<tokio::time::Instant>>,
+) -> std::sync::MutexGuard<'_, Option<tokio::time::Instant>> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// One supervised run: `n` workers on their own tasks. A panic in any of
 /// them ends the run (the others are aborted with it) and the supervisor
 /// restarts all of them.
@@ -915,8 +967,7 @@ async fn worker(inner: Arc<Inner>) {
             ThumbTarget::Part(id) => inner.part(id).await,
             ThumbTarget::Model(id) => inner.model(id).await,
             ThumbTarget::Measure(id) => {
-                crate::fsx::faults::checkpoint_at(TaskName::Thumbnails, "measure");
-                inner.measure(id).await;
+                inner.measure_turn(id).await;
                 let drained = {
                     let mut q = lock(&inner.queue);
                     q.done(target);
@@ -1299,6 +1350,18 @@ const MEASURED_EVERY: Duration = Duration::from_secs(2);
 /// Memory a measuring job holds per triangle, in bytes: the loaded mesh
 /// alone, nothing is drawn.
 const MEASURE: u64 = printdex_mesh::BYTES_PER_TRIANGLE;
+/// Most of the shared budget a measuring job holds, in MiB, so it never
+/// keeps the thumbnails on screen waiting behind a big read. A larger
+/// binary STL is reduced within it (its bounds stay exact); any other
+/// file that needs more is marked failed, and measured when shown.
+const MEASURE_MAX_MIB: u32 = BUDGET_MIB / 4;
+/// How long measuring waits after the user last asked for something.
+const MEASURE_QUIET: Duration = Duration::from_millis(1500);
+/// Least rest after each measuring job; it also rests at least as long
+/// as the job took, so measuring uses at most half of one core. A job on a
+/// tiny file still costs about 1.7 ms of CPU around it (database, wakes):
+/// at 100 ms that kept an idle app at 1.7 % CPU, over the bench's 1 %.
+const MEASURE_REST: Duration = Duration::from_millis(250);
 
 /// What measuring a part found.
 struct Measured {
@@ -1370,7 +1433,13 @@ impl Inner {
                 continue;
             }
             if probe {
+                // A pass starts once the user is quiet, like its jobs.
+                self.wait_for_quiet().await;
+                if !self.measuring_runs() {
+                    continue;
+                }
                 self.probe_offline().await;
+                self.forget_left();
                 probe = false;
             }
             let offline = lock_offline(&self.offline).clone();
@@ -1381,8 +1450,14 @@ impl Inner {
             {
                 Ok(batch) if !batch.is_empty() => {
                     cursor.after = batch.last().copied();
-                    lock(&self.queue).push_idle(batch);
-                    self.wake.notify_waiters();
+                    // Paused or switched off during the fetch: dropped
+                    // (resuming starts a new pass).
+                    let m = lock_measuring(&self.measuring);
+                    if m.runs() {
+                        lock(&self.queue).push_idle(batch);
+                        drop(m);
+                        self.wake.notify_waiters();
+                    }
                 }
                 Ok(_) if cursor.local => {
                     // Local libraries done; the others next.
@@ -1429,9 +1504,19 @@ impl Inner {
                 () = &mut sleep => return Woken::TimedOut,
                 event = events.recv(), if *events_open => match event {
                     Ok(EngineEvent::LibraryOffline(id)) => {
-                        let mut offline = lock_offline(&self.offline);
-                        if !offline.contains(&id) {
-                            offline.push(id);
+                        {
+                            let mut offline = lock_offline(&self.offline);
+                            if !offline.contains(&id) {
+                                offline.push(id);
+                            }
+                        }
+                        // Its parts may be waiting in the lane: refill it
+                        // from a new pass, which leaves them out.
+                        let mut q = lock(&self.queue);
+                        if !q.idle_drained() {
+                            q.clear_idle();
+                            self.new_pass.store(true, Ordering::Relaxed);
+                            return Woken::Rung;
                         }
                     }
                     Ok(EngineEvent::LibraryOnline(id)) => {
@@ -1482,21 +1567,75 @@ impl Inner {
     async fn mark_crashed_measures(&self) {
         let crashed = lock(&self.queue).take_crashed_measures();
         for id in crashed {
-            tracing::warn!(%id, "measuring a part panicked; not trying it again until it changes");
-            let fp = match self.db.part_source(id).await {
-                Ok(Some(src)) => src.fp_hash,
-                Ok(None) => None,
-                Err(e) => {
-                    tracing::warn!(%id, error = %e, "part lookup failed");
-                    None
-                }
-            };
-            if let Some(fp) = fp
-                && let Err(e) = self.db.set_measure_failed(id, fp).await
-            {
-                tracing::warn!(%id, error = %e, "storing a measuring failure failed");
+            self.crashed_measure(id).await;
+        }
+    }
+
+    /// Marks part `id`, whose measuring job panicked, as failed for its
+    /// file's current version.
+    async fn crashed_measure(&self, id: PartId) {
+        tracing::warn!(%id, "measuring a part panicked; not trying it again until it changes");
+        let fp = match self.db.part_source(id).await {
+            Ok(Some(src)) => src.fp_hash,
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(%id, error = %e, "part lookup failed");
+                None
             }
-            self.note_measured(None).await;
+        };
+        let settled = match fp {
+            Some(fp) => match self.db.set_measure_failed(id, fp).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(%id, error = %e, "storing a measuring failure failed");
+                    false
+                }
+            },
+            None => false,
+        };
+        self.note_measured(None, settled).await;
+    }
+
+    /// One turn of the idle lane: waits until the user has been quiet for
+    /// `MEASURE_QUIET`, measures part `id`, then rests at least as long
+    /// as the job took and at least `MEASURE_REST` (the lane stays taken
+    /// meanwhile). A panic while measuring marks the part failed here; it
+    /// never reaches the supervisor, so it can't stop the thumbnails.
+    async fn measure_turn(&self, id: PartId) {
+        self.wait_for_quiet().await;
+        {
+            let m = lock_measuring(&self.measuring);
+            if !m.runs() {
+                // Paused or switched off meanwhile: not started. Off
+                // empties the lane, so the part only goes back if paused.
+                if m.on {
+                    lock(&self.queue).requeue_idle(id);
+                }
+                return;
+            }
+        }
+        let started = tokio::time::Instant::now();
+        let job = crate::supervise::catch_unwind(async {
+            crate::fsx::faults::checkpoint_at(TaskName::Thumbnails, "measure");
+            self.measure(id).await;
+        });
+        if job.await.is_err() {
+            self.crashed_measure(id).await;
+        }
+        tokio::time::sleep(started.elapsed().max(MEASURE_REST)).await;
+    }
+
+    /// Returns once nothing was asked for in the last `MEASURE_QUIET`.
+    async fn wait_for_quiet(&self) {
+        loop {
+            let Some(last) = *lock_activity(&self.activity) else {
+                return;
+            };
+            let until = last + MEASURE_QUIET;
+            if tokio::time::Instant::now() >= until {
+                return;
+            }
+            tokio::time::sleep_until(until).await;
         }
     }
 
@@ -1513,51 +1652,70 @@ impl Inner {
                 return;
             }
         };
+        if lock_offline(&self.offline).contains(&src.library_id) {
+            // Went offline after the fetch: left for a later pass.
+            return;
+        }
         let weight = weight_of_source(&src).await;
         let (path, format, size, mtime_ns) = (src.path.clone(), src.format, src.size, src.mtime_ns);
-        let result = budgeted(&self.budget, weight, u64::MAX, MEASURE, move |limits| {
-            if !matches_scan(&path, size, mtime_ns) {
-                return Err(ThumbFailure::Unreadable);
-            }
-            let measured = measure_file(&path, format, limits);
-            if !matches_scan(&path, size, mtime_ns) {
-                return Err(ThumbFailure::Unreadable);
-            }
-            measured
-        })
+        let result = budgeted_within(
+            &self.budget,
+            weight,
+            MEASURE_MAX_MIB,
+            u64::MAX,
+            MEASURE,
+            move |limits| {
+                if !matches_scan(&path, size, mtime_ns) {
+                    return Err(ThumbFailure::Unreadable);
+                }
+                let measured = measure_file(&path, format, limits);
+                if !matches_scan(&path, size, mtime_ns) {
+                    return Err(ThumbFailure::Unreadable);
+                }
+                measured
+            },
+        )
         .await;
-        let model = match result {
+        let (model, settled) = match result {
             Ok(m) => match self
                 .db
                 .set_measurements(id, src.fp_hash, m.dims, m.fit, m.triangles)
                 .await
             {
-                Ok(()) => self.db.model_of_part(id).await.ok().flatten(),
+                Ok(model) => (model, true),
                 Err(e) => {
                     tracing::warn!(%id, error = %e, "storing part measurements failed");
-                    None
+                    (None, false)
                 }
             },
-            Err(ThumbFailure::Unreadable) => None,
+            Err(ThumbFailure::Unreadable) => (None, false),
             Err(reason) => {
                 tracing::debug!(%id, ?reason, "part can't be measured");
-                if let Some(fp) = src.fp_hash
-                    && let Err(e) = self.db.set_measure_failed(id, fp).await
-                {
-                    tracing::warn!(%id, error = %e, "storing a measuring failure failed");
+                match src.fp_hash {
+                    Some(fp) => match self.db.set_measure_failed(id, fp).await {
+                        Ok(()) => (None, true),
+                        Err(e) => {
+                            tracing::warn!(%id, error = %e, "storing a measuring failure failed");
+                            (None, false)
+                        }
+                    },
+                    None => (None, false),
                 }
-                None
             }
         };
-        self.note_measured(model).await;
+        self.note_measured(model, settled).await;
     }
 
     /// Counts a finished measuring job (of `model`, when it measured a
-    /// part) and sends `Measured` when the last one is old enough.
-    async fn note_measured(&self, model: Option<ModelId>) {
+    /// part; `settled` when the part no longer waits, measured or marked
+    /// failed) and sends `Measured` when the last one is old enough.
+    async fn note_measured(&self, model: Option<ModelId>, settled: bool) {
         {
             let mut m = self.measured.lock().unwrap_or_else(|p| p.into_inner());
             m.jobs += 1;
+            if settled {
+                m.left = m.left.map(|n| n.saturating_sub(1));
+            }
             if let Some(model) = model
                 && !m.models.contains(&model)
             {
@@ -1567,11 +1725,35 @@ impl Inner {
         self.report_measured(false).await;
     }
 
+    /// Drops the running count of parts left, at the start of a pass: the
+    /// next `Measured` counts them again. Counting takes a while in a big
+    /// library (0.45 s at 400k parts waiting), so it waits for the first
+    /// job, which waits until the user is quiet.
+    fn forget_left(&self) {
+        self.measured.lock().unwrap_or_else(|p| p.into_inner()).left = None;
+    }
+
+    /// Counts the parts left to measure (offline libraries left out) and
+    /// keeps the count for the `Measured` events.
+    async fn count_left(&self) -> Option<u64> {
+        let offline = lock_offline(&self.offline).clone();
+        match self.db.unmeasured_count_except(&offline).await {
+            Ok(n) => {
+                self.measured.lock().unwrap_or_else(|p| p.into_inner()).left = Some(n);
+                Some(n)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "counting parts to measure failed");
+                None
+            }
+        }
+    }
+
     /// Sends `Measured` with what measuring did since the last one: when
     /// `drained` (a pass found nothing more) if anything was done, else
     /// at most every `MEASURED_EVERY`.
     async fn report_measured(&self, drained: bool) {
-        let models = {
+        let (models, left) = {
             let mut m = self.measured.lock().unwrap_or_else(|p| p.into_inner());
             let now = tokio::time::Instant::now();
             let due = if drained {
@@ -1585,15 +1767,16 @@ impl Inner {
             }
             m.sent = Some(now);
             m.jobs = 0;
-            std::mem::take(&mut m.models)
+            // A drained pass counts again; between, the running count.
+            let left = if drained { None } else { m.left };
+            (std::mem::take(&mut m.models), left)
         };
-        let offline = lock_offline(&self.offline).clone();
-        let left = match self.db.unmeasured_count_except(&offline).await {
-            Ok(n) => n,
-            Err(e) => {
-                tracing::warn!(error = %e, "counting parts to measure failed");
-                return;
-            }
+        let left = match left {
+            Some(n) => n,
+            None => match self.count_left().await {
+                Some(n) => n,
+                None => return,
+            },
         };
         let _ = self.events.send(EngineEvent::Measured { models, left });
     }
@@ -1936,6 +2119,18 @@ mod tests {
     }
 
     #[test]
+    fn requeued_measure_runs_first() {
+        let mut q = Queue::default();
+        q.push_idle([p(1), p(2)]);
+        assert_eq!(q.next(), Some(ThumbTarget::Measure(p(1))));
+        // Paused before it started: back to the front.
+        q.requeue_idle(p(1));
+        q.done(ThumbTarget::Measure(p(1)));
+        assert!(!q.idle_drained());
+        assert_eq!(q.next(), Some(ThumbTarget::Measure(p(1))));
+    }
+
+    #[test]
     fn restart_drops_crashed_measure() {
         let mut q = Queue::default();
         q.push_idle([p(1), p(2)]);
@@ -2239,6 +2434,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn measuring_never_holds_more_than_its_share() {
+        let budget = Arc::new(Semaphore::new(BUDGET_MIB as usize));
+        let cap = budget_limits(MEASURE_MAX_MIB, u64::MAX, MEASURE).max_triangles;
+        // Reports the limits it got and what the budget had left meanwhile.
+        let b = budget.clone();
+        let seen = move |n: u64| {
+            let b = b.clone();
+            move |l: printdex_mesh::Limits| {
+                if l.max_triangles >= n {
+                    Ok((l.max_triangles, b.available_permits()))
+                } else {
+                    Err(ThumbFailure::TooLarge)
+                }
+            }
+        };
+        // Underweighted: retried, but only up to the measuring share.
+        let (got, left) =
+            budgeted_within(&budget, 1, MEASURE_MAX_MIB, u64::MAX, MEASURE, seen(cap))
+                .await
+                .unwrap();
+        assert_eq!(got, cap);
+        assert_eq!(left, (BUDGET_MIB - MEASURE_MAX_MIB) as usize);
+        // Heavier than the share: starts at the share, never escalates.
+        assert_eq!(
+            budgeted_within(
+                &budget,
+                BUDGET_MIB,
+                MEASURE_MAX_MIB,
+                u64::MAX,
+                MEASURE,
+                seen(cap + 1)
+            )
+            .await,
+            Err(ThumbFailure::TooLarge)
+        );
+        assert_eq!(budget.available_permits(), BUDGET_MIB as usize);
+    }
+
+    #[tokio::test]
     async fn dropped_load_keeps_its_permit_until_the_job_ends() {
         let budget = Arc::new(Semaphore::new(BUDGET_MIB as usize));
         let (started_tx, started) = std::sync::mpsc::channel::<()>();
@@ -2452,6 +2686,7 @@ mod tests {
     fn part_key_follows_content_not_path() {
         let a = PartSource {
             id: PartId::new(),
+            library_id: LibraryId::new(),
             path: "/x/a.stl".into(),
             format: PrintableFormat::Stl,
             size: 10,
@@ -2471,6 +2706,7 @@ mod tests {
     fn cache_key_includes_material() {
         let a = PartSource {
             id: PartId::new(),
+            library_id: LibraryId::new(),
             path: "/x/a.stl".into(),
             format: PrintableFormat::Stl,
             size: 10,

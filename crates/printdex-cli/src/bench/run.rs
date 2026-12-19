@@ -135,10 +135,8 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
     };
     let cache = data.path().join("cache");
     let engine = Engine::open_with_fs(data.path(), &cache, fs.clone()).await?;
-    // Scans and searches are timed alone: measuring every part in the
-    // background would compete with them (and keep "idle" busy) until the
-    // whole library is measured.
-    engine.set_background_measuring(false);
+    // As the app runs by default: measuring in the background.
+    engine.set_background_measuring(true);
     let lib = engine.add_library(library, None).await?;
     if !opts.chaos_latency.is_zero() {
         // A slow share: walked like one (the monitor is not running yet
@@ -179,11 +177,14 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
         }
         None => 0,
     };
+    // As closing does: a dropped engine's workers live on, and would
+    // measure next to the reopened one's.
+    engine.set_background_measuring(false);
     drop(engine);
 
     let t = Instant::now();
     let engine = Engine::open_with_fs(data.path(), &cache, fs).await?;
-    engine.set_background_measuring(false);
+    engine.set_background_measuring(true);
     engine.search("", SEARCH_LIMIT).await?;
     let start_to_usable_ms = ms(t);
 

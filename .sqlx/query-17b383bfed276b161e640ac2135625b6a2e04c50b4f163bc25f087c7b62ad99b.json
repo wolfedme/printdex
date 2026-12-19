@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT model_id as \"m!: ModelId\" FROM parts WHERE id = ?",
+  "query": "UPDATE parts SET dim_x = ?, dim_y = ?, dim_z = ?, fit_a = ?, fit_b = ?, fit_c = ?,\n                    triangles = ?, measured_fp = ?, measure_failed_fp = NULL\n             WHERE id = ?\n             RETURNING model_id as \"m!: ModelId\"",
   "describe": {
     "columns": [
       {
@@ -16,11 +16,11 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 9
     },
     "nullable": [
       false
     ]
   },
-  "hash": "a884ee8b972b84ef896d083967c652ff5032cdbaf1a3e7c4489005a98cae63c8"
+  "hash": "17b383bfed276b161e640ac2135625b6a2e04c50b4f163bc25f087c7b62ad99b"
 }

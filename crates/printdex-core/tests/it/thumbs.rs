@@ -17,16 +17,9 @@ struct Fx {
 }
 
 impl Fx {
-    /// An engine that measures nothing in the background, so what the
-    /// thumbnail requests measure is all there is.
+    /// An engine as it opens: it measures nothing in the background until
+    /// switched on, so what the thumbnail requests measure is all there is.
     async fn new() -> Fx {
-        let fx = Fx::measuring().await;
-        fx.engine.set_background_measuring(false);
-        fx
-    }
-
-    /// An engine as it opens, measuring in the background.
-    async fn measuring() -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open_with_cache(&dir.path().join("data"), &dir.path().join("cache"))
             .await
@@ -37,6 +30,13 @@ impl Fx {
             engine,
             events,
         }
+    }
+
+    /// An engine measuring in the background, as the app switches it on.
+    async fn measuring() -> Fx {
+        let fx = Fx::new().await;
+        fx.engine.set_background_measuring(true);
+        fx
     }
 
     fn root(&self) -> PathBuf {
@@ -650,7 +650,7 @@ async fn measuring_off_does_nothing() {
 }
 
 /// A measuring job that panics is marked failed for this version of the
-/// file, not retried in a loop. Real time: the restart backs off 1 s.
+/// file, not retried in a loop.
 #[tokio::test(flavor = "multi_thread")]
 async fn crashed_measure_is_marked_failed() {
     use printdex_core::TaskName;
@@ -674,4 +674,43 @@ async fn crashed_measure_is_marked_failed() {
     assert_eq!(guard.fired(), 1);
     assert_eq!(fx.fit("Box").await, None);
     assert_eq!(fx.engine.measure_left().await.unwrap(), 0);
+}
+
+/// Panics while measuring are caught in the worker: three of them (as many
+/// as would make the supervisor give up) leave the thumbnail workers
+/// running and drawing what is on screen.
+#[tokio::test(flavor = "multi_thread")]
+async fn measure_panics_leave_thumbnails_working() {
+    use printdex_core::TaskName;
+    use printdex_core::fsx::faults;
+    let mut fx = Fx::new().await;
+    let mut tasks = fx.engine.subscribe();
+    fx.write("Box/box.stl", &cuboid_stl(10.0, 20.0, 5.0));
+    fx.write("Cube/cube.stl", &cuboid_stl(5.0, 5.0, 5.0));
+    fx.write("Long/long.stl", &cuboid_stl(300.0, 4.0, 4.0));
+    fx.scan().await;
+    let guard = faults::arm_panic_at(TaskName::Thumbnails, "measure", 3);
+    fx.engine.set_background_measuring(true);
+    let marked = tokio::time::timeout(MEASURE_WAIT, async {
+        while fx
+            .count("SELECT count(*) FROM parts WHERE measure_failed_fp = fp_hash")
+            .await
+            < 3
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(marked.is_ok(), "every crashed part is marked failed");
+    assert_eq!(guard.fired(), 3);
+
+    let cube = fx.model("Cube").await;
+    let path = fx.thumb(ThumbTarget::Model(cube)).await.unwrap();
+    assert!(path.exists());
+    while let Ok(event) = tasks.try_recv() {
+        assert!(
+            !matches!(event, EngineEvent::TaskStopped(_)),
+            "a background task stopped: {event:?}"
+        );
+    }
 }

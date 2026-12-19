@@ -5,13 +5,14 @@ use std::path::PathBuf;
 
 use crate::db::Db;
 use crate::error::Result;
-use crate::ids::{ModelId, PartId};
+use crate::ids::{LibraryId, ModelId, PartId};
 use crate::walk::PrintableFormat;
 
 /// A printable file to preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartSource {
     pub id: PartId,
+    pub library_id: LibraryId,
     pub path: PathBuf,
     pub format: PrintableFormat,
     pub size: u64,
@@ -98,8 +99,8 @@ impl Db {
     /// Part `id` as a preview source; `None` when unknown or missing.
     pub async fn part_source(&self, id: PartId) -> Result<Option<PartSource>> {
         let row = sqlx::query!(
-            r#"SELECT l.path as lib_path, p.rel_path, p.format, p.size, p.mtime_ns, p.fp_hash,
-                      p.file_material,
+            r#"SELECT l.path as lib_path, p.library_id as "library_id!: LibraryId",
+                      p.rel_path, p.format, p.size, p.mtime_ns, p.fp_hash, p.file_material,
                       coalesce((SELECT r.material FROM recipes r WHERE r.model_id = p.model_id),
                                (SELECT a.material FROM attempts a WHERE a.model_id = p.model_id
                                   AND a.material IS NOT NULL ORDER BY a.printed_at DESC, a.id DESC LIMIT 1))
@@ -112,6 +113,7 @@ impl Db {
         .await?;
         Ok(row.map(|r| PartSource {
             id,
+            library_id: r.library_id,
             path: join(&r.lib_path, &r.rel_path),
             format: format_from_db(&r.format),
             size: u64::try_from(r.size).unwrap_or(0),
@@ -144,7 +146,8 @@ impl Db {
             return Ok(None);
         };
         let parts = sqlx::query!(
-            r#"SELECT id as "id!: PartId", rel_path, format, size, mtime_ns, fp_hash, file_material
+            r#"SELECT id as "id!: PartId", library_id as "library_id!: LibraryId", rel_path,
+                      format, size, mtime_ns, fp_hash, file_material
                FROM parts
                WHERE model_id = ? AND missing_since IS NULL ORDER BY rel_path"#,
             id
@@ -154,6 +157,7 @@ impl Db {
         .into_iter()
         .map(|r| PartSource {
             id: r.id,
+            library_id: r.library_id,
             path: join(&lib.lib_path, &r.rel_path),
             format: format_from_db(&r.format),
             size: u64::try_from(r.size).unwrap_or(0),
@@ -188,7 +192,7 @@ impl Db {
     /// Stores part `id`'s size in mm, its fit size (see
     /// [`printdex_mesh::fit_size`]) and triangle count, measured from the
     /// file with fingerprint hash `fp`. A measured part is no longer a
-    /// failed one.
+    /// failed one. Returns the part's model (`None`: no such part).
     pub async fn set_measurements(
         &self,
         id: PartId,
@@ -196,15 +200,16 @@ impl Db {
         dims: [f32; 3],
         fit: [f32; 3],
         triangles: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<ModelId>> {
         let (x, y, z) = (f64::from(dims[0]), f64::from(dims[1]), f64::from(dims[2]));
         let tris = i64::try_from(triangles).unwrap_or(i64::MAX);
         let (fa, fb, fc) = (f64::from(fit[0]), f64::from(fit[1]), f64::from(fit[2]));
         let fp = fp.map(u64::cast_signed);
-        sqlx::query!(
-            "UPDATE parts SET dim_x = ?, dim_y = ?, dim_z = ?, fit_a = ?, fit_b = ?, fit_c = ?,
+        Ok(sqlx::query_scalar!(
+            r#"UPDATE parts SET dim_x = ?, dim_y = ?, dim_z = ?, fit_a = ?, fit_b = ?, fit_c = ?,
                     triangles = ?, measured_fp = ?, measure_failed_fp = NULL
-             WHERE id = ?",
+             WHERE id = ?
+             RETURNING model_id as "m!: ModelId""#,
             x,
             y,
             z,
@@ -215,9 +220,8 @@ impl Db {
             fp,
             id
         )
-        .execute(self.writer())
-        .await?;
-        Ok(())
+        .fetch_optional(self.writer())
+        .await?)
     }
 
     /// Remembers that measuring part `id` failed for the file with
@@ -308,6 +312,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).await.unwrap();
         let id = PartId(crate::ids::Uuid::from_bytes([7; 16]));
+        let model = ModelId(crate::ids::Uuid::from_bytes([1; 16]));
         // The part needs no model or library for this.
         sqlx::query("PRAGMA foreign_keys = OFF")
             .execute(db.writer())
@@ -316,16 +321,19 @@ mod tests {
         sqlx::query(
             "INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns,
                                 created_at, updated_at)
-             VALUES (?, x'01', x'01', 'a.3mf', '3mf', 1, 1, 0, 0)",
+             VALUES (?, ?, x'01', 'a.3mf', '3mf', 1, 1, 0, 0)",
         )
         .bind(id)
+        .bind(model)
         .execute(db.writer())
         .await
         .unwrap();
         db.set_measure_failed(id, 5).await.unwrap();
-        db.set_measurements(id, Some(5), [100.0, 20.0, 10.0], [60.0, 20.0, 10.0], 12)
+        let measured = db
+            .set_measurements(id, Some(5), [100.0, 20.0, 10.0], [60.0, 20.0, 10.0], 12)
             .await
             .unwrap();
+        assert_eq!(measured, Some(model), "the part's model comes back");
         let r = sqlx::query("SELECT fit_a, fit_b, fit_c, measure_failed_fp FROM parts")
             .fetch_one(db.reader())
             .await
