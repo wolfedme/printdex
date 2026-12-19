@@ -1400,6 +1400,33 @@ async fn old_peer_row_without_build_keeps_volume() {
     }
     assert_eq!(hit, 1, "the batch holds the printer row");
     fs::write(&newest, log::encode(&batch, None).unwrap()).unwrap();
+    // Printer rows B has published so far.
+    let printer_rows_from_b = || {
+        let mut n = 0;
+        for path in walk(&fx.space_dir()).into_iter().filter(|p| {
+            p.extension().is_some_and(|e| e == "chg")
+                && p.to_string_lossy()
+                    .contains(&fx.b.engine.install_id().to_string())
+        }) {
+            let batch = log::decode(&fs::read(&path).unwrap(), None).unwrap();
+            n += batch
+                .records
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        &r.key,
+                        printdex_core::sync::Key::Device { kind: log::DeviceKind::Printer, id } if id.to_string() == p.0.to_string()
+                    )
+                })
+                .count();
+        }
+        n
+    };
+    let before = printer_rows_from_b();
     fx.b.sync().await;
     assert_eq!(volume(&fx.b.engine).await, (want, "from A".into()));
+    // B doesn't answer the older row with its own, again every cycle.
+    fx.b.sync().await;
+    fx.b.sync().await;
+    assert_eq!(printer_rows_from_b(), before, "no printer row pushed back");
 }

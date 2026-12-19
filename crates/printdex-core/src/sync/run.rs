@@ -543,7 +543,7 @@ impl Engine {
         // Printers and maintenance: install-wide, in every space.
         let devices = self.db.maintenance_data().await?;
         let dev_tombs = self.db.printer_tombstones().await?;
-        let dev_now = super::printers::device_state(&devices);
+        let mut dev_now = super::printers::device_state(&devices);
         let dev_rows: Vec<FieldRow> = self
             .db
             .space_fields(space)
@@ -551,6 +551,7 @@ impl Engine {
             .into_iter()
             .filter(|r| Key::parse(&r.key).is_some_and(|k| k.is_device()))
             .collect();
+        super::printers::match_rows_without_build(&mut dev_now, &dev_rows);
         let dev_deleted = super::printers::deleted_here(&dev_rows, &dev_tombs);
         for ch in state::diff(&dev_rows, &dev_now)
             .into_iter()
