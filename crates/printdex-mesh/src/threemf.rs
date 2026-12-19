@@ -556,6 +556,7 @@ fn read_from<R: Read + Seek>(mut zip: zip::ZipArchive<R>, limits: Limits) -> Res
         .try_reserve_exact(positions)
         .map_err(|_| MeshError::TooLarge { triangles: total })?;
     for (id, mat) in build {
+        mesh.object_starts.push(mesh.positions.len());
         flatten(&files, &root, id, &mat, 0, limits, &mut mesh)?;
     }
     Ok(mesh)
@@ -1256,5 +1257,50 @@ mod tests {
         let xml = br#"<config><plate><metadata key="index" value="1"/><metadata key="prediction" value="3164"/></plate><plate><metadata key="prediction" value="600"/></plate></config>"#;
         assert_eq!(slice_info_seconds(xml), Some(3764));
         assert_eq!(slice_info_seconds(b"<config><plate/></config>"), None);
+    }
+
+    fn cuboid(id: u32, x: f32, y: f32, z: f32) -> String {
+        format!(
+            r#"<object id="{id}" type="model"><mesh><vertices>
+<vertex x="0" y="0" z="0"/><vertex x="{x}" y="0" z="0"/><vertex x="0" y="{y}" z="0"/><vertex x="0" y="0" z="{z}"/><vertex x="{x}" y="{y}" z="{z}"/>
+</vertices><triangles>
+<triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/><triangle v1="1" v2="2" v3="4"/><triangle v1="0" v2="3" v3="2"/>
+</triangles></mesh></object>"#
+        )
+    }
+
+    #[test]
+    fn fit_size_of_two_build_items_is_per_object() {
+        let res = format!(
+            "{}{}",
+            cuboid(1, 100.0, 100.0, 10.0),
+            cuboid(2, 100.0, 100.0, 10.0)
+        );
+        let m = read_from(
+            simple(&model(
+                &res,
+                r#"<item objectid="1"/><item objectid="2" transform="1 0 0 0 1 0 0 0 1 400 0 0"/>"#,
+            )),
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(m.object_starts.len(), 2);
+        assert!(m.bounds().unwrap().size()[0] > 400.0);
+        assert_eq!(crate::fit_size(&m), Some([100.0, 100.0, 10.0]));
+    }
+
+    #[test]
+    fn fit_size_takes_largest_per_position() {
+        let res = format!(
+            "{}{}",
+            cuboid(1, 300.0, 10.0, 10.0),
+            cuboid(2, 50.0, 200.0, 50.0)
+        );
+        let m = read_from(
+            simple(&model(&res, r#"<item objectid="1"/><item objectid="2"/>"#)),
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(crate::fit_size(&m), Some([300.0, 50.0, 50.0]));
     }
 }

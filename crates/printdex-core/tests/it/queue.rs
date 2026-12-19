@@ -1052,6 +1052,15 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
             .await
             .unwrap();
         for sql in [
+            // Fit sizes and build volumes (0024) came later.
+            "DROP INDEX parts_unfit",
+            "ALTER TABLE parts DROP COLUMN fit_a",
+            "ALTER TABLE parts DROP COLUMN fit_b",
+            "ALTER TABLE parts DROP COLUMN fit_c",
+            "ALTER TABLE parts DROP COLUMN measure_failed_fp",
+            "ALTER TABLE printers DROP COLUMN build_x",
+            "ALTER TABLE printers DROP COLUMN build_y",
+            "ALTER TABLE printers DROP COLUMN build_z",
             // Sliced files (0023) came later.
             "ALTER TABLE sync_models DROP COLUMN merged",
             "ALTER TABLE libraries DROP COLUMN sliced_merge_done",

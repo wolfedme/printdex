@@ -85,6 +85,8 @@ pub struct Preview {
     pub mesh: printdex_mesh::Mesh,
     /// Size along X, Y and Z in mm, of the full mesh.
     pub dims: [f32; 3],
+    /// Per-object sorted size in mm, of the full mesh (the fit size).
+    pub fit: [f32; 3],
     /// Triangles in the file.
     pub triangles: u64,
     /// Whether `mesh` has fewer triangles than the file.
@@ -932,6 +934,8 @@ struct Rendered {
     /// First row with any of the model, as a fraction of the height.
     top: f32,
     dims: [f32; 3],
+    /// Per-object sorted size, what fitting a printer compares.
+    fit: [f32; 3],
     triangles: u64,
 }
 
@@ -944,6 +948,8 @@ fn build_preview(
     limits: printdex_mesh::Limits,
 ) -> Result<Preview, ThumbFailure> {
     let (mesh, bounds, triangles) = load_or_reduce(path, format, limits, target)?;
+    // Before decimating: that drops the object boundaries.
+    let fit = fit_of(&mesh, &bounds);
     let mesh = printdex_mesh::decimate(mesh, target);
     let normals = (mesh.triangles() <= SMOOTH_PREVIEW_TRIANGLES)
         .then(|| printdex_mesh::corner_normals(&mesh));
@@ -952,9 +958,20 @@ fn build_preview(
         decimated: (mesh.triangles() as u64) < triangles,
         mesh,
         dims: bounds.size(),
+        fit,
         triangles,
         material,
     })
+}
+
+/// A loaded mesh's fit size. Without object boundaries (STL, OBJ, a reduced
+/// STL) the part is one object, so the exact `bounds` sorted: a reduced
+/// mesh's own positions can be smaller. Per-object sizes only for 3MF.
+fn fit_of(mesh: &printdex_mesh::Mesh, bounds: &printdex_mesh::Bounds) -> [f32; 3] {
+    if mesh.object_starts.is_empty() {
+        return printdex_mesh::sorted_size(bounds.size());
+    }
+    printdex_mesh::fit_size(mesh).unwrap_or_else(|| printdex_mesh::sorted_size(bounds.size()))
 }
 
 /// Triangles a thumbnail of a file too large to load whole is reduced to.
@@ -1050,6 +1067,7 @@ fn render_part(
     limits: printdex_mesh::Limits,
 ) -> Result<Rendered, ThumbFailure> {
     let (mesh, bounds, triangles) = load_or_reduce(path, format, limits, THUMB_REDUCED_TRIANGLES)?;
+    let fit = fit_of(&mesh, &bounds);
     let img = gpu.render(
         &mesh,
         &printdex_render::RenderOptions {
@@ -1067,6 +1085,7 @@ fn render_part(
         png: encode(rgba)?,
         top,
         dims: bounds.size(),
+        fit,
         triangles,
     })
 }
@@ -1220,7 +1239,7 @@ impl Inner {
             Ok(r) => {
                 if let Err(e) = self
                     .db
-                    .set_measurements(src.id, src.fp_hash, r.dims, r.triangles)
+                    .set_measurements(src.id, src.fp_hash, r.dims, r.fit, r.triangles)
                     .await
                 {
                     tracing::warn!(error = %e, "storing part measurements failed");
@@ -1301,6 +1320,20 @@ mod tests {
 
     fn m(n: u8) -> ThumbTarget {
         ThumbTarget::Model(ModelId(uuid::Uuid::from_bytes([n; 16])))
+    }
+
+    #[test]
+    fn fit_of_uses_exact_bounds_without_object_boundaries() {
+        // A reduced STL: the mesh is smaller than the true bounds.
+        let mesh = printdex_mesh::Mesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
+            object_starts: Vec::new(),
+        };
+        let bounds = printdex_mesh::Bounds {
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 30.0, 20.0],
+        };
+        assert_eq!(fit_of(&mesh, &bounds), [30.0, 20.0, 10.0]);
     }
 
     #[test]

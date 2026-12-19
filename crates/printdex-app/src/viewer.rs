@@ -283,10 +283,12 @@ mod tests {
     fn preview() -> Preview {
         let mesh = Mesh {
             positions: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 5.0]],
+            ..Mesh::default()
         };
         Preview {
             mesh,
             dims: [10.0, 10.0, 5.0],
+            fit: [10.0, 10.0, 5.0],
             triangles: 1,
             decimated: false,
             normals: None,
