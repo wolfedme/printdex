@@ -147,8 +147,9 @@ fn fit_line(fit: &[(printdex_core::PrinterId, String, FitState)]) -> Option<Stri
 }
 
 /// "Too big for MK4, Mini" for a part, when some printer can't take it.
-fn part_note(pt: &PartInfo) -> Option<String> {
-    (!pt.too_big_for.is_empty()).then(|| {
+/// Only with several parts: a lone part's verdict is the model's fit line.
+fn part_note(pt: &PartInfo, several_parts: bool) -> Option<String> {
+    (several_parts && !pt.too_big_for.is_empty()).then(|| {
         t_args(
             "model-part-too-big",
             &[("names", Arg::str(pt.too_big_for.join(", ")))],
@@ -504,7 +505,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                 &[("shown", Arg::str(group(l.mesh.triangles() as u64)))],
             ));
         }
-        parts.extend(part_note(pt));
+        parts.extend(part_note(pt, d.parts.len() > 1));
         parts.join(" · ")
     });
     let fit_text = fit_line(&d.fit);
@@ -795,7 +796,7 @@ fn part_strip<'a>(
         let Some(pt) = parts.get(shown) else { continue };
         let selected = app.motion.part(shown, current);
         let tray = part_material(app, pt);
-        let name = match part_note(pt) {
+        let name = match part_note(pt, parts.len() > 1) {
             Some(note) => format!("{}\n{note}", file_name(&pt.rel_path)),
             None => file_name(&pt.rel_path).to_owned(),
         };
@@ -1433,9 +1434,14 @@ mod tests {
             fit: None,
             too_big_for: vec![],
         };
-        assert_eq!(part_note(&pt), None);
+        assert_eq!(part_note(&pt, true), None);
         pt.too_big_for = vec!["MK4".into(), "Mini".into()];
-        assert_eq!(part_note(&pt).as_deref(), Some("Too big for MK4, Mini"));
+        assert_eq!(
+            part_note(&pt, true).as_deref(),
+            Some("Too big for MK4, Mini")
+        );
+        // A single-part model leaves it to the fit line.
+        assert_eq!(part_note(&pt, false), None);
     }
 
     fn asset(rel: &str, sliced: bool, mtime_ms: i64) -> AssetInfo {
