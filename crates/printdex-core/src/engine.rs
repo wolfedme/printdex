@@ -309,8 +309,13 @@ impl Engine {
         };
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let disk_full = Arc::new(crate::disk_full::DiskFullNotice::new(events.clone()));
-        let thumbs =
-            ThumbnailService::start(db.clone(), events.clone(), cache_dir, disk_full.clone());
+        let thumbs = ThumbnailService::start(
+            db.clone(),
+            events.clone(),
+            cache_dir,
+            disk_full.clone(),
+            fs.clone(),
+        );
         let sidecars = SidecarWriter::start(
             db.clone(),
             install,
@@ -442,6 +447,17 @@ impl Engine {
         &self.thumbs
     }
 
+    /// Switches measuring every part in the background on or off (the
+    /// Settings › Storage switch; on when the engine opens).
+    pub fn set_background_measuring(&self, on: bool) {
+        self.thumbs.set_measuring(on);
+    }
+
+    /// Parts still waiting to be measured, offline libraries left out.
+    pub async fn measure_left(&self) -> Result<u64> {
+        self.thumbs.measure_left().await
+    }
+
     /// Subscribes to engine events from now on.
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.events.subscribe()
@@ -566,6 +582,9 @@ impl Engine {
         subtrees: Option<Vec<String>>,
     ) -> Result<ScanSummary> {
         let _guard = self.claim(id)?;
+        // Measuring waits, so the scan reads files alone; it starts a new
+        // pass when the scan ends.
+        let _measuring = self.thumbs.pause_measuring();
         let lib = self.db.library(id).await?;
         let ctx = SidecarCtx {
             writer: &self.sidecars,

@@ -2418,6 +2418,8 @@ impl App {
             | EngineEvent::SyncFinished { .. }
             | EngineEvent::SyncFailed { .. }
             | EngineEvent::SyncParked { .. }) => self.on_sync_event(event),
+            // Background measuring progress: not shown yet.
+            EngineEvent::Measured { .. } => Task::none(),
             EngineEvent::TaskStopped(task) => {
                 if !self.stopped.contains(&task) {
                     self.stopped.push(task);

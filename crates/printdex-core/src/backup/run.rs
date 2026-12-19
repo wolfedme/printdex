@@ -162,6 +162,8 @@ impl Engine {
             Err(e) => return Err(self.job_failed(kind, None, e).await),
         };
         let mut slot = self.backup.job.lock().await;
+        // Measuring waits while the job reads (or writes) files.
+        let _measuring = self.thumbnails().pause_measuring();
         let run = self.db.begin_backup_run(row_kind, library).await?;
         let _ = self.events.send(EngineEvent::BackupStarted { kind });
         let cancel = CancellationToken::new();

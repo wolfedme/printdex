@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT model_id as \"m!: ModelId\" FROM parts WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "m!: ModelId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "model_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a884ee8b972b84ef896d083967c652ff5032cdbaf1a3e7c4489005a98cae63c8"
+}

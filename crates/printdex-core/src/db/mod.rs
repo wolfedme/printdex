@@ -7,6 +7,7 @@ mod files;
 mod fit;
 mod libraries;
 pub mod maintenance;
+mod measure;
 mod missing;
 mod models;
 pub(crate) mod numbers;
@@ -52,6 +53,7 @@ pub(crate) fn index_to_db(v: usize) -> i64 {
 pub use files::KnownFile;
 pub(crate) use files::KnownModel;
 pub use libraries::{ChangeMode, Library, LibraryKind};
+pub(crate) use measure::MeasureCursor;
 pub use missing::{MISSING_GRACE_MS, Purged};
 pub use models::{AssetInfo, ModelDetail, PartInfo};
 pub use numbers::{NumberQuery, format_number, parse_number_query};

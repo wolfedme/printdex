@@ -599,6 +599,8 @@ impl Engine {
         {
             tracing::warn!("sidecar writes still pending at close; the next scan catches up");
         }
+        // No more measuring into a closed database.
+        self.thumbnails().set_measuring(false);
         self.db.close().await;
         // Hand the data folder over: the next open may come before every
         // clone of this engine is dropped.
