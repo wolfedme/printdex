@@ -8,6 +8,7 @@ use crate::db::maintenance::{LoggedPrint, MaintenanceData};
 use crate::engine::Engine;
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
+use crate::fit::Volume;
 use crate::ids::{DoneId, JobId, ModelId, PrinterId, ReadingId};
 use crate::maintenance::{
     Done, Job, JobStatus, PrintUse, Printer, Reading, State, Usage, job_status, name_key,
@@ -227,6 +228,7 @@ impl Engine {
             };
             p.model = preset.map(|pre| pre.key.clone());
             p.preset_revision = preset.map(|pre| pre.revision);
+            p.build_volume = preset.and_then(|pre| pre.volume).map(Volume);
             let since = match last {
                 LastMaintained::Today => now,
                 LastMaintained::Unknown => {
@@ -257,7 +259,21 @@ impl Engine {
         self.user_write(async {
             let old = self.db.printer(p.id).await?;
             let mut p = p.clone();
-            p.name = old.name;
+            p.name = old.name.clone();
+            // A new model brings its volume, unless the volume was set by
+            // hand (before, or in this same call).
+            if p.model != old.model && p.build_volume == old.build_volume {
+                let of = |m: &Option<String>| {
+                    m.as_deref()
+                        .and_then(presets::get)
+                        .and_then(|pre| pre.volume)
+                        .map(Volume)
+                };
+                let untouched = old.build_volume.is_none() || old.build_volume == of(&old.model);
+                if untouched && let Some(v) = of(&p.model) {
+                    p.build_volume = Some(v);
+                }
+            }
             self.db.save_printer(&p, &[]).await?;
             self.printers_changed();
             Ok(())

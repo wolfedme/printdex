@@ -10,6 +10,7 @@
 pub mod presets;
 
 use crate::error::{CoreError, Result};
+use crate::fit::Volume;
 use crate::ids::{DoneId, JobId, PrinterId, ReadingId};
 
 /// Longest printer name or job title, in characters.
@@ -18,6 +19,8 @@ pub const NAME_MAX_CHARS: usize = 80;
 pub const TEXT_MAX_CHARS: usize = 2000;
 /// Longest interval Printdex accepts: 100,000 hours, days or grams.
 pub const MAX_INTERVAL: u32 = 100_000;
+/// Longest build volume side Printdex accepts, in mm.
+pub const BUILD_SIDE_MAX: u16 = 2000;
 /// What a print without a duration counts as when the printer has no print
 /// with one: two hours.
 pub const FALLBACK_PRINT_MIN: u32 = 120;
@@ -41,6 +44,8 @@ pub struct Printer {
     /// Revision of the preset its jobs were copied from.
     pub preset_revision: Option<u32>,
     pub archived: bool,
+    /// What fits on the bed, in mm; `None` until known.
+    pub build_volume: Option<Volume>,
     pub updated_at: i64,
 }
 
@@ -54,6 +59,7 @@ impl Printer {
             added_at: 0,
             preset_revision: None,
             archived: false,
+            build_volume: None,
             updated_at: 0,
         }
     }
@@ -64,6 +70,12 @@ impl Printer {
         }
         if self.notes.chars().count() > TEXT_MAX_CHARS {
             return Err(CoreError::TextTooLong);
+        }
+        if self
+            .build_volume
+            .is_some_and(|v| v.0.iter().any(|s| *s == 0 || *s > BUILD_SIDE_MAX))
+        {
+            return Err(CoreError::PrinterValueInvalid("build_volume"));
         }
         Ok(())
     }

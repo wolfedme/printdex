@@ -1344,3 +1344,62 @@ async fn printers_and_done_records_sync() {
     fx.round().await;
     assert!(fx.b.engine.maintenance().await.unwrap().printers.is_empty());
 }
+
+/// An older Printdex publishes printer rows without a `build` key: the
+/// volume here stays.
+#[tokio::test]
+async fn old_peer_row_without_build_keeps_volume() {
+    use printdex_core::LastMaintained;
+    use printdex_core::sync::log;
+    let fx = OwnCopies::new("").await;
+    let p =
+        fx.a.engine
+            .add_printer("MK4", Some("prusa-mk4"), LastMaintained::Today)
+            .await
+            .unwrap();
+    fx.round().await;
+    let volume = |e: &Engine| {
+        let e = e.clone();
+        async move {
+            let m = e.maintenance().await.unwrap();
+            (
+                m.printers[0].printer.build_volume,
+                m.printers[0].printer.notes.clone(),
+            )
+        }
+    };
+    let want = Some(printdex_core::Volume([250, 210, 220]));
+    assert_eq!(volume(&fx.b.engine).await, (want, String::new()));
+    // A edits the notes; its newest batch loses the `build` key.
+    let mut printer = fx.a.engine.maintenance().await.unwrap().printers[0]
+        .printer
+        .clone();
+    printer.notes = "from A".into();
+    fx.a.engine.update_printer(&printer).await.unwrap();
+    fx.a.sync().await;
+    let mut batches: Vec<PathBuf> = walk(&fx.space_dir())
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "chg"))
+        .filter(|p| {
+            p.to_string_lossy()
+                .contains(&fx.a.engine.install_id().to_string())
+        })
+        .collect();
+    batches.sort();
+    let newest = batches.last().unwrap().clone();
+    let mut batch = log::decode(&fs::read(&newest).unwrap(), None).unwrap();
+    let mut hit = 0;
+    for r in &mut batch.records {
+        if matches!(
+            &r.key,
+            printdex_core::sync::Key::Device { kind: log::DeviceKind::Printer, id } if id.to_string() == p.0.to_string()
+        ) {
+            r.value.as_object_mut().unwrap().remove("build");
+            hit += 1;
+        }
+    }
+    assert_eq!(hit, 1, "the batch holds the printer row");
+    fs::write(&newest, log::encode(&batch, None).unwrap()).unwrap();
+    fx.b.sync().await;
+    assert_eq!(volume(&fx.b.engine).await, (want, "from A".into()));
+}

@@ -347,6 +347,9 @@ impl Engine {
             Err(e) => tracing::warn!(error = %e, "could not check interrupted file actions"),
         }
         engine.sweep_display_copies().await;
+        if let Err(e) = engine.db.fill_preset_volumes().await {
+            tracing::warn!(error = %e, "could not fill printer build volumes");
+        }
         let cutoff = crate::time::now_ms() - crate::queue::DONE_KEEP_MS;
         if let Err(e) = engine.db.purge_done_queue(cutoff).await {
             tracing::warn!(error = %e, "could not drop old finished queue entries");
