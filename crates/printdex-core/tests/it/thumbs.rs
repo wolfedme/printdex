@@ -585,6 +585,42 @@ async fn broken_file_not_retried() {
     assert!(!fx.any_measured(Duration::from_secs(1)).await);
 }
 
+/// A file that fails to read while it is still the file the scan saw, in
+/// a library that is online (a permission error, or a 3MF whose archive
+/// can't be read), is marked failed for this version of it: not read
+/// again every pass, and not counted as left.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_file_that_did_not_change_is_marked_failed() {
+    use printdex_core::fsx::faults::{self, Action, Op};
+    let mut fx = Fx::new().await;
+    fx.write("Locked/locked.stl", &cuboid_stl(10.0, 20.0, 5.0));
+    fx.scan().await;
+    let locked = fx.root().join("Locked/locked.stl");
+    let guard = faults::arm(
+        &locked,
+        Op::Read,
+        0,
+        Action::Fail(std::io::ErrorKind::PermissionDenied),
+    );
+    fx.engine.set_background_measuring(true);
+    fx.measured_all().await;
+    assert_eq!(guard.fired(), 1, "the read was refused");
+    assert_eq!(
+        fx.count(
+            "SELECT count(*) FROM parts WHERE rel_path = 'Locked/locked.stl'
+               AND measure_failed_fp = fp_hash AND fit_a IS NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(fx.engine.measure_left().await.unwrap(), 0);
+    assert!(fx.db().await.unmeasured_parts(10).await.unwrap().is_empty());
+    // Waking the lane reads nothing again.
+    fx.forget_events();
+    fx.engine.set_background_measuring(true);
+    assert!(!fx.any_measured(Duration::from_secs(3)).await);
+}
+
 #[tokio::test]
 async fn offline_library_parts_are_not_marked_failed() {
     let mut fx = Fx::new().await;
@@ -614,6 +650,11 @@ async fn offline_library_parts_are_not_marked_failed() {
     assert_eq!(fx.fit("Box").await, Some([20.0, 10.0, 5.0]));
 }
 
+/// Longer than measuring waits after the user's last request (1.5 s) plus
+/// a job and a `Measured` report (every 2 s): a window this long sees
+/// measuring happen unless something holds it.
+const HELD_WINDOW: Duration = Duration::from_secs(4);
+
 #[tokio::test]
 async fn measuring_pauses_during_scan() {
     let mut fx = Fx::measuring().await;
@@ -621,7 +662,7 @@ async fn measuring_pauses_during_scan() {
     fx.write("Cube/cube.stl", &cuboid_stl(5.0, 5.0, 5.0));
     let pause = fx.engine.thumbnails().pause_measuring();
     fx.scan().await;
-    assert!(!fx.any_measured(Duration::from_millis(1500)).await);
+    assert!(!fx.any_measured(HELD_WINDOW).await);
     assert_eq!(
         fx.count("SELECT count(*) FROM parts WHERE fit_a IS NOT NULL")
             .await,
@@ -630,8 +671,51 @@ async fn measuring_pauses_during_scan() {
     // Guards nest: measuring resumes once the last one drops.
     let second = fx.engine.thumbnails().pause_measuring();
     drop(pause);
-    assert!(!fx.any_measured(Duration::from_millis(500)).await);
+    assert!(!fx.any_measured(HELD_WINDOW).await);
+    assert_eq!(
+        fx.count("SELECT count(*) FROM parts WHERE fit_a IS NOT NULL")
+            .await,
+        0
+    );
     drop(second);
+    fx.measured_all().await;
+    assert_eq!(fx.fit("Cube").await, Some([5.0, 5.0, 5.0]));
+}
+
+/// A scan holds measuring for as long as it runs: parts waiting from an
+/// earlier scan are not measured while a scan reads the library.
+#[tokio::test(flavor = "multi_thread")]
+async fn scan_holds_measuring_while_it_runs() {
+    use printdex_core::fsx::faults::{self, Action, Op};
+    let mut fx = Fx::new().await;
+    fx.write("Box/box.stl", &cuboid_stl(10.0, 20.0, 5.0));
+    fx.write("Cube/cube.stl", &cuboid_stl(5.0, 5.0, 5.0));
+    fx.scan().await;
+    // The next scan's first read hangs, longer than the window below.
+    let stall = HELD_WINDOW + Duration::from_secs(2);
+    let guard = faults::arm(&fx.root(), Op::Read, 0, Action::Stall(stall));
+    let lib = fx
+        .engine
+        .library_by_path(&fx.root())
+        .await
+        .unwrap()
+        .unwrap();
+    let engine = fx.engine.clone();
+    let scan = tokio::spawn(async move { engine.rescan(lib.id, CancellationToken::new()).await });
+    while guard.fired() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fx.forget_events();
+    fx.engine.set_background_measuring(true);
+    assert!(!fx.any_measured(HELD_WINDOW).await);
+    assert_eq!(
+        fx.count("SELECT count(*) FROM parts WHERE fit_a IS NOT NULL")
+            .await,
+        0,
+        "nothing measured while the scan runs"
+    );
+    scan.await.unwrap().unwrap();
+    drop(guard);
     fx.measured_all().await;
     assert_eq!(fx.fit("Cube").await, Some([5.0, 5.0, 5.0]));
 }
@@ -641,7 +725,7 @@ async fn measuring_off_does_nothing() {
     let mut fx = Fx::new().await;
     fx.write("Box/box.stl", &cuboid_stl(10.0, 20.0, 5.0));
     fx.scan().await;
-    assert!(!fx.any_measured(Duration::from_millis(1500)).await);
+    assert!(!fx.any_measured(HELD_WINDOW).await);
     assert_eq!(fx.fit("Box").await, None);
     assert_eq!(fx.engine.measure_left().await.unwrap(), 1);
     fx.engine.set_background_measuring(true);

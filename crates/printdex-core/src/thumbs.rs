@@ -1641,8 +1641,9 @@ impl Inner {
 
     /// One measuring job: loads part `id` under the shared budget and
     /// stores what it measured. A file that can't be read now (offline,
-    /// changing) is left for the next pass; one that is broken or too
-    /// large is remembered as failed for this version of it.
+    /// changing) is left for the next pass; one that is broken, too large
+    /// or unreadable as it stands is remembered as failed for this
+    /// version of it.
     async fn measure(&self, id: PartId) {
         let src = match self.db.part_source(id).await {
             Ok(Some(src)) => src,
@@ -1688,7 +1689,7 @@ impl Inner {
                     (None, false)
                 }
             },
-            Err(ThumbFailure::Unreadable) => (None, false),
+            Err(ThumbFailure::Unreadable) if !self.unreadable_for_good(&src).await => (None, false),
             Err(reason) => {
                 tracing::debug!(%id, ?reason, "part can't be measured");
                 match src.fp_hash {
@@ -1704,6 +1705,21 @@ impl Inner {
             }
         };
         self.note_measured(model, settled).await;
+    }
+
+    /// Whether a part that couldn't be read stays unreadable as it is: its
+    /// library is online and the file is still the one the scan saw (a
+    /// permission error, an archive that can't be read). Then it is marked
+    /// failed like a broken file; otherwise (offline, changing) it waits
+    /// for the next pass.
+    async fn unreadable_for_good(&self, src: &PartSource) -> bool {
+        if lock_offline(&self.offline).contains(&src.library_id) {
+            return false;
+        }
+        let (path, size, mtime_ns) = (src.path.clone(), src.size, src.mtime_ns);
+        tokio::task::spawn_blocking(move || matches_scan(&path, size, mtime_ns))
+            .await
+            .unwrap_or(false)
     }
 
     /// Counts a finished measuring job (of `model`, when it measured a
