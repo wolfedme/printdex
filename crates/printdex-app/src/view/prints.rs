@@ -257,13 +257,18 @@ fn suggestion_card<'a>(p: Palette, data: &'a ModelData, s: &'a Suggestion) -> El
             .color(p.n.ink_2),
         settings_grid(p, &rows),
         row![
-            widgets::icon_button(
-                p,
-                Icon::Check,
-                t("recipe-suggest-use"),
-                Palette::button_primary,
-                Some(pr(Pr::UseSuggestion)),
-            ),
+            button(
+                row![
+                    icons::icon(Icon::Check, theme::ICON, p.t.on_primary),
+                    text(t("recipe-suggest-use")).size(theme::SIZE_BODY),
+                ]
+                .spacing(theme::ICON_GAP)
+                .align_y(Alignment::Center),
+            )
+            .height(theme::CONTROL_HEIGHT)
+            .padding([8.0, theme::S5])
+            .style(move |_, status| p.button_primary(status))
+            .on_press(pr(Pr::UseSuggestion)),
             widgets::icon_button(
                 p,
                 Icon::Rename,
