@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE parts SET measure_failed_fp = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "63f96aa7956b2578d63544288ad4100407f55d1ec4f7958a59a6caf048bf270e"
+}

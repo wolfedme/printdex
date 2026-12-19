@@ -288,6 +288,7 @@ mod tests {
         Preview {
             mesh,
             dims: [10.0, 10.0, 5.0],
+            fit: [10.0, 10.0, 5.0],
             triangles: 1,
             decimated: false,
             normals: None,

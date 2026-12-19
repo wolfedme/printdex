@@ -85,6 +85,8 @@ pub struct Preview {
     pub mesh: printdex_mesh::Mesh,
     /// Size along X, Y and Z in mm, of the full mesh.
     pub dims: [f32; 3],
+    /// Per-object sorted size in mm, of the full mesh (the fit size).
+    pub fit: [f32; 3],
     /// Triangles in the file.
     pub triangles: u64,
     /// Whether `mesh` has fewer triangles than the file.
@@ -932,6 +934,8 @@ struct Rendered {
     /// First row with any of the model, as a fraction of the height.
     top: f32,
     dims: [f32; 3],
+    /// Per-object sorted size, what fitting a printer compares.
+    fit: [f32; 3],
     triangles: u64,
 }
 
@@ -944,6 +948,8 @@ fn build_preview(
     limits: printdex_mesh::Limits,
 ) -> Result<Preview, ThumbFailure> {
     let (mesh, bounds, triangles) = load_or_reduce(path, format, limits, target)?;
+    // Before decimating: that drops the object boundaries.
+    let fit = fit_of(&mesh, &bounds);
     let mesh = printdex_mesh::decimate(mesh, target);
     let normals = (mesh.triangles() <= SMOOTH_PREVIEW_TRIANGLES)
         .then(|| printdex_mesh::corner_normals(&mesh));
@@ -952,9 +958,16 @@ fn build_preview(
         decimated: (mesh.triangles() as u64) < triangles,
         mesh,
         dims: bounds.size(),
+        fit,
         triangles,
         material,
     })
+}
+
+/// A loaded mesh's fit size; a reduced STL (no object boundaries kept) is
+/// one object, so its bounds sorted.
+fn fit_of(mesh: &printdex_mesh::Mesh, bounds: &printdex_mesh::Bounds) -> [f32; 3] {
+    printdex_mesh::fit_size(mesh).unwrap_or_else(|| printdex_mesh::sorted_size(bounds.size()))
 }
 
 /// Triangles a thumbnail of a file too large to load whole is reduced to.
@@ -1050,6 +1063,7 @@ fn render_part(
     limits: printdex_mesh::Limits,
 ) -> Result<Rendered, ThumbFailure> {
     let (mesh, bounds, triangles) = load_or_reduce(path, format, limits, THUMB_REDUCED_TRIANGLES)?;
+    let fit = fit_of(&mesh, &bounds);
     let img = gpu.render(
         &mesh,
         &printdex_render::RenderOptions {
@@ -1067,6 +1081,7 @@ fn render_part(
         png: encode(rgba)?,
         top,
         dims: bounds.size(),
+        fit,
         triangles,
     })
 }
@@ -1220,7 +1235,7 @@ impl Inner {
             Ok(r) => {
                 if let Err(e) = self
                     .db
-                    .set_measurements(src.id, src.fp_hash, r.dims, r.triangles)
+                    .set_measurements(src.id, src.fp_hash, r.dims, r.fit, r.triangles)
                     .await
                 {
                     tracing::warn!(error = %e, "storing part measurements failed");
