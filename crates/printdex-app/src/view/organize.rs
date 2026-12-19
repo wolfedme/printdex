@@ -25,47 +25,74 @@ fn org(o: Org) -> Message {
     Message::Org(o)
 }
 
-/// Tags, collections and source: the "Organize" pane of the side column.
-pub fn side<'a>(
-    org_state: &'a OrgState,
+static EMPTY: std::sync::LazyLock<ModelData> = std::sync::LazyLock::new(ModelData::default);
+
+/// Tags, collections and source as one row of chips under the model's
+/// title, ending in add buttons. The tag field, collection menu and source
+/// field open under the row while they are being used.
+pub fn header_row<'a>(
+    o: &'a OrgState,
     motion: &crate::motion::Motion,
     p: Palette,
     id: ModelId,
 ) -> Element<'a, Message> {
-    static EMPTY: std::sync::LazyLock<ModelData> = std::sync::LazyLock::new(ModelData::default);
-    let data = org_state.data_for(id).unwrap_or(&EMPTY);
-    // Nothing to show and nothing being edited: one row of add buttons
-    // instead of three headed sections of empty space.
-    let untouched = data.tags.is_empty()
-        && data.collections.is_empty()
-        && data.source.is_none()
-        && org_state.tag_input.is_none()
-        && !org_state.collection_menu
-        && org_state.source_edit.is_none();
-    if untouched {
-        return row![
-            add_button(p, Icon::Tag, t("tag-add"), org(Org::StartTag)),
-            add_button(
-                p,
-                Icon::Collection,
-                t("collection-add-model"),
-                org(Org::ToggleCollectionMenu)
-            ),
-            add_button(p, Icon::Link, t("source-add"), org(Org::StartSource)),
-        ]
-        .spacing(theme::S3)
-        .wrap()
-        .vertical_spacing(theme::S3)
-        .into();
+    let data = o.data_for(id).unwrap_or(&EMPTY);
+    let mut chips = row![].spacing(theme::S3).align_y(Alignment::Center);
+    for tag in &data.tags {
+        let (scale, alpha) = motion.tag_pop(tag);
+        chips = chips.push(popping_chip(
+            p.faded(alpha),
+            Some(Icon::Tag),
+            tag.clone(),
+            org(Org::RemoveTag(tag.clone())),
+            t("tag-remove"),
+            scale,
+        ));
     }
-    column![
-        tags(org_state, p, data, motion),
-        collections(org_state, p, id, data),
-        source(org_state, p, data),
-    ]
-    .spacing(theme::S6)
-    .into()
+    for c in &data.collections {
+        chips = chips.push(chip(
+            p,
+            Some(Icon::Collection),
+            c.name.clone(),
+            org(Org::RemoveFromCollection(c.id)),
+            t("collection-remove-model"),
+        ));
+    }
+    if let (None, Some(url)) = (&o.source_edit, &data.source) {
+        chips = chips.push(source_chip(p, url));
+    }
+    if o.tag_input.is_none() {
+        chips = chips.push(add_button(p, Icon::Plus, t("tag-add"), org(Org::StartTag)));
+    }
+    chips = chips.push(add_button(
+        p,
+        Icon::Plus,
+        t("collection-add-model"),
+        org(Org::ToggleCollectionMenu),
+    ));
+    if data.source.is_none() && o.source_edit.is_none() {
+        chips = chips.push(add_button(
+            p,
+            Icon::Link,
+            t("source-add"),
+            org(Org::StartSource),
+        ));
+    }
+    let mut col = column![chips.wrap().vertical_spacing(theme::S3)].spacing(theme::S3);
+    if let Some(typed) = &o.tag_input {
+        col = col.push(container(tag_editor(o, p, data, typed)).max_width(EDITOR_WIDTH));
+    }
+    if o.collection_menu {
+        col = col.push(container(collection_menu(o, p, id, data)).max_width(EDITOR_WIDTH));
+    }
+    if let Some(url) = &o.source_edit {
+        col = col.push(container(source_editor(p, url)).max_width(EDITOR_WIDTH * 1.4));
+    }
+    col.into()
 }
+
+/// Widest the header's tag field and collection menu get.
+const EDITOR_WIDTH: f32 = 360.0;
 
 /// A chip with a remove button.
 fn chip<'a>(
@@ -156,102 +183,87 @@ fn field<'a>(
         .style(move |_, status| p.search_field(status))
 }
 
-fn tags<'a>(
+/// The tag field with its suggestions and hint.
+fn tag_editor<'a>(
     o: &'a OrgState,
     p: Palette,
     data: &'a ModelData,
-    motion: &crate::motion::Motion,
+    typed: &'a str,
 ) -> Element<'a, Message> {
-    let mut chips = row![].spacing(theme::S3).align_y(Alignment::Center);
-    for tag in &data.tags {
-        let (scale, alpha) = motion.tag_pop(tag);
-        chips = chips.push(popping_chip(
-            p.faded(alpha),
-            None,
-            tag.clone(),
-            org(Org::RemoveTag(tag.clone())),
-            t("tag-remove"),
-            scale,
-        ));
-    }
-    let mut col = column![widgets::section(p, t("model-tags"), None)].spacing(theme::S4);
-    match &o.tag_input {
-        Some(typed) => {
-            col = col.push(chips.wrap().vertical_spacing(theme::S3));
-            col = col.push(field(
-                p,
-                tag_input_id(),
-                t("tag-placeholder"),
-                typed,
-                |s| org(Org::TagInput(s)),
-                org(Org::SubmitTag),
-            ));
-            let suggestions = o.suggestions(typed, &data.tags);
-            if !suggestions.is_empty() {
-                let mut r = row![].spacing(theme::S3);
-                for s in suggestions {
-                    r = r.push(
-                        button(text(s.clone()).size(theme::SIZE_CAPTION))
-                            .padding([3.0, theme::S4])
-                            .style(move |_, status| p.button_ghost(status))
-                            .on_press(org(Org::AddTag(s))),
-                    );
-                }
-                col = col.push(r.wrap().vertical_spacing(theme::S2));
-            }
-            col = col.push(text(t("tag-hint")).size(theme::SIZE_DATA).color(p.n.ink_3));
+    let mut col = column![field(
+        p,
+        tag_input_id(),
+        t("tag-placeholder"),
+        typed,
+        |s| org(Org::TagInput(s)),
+        org(Org::SubmitTag),
+    )]
+    .spacing(theme::S3);
+    let suggestions = o.suggestions(typed, &data.tags);
+    if !suggestions.is_empty() {
+        let mut r = row![].spacing(theme::S3);
+        for s in suggestions {
+            r = r.push(
+                button(text(s.clone()).size(theme::SIZE_CAPTION))
+                    .padding([3.0, theme::S4])
+                    .style(move |_, status| p.button_ghost(status))
+                    .on_press(org(Org::AddTag(s))),
+            );
         }
-        None => {
-            chips = chips.push(add_button(p, Icon::Plus, t("tag-add"), org(Org::StartTag)));
-            col = col.push(chips.wrap().vertical_spacing(theme::S3));
-        }
+        col = col.push(r.wrap().vertical_spacing(theme::S2));
     }
-    col.into()
+    col.push(text(t("tag-hint")).size(theme::SIZE_DATA).color(p.n.ink_3))
+        .into()
 }
 
-fn collections<'a>(
+/// The collections the model isn't in yet, and New collection.
+fn collection_menu<'a>(
     o: &'a OrgState,
     p: Palette,
     id: ModelId,
     data: &'a ModelData,
 ) -> Element<'a, Message> {
-    let mut chips = row![].spacing(theme::S3).align_y(Alignment::Center);
-    for c in &data.collections {
-        chips = chips.push(chip(
-            p,
-            Some(Icon::Collection),
-            c.name.clone(),
-            org(Org::RemoveFromCollection(c.id)),
-            t("collection-remove-model"),
-        ));
+    let mut menu = column![].spacing(theme::S1);
+    for c in o
+        .lists
+        .collections
+        .iter()
+        .filter(|c| !data.collections.iter().any(|m| m.id == c.id))
+    {
+        menu = menu.push(
+            button(
+                row![
+                    icons::icon(Icon::Collection, theme::ICON_DENSE, p.n.ink_3),
+                    text(c.name.clone())
+                        .size(theme::SIZE_BODY)
+                        .width(Length::Fill),
+                ]
+                .spacing(theme::S3)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([4.0, theme::S4])
+            .style(move |_, status| p.button_ghost(status))
+            .on_press(org(Org::AddToCollection(c.id))),
+        );
     }
-    chips = chips.push(add_button(
-        p,
-        Icon::Plus,
-        t("collection-add-model"),
-        org(Org::ToggleCollectionMenu),
-    ));
-    let mut col = column![
-        widgets::section(p, t("model-collections"), None),
-        chips.wrap().vertical_spacing(theme::S3),
-    ]
-    .spacing(theme::S4);
-
-    if o.collection_menu {
-        let mut menu = column![].spacing(theme::S1);
-        for c in o
-            .lists
-            .collections
-            .iter()
-            .filter(|c| !data.collections.iter().any(|m| m.id == c.id))
-        {
+    match &o.new_collection {
+        Some((NewFor::Model(m), name)) if *m == id => {
+            menu = menu.push(field(
+                p,
+                collection_input_id(),
+                t("sidebar-new-collection"),
+                name,
+                |s| org(Org::NewCollectionInput(s)),
+                org(Org::CommitNewCollection),
+            ));
+        }
+        _ => {
             menu = menu.push(
                 button(
                     row![
-                        icons::icon(Icon::Collection, theme::ICON_DENSE, p.n.ink_3),
-                        text(c.name.clone())
-                            .size(theme::SIZE_BODY)
-                            .width(Length::Fill),
+                        icons::icon(Icon::Plus, theme::ICON_DENSE, p.n.ink_3),
+                        text(t("collection-new")).size(theme::SIZE_BODY),
                     ]
                     .spacing(theme::S3)
                     .align_y(Alignment::Center),
@@ -259,99 +271,71 @@ fn collections<'a>(
                 .width(Length::Fill)
                 .padding([4.0, theme::S4])
                 .style(move |_, status| p.button_ghost(status))
-                .on_press(org(Org::AddToCollection(c.id))),
+                .on_press(org(Org::StartNewCollection(NewFor::Model(id)))),
             );
         }
-        match &o.new_collection {
-            Some((NewFor::Model(m), name)) if *m == id => {
-                menu = menu.push(field(
-                    p,
-                    collection_input_id(),
-                    t("sidebar-new-collection"),
-                    name,
-                    |s| org(Org::NewCollectionInput(s)),
-                    org(Org::CommitNewCollection),
-                ));
-            }
-            _ => {
-                menu = menu.push(
-                    button(
-                        row![
-                            icons::icon(Icon::Plus, theme::ICON_DENSE, p.n.ink_3),
-                            text(t("collection-new")).size(theme::SIZE_BODY),
-                        ]
-                        .spacing(theme::S3)
-                        .align_y(Alignment::Center),
-                    )
-                    .width(Length::Fill)
-                    .padding([4.0, theme::S4])
-                    .style(move |_, status| p.button_ghost(status))
-                    .on_press(org(Org::StartNewCollection(NewFor::Model(id)))),
-                );
-            }
-        }
-        col = col.push(
-            container(menu)
-                .padding(theme::S2)
-                .width(Length::Fill)
-                .style(move |_| p.well()),
-        );
     }
-    col.into()
+    container(menu)
+        .padding(theme::S2)
+        .width(Length::Fill)
+        .style(move |_| p.well())
+        .into()
 }
 
-fn source<'a>(o: &'a OrgState, p: Palette, data: &'a ModelData) -> Element<'a, Message> {
-    let body: Element<'a, Message> = match (&o.source_edit, &data.source) {
-        (Some(url), _) => row![
-            field(
-                p,
-                source_input_id(),
-                t("source-placeholder"),
-                url,
-                |s| org(Org::SourceInput(s)),
-                org(Org::SaveSource),
-            )
-            .width(Length::Fill),
-            button(text(t("action-save")).size(theme::SIZE_CAPTION))
-                .padding([4.0, theme::S4])
-                .style(move |_, status| p.button_primary(status))
-                .on_press(org(Org::SaveSource)),
-        ]
-        .spacing(theme::S3)
-        .align_y(Alignment::Center)
-        .into(),
-        (None, Some(url)) => row![
+/// The source link as a chip: opens the page; the pencil edits it.
+fn source_chip<'a>(p: Palette, url: &str) -> Element<'a, Message> {
+    container(
+        row![
             button(
                 row![
-                    icons::icon(Icon::Link, theme::ICON_DENSE, p.t.accent_ink),
+                    icons::icon(Icon::Link, theme::ICON_CHIP, p.t.accent_ink),
                     text(short_url(url))
-                        .size(theme::SIZE_BODY)
+                        .size(theme::SIZE_CAPTION)
+                        .font(theme::FONT_MEDIUM)
                         .color(p.t.accent_ink)
                         .wrapping(text::Wrapping::None),
                 ]
-                .spacing(theme::S3)
+                .spacing(theme::S2)
                 .align_y(Alignment::Center),
             )
-            .padding([2.0, 0.0])
+            .padding(0)
             .style(move |_, _| p.bare())
-            .on_press(org(Org::OpenLink(url.clone()))),
-            Space::new().width(Length::Fill),
+            .on_press(org(Org::OpenLink(url.to_owned()))),
             widgets::ghost_icon(p, Icon::Rename, t("source-edit"), org(Org::StartSource)),
         ]
-        .spacing(theme::S3)
-        .align_y(Alignment::Center)
-        .into(),
-        (None, None) => row![add_button(
+        .spacing(theme::S2)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding {
+        top: 0.0,
+        bottom: 0.0,
+        left: theme::S4,
+        right: theme::S1,
+    })
+    .style(move |_| p.chip())
+    .into()
+}
+
+/// The source field and Save.
+fn source_editor<'a>(p: Palette, url: &'a str) -> Element<'a, Message> {
+    row![
+        field(
             p,
-            Icon::Link,
-            t("source-add"),
-            org(Org::StartSource)
-        )]
-        .into(),
-    };
-    column![widgets::section(p, t("model-source"), None), body]
-        .spacing(theme::S4)
-        .into()
+            source_input_id(),
+            t("source-placeholder"),
+            url,
+            |s| org(Org::SourceInput(s)),
+            org(Org::SaveSource),
+        )
+        .width(Length::Fill),
+        button(text(t("action-save")).size(theme::SIZE_CAPTION))
+            .padding([4.0, theme::S4])
+            .style(move |_, status| p.button_primary(status))
+            .on_press(org(Org::SaveSource)),
+    ]
+    .spacing(theme::S3)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// "printables.com/model/1234" for display.

@@ -25,33 +25,67 @@ use crate::org::Org;
 use crate::theme::{self, Palette};
 use crate::viewer::Load;
 
-/// Width of the details column.
-const SIDE_WIDTH: f32 = 384.0;
+/// Width of the side column (queue, recipe, print log, details).
+const SIDE_WIDTH: f32 = 440.0;
+/// Below this main-column width the side column goes under the preview.
+const STACK_BELOW: f32 = 480.0;
 /// Space kept below the log form for its pinned Save row.
 const FOOT_ROOM: f32 = 56.0;
-/// Height of the large preview well.
-const PREVIEW_HEIGHT: f32 = 340.0;
-/// Width of the preview inside the well (4:3 of its inner height).
-const PREVIEW_WIDTH: f32 = (PREVIEW_HEIGHT - 2.0 * theme::S9) * 4.0 / 3.0;
-/// Narrowest a part tile gets; tiles widen to fill the main column.
-const TILE_MIN_WIDTH: f32 = 100.0;
-/// Preview well height per pixel of tile width.
-const TILE_WELL_RATIO: f32 = 0.68;
+/// The preview well never gets shorter than this.
+const PREVIEW_MIN: f32 = 340.0;
+/// Notes and Files sit side by side from this main-column width.
+const PAIR_FROM: f32 = 900.0;
+/// A part thumbnail in the preview's strip.
+const THUMB_W: f32 = 64.0;
+const THUMB_H: f32 = 52.0;
+/// The header without extras: padding, crumbs, title row.
+const HEADER_BASE: f32 = 2.0 * theme::S5 + 24.0 + theme::S2 + theme::CONTROL_HEIGHT;
+/// The chip row under the title.
+const CHIP_ROW: f32 = theme::S3 + 26.0;
+/// The caption under the well, with its gap.
+const CAPTION_ROW: f32 = theme::S4 + 15.0;
 /// Side gutter of the header, body and status bar; the same as the
 /// library's toolbar and grid, so content keeps its left edge.
 const GUTTER: f32 = theme::S7;
 /// Space between groups in the main column (and between the columns).
 const GROUP_GAP: f32 = theme::S8;
 
-/// Width of each part tile so a row of them fills `main` exactly.
-fn tile_width(main: f32) -> f32 {
-    let n = ((main + theme::S4) / (TILE_MIN_WIDTH + theme::S4))
-        .floor()
-        .max(1.0);
-    // Whole pixels, rounded down so a full row never wraps.
-    ((main - theme::S4 * (n - 1.0)) / n)
-        .floor()
-        .max(TILE_MIN_WIDTH)
+/// How the page divides the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Layout {
+    /// The side column sits under the preview instead of beside it.
+    stacked: bool,
+    main_width: f32,
+    side_width: f32,
+    /// Height of the preview well.
+    preview_height: f32,
+}
+
+/// The page's columns and preview height for a window, given the height
+/// of everything above the scrolling body (title bar, header, banners).
+/// The preview fills the window's height, so the page's top half is the
+/// model and how to print it; it never shrinks below [`PREVIEW_MIN`].
+fn layout(window: iced::Size, chrome: f32) -> Layout {
+    let content = (window.width - theme::SIDEBAR_WIDTH - 1.0 - 2.0 * GUTTER).max(1.0);
+    let beside = content - SIDE_WIDTH - GROUP_GAP;
+    let stacked = beside < STACK_BELOW;
+    let main_width = if stacked { content } else { beside };
+    let side_width = if stacked { content } else { SIDE_WIDTH };
+    // Body: window less chrome, status bar and the two hairlines; then
+    // the body's padding, the pane's padding and the caption.
+    let body = window.height - chrome - theme::STATUSBAR_HEIGHT - 2.0;
+    let fill = body - 2.0 * GROUP_GAP - 2.0 * theme::S5 - CAPTION_ROW;
+    let mut preview_height = fill;
+    if stacked {
+        // Leave the side column in sight under a narrow preview.
+        preview_height = preview_height.min(main_width * 0.75);
+    }
+    Layout {
+        stacked,
+        main_width,
+        side_width,
+        preview_height: preview_height.max(PREVIEW_MIN).floor(),
+    }
 }
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
@@ -97,20 +131,21 @@ fn part_material(app: &App, pt: &PartInfo) -> printdex_render::Material {
 /// The large preview: the interactive 3D viewer once the part's mesh is
 /// loaded, the thumbnail until then. The flag says whether the viewer
 /// shows (it fills the well with less padding).
-/// `width` is the most the still picture may take: [`PREVIEW_WIDTH`], or
-/// less when the main column is narrow, so the picture is never clipped.
+/// `width` × `height` is the room the still picture may take, so it is
+/// never clipped.
 fn preview_well<'a>(
     app: &'a App,
     p: Palette,
     pt: &PartInfo,
     width: f32,
+    height: f32,
 ) -> (Element<'a, Message>, bool) {
     let thumb = |label: Option<String>| -> Element<'a, Message> {
         let picture = preview::preview(
             app,
             p,
             ThumbTarget::Part(pt.id),
-            Look::still(width, PREVIEW_HEIGHT - 2.0 * theme::S9).labelled(),
+            Look::still(width, height - 2.0 * theme::S9).labelled(),
         );
         match label {
             Some(l) => stack![
@@ -131,7 +166,7 @@ fn preview_well<'a>(
             app,
             p,
             ThumbTarget::Part(pt.id),
-            Look::still(width, PREVIEW_HEIGHT - 2.0 * theme::S9),
+            Look::still(width, height - 2.0 * theme::S9),
         );
         return (picture, false);
     }
@@ -356,8 +391,9 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             ]
             .spacing(theme::S4)
             .align_y(Alignment::Center),
+            organize::header_row(&app.org, &app.motion, p, d.id),
         ]
-        .spacing(theme::S2),
+        .spacing(theme::S3),
     )
     .padding([theme::S5, GUTTER])
     .width(Length::Fill)
@@ -370,6 +406,14 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         header = header.push(panel);
     }
     let header: Element<'a, Message> = header.into();
+    // Banners and open editors make the header taller; the page then
+    // scrolls a little rather than the preview guessing their height.
+    let title_bar = if app.settings.own_title_bar {
+        super::titlebar::HEIGHT
+    } else {
+        0.0
+    };
+    let lay = layout(app.window, title_bar + HEADER_BASE + CHIP_ROW);
 
     // Main column: preview, parts, other files.
     let caption = current.map_or_else(String::new, |pt| {
@@ -410,111 +454,76 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         }
         parts.join(" · ")
     });
-    // The main column's width: the part tiles fill it edge to edge, and
-    // the still preview shrinks to fit it.
-    let main_width =
-        app.window.width - theme::SIDEBAR_WIDTH - 1.0 - 2.0 * GUTTER - SIDE_WIDTH - GROUP_GAP;
-    let picture_w = PREVIEW_WIDTH
-        .min(main_width - 2.0 * theme::S5 - 2.0 * theme::S9)
-        .max(1.0);
+    let picture_w = (lay.main_width - 2.0 * theme::S5 - 2.0 * theme::S9).max(1.0);
     let (well, three_d) = match current {
-        Some(pt) => preview_well(app, p, pt, picture_w),
+        Some(pt) => preview_well(app, p, pt, picture_w, lay.preview_height),
         None => (icons::placeholder().into(), false),
     };
     let tray = current.map_or_else(Default::default, |pt| part_material(app, pt));
-    let preview = container(
-        column![
+    let groups = part_groups(&d.parts);
+    // Several parts: thumbnails along the bottom of the well. One part
+    // needs no picker.
+    let well: Element<'a, Message> = if groups.len() > 1 {
+        stack![
             container(well)
                 .padding(if three_d { theme::S2 } else { theme::S9 })
                 .center_x(Length::Fill)
-                .height(PREVIEW_HEIGHT)
+                .height(Length::Fill),
+            container(part_strip(app, p, &d.parts, &groups, part))
+                .padding(theme::S4)
+                .align_bottom(Length::Fill),
+        ]
+        .into()
+    } else {
+        container(well)
+            .padding(if three_d { theme::S2 } else { theme::S9 })
+            .center_x(Length::Fill)
+            .into()
+    };
+    let mut caption_row = row![
+        text(caption)
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_3)
+            .width(Length::Fill),
+    ]
+    .spacing(theme::S4)
+    .align_y(Alignment::Center);
+    if let Some(pills) = format_pills(p, &d.parts, &groups, part) {
+        caption_row = caption_row.push(pills);
+    }
+    let preview = container(
+        column![
+            container(well)
+                .height(lay.preview_height)
+                .width(Length::Fill)
                 .style(move |_| p.material_well(tray)),
-            text(caption)
-                .size(theme::SIZE_DATA)
-                .font(theme::FONT_DATA)
-                .color(p.n.ink_3),
+            caption_row,
         ]
         .spacing(theme::S4),
     )
     .padding(theme::S5)
     .style(move |_| p.pane(false, false));
 
-    let parts_size: u64 = d.parts.iter().map(|pt| pt.size).sum();
-    let n = d.parts.len() as u64;
-    let tile_w = tile_width(main_width);
-    let mut tiles = row![].spacing(theme::S4);
-    let groups = part_groups(&d.parts);
-    for members in &groups {
-        tiles = tiles.push(tile(app, p, &d.parts, members, part, tile_w));
-    }
-    // A heading sits close to what it names and apart from the group
-    // before it.
-    let parts = column![
-        widgets::section(
-            p,
-            t("model-parts"),
-            Some(t_args(
-                "model-parts-summary",
-                &[
-                    ("count", Arg::count(n)),
-                    ("n", Arg::str(group(n))),
-                    ("size", Arg::str(size(parts_size))),
-                ],
-            )),
-        ),
-        tiles.wrap().vertical_spacing(theme::S4),
-    ]
-    .spacing(theme::S4);
-    let mut main = column![
-        preview,
-        parts,
-        organize::notes(&app.org, p, d.id, super::sync::notes_device(app, d.id))
-    ]
-    .spacing(GROUP_GAP);
+    // Notes and the model's other files, side by side when there's room.
+    let notes = organize::notes(&app.org, p, d.id, super::sync::notes_device(app, d.id));
+    let files = files_pane(app, p, &d.assets);
+    let lower: Element<'a, Message> = match files {
+        Some(files) if lay.main_width >= PAIR_FROM => row![
+            container(notes).width(Length::FillPortion(1)),
+            container(files).width(Length::FillPortion(1)),
+        ]
+        .spacing(GROUP_GAP)
+        .into(),
+        Some(files) => column![notes, files].spacing(GROUP_GAP).into(),
+        None => notes,
+    };
+    let mut below = column![lower].spacing(GROUP_GAP);
     if let Some(e) = super::sync::edited_elsewhere(app, p, d.id) {
-        main = main.push(e);
+        below = below.push(e);
     }
 
-    let (others, sliced) = split_assets(&d.assets);
-    if !sliced.is_empty() {
-        let now = crate::format::now_ms();
-        let mut files = column![].spacing(0);
-        for (i, a) in sliced.iter().enumerate() {
-            if i > 0 {
-                files = files.push(widgets::hairline(p));
-            }
-            files = files.push(sliced_row(app, p, a, now));
-        }
-        main = main.push(
-            column![
-                widgets::section(p, t("model-sliced-files"), None),
-                container(files)
-                    .padding([theme::S2, theme::S5])
-                    .style(move |_| p.pane(false, false)),
-            ]
-            .spacing(theme::S4),
-        );
-    }
-    if !others.is_empty() {
-        let mut files = column![].spacing(0);
-        for (i, a) in others.iter().enumerate() {
-            if i > 0 {
-                files = files.push(widgets::hairline(p));
-            }
-            files = files.push(asset_row(app, p, &a.rel_path, a.size));
-        }
-        main = main.push(
-            column![
-                widgets::section(p, t("model-other-files"), None),
-                container(files)
-                    .padding([theme::S2, theme::S5])
-                    .style(move |_| p.pane(false, false)),
-            ]
-            .spacing(theme::S4),
-        );
-    }
-
-    // Side column: details.
+    // Side column: queue, recipe, print log, then the facts in one line.
     let kind = match d.kind {
         ModelKind::Folder => t("model-kind-folder"),
         ModelKind::SingleFile => t("model-kind-file"),
@@ -524,37 +533,35 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     } else {
         parent_path(&d.rel_path).to_owned()
     };
-    let organize = container(organize::side(&app.org, &app.motion, p, d.id))
-        .padding(theme::S6)
-        .width(SIDE_WIDTH)
-        .style(move |_| p.pane(false, false));
-    let details = container(
-        column![
-            widgets::section(p, t("model-details"), None),
-            detail_row(p, t("model-detail-library"), lib_name, false),
-            detail_row(p, t("model-detail-folder"), format!("/{folder}"), true),
-            detail_row(
-                p,
-                t("model-detail-parts"),
-                group(groups.len() as u64),
-                false
+    // The facts wrap between items, never inside one.
+    let mut details = row![].spacing(theme::S3);
+    for (i, fact) in details_facts(&lib_name, &folder, &kind, &date(d.created_at))
+        .into_iter()
+        .enumerate()
+    {
+        let mut item = row![].spacing(theme::S3);
+        if i > 0 {
+            item = item.push(text("·").size(theme::SIZE_DATA).color(p.n.ink_3));
+        }
+        details = details.push(
+            item.push(
+                text(fact)
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink_3)
+                    .wrapping(text::Wrapping::None),
             ),
-            detail_row(p, t("model-detail-size"), size(d.total_size()), false),
-            detail_row(p, t("model-detail-added"), date(d.created_at), false),
-            detail_row(p, t("model-detail-kind"), kind, false),
-        ]
-        .spacing(theme::S4),
-    )
-    .padding(theme::S6)
-    .width(SIDE_WIDTH)
-    .style(move |_| p.pane(false, false));
+        );
+    }
+    let details = details.wrap().vertical_spacing(theme::S2);
     let data = app
         .org
         .data
         .as_ref()
         .filter(|(id, _)| *id == d.id)
         .map(|(_, data)| data);
-    let mut side = column![].spacing(theme::S6).width(SIDE_WIDTH);
+    let side_w = lay.side_width;
+    let mut side = column![].spacing(theme::S6).width(side_w);
     side = match (&app.prints.form, data) {
         // Room under the form for the pinned Save row.
         (Some(f), _) => side
@@ -564,26 +571,31 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             // What is planned, then the core loop: how to print it, how
             // it went.
             if let Some(item) = app.page_entry() {
-                side = side.push(super::queue_popover::side_pane(p, item, SIDE_WIDTH));
+                side = side.push(super::queue_popover::side_strip(p, item));
             }
             side.push(prints::recipe_card(p, data))
                 .push(prints::print_log(app, p, data))
-                .push(organize)
                 .push(details)
         }
-        (None, None) => side.push(organize).push(details),
+        (None, None) => side.push(details),
     };
     // As the log form leaves, the column it covered fades back (170ms,
     // faster than the form came in).
     let side = super::anim::veil(side, p.t.ground, 1.0 - app.motion.appear(Cue::PanelOut));
 
-    let body = scrollable(
-        row![main.width(Length::Fill), side]
-            .spacing(GROUP_GAP)
-            .padding([GROUP_GAP, GUTTER]),
-    )
-    .height(Length::Fill)
-    .style(move |_, status| p.scrollbar(status));
+    let content: Element<'a, Message> = if lay.stacked {
+        column![preview, side, below].spacing(GROUP_GAP).into()
+    } else {
+        column![
+            row![container(preview).width(Length::Fill), side].spacing(GROUP_GAP),
+            below,
+        ]
+        .spacing(GROUP_GAP)
+        .into()
+    };
+    let body = scrollable(container(content).padding([GROUP_GAP, GUTTER]))
+        .height(Length::Fill)
+        .style(move |_, status| p.scrollbar(status));
 
     // Key hints only; the added date lives in Details. The viewer hint
     // goes first when the window narrows.
@@ -622,7 +634,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             // The form's Save row stays pinned to the bottom of the side
             // column while the form scrolls under it.
             match &app.prints.form {
-                Some(f) => container(container(prints::form_foot(app, p, f)).width(SIDE_WIDTH))
+                Some(f) => container(container(prints::form_foot(app, p, f)).width(lay.side_width))
                     .padding(Padding {
                         right: GUTTER,
                         bottom: theme::S5,
@@ -640,7 +652,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                         p.faded(app.motion.appear(Cue::SavedToast)),
                         m,
                     ))
-                    .width(SIDE_WIDTH),
+                    .width(lay.side_width),
                 )
                 .padding(Padding {
                     top: GROUP_GAP,
@@ -693,104 +705,153 @@ pub(crate) fn part_groups(parts: &[PartInfo]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// One part: its preview and name, and when it is saved in several
-/// formats, a pill per format (the selected one shows in the preview).
-fn tile<'a>(
+/// The part thumbnails along the bottom of the preview well, one per part
+/// (a part saved in several formats is one thumbnail). The selected one
+/// has the accent ring; the name shows on hover. Many parts scroll
+/// sideways.
+fn part_strip<'a>(
     app: &App,
     p: Palette,
     parts: &[PartInfo],
-    members: &[usize],
+    groups: &[Vec<usize>],
     current: usize,
-    width: f32,
 ) -> Element<'a, Message> {
-    let shown = members
-        .iter()
-        .copied()
-        .find(|&i| i == current)
-        .or_else(|| members.first().copied())
-        .unwrap_or(0);
-    let Some(pt) = parts.get(shown) else {
-        return Space::new().into();
-    };
-    let selected = app.motion.part(shown, current);
-    let inner = width - 2.0 * theme::S3 - 2.0 * theme::S4;
-    let well = (width * TILE_WELL_RATIO).round();
-    let tray = part_material(app, pt);
-    let several = members.len() > 1;
-    let name = if several {
-        let n = file_name(&pt.rel_path);
-        n.rsplit_once('.').map_or(n, |(s, _)| s).to_owned()
-    } else {
-        file_name(&pt.rel_path).to_owned()
-    };
-    let meta: Element<'a, Message> = if several {
-        let mut pills = row![].spacing(theme::S1);
-        for &i in members {
-            let Some(m) = parts.get(i) else { continue };
-            let active = i == shown;
-            pills = pills.push(
-                iced::widget::button(
-                    text(format_label(m.format))
-                        .size(theme::SIZE_DATA)
-                        .font(theme::FONT_DATA),
-                )
-                .padding([1.0, theme::S3])
-                .style(move |_, status| p.segment(active, status))
-                .on_press(Message::SelectPart(i)),
-            );
-        }
-        row![
-            pills,
-            Space::new().width(Length::Fill),
-            text(size(pt.size))
-                .size(theme::SIZE_DATA)
-                .font(theme::FONT_DATA)
-                .color(p.n.ink_3)
-                .wrapping(text::Wrapping::None),
-        ]
-        .spacing(theme::S3)
-        .align_y(Alignment::Center)
-        .into()
-    } else {
-        text(size(pt.size))
-            .size(theme::SIZE_DATA)
-            .font(theme::FONT_DATA)
-            .color(p.n.ink_3)
-            .into()
-    };
-    let body = column![
-        container(preview::preview(
-            app,
-            p,
-            ThumbTarget::Part(pt.id),
-            Look::still(inner, well - 2.0 * theme::S4),
-        ))
-        .padding(theme::S4)
-        .width(Length::Fill)
-        .height(well)
-        .style(move |_| p.material_well(tray)),
-        container(
-            text(name)
-                .size(theme::SIZE_CAPTION)
-                .font(theme::FONT_MEDIUM)
-                .wrapping(text::Wrapping::None)
+    let mut thumbs = row![].spacing(theme::S3);
+    for members in groups {
+        let shown = members
+            .iter()
+            .copied()
+            .find(|&i| i == current)
+            .or_else(|| members.first().copied())
+            .unwrap_or(0);
+        let Some(pt) = parts.get(shown) else { continue };
+        let selected = app.motion.part(shown, current);
+        let tray = part_material(app, pt);
+        let name = file_name(&pt.rel_path).to_owned();
+        let thumb = button(
+            container(preview::preview(
+                app,
+                p,
+                ThumbTarget::Part(pt.id),
+                Look::still(THUMB_W - 2.0 * theme::S2, THUMB_H - 2.0 * theme::S2),
+            ))
+            .padding(theme::S2)
+            .width(THUMB_W)
+            .height(THUMB_H)
+            .center_x(THUMB_W)
+            .style(move |_| {
+                let mut s = p.part_tile(selected, false);
+                s.background = p.material_well(tray).background;
+                s
+            }),
         )
-        .clip(true),
-        meta,
+        .padding(0)
+        .style(move |_, _| p.bare())
+        .radius(theme::RADIUS_WELL)
+        .on_press(Message::SelectPart(shown));
+        thumbs = thumbs.push(iced::widget::tooltip(
+            thumb,
+            container(text(name).size(theme::SIZE_CAPTION))
+                .padding([3.0, theme::S3])
+                .style(move |_| p.tooltip()),
+            iced::widget::tooltip::Position::Top,
+        ));
+    }
+    scrollable(thumbs)
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(4).scroller_width(4),
+        ))
+        .spacing(theme::S2)
+        .style(move |_, status| p.scrollbar(status))
+        .into()
+}
+
+/// When the selected part is saved in several formats, a pill per format
+/// (the selected one shows in the preview).
+fn format_pills<'a>(
+    p: Palette,
+    parts: &[PartInfo],
+    groups: &[Vec<usize>],
+    current: usize,
+) -> Option<Element<'a, Message>> {
+    let members = groups.iter().find(|m| m.contains(&current))?;
+    if members.len() < 2 {
+        return None;
+    }
+    let mut pills = row![].spacing(theme::S1);
+    for &i in members {
+        let Some(m) = parts.get(i) else { continue };
+        let active = i == current;
+        pills = pills.push(
+            button(
+                text(format_label(m.format))
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA),
+            )
+            .padding([1.0, theme::S3])
+            .style(move |_, status| p.segment(active, status))
+            .on_press(Message::SelectPart(i)),
+        );
+    }
+    Some(pills.into())
+}
+
+/// "Projekte", "/Deko/Spiele", "Single file", "Added 19 Dec 2026".
+fn details_facts(library: &str, folder: &str, kind: &str, added: &str) -> Vec<String> {
+    let added = t_args(
+        "model-detail-added-on",
+        &[("date", Arg::str(added.to_owned()))],
+    );
+    [
+        library.to_owned(),
+        format!("/{folder}"),
+        kind.to_owned(),
+        added,
     ]
-    .spacing(theme::S2);
-    button(
-        container(body)
-            .padding(theme::S3)
-            .width(width)
-            .clip(true)
-            .style(move |_| p.part_tile(selected, false)),
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect()
+}
+
+/// One pane for the model's other files: sliced ones first (newest
+/// first), then the rest. None when there are none.
+fn files_pane<'a>(
+    app: &'a App,
+    p: Palette,
+    assets: &'a [AssetInfo],
+) -> Option<Element<'a, Message>> {
+    let (others, sliced) = split_assets(assets);
+    if others.is_empty() && sliced.is_empty() {
+        return None;
+    }
+    let now = crate::format::now_ms();
+    let mut rows = column![].spacing(0);
+    let mut first = true;
+    for a in &sliced {
+        if !first {
+            rows = rows.push(widgets::hairline(p));
+        }
+        first = false;
+        rows = rows.push(sliced_row(app, p, a, now));
+    }
+    for a in &others {
+        if !first {
+            rows = rows.push(widgets::hairline(p));
+        }
+        first = false;
+        rows = rows.push(asset_row(app, p, &a.rel_path, a.size));
+    }
+    let n = (others.len() + sliced.len()) as u64;
+    // Heading inside the pane, like Notes beside it.
+    Some(
+        container(
+            column![widgets::section(p, t("model-files"), Some(group(n))), rows].spacing(theme::S2),
+        )
+        .padding(theme::S6)
+        .width(Length::Fill)
+        .style(move |_| p.pane(false, false))
+        .into(),
     )
-    .padding(0)
-    .style(move |_, _| p.bare())
-    .radius(theme::RADIUS_PANE)
-    .on_press(Message::SelectPart(shown))
-    .into()
 }
 
 /// A model's files other than parts: the plain ones, then the sliced
@@ -932,33 +993,6 @@ fn asset_row<'a>(app: &App, p: Palette, rel: &str, bytes: u64) -> Element<'a, Me
     .into()
 }
 
-fn detail_row<'a>(p: Palette, label: String, value: String, mono: bool) -> Element<'a, Message> {
-    let value = text(value)
-        .size(if mono {
-            theme::SIZE_DATA
-        } else {
-            theme::SIZE_BODY
-        })
-        .font(if mono {
-            theme::FONT_DATA
-        } else {
-            theme::FONT_MEDIUM
-        })
-        .color(p.n.ink);
-    row![
-        text(label)
-            .size(theme::SIZE_CAPTION)
-            .color(p.n.ink_3)
-            .width(110),
-        value.width(Length::Fill),
-    ]
-    .spacing(theme::S4)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-/// Rename, Move to…, Move to trash: icon buttons with tooltips.
-/// In a read-only library they are off, and say why.
 fn file_actions<'a>(p: Palette, gone: bool, read_only: bool) -> Element<'a, Message> {
     let msg = |f: Fx| (!gone && !read_only).then_some(Message::Files(f));
     let label = |key: &str| {
@@ -1290,15 +1324,50 @@ mod tests {
     }
 
     #[test]
-    fn part_tiles_fill_the_main_column() {
-        for main in [343.0_f32, 420.0, 599.0, 1000.0] {
-            let w = tile_width(main);
-            let n = ((main + theme::S4) / (w + theme::S4)).floor();
-            let row = n * w + (n - 1.0) * theme::S4;
-            assert!(w >= TILE_MIN_WIDTH, "{main}: {w}");
-            assert!(row <= main && main - row < n, "{main}: {n} × {w} = {row}");
-        }
-        // Too narrow for even one tile: the minimum, never less.
-        assert_eq!(tile_width(40.0), TILE_MIN_WIDTH);
+    fn layout_wide_fills_height() {
+        let l = layout(iced::Size::new(2556.0, 1345.0), 120.0);
+        assert!(!l.stacked);
+        assert_eq!(l.side_width, SIDE_WIDTH);
+        assert!(l.preview_height > 900.0, "{l:?}");
+        // The preview pane and its caption fit in the body exactly.
+        let used = 120.0
+            + theme::STATUSBAR_HEIGHT
+            + 2.0
+            + 2.0 * GROUP_GAP
+            + 2.0 * theme::S5
+            + CAPTION_ROW
+            + l.preview_height;
+        assert!((1345.0 - used).abs() < 1.0, "{used}");
+    }
+
+    #[test]
+    fn layout_small_window_keeps_min_preview() {
+        let l = layout(iced::Size::new(1280.0, 540.0), 120.0);
+        assert!(!l.stacked);
+        assert_eq!(l.preview_height, PREVIEW_MIN);
+    }
+
+    #[test]
+    fn layout_narrow_stacks() {
+        let l = layout(iced::Size::new(1100.0, 900.0), 120.0);
+        assert!(l.stacked, "{l:?}");
+        assert_eq!(l.side_width, l.main_width);
+        // The side column stays in reach under the preview.
+        assert!(l.preview_height <= l.main_width * 0.75 + 1.0);
+        let wide = layout(iced::Size::new(1240.0, 900.0), 120.0);
+        assert!(!wide.stacked, "{wide:?}");
+    }
+
+    #[test]
+    fn details_facts_in_order() {
+        assert_eq!(
+            details_facts("Projekte", "Deko/Spiele", "Single file", "19 Dec 2026"),
+            [
+                "Projekte",
+                "/Deko/Spiele",
+                "Single file",
+                "Added 19 Dec 2026"
+            ]
+        );
     }
 }

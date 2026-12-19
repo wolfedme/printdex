@@ -107,6 +107,7 @@ model-parts-summary = { $count ->
    *[other] { $n } files
 } · { $size }
 model-other-files = Other files
+model-files = Files
 model-sliced-files = Sliced
 model-sliced-gcode = G-code
 model-sliced-3mf = Sliced 3MF
@@ -117,6 +118,7 @@ model-detail-folder = Folder
 model-detail-parts = Parts
 model-detail-size = Total size
 model-detail-added = Added
+model-detail-added-on = Added { $date }
 model-detail-kind = Kind
 model-kind-folder = Folder of files
 model-kind-file = Single file
