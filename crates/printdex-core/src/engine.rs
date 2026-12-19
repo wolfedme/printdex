@@ -13,8 +13,9 @@ use crate::db::{
 };
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
+use crate::fit::{FitState, model_state, part_fits, summary};
 use crate::fs::{Fs, RealFs};
-use crate::ids::{LibraryId, ModelId};
+use crate::ids::{LibraryId, ModelId, PrinterId};
 use crate::scan::{ScanSummary, SidecarCtx, scan_library, scan_subtrees};
 use crate::sidecar::SidecarWriter;
 use crate::thumbs::ThumbnailService;
@@ -698,7 +699,38 @@ impl Engine {
     /// Card facts of models `ids`, in no set order; ids of forgotten
     /// models are left out.
     pub async fn hits(&self, ids: &[ModelId]) -> Result<Vec<ModelHit>> {
-        self.db.hits_by_id(ids).await
+        self.hits_for(ids, None).await
+    }
+
+    /// [`Engine::hits`] with each hit's `fit` judged against the printers
+    /// in `fits_scope` (`None`: every printer that counts: not archived,
+    /// with a build volume). With none of them, every fit is `Unknown`.
+    pub async fn hits_for(
+        &self,
+        ids: &[ModelId],
+        fits_scope: Option<&[PrinterId]>,
+    ) -> Result<Vec<ModelHit>> {
+        let mut hits = self.db.hits_by_id(ids).await?;
+        let mut printers = self.db.fit_printers().await?;
+        if let Some(scope) = fits_scope {
+            printers.retain(|(id, ..)| scope.contains(id));
+        }
+        if printers.is_empty() {
+            return Ok(hits);
+        }
+        let ids: Vec<ModelId> = hits.iter().map(|h| h.id).collect();
+        let parts = self.db.part_fits(&ids).await?;
+        for hit in &mut hits {
+            let Some(parts) = parts.get(&hit.id) else {
+                continue;
+            };
+            let per: Vec<FitState> = printers
+                .iter()
+                .map(|(_, _, vol)| model_state(parts, vol))
+                .collect();
+            hit.fit = summary(&per);
+        }
+        Ok(hits)
     }
 
     /// Number of models a search would return without a limit.
@@ -709,7 +741,25 @@ impl Engine {
     /// Model `id` with its present files (a missing model: the files it
     /// last had, and `missing_since` set); `None` when it was forgotten.
     pub async fn model(&self, id: ModelId) -> Result<Option<ModelDetail>> {
-        self.db.model_detail(id).await
+        let Some(mut detail) = self.db.model_detail(id).await? else {
+            return Ok(None);
+        };
+        let printers = self.db.fit_printers().await?;
+        let fits: Vec<Option<[f32; 3]>> = detail.parts.iter().map(|p| p.fit).collect();
+        detail.fit = printers
+            .iter()
+            .map(|(pid, name, vol)| (*pid, name.clone(), model_state(&fits, vol)))
+            .collect();
+        for part in &mut detail.parts {
+            if let Some(fit) = part.fit {
+                part.too_big_for = printers
+                    .iter()
+                    .filter(|(_, _, vol)| !part_fits(fit, vol))
+                    .map(|(_, name, _)| name.clone())
+                    .collect();
+            }
+        }
+        Ok(Some(detail))
     }
 
     /// Removes library `id` and everything Printdex knows about it. Files

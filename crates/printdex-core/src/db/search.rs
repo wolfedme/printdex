@@ -7,8 +7,9 @@ use sqlx::{QueryBuilder, Row, Sqlite};
 use crate::db::Db;
 use crate::db::numbers::{NumberQuery, parse_number_query};
 use crate::error::Result;
+use crate::fit::{EPSILON, FitState, Volume};
 use crate::grouping::ModelKind;
-use crate::ids::{CollectionId, LibraryId, ModelId};
+use crate::ids::{CollectionId, LibraryId, ModelId, PrinterId};
 use crate::model_data::{AttemptResult, LastPrint, Material, PrintSettings, Supports, name_key};
 use crate::sections::SectionKey;
 use crate::time::now_ms;
@@ -94,6 +95,9 @@ pub struct ModelHit {
     /// Its place in the print queue, from 1 (next up); `None` when it
     /// isn't queued (or its entry is done).
     pub queue_place: Option<u32>,
+    /// How it fits the printers; `Unknown` until [`crate::Engine::hits_for`]
+    /// judges it.
+    pub fit: FitState,
 }
 
 /// One model of an ordered search result, without its card facts.
@@ -166,11 +170,18 @@ pub struct SearchFilter {
     /// either, any part's 3MF slicer material or path word) is one of
     /// these. Empty keeps every model.
     pub materials: Vec<Material>,
+    /// Keep models with at least one measured present part that fits one
+    /// of these printers' build volumes (fully fitting and partly fitting
+    /// models). The app passes the volumes; the db doesn't read printers.
+    pub fits_on: Vec<(PrinterId, Volume)>,
 }
 
 impl SearchFilter {
     pub fn is_empty(&self) -> bool {
-        self.formats.is_empty() && self.multi_part.is_none() && self.materials.is_empty()
+        self.formats.is_empty()
+            && self.multi_part.is_none()
+            && self.materials.is_empty()
+            && self.fits_on.is_empty()
     }
 }
 
@@ -409,6 +420,27 @@ fn push_from_where_with(
     }
     if let Some(multi) = filter.multi_part {
         q.push(" AND (m.part_count >= 2) = ").push_bind(multi);
+    }
+    if !filter.fits_on.is_empty() {
+        // A part measured for an older version of its file doesn't count.
+        q.push(" AND (");
+        for (i, (_, vol)) in filter.fits_on.iter().enumerate() {
+            if i > 0 {
+                q.push(" OR ");
+            }
+            let [a, b, c] = vol.sorted().map(|v| f64::from(v) + f64::from(EPSILON));
+            q.push(
+                "EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
+                 AND p.measured_fp IS p.fp_hash AND p.fit_a <= ",
+            )
+            .push_bind(a)
+            .push(" AND p.fit_b <= ")
+            .push_bind(b)
+            .push(" AND p.fit_c <= ")
+            .push_bind(c)
+            .push(")");
+        }
+        q.push(")");
     }
     if !filter.materials.is_empty() {
         // The recipe's (else latest print's) material decides; a model
@@ -649,6 +681,7 @@ fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
         queue_place: row
             .try_get::<Option<i64>, _>("queue_place")?
             .and_then(|n| u32::try_from(n).ok()),
+        fit: FitState::Unknown,
     })
 }
 

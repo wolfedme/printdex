@@ -5,7 +5,7 @@
 //! in every position, which allows any orientation of both.
 
 /// Slack for measuring noise, in mm.
-const EPSILON: f32 = 0.01;
+pub(crate) const EPSILON: f32 = 0.01;
 
 /// A printer's build volume in mm (X, Y, Z).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

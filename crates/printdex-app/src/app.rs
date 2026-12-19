@@ -3311,6 +3311,7 @@ pub(crate) mod tests {
             last_print: None,
             favourite: false,
             queue_place: None,
+            fit: printdex_core::FitState::Unknown,
         }
     }
 
@@ -4381,9 +4382,12 @@ pub(crate) mod tests {
                     dims: None,
                     triangles: None,
                     material: None,
+                    fit: None,
+                    too_big_for: vec![],
                 })
                 .collect(),
             assets: vec![],
+            fit: vec![],
         }
     }
 

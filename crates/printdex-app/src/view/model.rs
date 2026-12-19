@@ -1305,6 +1305,8 @@ mod tests {
             dims: None,
             triangles: None,
             material: None,
+            fit: None,
+            too_big_for: vec![],
         };
         use PrintableFormat::{Obj, Stl, ThreeMf};
         let parts = [

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use printdex_core::events::EngineEvent;
 use printdex_core::fs::{ChaosFs, Fs, RealFs};
 use printdex_core::{
-    ChangeMode, Engine, Grouping, Material, PrintableFormat, Scope, SearchFilter, SortOrder,
+    ChangeMode, Engine, Grouping, Material, PrintableFormat, Scope, SearchFilter, SortOrder, Volume,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
@@ -69,6 +69,22 @@ pub struct BenchReport {
     /// (0 when the idle phase was skipped).
     #[serde(default)]
     pub settle_ms: u64,
+    /// With `--fits`: the same blank search timed with and without a
+    /// "Fits on" filter (see [`FitsTimes`]).
+    #[serde(default)]
+    pub fits: Option<FitsTimes>,
+}
+
+/// Blank search times in ms, as the app runs it (ids plus the first page
+/// of cards), with and without a fits filter, flat and in folder sections.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FitsTimes {
+    pub flat_ms: u64,
+    pub flat_fits_ms: u64,
+    pub grouped_ms: u64,
+    pub grouped_fits_ms: u64,
+    /// Models the fits filter keeps.
+    pub kept: u64,
 }
 
 /// How to run the bench.
@@ -80,6 +96,9 @@ pub struct BenchOptions {
     pub chaos_latency: Duration,
     /// How long to measure idle CPU (0 skips it).
     pub idle: Duration,
+    /// Also time searches with a "Fits on" filter for this build volume,
+    /// after giving every part a synthetic fit size.
+    pub fits: Option<Volume>,
 }
 
 /// Results per search, like a UI result page.
@@ -213,6 +232,11 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
     app_search(&engine, &SearchFilter::default(), Grouping::Folder).await?;
     let grouped_ms = ms(t);
 
+    let fits = match opts.fits {
+        Some(vol) => Some(fits_times(&engine, data.path(), vol).await?),
+        None => None,
+    };
+
     let (idle_cpu_pct, settle_ms) = if opts.idle.is_zero() {
         (0.0, 0)
     } else {
@@ -240,6 +264,42 @@ pub async fn run(library: &Path, opts: &BenchOptions) -> anyhow::Result<BenchRep
         chip_ms,
         grouped_ms,
         settle_ms,
+        fits,
+    })
+}
+
+/// Gives every part a synthetic fit size (about half fit a 256 mm bed),
+/// then times blank searches with and without a fits filter for `vol`.
+async fn fits_times(engine: &Engine, data: &Path, vol: Volume) -> anyhow::Result<FitsTimes> {
+    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(data.join("printdex.db"));
+    let pool = sqlx::SqlitePool::connect_with(opts).await?;
+    sqlx::query(
+        "UPDATE parts SET fit_a = 20 + abs(random()) % 500,
+                fit_b = 10 + abs(random()) % 8 * 20, fit_c = 5 + abs(random()) % 8 * 10,
+                measured_fp = fp_hash",
+    )
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+    let on = SearchFilter {
+        fits_on: vec![(printdex_core::PrinterId::new(), vol)],
+        ..SearchFilter::default()
+    };
+    let none = SearchFilter::default();
+    let t = |filter: &SearchFilter, grouping| {
+        let filter = filter.clone();
+        async move {
+            let t = Instant::now();
+            app_search(engine, &filter, grouping).await?;
+            anyhow::Ok(ms(t))
+        }
+    };
+    Ok(FitsTimes {
+        flat_ms: t(&none, Grouping::Flat).await?,
+        flat_fits_ms: t(&on, Grouping::Flat).await?,
+        grouped_ms: t(&none, Grouping::Folder).await?,
+        grouped_fits_ms: t(&on, Grouping::Folder).await?,
+        kept: engine.count(&Scope::All, "", &on).await?,
     })
 }
 

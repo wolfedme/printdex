@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id as \"id!: PartId\", rel_path, format, size,\n                      CASE WHEN measured_fp IS fp_hash THEN dim_x END as \"dim_x?: f64\",\n                      CASE WHEN measured_fp IS fp_hash THEN dim_y END as \"dim_y?: f64\",\n                      CASE WHEN measured_fp IS fp_hash THEN dim_z END as \"dim_z?: f64\",\n                      CASE WHEN measured_fp IS fp_hash THEN triangles END as \"triangles?: i64\",\n                      file_material\n               FROM parts\n               WHERE model_id = ? AND (missing_since IS NULL OR ?) ORDER BY rel_path",
+  "query": "SELECT id as \"id!: PartId\", rel_path, format, size,\n                      CASE WHEN measured_fp IS fp_hash THEN dim_x END as \"dim_x?: f64\",\n                      CASE WHEN measured_fp IS fp_hash THEN dim_y END as \"dim_y?: f64\",\n                      CASE WHEN measured_fp IS fp_hash THEN dim_z END as \"dim_z?: f64\",\n                      CASE WHEN measured_fp IS fp_hash THEN triangles END as \"triangles?: i64\",\n                      file_material,\n                      CASE WHEN measured_fp IS fp_hash THEN fit_a END as \"fit_a?: f64\",\n                      CASE WHEN measured_fp IS fp_hash THEN fit_b END as \"fit_b?: f64\",\n                      CASE WHEN measured_fp IS fp_hash THEN fit_c END as \"fit_c?: f64\"\n               FROM parts\n               WHERE model_id = ? AND (missing_since IS NULL OR ?) ORDER BY rel_path",
   "describe": {
     "columns": [
       {
@@ -81,6 +81,24 @@
             "name": "file_material"
           }
         }
+      },
+      {
+        "name": "fit_a?: f64",
+        "ordinal": 9,
+        "type_info": "Float",
+        "origin": "Expression"
+      },
+      {
+        "name": "fit_b?: f64",
+        "ordinal": 10,
+        "type_info": "Float",
+        "origin": "Expression"
+      },
+      {
+        "name": "fit_c?: f64",
+        "ordinal": 11,
+        "type_info": "Float",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -95,8 +113,11 @@
       true,
       true,
       true,
+      true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "c3e20e411477136fe1afa55437ab664ba71a5eb658adab8545772ab8a0edeed2"
+  "hash": "73810fe08b87b87f333d3d3e5be2cc998e2a560548e2320effbe346891ad4302"
 }

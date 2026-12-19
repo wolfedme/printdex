@@ -324,6 +324,7 @@ mod tests {
             last_print: None,
             favourite: false,
             queue_place: None,
+            fit: printdex_core::FitState::Unknown,
         }
     }
 

@@ -68,7 +68,7 @@ pub use filament::{
 };
 pub use filament_api::PrefillRow;
 pub use file_ops::{CAN_RESTORE, OpKind, OpState, OpSummary};
-pub use fit::{FitState, Volume, model_state, part_fits};
+pub use fit::{FitState, Volume, model_state, part_fits, summary};
 pub use grouping::ModelKind;
 pub use ids::{
     AssetId, AttemptId, CollectionId, DoneId, FilamentId, JobId, LibraryId, ModelId, PartId,
