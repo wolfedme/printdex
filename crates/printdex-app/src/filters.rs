@@ -130,6 +130,78 @@ pub fn to_filter(chips: &[Chip], printers: &[Printer]) -> SearchFilter {
     filter
 }
 
+/// Least time between two counts of the models still to measure.
+pub const COUNT_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What to do with a request to count the unmeasured models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountPlan {
+    /// Nothing to count.
+    Skip,
+    /// Count now.
+    Now,
+    /// Count after this long (the trailing call, so the last value lands).
+    Later(std::time::Duration),
+    /// A trailing count is already waiting.
+    Queued,
+}
+
+/// Debounces the count of unmeasured models to once per [`COUNT_EVERY`],
+/// with a trailing call, and tells stale answers from current ones.
+#[derive(Debug, Default)]
+pub struct CountGate {
+    last: Option<std::time::Instant>,
+    waiting: bool,
+    generation: u64,
+}
+
+impl CountGate {
+    /// A `Measured` event: nothing to do when it names no models or no
+    /// fits chip is active.
+    pub fn on_measured(
+        &mut self,
+        now: std::time::Instant,
+        no_models: bool,
+        fits_active: bool,
+    ) -> CountPlan {
+        if no_models || !fits_active {
+            return CountPlan::Skip;
+        }
+        self.request(now)
+    }
+
+    /// A request to count, kept to one run per [`COUNT_EVERY`].
+    pub fn request(&mut self, now: std::time::Instant) -> CountPlan {
+        if self.waiting {
+            return CountPlan::Queued;
+        }
+        match self.last {
+            Some(t) if now.duration_since(t) < COUNT_EVERY => {
+                self.waiting = true;
+                CountPlan::Later(COUNT_EVERY - now.duration_since(t))
+            }
+            _ => CountPlan::Now,
+        }
+    }
+
+    /// The trailing wait is over.
+    pub fn due(&mut self) {
+        self.waiting = false;
+    }
+
+    /// A count starts: its generation, to check its answer against.
+    pub fn start(&mut self, now: std::time::Instant) -> u64 {
+        self.last = Some(now);
+        self.generation += 1;
+        self.generation
+    }
+
+    /// Whether the answer of count `generation` is the latest asked for.
+    pub fn is_current(&self, generation: u64) -> bool {
+        generation == self.generation
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +289,33 @@ mod tests {
             fits_menu(&[a.clone(), b.clone()]),
             vec![Chip::FitsOn(a.id), Chip::FitsOn(b.id)]
         );
+    }
+
+    #[test]
+    fn count_gate_skips_empty_and_debounces() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut g = CountGate::default();
+        // No models, or no fits chip: nothing to count.
+        assert_eq!(g.on_measured(t0, true, true), CountPlan::Skip);
+        assert_eq!(g.on_measured(t0, false, false), CountPlan::Skip);
+        // The first runs at once.
+        assert_eq!(g.on_measured(t0, false, true), CountPlan::Now);
+        let first = g.start(t0);
+        // Within the window one trailing call is queued, once.
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            g.on_measured(t1, false, true),
+            CountPlan::Later(Duration::from_secs(8))
+        );
+        assert_eq!(g.on_measured(t1, false, true), CountPlan::Queued);
+        g.due();
+        let second = g.start(t0 + COUNT_EVERY);
+        // The older answer is discarded.
+        assert!(!g.is_current(first));
+        assert!(g.is_current(second));
+        // After the window it runs at once again.
+        let t2 = t0 + COUNT_EVERY * 2;
+        assert_eq!(g.on_measured(t2, false, true), CountPlan::Now);
     }
 }

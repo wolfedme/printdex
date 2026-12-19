@@ -228,26 +228,26 @@ impl SearchState {
         out
     }
 
-    /// Forgets the cards of models `ids` (their facts changed, such as the
-    /// size just measured) and marks the pages holding them unread, so the
-    /// next [`SearchState::want`] reads them again.
+    /// Marks the pages holding models `ids` (their facts changed, such as
+    /// the size just measured) unread, so the next [`SearchState::want`]
+    /// reads them again. The old cards stay shown until the new ones land.
     pub fn drop_cards(&mut self, ids: &[ModelId]) {
         let ids: HashSet<ModelId> = ids.iter().copied().collect();
         if ids.is_empty() || self.cards.is_empty() {
             return;
         }
+        // Only pages read or being read can hold a card.
         let stale: Vec<usize> = self
-            .refs
+            .fresh
             .iter()
-            .enumerate()
-            .filter(|(_, r)| ids.contains(&r.id) && self.cards.contains_key(&r.id))
-            .map(|(i, _)| i / PAGE)
+            .chain(self.pending.iter())
+            .copied()
+            .filter(|&p| self.page_ids(p).any(|id| ids.contains(&id)))
             .collect();
         for page in stale {
             self.fresh.remove(&page);
             self.pending.remove(&page);
         }
-        self.cards.retain(|id, _| !ids.contains(id));
     }
 
     /// Number of matches.
@@ -531,7 +531,8 @@ mod tests {
         assert!(s.want(0..10).is_empty());
         // Page 0 and its neighbour are fresh; a card of page 0 changes.
         s.drop_cards(&[ids[5]]);
-        assert!(s.card_of(ids[5]).is_none());
+        // The old card stays shown while the page is read again.
+        assert!(s.card_of(ids[5]).is_some());
         assert!(s.card_of(ids[6]).is_some());
         let pages: Vec<usize> = s.want(0..10).iter().map(|w| w.page).collect();
         assert_eq!(pages, [0]);

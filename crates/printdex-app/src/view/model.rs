@@ -129,18 +129,21 @@ fn fit_line(fit: &[(printdex_core::PrinterId, String, FitState)]) -> Option<Stri
         (FitState::Partly, "model-fit-partly"),
         (FitState::TooBig, "model-fit-too-big"),
     ] {
+        // The group that leads the line starts a sentence.
+        let key = if segments.is_empty() {
+            format!("{key}-lead")
+        } else {
+            key.to_owned()
+        };
         let names = names(state);
         if !names.is_empty() {
-            segments.push(t_args(key, &[("names", Arg::str(names.join(", ")))]));
+            segments.push(t_args(&key, &[("names", Arg::str(names.join(", ")))]));
         }
     }
     if segments.is_empty() {
         return None;
     }
-    let line = segments.join(&t("model-fit-sep"));
-    let mut chars = line.chars();
-    let first = chars.next()?;
-    Some(first.to_uppercase().chain(chars).collect())
+    Some(segments.join(&t("model-fit-sep")))
 }
 
 /// "Too big for MK4, Mini" for a part, when some printer can't take it.
@@ -1403,7 +1406,7 @@ mod tests {
             fit_line(&mixed).as_deref(),
             Some("Fits MK4, Ender · partly fits Mini · too big for Voron")
         );
-        // The first group leads, capitalised.
+        // The first group leads with its own capitalised key.
         let two = [
             row("Mini", FitState::Partly),
             row("Voron", FitState::TooBig),
