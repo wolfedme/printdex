@@ -381,3 +381,26 @@ async fn prefill_matches_colour() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn first_success_takes_single_spool_filament() {
+    let (_d, e, m) = fx().await;
+    let f = e.save_filament(&petg()).await.unwrap();
+    let s = e.add_spools(f, 1).await.unwrap()[0].id;
+    let a = e
+        .log_attempt(
+            m,
+            &print(
+                T0,
+                vec![SpoolUse {
+                    spool: s,
+                    grams: 12,
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(e.recipe_from_first_success(a).await.unwrap());
+    let r: Recipe = e.model_data(m).await.unwrap().unwrap().recipe.unwrap();
+    assert_eq!(r.filament, Some(f));
+}

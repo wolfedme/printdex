@@ -386,6 +386,9 @@ recipe-whole-model = Whole model
 recipe-parts-caption = Pick a part to give it settings that differ from the rest.
 recipe-part-caption = Only what differs for { $part }. Empty fields use the whole model's value.
 recipe-part-clear = Same as whole model
+recipe-suggest-from = from { $file }
+recipe-suggest-body = Read from the newest sliced file. Keep it as the recipe, or write your own.
+recipe-suggest-use = Use as recipe
 log-title = Print log
 log-count = { $count ->
     [one] { $n } attempt
@@ -1039,6 +1042,9 @@ form-sliced-file = Sliced file
 form-sliced-plate = Plate
 form-sliced-choose = Choose file…
 form-sliced-none = None (use recipe)
+recipe-fill-from = Fill from sliced file
+recipe-fill-none = None
+recipe-fill-caption = Fills only the empty fields below. Nothing you typed is replaced.
 form-sliced-pick-title = Choose a sliced file
 form-sliced-filter = Sliced files
 form-sliced-from = from { $slicer }
@@ -1139,6 +1145,8 @@ queue-pane-whole = Whole model
 queue-pane-note = Note
 queue-pane-edit = Edit
 log-queue-line = Takes one off the queue ({ $left } of { $wanted } left)
+log-recipe-tick = Save as recipe
+log-recipe-tick-caption = This model has no recipe yet. These settings become it.
 log-queue-only-success = Only a successful print counts.
 
 ## Print queue: the page

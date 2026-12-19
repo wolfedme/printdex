@@ -17,7 +17,9 @@ use crate::app::{App, Message};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
 use crate::log_form::{Field, FormMode, LogForm, REQUIRABLE, format_duration};
-use crate::prints::{Input, Pr, SHOWN_ATTEMPTS, has_error, note_input_id, printer_input_id};
+use crate::prints::{
+    Input, Pr, SHOWN_ATTEMPTS, Suggestion, has_error, note_input_id, printer_input_id,
+};
 use crate::theme::{self, Palette};
 
 const PHOTO: f32 = 56.0;
@@ -185,7 +187,16 @@ fn pane<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Element<'a,
 }
 
 /// The recipe card at the top of the side column.
-pub fn recipe_card<'a>(p: Palette, data: &'a ModelData) -> Element<'a, Message> {
+pub fn recipe_card<'a>(
+    p: Palette,
+    data: &'a ModelData,
+    suggestion: Option<&'a Suggestion>,
+) -> Element<'a, Message> {
+    if let Some(s) = suggestion
+        && data.recipe.as_ref().is_none_or(|r| r.settings.is_empty())
+    {
+        return suggestion_card(p, data, s);
+    }
     let Some(r) = &data.recipe else {
         return pane(
             p,
@@ -225,6 +236,58 @@ pub fn recipe_card<'a>(p: Palette, data: &'a ModelData) -> Element<'a, Message> 
     ));
 
     let rows = recipe_rows(&r.settings);
+    let grid = settings_grid(p, &rows);
+    let mut col = column![head].spacing(theme::S5);
+    if !rows.is_empty() {
+        col = col.push(grid);
+    }
+    recipe_extras(p, r, col)
+}
+
+/// The recipe card while the recipe has no settings but a sliced file
+/// does: its settings, where they come from, and one click to keep them
+/// (recipe autofill spec, goal 1). Nothing is saved until then.
+fn suggestion_card<'a>(p: Palette, data: &'a ModelData, s: &'a Suggestion) -> Element<'a, Message> {
+    let caption = t_args("recipe-suggest-from", &[("file", Arg::str(s.file.clone()))]);
+    let rows = recipe_rows(&s.settings);
+    let col = column![
+        section_head(p, Icon::Notes, t("recipe-title"), Some(caption)),
+        text(t("recipe-suggest-body"))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_2),
+        settings_grid(p, &rows),
+        row![
+            button(
+                row![
+                    icons::icon(Icon::Check, theme::ICON, p.t.on_primary),
+                    text(t("recipe-suggest-use")).size(theme::SIZE_BODY),
+                ]
+                .spacing(theme::ICON_GAP)
+                .align_y(Alignment::Center),
+            )
+            .height(theme::CONTROL_HEIGHT)
+            .padding([8.0, theme::S5])
+            .style(move |_, status| p.button_primary(status))
+            .on_press(pr(Pr::UseSuggestion)),
+            widgets::icon_button(
+                p,
+                Icon::Rename,
+                t("recipe-write"),
+                Palette::button_secondary,
+                Some(pr(Pr::OpenRecipe)),
+            ),
+        ]
+        .spacing(theme::S3),
+    ]
+    .spacing(theme::S5);
+    match &data.recipe {
+        Some(r) => recipe_extras(p, r, col),
+        None => pane(p, col),
+    }
+}
+
+/// Recipe settings in rows of three: label over value.
+fn settings_grid<'a>(p: Palette, rows: &[(String, String, bool)]) -> Element<'a, Message> {
     let mut grid = column![].spacing(theme::S4);
     for chunk in rows.chunks(3) {
         let mut line = row![].spacing(theme::S4);
@@ -250,10 +313,16 @@ pub fn recipe_card<'a>(p: Palette, data: &'a ModelData) -> Element<'a, Message> 
         }
         grid = grid.push(line);
     }
-    let mut col = column![head].spacing(theme::S5);
-    if !rows.is_empty() {
-        col = col.push(grid);
-    }
+    grid.into()
+}
+
+/// The rest of a recipe card under its settings: required fields, notes
+/// and part settings.
+fn recipe_extras<'a>(
+    p: Palette,
+    r: &'a printdex_core::Recipe,
+    mut col: iced::widget::Column<'a, Message>,
+) -> Element<'a, Message> {
     if !r.required.is_empty() {
         let names: Vec<String> = REQUIRABLE
             .iter()
@@ -744,7 +813,16 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
     } else {
         Vec::new()
     };
-    let mark = |field: Field| slicer_mark(p, f, field, &hints);
+    // While a part is shown, the fields are the part's: a sliced file
+    // only ever filled the whole model's.
+    let whole = !(is_recipe && f.scope.is_some());
+    let mark = |field: Field| {
+        if whole {
+            slicer_mark(p, f, field, &hints)
+        } else {
+            None
+        }
+    };
 
     if is_log && !f.sliced.is_empty() {
         body = body.push(sliced_row(p, f));
@@ -752,6 +830,9 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
 
     if is_recipe && f.has_part_choice() {
         body = body.push(part_picker(p, f));
+    }
+    if is_recipe && whole && !f.sliced.is_empty() {
+        body = body.push(sliced_row(p, f));
     }
 
     if !is_recipe {
@@ -839,6 +920,9 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         );
         if let Some(line) = f.queue {
             body = body.push(queue_line(p, f, line));
+        }
+        if f.recipe_tick_shown() {
+            body = body.push(recipe_tick(p, f));
         }
         if f.prefilled && !f.settings_folded() {
             let note = if f.from_slicer.is_empty() {
@@ -1590,7 +1674,8 @@ enum SlicedPick {
     /// A file, with its label ("Benchy.gcode.3mf · 2 days ago").
     File(SourcePath, String),
     Choose,
-    Off,
+    /// No file: "None (use recipe)" in a log, "None" in the recipe editor.
+    Off(bool),
 }
 
 impl std::fmt::Display for SlicedPick {
@@ -1598,7 +1683,8 @@ impl std::fmt::Display for SlicedPick {
         match self {
             SlicedPick::File(_, label) => out.write_str(label),
             SlicedPick::Choose => out.write_str(&t("form-sliced-choose")),
-            SlicedPick::Off => out.write_str(&t("form-sliced-none")),
+            SlicedPick::Off(false) => out.write_str(&t("form-sliced-none")),
+            SlicedPick::Off(true) => out.write_str(&t("recipe-fill-none")),
         }
     }
 }
@@ -1634,6 +1720,7 @@ fn shorten_middle(name: &str, max: usize) -> String {
 /// the settings, time and grams come from, and what it says.
 fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
     let now = crate::format::now_ms();
+    let in_recipe = f.mode == FormMode::Recipe;
     let mut picks: Vec<SlicedPick> = f
         .sliced
         .iter()
@@ -1656,17 +1743,17 @@ fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
             .iter()
             .find(|x| matches!(x, SlicedPick::File(path, _) if *path == c.source))
             .cloned(),
-        None => Some(SlicedPick::Off),
+        None => Some(SlicedPick::Off(in_recipe)),
     };
     picks.push(SlicedPick::Choose);
-    picks.push(SlicedPick::Off);
+    picks.push(SlicedPick::Off(in_recipe));
     let file_pick = pick_list(picks, selected, |x| match x {
         SlicedPick::File(source, _) => pr(Pr::PickSliced(Some(SlicedChoice {
             source,
             plate: None,
         }))),
         SlicedPick::Choose => pr(Pr::ChooseSlicedFile),
-        SlicedPick::Off => pr(Pr::PickSliced(None)),
+        SlicedPick::Off(_) => pr(Pr::PickSliced(None)),
     })
     .width(Length::Fill)
     .text_size(theme::SIZE_BODY)
@@ -1675,9 +1762,13 @@ fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
     .menu_style(move |_| p.pick_menu());
     let mut line = row![
         column![
-            text(t("form-sliced-file"))
-                .size(theme::SIZE_DATA)
-                .color(p.n.ink_2),
+            text(t(if in_recipe {
+                "recipe-fill-from"
+            } else {
+                "form-sliced-file"
+            }))
+            .size(theme::SIZE_DATA)
+            .color(p.n.ink_2),
             file_pick,
         ]
         .spacing(theme::S1)
@@ -1732,13 +1823,20 @@ fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
         if let Some(c) = caption {
             col = col.push(text(c).size(theme::SIZE_CAPTION).color(p.n.ink_3));
         }
-        if let Some(at) = f.sliced_stale() {
+        if !in_recipe && let Some(at) = f.sliced_stale() {
             col = col.push(note_line(
                 Icon::Recent,
                 p.n.ink_2,
                 t_args("form-sliced-stale", &[("date", Arg::str(date(at)))]),
             ));
         }
+    }
+    if in_recipe && f.choice.is_none() {
+        col = col.push(
+            text(t("recipe-fill-caption"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        );
     }
     col.into()
 }
@@ -1848,6 +1946,32 @@ fn queue_line<'a>(p: Palette, f: &LogForm, line: printdex_core::QueueLine) -> El
         );
     }
     col.into()
+}
+
+/// "Save as recipe" in a new log of a success, while the model's recipe
+/// has no settings (recipe autofill spec, goal 2).
+fn recipe_tick<'a>(p: Palette, f: &LogForm) -> Element<'a, Message> {
+    let switch = super::focus::toggler(f.save_recipe)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(|on| pr(Pr::SaveRecipeTick(on)));
+    column![
+        row![
+            icons::icon(Icon::Notes, theme::ICON_DENSE, p.n.ink_2),
+            text(t("log-recipe-tick"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink)
+                .width(Length::Fill),
+            switch,
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+        text(t("log-recipe-tick-caption"))
+            .size(theme::SIZE_DATA)
+            .color(p.n.ink_3),
+    ]
+    .spacing(theme::S1)
+    .into()
 }
 
 #[cfg(test)]

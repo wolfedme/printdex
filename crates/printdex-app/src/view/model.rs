@@ -566,7 +566,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             if let Some(item) = app.page_entry() {
                 side = side.push(super::queue_popover::side_pane(p, item, SIDE_WIDTH));
             }
-            side.push(prints::recipe_card(p, data))
+            side.push(prints::recipe_card(p, data, app.prints.suggestion.as_ref()))
                 .push(prints::print_log(app, p, data))
                 .push(organize)
                 .push(details)

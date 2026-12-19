@@ -13,8 +13,8 @@ use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
 use crate::ids::{AttemptId, CollectionId, LibraryId, ModelId, PhotoId};
 use crate::model_data::{
-    Attempt, CollectionInfo, Material, ModelData, NewAttempt, PhotoRef, Recipe, RecipeNote,
-    TagCount,
+    Attempt, AttemptResult, CollectionInfo, Material, ModelData, NewAttempt, PhotoRef, Recipe,
+    RecipeNote, TagCount,
 };
 
 /// Most models a bulk edit writes in one transaction.
@@ -362,6 +362,40 @@ impl Engine {
             recipe.settings = attempt.settings;
             recipe.from_attempt = Some(id);
             self.set_recipe(model, Some(&recipe)).await
+        })
+        .await
+    }
+
+    /// Makes a successful attempt the model's recipe when the recipe has
+    /// no settings yet ("Save as recipe" ticked in Log a print). Notes,
+    /// required fields and part settings already there stay. When the
+    /// recipe names no filament and the print used exactly one spool, that
+    /// spool's filament becomes the recipe's. Returns whether it saved:
+    /// a failed print or a recipe with settings changes nothing.
+    pub async fn recipe_from_first_success(&self, id: AttemptId) -> Result<bool> {
+        self.user_write(async {
+            let (model, attempt) = self.db.attempt(id).await?;
+            if attempt.result != AttemptResult::Success {
+                return Ok(false);
+            }
+            let mut recipe = self
+                .db
+                .model_data(model)
+                .await?
+                .and_then(|d| d.recipe)
+                .unwrap_or_default();
+            if !recipe.settings.is_empty() {
+                return Ok(false);
+            }
+            recipe.settings = attempt.settings;
+            recipe.from_attempt = Some(id);
+            if recipe.filament.is_none()
+                && let [one] = attempt.spools.as_slice()
+            {
+                recipe.filament = Some(self.db.spool(one.spool).await?.filament);
+            }
+            self.set_recipe(model, Some(&recipe)).await?;
+            Ok(true)
         })
         .await
     }
