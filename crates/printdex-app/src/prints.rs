@@ -314,6 +314,8 @@ pub enum Pr {
     Suggested(u64, Option<Suggestion>),
     /// "Use as recipe" on the empty recipe card.
     UseSuggestion,
+    /// The "Save as recipe" tick in Log a print.
+    SaveRecipeTick(bool),
 }
 
 impl From<Pr> for Message {
@@ -812,6 +814,12 @@ impl App {
                 }
                 Task::none()
             }
+            Pr::SaveRecipeTick(on) => {
+                if let Some(f) = &mut self.prints.form {
+                    f.save_recipe = on;
+                }
+                Task::none()
+            }
             Pr::UseSuggestion => {
                 let Some(s) = self.prints.suggestion.clone() else {
                     return Task::none();
@@ -1246,9 +1254,13 @@ impl App {
                 Ok(new) => {
                     let earlier = data.map_or(&[][..], |d| d.attempts.as_slice());
                     let toast = saved_toast(earlier, new.result, !new.notes.trim().is_empty());
+                    let as_recipe = form.saves_recipe();
                     Task::perform(
                         async move {
                             let a = engine.log_attempt(id, &new).await?;
+                            if as_recipe {
+                                engine.recipe_from_first_success(a).await?;
+                            }
                             for p in photos {
                                 engine.add_photo(a, &p).await?;
                             }

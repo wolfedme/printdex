@@ -201,6 +201,11 @@ pub struct LogForm {
     base_printer: String,
     /// Whether the recipe filled the settings, apart from a sliced file.
     recipe_prefilled: bool,
+    /// Log: the model's recipe has no settings yet, so a success can
+    /// become it (recipe autofill spec, goal 2).
+    pub offer_recipe: bool,
+    /// Log: "Save as recipe" is ticked (on until the user unticks it).
+    pub save_recipe: bool,
 }
 
 /// `0.2` → `"0.20"` for layer heights, `"0.4"` for nozzles: short and exact.
@@ -430,6 +435,8 @@ impl LogForm {
             parts_from_slicer: false,
             base_printer: String::new(),
             recipe_prefilled: false,
+            offer_recipe: false,
+            save_recipe: true,
         }
     }
 
@@ -502,7 +509,21 @@ impl LogForm {
         }
         f.base_printer = f.printer.clone();
         f.recipe_prefilled = f.prefilled;
+        f.offer_recipe = recipe.is_none_or(|r| r.settings.is_empty());
         f
+    }
+
+    /// Whether the "Save as recipe" tick shows: a new log of a success,
+    /// for a model whose recipe has no settings yet.
+    pub fn recipe_tick_shown(&self) -> bool {
+        self.mode == FormMode::Log
+            && self.offer_recipe
+            && self.outcome == Some(AttemptResult::Success)
+    }
+
+    /// Whether saving this log also makes it the recipe.
+    pub fn saves_recipe(&self) -> bool {
+        self.recipe_tick_shown() && self.save_recipe
     }
 
     /// Whether the user put something into a new log that closing would
@@ -1869,6 +1890,38 @@ mod tests {
         let mut r = LogForm::recipe(Some(&recipe()), &[]);
         r.apply_sliced(&sliced(), Some(&recipe()), None);
         assert_eq!(r.bed, "85");
+    }
+
+    #[test]
+    fn recipe_tick_only_for_success_without_recipe() {
+        let mut f = LogForm::log(None, None);
+        assert!(!f.recipe_tick_shown(), "no outcome picked yet");
+        f.set_outcome(AttemptResult::Success);
+        assert!(f.recipe_tick_shown() && f.saves_recipe());
+        f.save_recipe = false;
+        assert!(!f.saves_recipe());
+        f.save_recipe = true;
+        f.set_outcome(AttemptResult::Failed);
+        assert!(!f.recipe_tick_shown() && !f.saves_recipe());
+        // A recipe with settings already: no tick.
+        let mut g = LogForm::log(Some(&recipe()), None);
+        g.set_outcome(AttemptResult::Success);
+        assert!(!g.recipe_tick_shown());
+        // Notes only: still offered.
+        let notes = Recipe {
+            notes: vec![RecipeNote {
+                material: None,
+                text: "Brim".into(),
+            }],
+            ..Recipe::default()
+        };
+        let mut h = LogForm::log(Some(&notes), None);
+        h.set_outcome(AttemptResult::Success);
+        assert!(h.recipe_tick_shown());
+        // Edits never offer it.
+        let mut e = LogForm::recipe(None, &[]);
+        e.outcome = Some(AttemptResult::Success);
+        assert!(!e.recipe_tick_shown());
     }
 
     #[test]

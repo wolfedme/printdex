@@ -904,6 +904,9 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         if let Some(line) = f.queue {
             body = body.push(queue_line(p, f, line));
         }
+        if f.recipe_tick_shown() {
+            body = body.push(recipe_tick(p, f));
+        }
         if f.prefilled && !f.settings_folded() {
             let note = if f.from_slicer.is_empty() {
                 t("form-prefilled")
@@ -1912,6 +1915,32 @@ fn queue_line<'a>(p: Palette, f: &LogForm, line: printdex_core::QueueLine) -> El
         );
     }
     col.into()
+}
+
+/// "Save as recipe" in a new log of a success, while the model's recipe
+/// has no settings (recipe autofill spec, goal 2).
+fn recipe_tick<'a>(p: Palette, f: &LogForm) -> Element<'a, Message> {
+    let switch = super::focus::toggler(f.save_recipe)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(|on| pr(Pr::SaveRecipeTick(on)));
+    column![
+        row![
+            icons::icon(Icon::Notes, theme::ICON_DENSE, p.n.ink_2),
+            text(t("log-recipe-tick"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink)
+                .width(Length::Fill),
+            switch,
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+        text(t("log-recipe-tick-caption"))
+            .size(theme::SIZE_DATA)
+            .color(p.n.ink_3),
+    ]
+    .spacing(theme::S1)
+    .into()
 }
 
 #[cfg(test)]

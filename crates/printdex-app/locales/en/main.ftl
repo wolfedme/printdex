@@ -1142,6 +1142,8 @@ queue-pane-whole = Whole model
 queue-pane-note = Note
 queue-pane-edit = Edit
 log-queue-line = Takes one off the queue ({ $left } of { $wanted } left)
+log-recipe-tick = Save as recipe
+log-recipe-tick-caption = This model has no recipe yet. These settings become it.
 log-queue-only-success = Only a successful print counts.
 
 ## Print queue: the page
