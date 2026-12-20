@@ -1,6 +1,6 @@
 # Printdex AI print advice: design
 
-Status: for Max's review (thread "Recommend print settings with AI", 2026-12-20). Issue: see PR.
+Status: for Max's review (thread "Recommend print settings with AI", 2026-12-20). Issue #309.
 
 ## Intent
 
