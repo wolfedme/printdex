@@ -4,7 +4,7 @@ use super::focus::button;
 use iced::widget::{Space, column, container, image, row, scrollable, stack, text};
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 use printdex_core::{
-    AssetInfo, Detail, ModelDetail, ModelKind, PartInfo, PrintableFormat, ThumbFailure,
+    AssetInfo, Detail, FitState, ModelDetail, ModelKind, PartInfo, PrintableFormat, ThumbFailure,
     ThumbTarget, format_number,
 };
 
@@ -44,6 +44,8 @@ const HEADER_BASE: f32 = 2.0 * theme::S5 + 24.0 + theme::S3 + theme::CONTROL_HEI
 const CHIP_ROW: f32 = theme::S3 + 26.0;
 /// The caption under the well, with its gap.
 const CAPTION_ROW: f32 = theme::S4 + 18.0;
+/// The fit line under the caption, with its gap.
+const FIT_ROW: f32 = theme::S4 + 18.0;
 /// Side gutter of the header, body and status bar; the same as the
 /// library's toolbar and grid, so content keeps its left edge.
 const GUTTER: f32 = theme::S7;
@@ -107,6 +109,52 @@ fn mm(v: f32) -> String {
     } else {
         format!("{v:.0}")
     }
+}
+
+/// "Fits MK4, Ender · partly fits Mini · too big for Voron", or "Fits all
+/// your printers"; `None` when no printer has a verdict.
+fn fit_line(fit: &[(printdex_core::PrinterId, String, FitState)]) -> Option<String> {
+    let names = |state: FitState| -> Vec<&str> {
+        fit.iter()
+            .filter(|(_, _, s)| *s == state)
+            .map(|(_, n, _)| n.as_str())
+            .collect()
+    };
+    if !fit.is_empty() && fit.iter().all(|(_, _, s)| *s == FitState::Fits) {
+        return Some(t("model-fit-all"));
+    }
+    let mut segments = Vec::new();
+    for (state, key) in [
+        (FitState::Fits, "model-fit-fits"),
+        (FitState::Partly, "model-fit-partly"),
+        (FitState::TooBig, "model-fit-too-big"),
+    ] {
+        // The group that leads the line starts a sentence.
+        let key = if segments.is_empty() {
+            format!("{key}-lead")
+        } else {
+            key.to_owned()
+        };
+        let names = names(state);
+        if !names.is_empty() {
+            segments.push(t_args(&key, &[("names", Arg::str(names.join(", ")))]));
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join(&t("model-fit-sep")))
+}
+
+/// "Too big for MK4, Mini" for a part, when some printer can't take it.
+/// Only with several parts: a lone part's verdict is the model's fit line.
+fn part_note(pt: &PartInfo, several_parts: bool) -> Option<String> {
+    (several_parts && !pt.too_big_for.is_empty()).then(|| {
+        t_args(
+            "model-part-too-big",
+            &[("names", Arg::str(pt.too_big_for.join(", ")))],
+        )
+    })
 }
 
 /// The material a part's preview is drawn in, so its well matches it:
@@ -413,7 +461,12 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     } else {
         0.0
     };
-    let lay = layout(app.window, title_bar + HEADER_BASE + CHIP_ROW);
+    let fit_row = if fit_line(&d.fit).is_some() {
+        FIT_ROW
+    } else {
+        0.0
+    };
+    let lay = layout(app.window, title_bar + HEADER_BASE + CHIP_ROW + fit_row);
 
     // Main column: preview, parts, other files.
     let caption = current.map_or_else(String::new, |pt| {
@@ -452,8 +505,10 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                 &[("shown", Arg::str(group(l.mesh.triangles() as u64)))],
             ));
         }
+        parts.extend(part_note(pt, d.parts.len() > 1));
         parts.join(" · ")
     });
+    let fit_text = fit_line(&d.fit);
     let picture_w = (lay.main_width - 2.0 * theme::S5 - 2.0 * theme::S9).max(1.0);
     let (well, three_d) = match current {
         Some(pt) => preview_well(app, p, pt, picture_w, lay.preview_height),
@@ -492,18 +547,25 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     if let Some(pills) = format_pills(p, &d.parts, &groups, part) {
         caption_row = caption_row.push(pills);
     }
-    let preview = container(
-        column![
-            container(well)
-                .height(lay.preview_height)
-                .width(Length::Fill)
-                .style(move |_| p.material_well(tray)),
-            caption_row,
-        ]
-        .spacing(theme::S4),
-    )
-    .padding(theme::S5)
-    .style(move |_| p.pane(false, false));
+    let mut preview_col = column![
+        container(well)
+            .height(lay.preview_height)
+            .width(Length::Fill)
+            .style(move |_| p.material_well(tray)),
+        caption_row,
+    ]
+    .spacing(theme::S4);
+    if let Some(line) = fit_text {
+        preview_col = preview_col.push(
+            text(line)
+                .size(theme::SIZE_DATA)
+                .font(theme::FONT_DATA)
+                .color(p.n.ink_2),
+        );
+    }
+    let preview = container(preview_col)
+        .padding(theme::S5)
+        .style(move |_| p.pane(false, false));
 
     // Notes and the model's other files, side by side when there's room.
     let notes = organize::notes(&app.org, p, d.id, super::sync::notes_device(app, d.id));
@@ -734,7 +796,10 @@ fn part_strip<'a>(
         let Some(pt) = parts.get(shown) else { continue };
         let selected = app.motion.part(shown, current);
         let tray = part_material(app, pt);
-        let name = file_name(&pt.rel_path).to_owned();
+        let name = match part_note(pt, parts.len() > 1) {
+            Some(note) => format!("{}\n{note}", file_name(&pt.rel_path)),
+            None => file_name(&pt.rel_path).to_owned(),
+        };
         let thumb = button(
             container(preview::preview(
                 app,
@@ -1305,6 +1370,8 @@ mod tests {
             dims: None,
             triangles: None,
             material: None,
+            fit: None,
+            too_big_for: vec![],
         };
         use PrintableFormat::{Obj, Stl, ThreeMf};
         let parts = [
@@ -1316,6 +1383,65 @@ mod tests {
         ];
         // The 3MF leads; another folder is another part.
         assert_eq!(part_groups(&parts), [vec![2, 1, 0], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn model_fit_line_text() {
+        use printdex_core::PrinterId;
+        let row = |n: &str, s| (PrinterId::new(), n.to_owned(), s);
+        // Nothing judged, or no printers: hidden.
+        assert_eq!(fit_line(&[]), None);
+        assert_eq!(fit_line(&[row("MK4", FitState::Unknown)]), None);
+        // Every printer takes it.
+        let all = [row("MK4", FitState::Fits), row("Mini", FitState::Fits)];
+        assert_eq!(fit_line(&all).as_deref(), Some("Fits all your printers"));
+        // All three groups, in order, unknown ones left out.
+        let mixed = [
+            row("MK4", FitState::Fits),
+            row("Ender", FitState::Fits),
+            row("Mini", FitState::Partly),
+            row("Voron", FitState::TooBig),
+            row("Old", FitState::Unknown),
+        ];
+        assert_eq!(
+            fit_line(&mixed).as_deref(),
+            Some("Fits MK4, Ender · partly fits Mini · too big for Voron")
+        );
+        // The first group leads with its own capitalised key.
+        let two = [
+            row("Mini", FitState::Partly),
+            row("Voron", FitState::TooBig),
+        ];
+        assert_eq!(
+            fit_line(&two).as_deref(),
+            Some("Partly fits Mini · too big for Voron")
+        );
+        // One that fits and an unknown one is not "all".
+        let some = [row("MK4", FitState::Fits), row("Old", FitState::Unknown)];
+        assert_eq!(fit_line(&some).as_deref(), Some("Fits MK4"));
+    }
+
+    #[test]
+    fn part_note_names_printers_it_is_too_big_for() {
+        let mut pt = PartInfo {
+            id: printdex_core::PartId::new(),
+            rel_path: "a.stl".into(),
+            format: PrintableFormat::Stl,
+            size: 1,
+            dims: None,
+            triangles: None,
+            material: None,
+            fit: None,
+            too_big_for: vec![],
+        };
+        assert_eq!(part_note(&pt, true), None);
+        pt.too_big_for = vec!["MK4".into(), "Mini".into()];
+        assert_eq!(
+            part_note(&pt, true).as_deref(),
+            Some("Too big for MK4, Mini")
+        );
+        // A single-part model leaves it to the fit line.
+        assert_eq!(part_note(&pt, false), None);
     }
 
     fn asset(rel: &str, sliced: bool, mtime_ms: i64) -> AssetInfo {

@@ -13,8 +13,9 @@ use crate::db::{
 };
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
+use crate::fit::{FitState, model_state, part_fits, summary};
 use crate::fs::{Fs, RealFs};
-use crate::ids::{LibraryId, ModelId};
+use crate::ids::{LibraryId, ModelId, PrinterId};
 use crate::scan::{ScanSummary, SidecarCtx, scan_library, scan_subtrees};
 use crate::sidecar::SidecarWriter;
 use crate::thumbs::ThumbnailService;
@@ -308,8 +309,13 @@ impl Engine {
         };
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let disk_full = Arc::new(crate::disk_full::DiskFullNotice::new(events.clone()));
-        let thumbs =
-            ThumbnailService::start(db.clone(), events.clone(), cache_dir, disk_full.clone());
+        let thumbs = ThumbnailService::start(
+            db.clone(),
+            events.clone(),
+            cache_dir,
+            disk_full.clone(),
+            fs.clone(),
+        );
         let sidecars = SidecarWriter::start(
             db.clone(),
             install,
@@ -347,6 +353,9 @@ impl Engine {
             Err(e) => tracing::warn!(error = %e, "could not check interrupted file actions"),
         }
         engine.sweep_display_copies().await;
+        if let Err(e) = engine.db.fill_preset_volumes().await {
+            tracing::warn!(error = %e, "could not fill printer build volumes");
+        }
         let cutoff = crate::time::now_ms() - crate::queue::DONE_KEEP_MS;
         if let Err(e) = engine.db.purge_done_queue(cutoff).await {
             tracing::warn!(error = %e, "could not drop old finished queue entries");
@@ -436,6 +445,18 @@ impl Engine {
     /// The thumbnail queue.
     pub fn thumbnails(&self) -> &ThumbnailService {
         &self.thumbs
+    }
+
+    /// Switches measuring every part in the background on or off (the
+    /// Settings › Storage switch). Off when the engine opens: the app
+    /// calls this at boot with its setting.
+    pub fn set_background_measuring(&self, on: bool) {
+        self.thumbs.set_measuring(on);
+    }
+
+    /// Parts still waiting to be measured, offline libraries left out.
+    pub async fn measure_left(&self) -> Result<u64> {
+        self.thumbs.measure_left().await
     }
 
     /// Subscribes to engine events from now on.
@@ -562,6 +583,9 @@ impl Engine {
         subtrees: Option<Vec<String>>,
     ) -> Result<ScanSummary> {
         let _guard = self.claim(id)?;
+        // Measuring waits, so the scan reads files alone; it starts a new
+        // pass when the scan ends.
+        let _measuring = self.thumbs.pause_measuring();
         let lib = self.db.library(id).await?;
         let ctx = SidecarCtx {
             writer: &self.sidecars,
@@ -644,6 +668,7 @@ impl Engine {
 
     /// Searches models; see [`Db::search_models`].
     pub async fn search(&self, query: &str, limit: u32) -> Result<Vec<ModelHit>> {
+        self.thumbs.note_activity();
         self.db.search_models(query, limit).await
     }
 
@@ -656,6 +681,7 @@ impl Engine {
         sort: SortOrder,
         limit: u32,
     ) -> Result<Vec<ModelHit>> {
+        self.thumbs.note_activity();
         self.db
             .search_models_in(scope, query, filter, sort, limit)
             .await
@@ -671,6 +697,7 @@ impl Engine {
         grouping: Grouping,
         limit: u32,
     ) -> Result<Vec<ModelHit>> {
+        self.thumbs.note_activity();
         self.db
             .search_models_grouped(scope, query, filter, sort, grouping, limit)
             .await
@@ -687,6 +714,7 @@ impl Engine {
         sort: SortOrder,
         grouping: Grouping,
     ) -> Result<SearchRefs> {
+        self.thumbs.note_activity();
         self.db
             .search_refs(scope, query, filter, sort, grouping)
             .await
@@ -695,7 +723,40 @@ impl Engine {
     /// Card facts of models `ids`, in no set order; ids of forgotten
     /// models are left out.
     pub async fn hits(&self, ids: &[ModelId]) -> Result<Vec<ModelHit>> {
-        self.db.hits_by_id(ids).await
+        self.hits_for(ids, None).await
+    }
+
+    /// [`Engine::hits`] with each hit's `fit` judged against the printers
+    /// in `fits_scope` (`None`: every printer that counts: not archived,
+    /// with a build volume). With none of them, every fit is `Unknown`.
+    pub async fn hits_for(
+        &self,
+        ids: &[ModelId],
+        fits_scope: Option<&[PrinterId]>,
+    ) -> Result<Vec<ModelHit>> {
+        self.thumbs.note_activity();
+        let mut hits = self.db.hits_by_id(ids).await?;
+        let mut printers = self.db.fit_printers().await?;
+        if let Some(scope) = fits_scope {
+            printers.retain(|(id, ..)| scope.contains(id));
+        }
+        if printers.is_empty() {
+            return Ok(hits);
+        }
+        let ids: Vec<ModelId> = hits.iter().map(|h| h.id).collect();
+        let parts = self.db.part_fits(&ids).await?;
+        for hit in &mut hits {
+            let Some(parts) = parts.get(&hit.id) else {
+                continue;
+            };
+            let per: Vec<FitState> = printers
+                .iter()
+                .map(|(_, _, vol)| model_state(parts, vol))
+                .collect();
+            hit.fit = summary(&per);
+            hit.fit_largest = parts.iter().flatten().map(|f| f[0]).max_by(f32::total_cmp);
+        }
+        Ok(hits)
     }
 
     /// Number of models a search would return without a limit.
@@ -703,10 +764,39 @@ impl Engine {
         self.db.count_models(scope, query, filter).await
     }
 
+    /// How many models a search matches, whatever its `fits_on`, that still
+    /// have a part to measure (see [`Db::count_unmeasured`]).
+    pub async fn unmeasured_in(
+        &self,
+        scope: &Scope,
+        query: &str,
+        filter: &SearchFilter,
+    ) -> Result<u64> {
+        self.db.count_unmeasured(scope, query, filter).await
+    }
+
     /// Model `id` with its present files (a missing model: the files it
     /// last had, and `missing_since` set); `None` when it was forgotten.
     pub async fn model(&self, id: ModelId) -> Result<Option<ModelDetail>> {
-        self.db.model_detail(id).await
+        let Some(mut detail) = self.db.model_detail(id).await? else {
+            return Ok(None);
+        };
+        let printers = self.db.fit_printers().await?;
+        let fits: Vec<Option<[f32; 3]>> = detail.parts.iter().map(|p| p.fit).collect();
+        detail.fit = printers
+            .iter()
+            .map(|(pid, name, vol)| (*pid, name.clone(), model_state(&fits, vol)))
+            .collect();
+        for part in &mut detail.parts {
+            if let Some(fit) = part.fit {
+                part.too_big_for = printers
+                    .iter()
+                    .filter(|(_, _, vol)| !part_fits(fit, vol))
+                    .map(|(_, name, _)| name.clone())
+                    .collect();
+            }
+        }
+        Ok(Some(detail))
     }
 
     /// Removes library `id` and everything Printdex knows about it. Files

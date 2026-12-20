@@ -228,6 +228,28 @@ impl SearchState {
         out
     }
 
+    /// Marks the pages holding models `ids` (their facts changed, such as
+    /// the size just measured) unread, so the next [`SearchState::want`]
+    /// reads them again. The old cards stay shown until the new ones land.
+    pub fn drop_cards(&mut self, ids: &[ModelId]) {
+        let ids: HashSet<ModelId> = ids.iter().copied().collect();
+        if ids.is_empty() || self.cards.is_empty() {
+            return;
+        }
+        // Only pages read or being read can hold a card.
+        let stale: Vec<usize> = self
+            .fresh
+            .iter()
+            .chain(self.pending.iter())
+            .copied()
+            .filter(|&p| self.page_ids(p).any(|id| ids.contains(&id)))
+            .collect();
+        for page in stale {
+            self.fresh.remove(&page);
+            self.pending.remove(&page);
+        }
+    }
+
     /// Number of matches.
     pub fn len(&self) -> usize {
         self.refs.len()
@@ -302,29 +324,37 @@ impl Found {
     }
 }
 
+/// A bare card for tests.
+#[cfg(test)]
+pub fn test_hit(name: &str) -> ModelHit {
+    ModelHit {
+        id: ModelId::new(),
+        library_id: printdex_core::LibraryId::new(),
+        name: name.into(),
+        rel_path: name.into(),
+        kind: printdex_core::ModelKind::Folder,
+        number: None,
+        part_count: 1,
+        missing: false,
+        created_at: 0,
+        material: None,
+        preview_material: Default::default(),
+        recipe: None,
+        last_print: None,
+        favourite: false,
+        queue_place: None,
+        fit: printdex_core::FitState::Unknown,
+        fit_largest: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use printdex_core::{LibraryId, ModelKind};
+    use printdex_core::LibraryId;
 
     fn hit(name: &str) -> ModelHit {
-        ModelHit {
-            id: ModelId::new(),
-            library_id: LibraryId::new(),
-            name: name.into(),
-            rel_path: name.into(),
-            kind: ModelKind::Folder,
-            number: None,
-            part_count: 1,
-            missing: false,
-            created_at: 0,
-            material: None,
-            preview_material: Default::default(),
-            recipe: None,
-            last_print: None,
-            favourite: false,
-            queue_place: None,
-        }
+        test_hit(name)
     }
 
     #[test]
@@ -484,5 +514,29 @@ mod tests {
             // here every page stays fresh, so the cache is the fresh pages.
             assert!(s.cards.len() <= CARD_CACHE + s.fresh.len() * PAGE);
         }
+    }
+
+    #[test]
+    fn dropped_cards_are_read_again() {
+        let mut s = SearchState::default();
+        let ids = bare(&mut s, 250);
+        for w in s.want(0..10) {
+            let start = w.page * PAGE;
+            s.accept_cards(
+                w.generation,
+                w.page,
+                cards_for(&ids[start..start + w.ids.len()]),
+            );
+        }
+        assert!(s.want(0..10).is_empty());
+        // Page 0 and its neighbour are fresh; a card of page 0 changes.
+        s.drop_cards(&[ids[5]]);
+        // The old card stays shown while the page is read again.
+        assert!(s.card_of(ids[5]).is_some());
+        assert!(s.card_of(ids[6]).is_some());
+        let pages: Vec<usize> = s.want(0..10).iter().map(|w| w.page).collect();
+        assert_eq!(pages, [0]);
+        // A model not in the results changes nothing.
+        s.drop_cards(&[ModelId::new()]);
     }
 }

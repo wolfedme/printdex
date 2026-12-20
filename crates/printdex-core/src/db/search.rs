@@ -7,8 +7,9 @@ use sqlx::{QueryBuilder, Row, Sqlite};
 use crate::db::Db;
 use crate::db::numbers::{NumberQuery, parse_number_query};
 use crate::error::Result;
+use crate::fit::{EPSILON, FitState, Volume};
 use crate::grouping::ModelKind;
-use crate::ids::{CollectionId, LibraryId, ModelId};
+use crate::ids::{CollectionId, LibraryId, ModelId, PrinterId};
 use crate::model_data::{AttemptResult, LastPrint, Material, PrintSettings, Supports, name_key};
 use crate::sections::SectionKey;
 use crate::time::now_ms;
@@ -94,6 +95,12 @@ pub struct ModelHit {
     /// Its place in the print queue, from 1 (next up); `None` when it
     /// isn't queued (or its entry is done).
     pub queue_place: Option<u32>,
+    /// How it fits the printers; `Unknown` until [`crate::Engine::hits_for`]
+    /// judges it.
+    pub fit: FitState,
+    /// The longest side of its biggest measured part, in mm; set along
+    /// with `fit`.
+    pub fit_largest: Option<f32>,
 }
 
 /// One model of an ordered search result, without its card facts.
@@ -166,11 +173,18 @@ pub struct SearchFilter {
     /// either, any part's 3MF slicer material or path word) is one of
     /// these. Empty keeps every model.
     pub materials: Vec<Material>,
+    /// Keep models with at least one measured present part that fits one
+    /// of these printers' build volumes (fully fitting and partly fitting
+    /// models). The app passes the volumes; the db doesn't read printers.
+    pub fits_on: Vec<(PrinterId, Volume)>,
 }
 
 impl SearchFilter {
     pub fn is_empty(&self) -> bool {
-        self.formats.is_empty() && self.multi_part.is_none() && self.materials.is_empty()
+        self.formats.is_empty()
+            && self.multi_part.is_none()
+            && self.materials.is_empty()
+            && self.fits_on.is_empty()
     }
 }
 
@@ -409,6 +423,36 @@ fn push_from_where_with(
     }
     if let Some(multi) = filter.multi_part {
         q.push(" AND (m.part_count >= 2) = ").push_bind(multi);
+    }
+    if !filter.fits_on.is_empty() {
+        // A part measured for an older version of its file doesn't count.
+        q.push(" AND (");
+        for (i, (_, vol)) in filter.fits_on.iter().enumerate() {
+            if i > 0 {
+                q.push(" OR ");
+            }
+            let [a, b, c] = vol.sorted().map(|v| f64::from(v) + f64::from(EPSILON));
+            // Every part fits whole (the model row's maxima, migration 0025)
+            // before the per-part check, which runs only for the rest.
+            q.push("(m.fit_max_a <= ")
+                .push_bind(a)
+                .push(" AND m.fit_max_b <= ")
+                .push_bind(b)
+                .push(" AND m.fit_max_c <= ")
+                .push_bind(c)
+                .push(") OR ");
+            q.push(
+                "EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
+                 AND p.measured_fp IS p.fp_hash AND p.fit_a <= ",
+            )
+            .push_bind(a)
+            .push(" AND p.fit_b <= ")
+            .push_bind(b)
+            .push(" AND p.fit_c <= ")
+            .push_bind(c)
+            .push(")");
+        }
+        q.push(")");
     }
     if !filter.materials.is_empty() {
         // The recipe's (else latest print's) material decides; a model
@@ -649,6 +693,8 @@ fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
         queue_place: row
             .try_get::<Option<i64>, _>("queue_place")?
             .and_then(|n| u32::try_from(n).ok()),
+        fit: FitState::Unknown,
+        fit_largest: None,
     })
 }
 
@@ -942,6 +988,30 @@ impl Db {
         .unwrap_or(-1)
     }
 
+    /// Models whose stored fit maxima (migration 0025) differ from their
+    /// present parts: the largest fit size per position, NULL when a part
+    /// is unmeasured or there are none.
+    #[cfg(test)]
+    pub(crate) async fn fit_columns_drift(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM models m WHERE m.fit_max_a IS NOT (SELECT CASE WHEN count(*) = 0
+                   OR sum(p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) > 0
+                   THEN NULL ELSE max(p.fit_a) END
+                 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL)
+             OR m.fit_max_b IS NOT (SELECT CASE WHEN count(*) = 0
+                   OR sum(p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) > 0
+                   THEN NULL ELSE max(p.fit_b) END
+                 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL)
+             OR m.fit_max_c IS NOT (SELECT CASE WHEN count(*) = 0
+                   OR sum(p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) > 0
+                   THEN NULL ELSE max(p.fit_c) END
+                 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL)",
+        )
+        .fetch_one(self.reader())
+        .await
+        .unwrap_or(-1)
+    }
+
     /// How many present models match (all of them when `input` is blank),
     /// with the same narrowing as search and no limit.
     pub async fn count_models(
@@ -953,6 +1023,32 @@ impl Db {
         let text = text_query(input);
         let mut q = QueryBuilder::<Sqlite>::new("");
         push_count(&mut q, scope, &text, filter);
+        let n: i64 = q.build_query_scalar().fetch_one(self.reader()).await?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// How many present models a search matches (ignoring its `fits_on`)
+    /// that have a present part waiting to be measured: not measured yet,
+    /// or measured for an older version of its file, and not already
+    /// failed for this version (as [`Db::unmeasured_count`] counts parts).
+    pub async fn count_unmeasured(
+        &self,
+        scope: &Scope,
+        input: &str,
+        filter: &SearchFilter,
+    ) -> Result<u64> {
+        let text = text_query(input);
+        let filter = SearchFilter {
+            fits_on: Vec::new(),
+            ..filter.clone()
+        };
+        let mut q = QueryBuilder::<Sqlite>::new("");
+        push_count(&mut q, scope, &text, &filter);
+        q.push(
+            " AND EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
+             AND (p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) \
+             AND p.measure_failed_fp IS NOT p.fp_hash)",
+        );
         let n: i64 = q.build_query_scalar().fetch_one(self.reader()).await?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
@@ -1712,6 +1808,54 @@ mod tests {
             1
         );
         assert_eq!(f.db.count_models(&Scope::All, "", &multi).await.unwrap(), 1);
+    }
+
+    /// The triggers keeping `models.fit_max_*` (migration 0025) follow a
+    /// 20k-part model changed one statement at a time (going missing,
+    /// coming back, sizes going stale and fresh, parts deleted): the
+    /// maxima stay right and the whole run stays fast.
+    #[tokio::test]
+    async fn fit_maxima_follow_a_big_model_in_one_pass() {
+        let f = fx().await;
+        let m = f.model("M", "M", false).await;
+        let db = f.db.writer();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+             INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns, fp_hash,
+                                measured_fp, fit_a, fit_b, fit_c, created_at, updated_at)
+             SELECT randomblob(16), ?1, ?2, 'M/p' || i, 'stl', 1, 1, i, i, i, i, i, 1, 1 FROM n",
+        )
+        .bind(m)
+        .bind(f.lib)
+        .execute(db)
+        .await
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        let max_a = || async move {
+            sqlx::query_scalar::<_, Option<f64>>("SELECT fit_max_a FROM models WHERE id = ?")
+                .bind(m)
+                .fetch_one(db)
+                .await
+                .unwrap()
+        };
+        assert_eq!(max_a().await, Some(20_000.0));
+        let set = |sql: &'static str| async move {
+            sqlx::query(sql).bind(m).execute(db).await.unwrap();
+        };
+        set("UPDATE parts SET missing_since = 9 WHERE model_id = ?").await;
+        assert_eq!(max_a().await, None);
+        set("UPDATE parts SET missing_since = NULL WHERE model_id = ?").await;
+        assert_eq!(max_a().await, Some(20_000.0));
+        set("UPDATE parts SET measured_fp = NULL WHERE model_id = ?").await;
+        assert_eq!(max_a().await, None);
+        set("UPDATE parts SET measured_fp = fp_hash WHERE model_id = ?").await;
+        assert_eq!(max_a().await, Some(20_000.0));
+        set("DELETE FROM parts WHERE model_id = ? AND fit_a > 19000").await;
+        assert_eq!(max_a().await, Some(19_000.0));
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
     /// The triggers keeping `models.part_count` and `models.formats` cost

@@ -114,6 +114,18 @@ enum QueueCommand {
     },
 }
 
+/// Parses a build volume like `256x256x256` (mm).
+fn parse_volume(s: &str) -> Result<printdex_core::Volume, String> {
+    let sides: Vec<u16> = s
+        .split('x')
+        .map(|p| p.trim().parse().map_err(|_| format!("not a size: {p}")))
+        .collect::<Result<_, _>>()?;
+    match sides[..] {
+        [x, y, z] => Ok(printdex_core::Volume([x, y, z])),
+        _ => Err("expected XxYxZ".to_owned()),
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum BenchCommand {
     /// Generate a synthetic model library.
@@ -138,6 +150,11 @@ enum BenchCommand {
         /// Seconds to measure idle CPU with the monitor running (0 skips).
         #[arg(long, default_value_t = 0)]
         idle_secs: u64,
+        /// Also time searches with a "Fits on" filter for this build volume
+        /// (mm, like 256x256x256), after giving every part a synthetic fit
+        /// size.
+        #[arg(long, value_name = "XxYxZ", value_parser = parse_volume)]
+        fits: Option<printdex_core::Volume>,
         /// Also write the report as JSON to this file.
         #[arg(long, value_name = "FILE")]
         report: Option<PathBuf>,
@@ -380,6 +397,7 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
             seed,
             chaos_latency_ms,
             idle_secs,
+            fits,
             report,
         } => {
             let opts = bench::run::BenchOptions {
@@ -387,6 +405,7 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
                 seed,
                 chaos_latency: std::time::Duration::from_millis(chaos_latency_ms),
                 idle: std::time::Duration::from_secs(idle_secs),
+                fits,
             };
             let r = bench::run::run(&dir, &opts).await?;
             println!("models: {}", r.models);
@@ -402,6 +421,18 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
             println!("search_broad_p95_us: {}", r.search_broad_p95_us);
             println!("search_specific_p95_us: {}", r.search_specific_p95_us);
             println!("chip_ms: {}", r.chip_ms);
+            println!("grouped_ms: {}", r.grouped_ms);
+            if let Some(f) = &r.fits {
+                println!("fits_kept: {}", f.kept);
+                println!(
+                    "fits_flat_ms: {} (without filter {})",
+                    f.flat_fits_ms, f.flat_ms
+                );
+                println!(
+                    "fits_grouped_ms: {} (without filter {})",
+                    f.grouped_fits_ms, f.grouped_ms
+                );
+            }
             if idle_secs > 0 {
                 println!("settle_ms: {}", r.settle_ms);
                 println!("idle_cpu_pct: {:.2}", r.idle_cpu_pct);

@@ -68,7 +68,7 @@ pub use filament::{
 };
 pub use filament_api::PrefillRow;
 pub use file_ops::{CAN_RESTORE, OpKind, OpState, OpSummary};
-pub use fit::{FitState, Volume, model_state, part_fits};
+pub use fit::{FitState, Volume, model_state, part_fits, summary};
 pub use grouping::ModelKind;
 pub use ids::{
     AssetId, AttemptId, CollectionId, DoneId, FilamentId, JobId, LibraryId, ModelId, PartId,
@@ -92,8 +92,8 @@ pub use sections::{SectionKey, natural_cmp, scope_root, section_key};
 pub use sliced_api::{SlicedChoice, SlicedSource, SourcePath};
 pub use supervise::TaskName;
 pub use thumbs::{
-    DEFAULT_CACHE_LIMIT, Detail, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure, ThumbKind,
-    ThumbTarget, ThumbnailService,
+    DEFAULT_CACHE_LIMIT, Detail, MeasurePause, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure,
+    ThumbKind, ThumbTarget, ThumbnailService,
 };
 pub use walk::{PrintableFormat, SkipReason};
 

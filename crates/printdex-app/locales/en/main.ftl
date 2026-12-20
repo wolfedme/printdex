@@ -87,6 +87,7 @@ status-libraries = { $count ->
     [one] 1 library
    *[other] { $n } libraries
 }
+status-measuring = Measuring sizes · { $n } left
 status-key-search = Search
 status-key-move = Move
 status-key-clear = Clear
@@ -265,6 +266,8 @@ settings-apps-reset = Use default
 apps-choose = Choose an app
 settings-cache-limit = Preview cache size
 settings-cache-limit-body = Thumbnails are kept on this computer. When the cache is full, the ones you haven’t seen for longest go first.
+settings-measure = Measure model sizes
+settings-measure-body = While Printdex is idle, it works out how big each model is, so it can tell you what fits your printers. Turn this off to stop.
 settings-cache = Preview cache
 settings-cache-usage = { $used } of { $limit } used
 settings-cache-measuring = Measuring…
@@ -1461,3 +1464,30 @@ settings-presets-count = { $n ->
 settings-presets-choose = This history came from another computer. Pick the folder it belongs to here:
 settings-presets-usage = History uses { $size }
 settings-presets-keys-note = Printer presets can hold printer access codes and API keys. They go into data backups like everything else, so turn on backup encryption if your backups leave this computer.
+
+printers-volume = Build volume
+printers-volume-x = X
+printers-volume-y = Y
+printers-volume-z = Z
+printers-volume-mm = mm
+printers-volume-from-preset = from preset
+
+# Fits my printer
+filter-fits-on = Fits on
+filter-fits-chip = Fits { $name }
+header-unmeasured = · { $count ->
+    [one] 1 not measured yet
+   *[other] { $n } not measured yet
+}
+card-too-big = Too big
+card-too-big-tip = Larger than every printer (largest side { $mm } mm)
+card-partly-fits = Partly fits
+model-fit-all = Fits all your printers
+model-fit-fits-lead = Fits { $names }
+model-fit-fits = fits { $names }
+model-fit-partly-lead = Partly fits { $names }
+model-fit-partly = partly fits { $names }
+model-fit-too-big-lead = Too big for { $names }
+model-fit-too-big = too big for { $names }
+model-fit-sep = { " · " }
+model-part-too-big = Too big for { $names }

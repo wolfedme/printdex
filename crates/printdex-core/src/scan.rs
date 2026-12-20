@@ -2154,6 +2154,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fit_columns_drift() {
+        let f = Fixture::new(&["A/a1.stl", "A/a2.stl", "B/b1.stl", "C/keep.stl"]).await;
+        f.scan().await;
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        let maxima = |name: &'static str| {
+            let db = f.db.clone();
+            async move {
+                sqlx::query_as::<_, (Option<f64>, Option<f64>, Option<f64>)>(
+                    "SELECT fit_max_a, fit_max_b, fit_max_c FROM models WHERE name = ?",
+                )
+                .bind(name)
+                .fetch_one(db.writer())
+                .await
+                .unwrap()
+            }
+        };
+        // Nothing measured yet: NULL.
+        assert_eq!(maxima("A").await, (None, None, None));
+        let measure = |rel: &'static str, a: f64| {
+            let db = f.db.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE parts SET fit_a = ?, fit_b = 2, fit_c = 1, measured_fp = fp_hash
+                     WHERE rel_path = ?",
+                )
+                .bind(a)
+                .bind(rel)
+                .execute(db.writer())
+                .await
+                .unwrap();
+            }
+        };
+        measure("A/a1.stl", 10.0).await;
+        assert_eq!(maxima("A").await, (None, None, None));
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        measure("A/a2.stl", 30.0).await;
+        assert_eq!(maxima("A").await, (Some(30.0), Some(2.0), Some(1.0)));
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        measure("B/b1.stl", 5.0).await;
+
+        // A new part arrives unmeasured; a changed file is stale again.
+        write(&f.root, "A/a3.stl", b"solid x\nendsolid x\n");
+        f.scan().await;
+        assert_eq!(maxima("A").await, (None, None, None));
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        measure("A/a3.stl", 20.0).await;
+        assert_eq!(maxima("A").await.0, Some(30.0));
+        write(&f.root, "A/a1.stl", b"solid y\nendsolid y\nmore");
+        f.scan().await;
+        assert_eq!(maxima("A").await, (None, None, None));
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        measure("A/a1.stl", 40.0).await;
+        assert_eq!(maxima("A").await.0, Some(40.0));
+
+        // The largest part leaving brings the maximum down; a part moved to
+        // another model counts there.
+        std::fs::remove_file(f.root.join("A/a1.stl")).unwrap();
+        f.scan().await;
+        assert_eq!(maxima("A").await.0, Some(30.0));
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        std::fs::rename(f.root.join("A/a2.stl"), f.root.join("B/b2.stl")).unwrap();
+        f.scan().await;
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        // The moved part keeps its measurement only if the scan carries
+        // it over; either way the columns match the parts.
+        std::fs::remove_file(f.root.join("B/b1.stl")).unwrap();
+        std::fs::remove_file(f.root.join("B/b2.stl")).unwrap();
+        f.scan().await;
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        // An unmeasured part leaving a NULL model measures it through.
+        std::fs::remove_file(f.root.join("A/a3.stl")).unwrap();
+        f.scan().await;
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+    }
+
+    #[tokio::test]
     async fn material_filter_matches_inferred_material() {
         use crate::db::{Scope, SearchFilter, SortOrder};
         let f = Fixture::new(&["Clips/clip_PETG.stl", "Plain/plate.stl"]).await;

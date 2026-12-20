@@ -15,6 +15,7 @@ mod engine;
 mod filament;
 mod file_ops;
 mod first_scan;
+mod fit;
 mod ftps;
 mod identity;
 mod maintenance;

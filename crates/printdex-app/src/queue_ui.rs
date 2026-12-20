@@ -2943,6 +2943,8 @@ mod tests {
             dims: None,
             triangles: None,
             material: None,
+            fit: None,
+            too_big_for: vec![],
         });
         let root = std::path::Path::new("/srv/lib");
         let whole = entry_files(&d, root, &[]).expect("files");

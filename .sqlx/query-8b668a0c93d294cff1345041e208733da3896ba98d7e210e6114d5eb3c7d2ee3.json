@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT l.path as lib_path, p.rel_path, p.format, p.size, p.mtime_ns, p.fp_hash,\n                      p.file_material,\n                      coalesce((SELECT r.material FROM recipes r WHERE r.model_id = p.model_id),\n                               (SELECT a.material FROM attempts a WHERE a.model_id = p.model_id\n                                  AND a.material IS NOT NULL ORDER BY a.printed_at DESC, a.id DESC LIMIT 1))\n                        as \"material?: String\"\n               FROM parts p JOIN libraries l ON l.id = p.library_id\n               WHERE p.id = ? AND p.missing_since IS NULL",
+  "query": "SELECT l.path as lib_path, p.library_id as \"library_id!: LibraryId\",\n                      p.rel_path, p.format, p.size, p.mtime_ns, p.fp_hash, p.file_material,\n                      coalesce((SELECT r.material FROM recipes r WHERE r.model_id = p.model_id),\n                               (SELECT a.material FROM attempts a WHERE a.model_id = p.model_id\n                                  AND a.material IS NOT NULL ORDER BY a.printed_at DESC, a.id DESC LIMIT 1))\n                        as \"material?: String\"\n               FROM parts p JOIN libraries l ON l.id = p.library_id\n               WHERE p.id = ? AND p.missing_since IS NULL",
   "describe": {
     "columns": [
       {
@@ -15,8 +15,19 @@
         }
       },
       {
-        "name": "rel_path",
+        "name": "library_id!: LibraryId",
         "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "library_id"
+          }
+        }
+      },
+      {
+        "name": "rel_path",
+        "ordinal": 2,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -27,7 +38,7 @@
       },
       {
         "name": "format",
-        "ordinal": 2,
+        "ordinal": 3,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -38,7 +49,7 @@
       },
       {
         "name": "size",
-        "ordinal": 3,
+        "ordinal": 4,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -49,7 +60,7 @@
       },
       {
         "name": "mtime_ns",
-        "ordinal": 4,
+        "ordinal": 5,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -60,7 +71,7 @@
       },
       {
         "name": "fp_hash",
-        "ordinal": 5,
+        "ordinal": 6,
         "type_info": "Integer",
         "origin": {
           "Table": {
@@ -71,7 +82,7 @@
       },
       {
         "name": "file_material",
-        "ordinal": 6,
+        "ordinal": 7,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -82,7 +93,7 @@
       },
       {
         "name": "material?: String",
-        "ordinal": 7,
+        "ordinal": 8,
         "type_info": "Text",
         "origin": "Expression"
       }
@@ -96,10 +107,11 @@
       false,
       false,
       false,
+      false,
       true,
       true,
       true
     ]
   },
-  "hash": "11f1867078f66f5ef3075fef5040c1db58e5f90ac99f24265586c212f009a0c5"
+  "hash": "8b668a0c93d294cff1345041e208733da3896ba98d7e210e6114d5eb3c7d2ee3"
 }

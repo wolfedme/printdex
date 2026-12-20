@@ -346,6 +346,14 @@ pub struct App {
     pub libraries: Vec<Library>,
     pub counts: HashMap<LibraryId, u64>,
     pub scans: HashMap<LibraryId, ScanState>,
+    /// Parts still waiting to be measured (0 when idle or switched off).
+    pub measuring_left: u64,
+    /// With a "Fits on" chip: models of the results with a part not
+    /// measured yet (they can't show as fitting or not).
+    pub unmeasured_here: u64,
+    /// The query `unmeasured_here` was counted for.
+    unmeasured_for: Option<crate::search::Query>,
+    count_gate: crate::filters::CountGate,
     /// Libraries whose first scan is running (just added), so its
     /// summary says what was found rather than what changed.
     pub first_scans: std::collections::HashSet<LibraryId>,
@@ -635,6 +643,10 @@ pub enum Message {
     EventsLagged(u64),
     /// [`CHANGE_WINDOW`] closed: show the model changes gathered in it.
     ChangesSettled,
+    /// How many models of the results (this query) wait to be measured.
+    Unmeasured(crate::search::Query, u64, u64),
+    /// The trailing wait of the debounced unmeasured count is over.
+    UnmeasuredDue,
     SearchChanged(String),
     /// [`crate::search::SEARCH_DEBOUNCE`] passed after the keystroke that
     /// started this query run.
@@ -775,6 +787,10 @@ impl App {
             libraries: Vec::new(),
             counts: HashMap::new(),
             scans: HashMap::new(),
+            measuring_left: 0,
+            unmeasured_here: 0,
+            unmeasured_for: None,
+            count_gate: Default::default(),
             first_scans: Default::default(),
             search,
             selected: None,
@@ -992,7 +1008,10 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let before = Seen::of(self);
-        let task = self.handle(message);
+        let mut task = self.handle(message);
+        if before.screen == Screen::Printers && self.screen != Screen::Printers {
+            task = Task::batch([task, self.leave_printers()]);
+        }
         Seen::of(self).cue_changes(&before, &mut self.motion);
         // Back on the library with the drawer: the queue may have changed
         // while another screen showed.
@@ -1092,11 +1111,16 @@ impl App {
         };
         let last = items.last().unwrap_or(first);
         let pages = self.search.want(first..last + 1);
+        let scope = filters::fits_scope(&self.search.query.filter);
         Task::batch(pages.into_iter().map(|page| {
             let engine = engine.clone();
+            let scope = scope.clone();
             Task::perform(
                 async move {
-                    let r = engine.hits(&page.ids).await.map_err(Arc::new);
+                    let r = engine
+                        .hits_for(&page.ids, scope.as_deref())
+                        .await
+                        .map_err(Arc::new);
                     (page, r)
                 },
                 |(page, r)| Message::Cards(page, r),
@@ -1134,6 +1158,8 @@ impl App {
                     )
                 };
                 engine.set_presets_enabled(self.settings.presets_enabled);
+                // The engine starts with measuring off.
+                engine.set_background_measuring(self.settings.measure_in_background);
                 self.engine = Some(engine);
                 self.boot = Boot::Ready;
                 let ticket = self.search.refresh();
@@ -1337,9 +1363,37 @@ impl App {
                         self.selected = None;
                     }
                     self.sync_picked();
-                    return self.queue_results();
+                    let counted = if self.unmeasured_for.as_ref() == Some(&self.search.query) {
+                        // Same query again: the debounced count.
+                        let plan = self.count_gate.request(std::time::Instant::now());
+                        self.plan_count(plan)
+                    } else {
+                        self.load_unmeasured()
+                    };
+                    return Task::batch([self.queue_results(), counted]);
                 }
                 Task::none()
+            }
+            Message::Unmeasured(query, generation, n) => {
+                if !self.count_gate.is_current(generation) || query != self.search.query {
+                    return Task::none();
+                }
+                let changed = self.unmeasured_for.as_ref() == Some(&query)
+                    && n != self.unmeasured_here
+                    && !query.filter.fits_on.is_empty();
+                self.unmeasured_here = n;
+                self.unmeasured_for = Some(query);
+                if changed {
+                    // Newly measured models may fit now: read the results
+                    // again (at most as often as the count runs).
+                    let ticket = self.search.refresh();
+                    return self.run_search(ticket);
+                }
+                Task::none()
+            }
+            Message::UnmeasuredDue => {
+                self.count_gate.due();
+                self.load_unmeasured()
             }
             Message::Cards(page, Ok(cards)) => {
                 self.search.accept_cards(page.generation, page.page, cards);
@@ -1759,7 +1813,8 @@ impl App {
             }
             Message::ClearChips => {
                 self.chips.clear();
-                match self.search.update(|q| q.filter = filters::to_filter(&[])) {
+                let filter = filters::to_filter(&[], &[]);
+                match self.search.update(|q| q.filter = filter) {
                     Some(ticket) => self.run_search(ticket),
                     None => Task::none(),
                 }
@@ -1769,7 +1824,7 @@ impl App {
                 if self.chips.contains(&chip) {
                     self.motion.chip_added(chip, std::time::Instant::now());
                 }
-                let filter = filters::to_filter(&self.chips);
+                let filter = filters::to_filter(&self.chips, &self.fit_printers());
                 match self.search.update(|q| q.filter = filter) {
                     Some(ticket) => self.run_search(ticket),
                     None => Task::none(),
@@ -1922,6 +1977,14 @@ impl App {
                     && let Some(engine) = &self.engine
                 {
                     engine.set_presets_enabled(settings.presets_enabled);
+                }
+                if old.measure_in_background != settings.measure_in_background
+                    && let Some(engine) = &self.engine
+                {
+                    engine.set_background_measuring(settings.measure_in_background);
+                    if !settings.measure_in_background {
+                        self.measuring_left = 0;
+                    }
                 }
                 if old.view != settings.view {
                     // The other layout starts at the top.
@@ -2193,6 +2256,53 @@ impl App {
         )
     }
 
+    /// The printers that count for fit (kept on the Printers page).
+    pub fn fit_printers(&self) -> Vec<printdex_core::maintenance::Printer> {
+        self.printers
+            .page
+            .printers
+            .iter()
+            .map(|v| v.printer.clone())
+            .collect()
+    }
+
+    /// With a "Fits on" chip, counts the models of the results that still
+    /// wait to be measured; without one there is nothing to count.
+    fn load_unmeasured(&mut self) -> Task<Message> {
+        let query = self.search.query.clone();
+        if query.filter.fits_on.is_empty() {
+            self.unmeasured_here = 0;
+            self.unmeasured_for = None;
+            return Task::none();
+        }
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let generation = self.count_gate.start(std::time::Instant::now());
+        Task::perform(
+            async move {
+                let n = engine
+                    .unmeasured_in(&query.scope, &query.text, &query.filter)
+                    .await
+                    .unwrap_or(0);
+                (query, n)
+            },
+            move |(query, n)| Message::Unmeasured(query, generation, n),
+        )
+    }
+
+    /// Acts on a [`crate::filters::CountPlan`].
+    fn plan_count(&mut self, plan: crate::filters::CountPlan) -> Task<Message> {
+        use crate::filters::CountPlan;
+        match plan {
+            CountPlan::Skip | CountPlan::Queued => Task::none(),
+            CountPlan::Now => self.load_unmeasured(),
+            CountPlan::Later(wait) => {
+                Task::perform(tokio::time::sleep(wait), |()| Message::UnmeasuredDue)
+            }
+        }
+    }
+
     fn on_engine_event(&mut self, event: EngineEvent) -> Task<Message> {
         match event {
             EngineEvent::LibraryAdded(_) => Task::none(),
@@ -2229,6 +2339,21 @@ impl App {
                 }
                 let ticket = self.search.refresh();
                 Task::batch([self.load_libraries(), self.run_search(ticket)])
+            }
+            EngineEvent::Measured { models, left } => {
+                self.measuring_left = if self.settings.measure_in_background {
+                    left
+                } else {
+                    0
+                };
+                // Their sizes are new: cards on screen are read again.
+                self.search.drop_cards(&models);
+                let plan = self.count_gate.on_measured(
+                    std::time::Instant::now(),
+                    models.is_empty(),
+                    !self.search.query.filter.fits_on.is_empty(),
+                );
+                Task::batch([self.request_cards(), self.plan_count(plan)])
             }
             EngineEvent::ScanStarted { library } => {
                 self.scans.insert(library, scan_starting());
@@ -2656,7 +2781,9 @@ impl App {
                         .flat_map(|&p| refs.refs.iter().skip(p * PAGE).take(PAGE))
                         .map(|r| r.id)
                         .collect();
-                    let cards = engine.hits(&ids).await?;
+                    let cards = engine
+                        .hits_for(&ids, filters::fits_scope(&q.filter).as_deref())
+                        .await?;
                     Ok::<_, CoreError>(Found { refs, pages, cards })
                 }
                 .await;
@@ -3311,6 +3438,8 @@ pub(crate) mod tests {
             last_print: None,
             favourite: false,
             queue_place: None,
+            fit: printdex_core::FitState::Unknown,
+            fit_largest: None,
         }
     }
 
@@ -3873,6 +4002,81 @@ pub(crate) mod tests {
         assert!(a.scans.is_empty());
     }
 
+    #[test]
+    fn measured_event_sets_progress_until_zero() {
+        let mut a = app();
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![],
+            left: 40,
+        }));
+        assert_eq!(a.measuring_left, 40);
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![],
+            left: 0,
+        }));
+        assert_eq!(a.measuring_left, 0);
+    }
+
+    #[test]
+    fn measured_event_refreshes_cached_cards() {
+        let mut a = app();
+        let ids = four(&mut a);
+        assert!(a.search.card_of(ids[0]).is_some());
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![ids[0]],
+            left: 3,
+        }));
+        // The old card stays shown (no placeholder flash) while it re-reads.
+        assert!(a.search.card_of(ids[0]).is_some());
+        assert!(a.search.card_of(ids[1]).is_some(), "others stay");
+    }
+
+    #[test]
+    fn measured_events_skip_the_count_unless_a_fits_chip_has_models() {
+        let mut a = app();
+        let ids = four(&mut a);
+        let measured =
+            |models: Vec<ModelId>| Message::Engine(EngineEvent::Measured { models, left: 1 });
+        // No fits chip: nothing counted.
+        let _ = a.update(measured(vec![ids[0]]));
+        assert!(a.count_gate.is_current(0));
+        // A fits chip, but an empty event: still nothing.
+        a.search.query.filter.fits_on = vec![(
+            printdex_core::PrinterId::new(),
+            printdex_core::Volume([250, 210, 220]),
+        )];
+        let _ = a.update(measured(vec![]));
+        assert!(a.count_gate.is_current(0));
+    }
+
+    #[tokio::test]
+    async fn settings_switch_calls_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.engine = Some(printdex_core::Engine::open(dir.path()).await.unwrap());
+        a.measuring_left = 5;
+        let off = Settings {
+            measure_in_background: false,
+            ..a.settings
+        };
+        let _ = a.update(Message::SettingsChanged(off));
+        assert!(!a.settings.measure_in_background);
+        // Switching off drops the progress line at once.
+        assert_eq!(a.measuring_left, 0);
+        // A late event doesn't bring it back while off.
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![],
+            left: 3,
+        }));
+        assert_eq!(a.measuring_left, 0);
+        let on = Settings {
+            measure_in_background: true,
+            ..a.settings
+        };
+        let _ = a.update(Message::SettingsChanged(on));
+        assert!(a.settings.measure_in_background);
+    }
+
     #[tokio::test]
     async fn scan_finished_reloads_skipped_files_and_removal_forgets_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -4381,9 +4585,12 @@ pub(crate) mod tests {
                     dims: None,
                     triangles: None,
                     material: None,
+                    fit: None,
+                    too_big_for: vec![],
                 })
                 .collect(),
             assets: vec![],
+            fit: vec![],
         }
     }
 

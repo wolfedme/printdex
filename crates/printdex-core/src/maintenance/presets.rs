@@ -45,6 +45,9 @@ pub struct Preset {
     /// Intervals are Printdex's suggestions, not the maker's.
     #[serde(default)]
     pub suggested: bool,
+    /// Single-nozzle build volume in mm (X, Y, Z).
+    #[serde(default)]
+    pub volume: Option<[u16; 3]>,
     #[serde(rename = "job")]
     pub jobs: Vec<PresetJob>,
 }
@@ -200,6 +203,23 @@ mod tests {
             }
         }
         assert_eq!(all().last().map(|p| p.key.as_str()), Some(GENERIC));
+    }
+
+    #[test]
+    fn presets_have_known_volumes() {
+        assert_eq!(get("bambu-p1").unwrap().volume, Some([256, 256, 256]));
+        assert_eq!(get("bambu-a1-mini").unwrap().volume, Some([180; 3]));
+        assert_eq!(get("prusa-mk4").unwrap().volume, Some([250, 210, 220]));
+        assert_eq!(get("bambu-h2s").unwrap().volume, Some([340, 320, 340]));
+        assert_eq!(get(GENERIC).unwrap().volume, None);
+        for p in all() {
+            assert!(
+                p.volume
+                    .is_none_or(|v| v.iter().all(|s| (1..=2000).contains(s))),
+                "{} volume out of range",
+                p.key
+            );
+        }
     }
 
     #[test]

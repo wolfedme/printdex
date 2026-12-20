@@ -3,6 +3,7 @@ name = "Bambu Lab H2D / H2D Pro"
 maker = "Bambu Lab"
 aliases = ["h2d", "h2d pro", "bambu h2d", "bambulab h2d"]
 revision = 1
+volume = [325, 320, 325]
 source = "https://wiki.bambulab.com/en/h2/maintenance/period-maintenance"
 
 [[job]]

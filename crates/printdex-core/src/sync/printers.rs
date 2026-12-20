@@ -16,8 +16,9 @@ use crate::db::maintenance::MaintenanceData;
 use crate::engine::Engine;
 use crate::error::Result;
 use crate::events::EngineEvent;
+use crate::fit::Volume;
 use crate::ids::{DoneId, JobId, PrinterId, ReadingId};
-use crate::maintenance::{Done, Intervals, Job, Printer, Reading};
+use crate::maintenance::{BUILD_SIDE_MAX, Done, Intervals, Job, Printer, Reading};
 
 fn put(out: &mut ModelState, kind: DeviceKind, id: Uuid, value: Value, changed_at: i64) {
     out.insert(Key::Device { kind, id }, Current { value, changed_at });
@@ -27,6 +28,7 @@ pub fn printer_value(p: &Printer) -> Value {
     json!({
         "name": p.name, "model": p.model, "notes": p.notes, "added_at": p.added_at,
         "preset_revision": p.preset_revision, "archived": p.archived,
+        "build": p.build_volume.map(|v| v.0),
     })
 }
 
@@ -110,8 +112,27 @@ fn id(v: &Value, k: &str) -> Option<Uuid> {
     Uuid::parse_str(v.get(k)?.as_str()?).ok()
 }
 
-pub fn printer_from(uid: Uuid, v: &Value) -> Option<Printer> {
-    Some(Printer {
+/// The printer a row describes, and whether the row says its volume: an
+/// explicit `null` (none) or a valid volume. Rows from an older Printdex
+/// have no `build` key; those and malformed values say nothing.
+pub fn printer_from(uid: Uuid, v: &Value) -> Option<(Printer, bool)> {
+    let side = |n: &Value| {
+        n.as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|s| (1..=BUILD_SIDE_MAX).contains(s))
+    };
+    let (volume, says_volume) = match v.get("build") {
+        Some(Value::Null) => (None, true),
+        Some(Value::Array(a)) => match a.as_slice() {
+            [x, y, z] => match (side(x), side(y), side(z)) {
+                (Some(x), Some(y), Some(z)) => (Some(Volume([x, y, z])), true),
+                _ => (None, false),
+            },
+            _ => (None, false),
+        },
+        _ => (None, false),
+    };
+    let p = Printer {
         id: PrinterId(uid),
         name: s(v, "name")?,
         model: os(v, "model"),
@@ -119,8 +140,24 @@ pub fn printer_from(uid: Uuid, v: &Value) -> Option<Printer> {
         added_at: i(v, "added_at")?,
         preset_revision: ou32(v, "preset_revision"),
         archived: b(v, "archived"),
+        build_volume: volume,
         updated_at: 0,
-    })
+    };
+    Some((p, says_volume))
+}
+
+/// What to store for the printer row `v`, if anything: `None` when the row
+/// is invalid or changes nothing. A row that doesn't say its volume (no
+/// `build` key, or a malformed one) keeps the local volume.
+fn printer_to_apply(uid: Uuid, v: &Value, local: Option<&Printer>) -> Option<Printer> {
+    let (mut p, says_volume) = printer_from(uid, v)?;
+    if !says_volume {
+        p.build_volume = local.and_then(|l| l.build_volume);
+    }
+    match local {
+        Some(l) if printer_value(l) == printer_value(&p) => None,
+        _ => Some(p),
+    }
 }
 
 pub fn job_from(uid: Uuid, v: &Value) -> Option<Job> {
@@ -209,10 +246,13 @@ impl Engine {
                     continue;
                 }
                 let applied = match kind {
-                    DeviceKind::Printer => match printer_from(*uid, v) {
-                        Some(p) => self.db.save_printer(&p, &[]).await.is_ok(),
-                        None => false,
-                    },
+                    DeviceKind::Printer => {
+                        let mine = local.printers.iter().find(|p| p.id.0 == *uid);
+                        match printer_to_apply(*uid, v, mine) {
+                            Some(p) => self.db.save_printer(&p, &[]).await.is_ok(),
+                            None => false,
+                        }
+                    }
                     DeviceKind::Job => match job_from(*uid, v) {
                         Some(j) => self.db.save_job(&j).await.is_ok(),
                         None => false,
@@ -239,6 +279,42 @@ impl Engine {
     }
 }
 
+/// Takes the published value for printers whose published row has no
+/// `build` key (written by an older Printdex) and otherwise matches the
+/// local row, so they don't go out again: an older install would answer
+/// without the key, and the two would trade the row every cycle. A volume
+/// changed here meanwhile goes out with the row's next other change, or
+/// once the older install upgrades.
+pub fn match_rows_without_build(current: &mut ModelState, published: &[crate::db::FieldRow]) {
+    for row in published {
+        let Some(
+            key @ Key::Device {
+                kind: DeviceKind::Printer,
+                ..
+            },
+        ) = Key::parse(&row.key)
+        else {
+            continue;
+        };
+        let Value::Object(theirs) = &row.value else {
+            continue;
+        };
+        if theirs.contains_key("build") {
+            continue;
+        }
+        let Some(cur) = current.get_mut(&key) else {
+            continue;
+        };
+        let mut mine = cur.value.clone();
+        if let Some(obj) = mine.as_object_mut() {
+            obj.remove("build");
+        }
+        if mine == row.value {
+            cur.value = row.value.clone();
+        }
+    }
+}
+
 /// Rows of `published` this install deleted (so their deletion goes out).
 pub fn deleted_here<'a>(
     published: impl IntoIterator<Item = &'a crate::db::FieldRow>,
@@ -258,12 +334,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row_without_build_keeps_local_volume_and_counts_unchanged() {
+        let mut local = Printer::new("MK4");
+        local.added_at = 5;
+        local.build_volume = Some(Volume([250, 210, 220]));
+        let mut old_row = printer_value(&local);
+        old_row.as_object_mut().unwrap().remove("build");
+        assert_eq!(printer_to_apply(local.id.0, &old_row, Some(&local)), None);
+        old_row["notes"] = json!("new");
+        let p = printer_to_apply(local.id.0, &old_row, Some(&local)).unwrap();
+        assert_eq!(
+            (p.notes.as_str(), p.build_volume),
+            ("new", local.build_volume)
+        );
+        // A row that says `null` clears it, one with a volume sets it.
+        let mut cleared = printer_value(&local);
+        cleared["build"] = Value::Null;
+        let p = printer_to_apply(local.id.0, &cleared, Some(&local)).unwrap();
+        assert_eq!(p.build_volume, None);
+    }
+
+    #[test]
+    fn malformed_build_keeps_local_volume() {
+        let mut local = Printer::new("MK4");
+        local.added_at = 5;
+        local.build_volume = Some(Volume([250, 210, 220]));
+        for bad in [
+            json!([250, 210]),
+            json!([250, 210, 220, 1]),
+            json!(["250", 210, 220]),
+            json!([250.5, 210, 220]),
+            json!([70000, 210, 220]),
+            json!([0, 210, 220]),
+            json!([2001, 210, 220]),
+            json!(-1),
+            json!("big"),
+            json!({}),
+        ] {
+            let mut row = printer_value(&local);
+            row["build"] = bad.clone();
+            assert_eq!(
+                printer_from(local.id.0, &row).map(|(p, says)| (p.build_volume, says)),
+                Some((None, false)),
+                "{bad}"
+            );
+            row["notes"] = json!("new");
+            let p = printer_to_apply(local.id.0, &row, Some(&local)).unwrap();
+            assert_eq!(p.build_volume, local.build_volume, "{bad}");
+        }
+        let mut row = printer_value(&local);
+        row["build"] = json!([1, 2000, 300]);
+        assert_eq!(
+            printer_from(local.id.0, &row).map(|(p, says)| (p.build_volume, says)),
+            Some((Some(Volume([1, 2000, 300])), true))
+        );
+    }
+
+    fn published(key: &Key, value: Value) -> crate::db::FieldRow {
+        crate::db::FieldRow {
+            key: key.text(),
+            model: None,
+            stamp: super::super::log::Stamp {
+                wall_ms: 0,
+                counter: 0,
+                install: Uuid::nil(),
+            },
+            seq: 0,
+            hash: super::super::state::value_hash(&value),
+            value,
+        }
+    }
+
+    #[test]
+    fn row_without_build_matching_local_is_not_pushed() {
+        let mut p = Printer::new("MK4");
+        p.added_at = 5;
+        p.build_volume = Some(Volume([250, 210, 220]));
+        let data = MaintenanceData {
+            printers: vec![p.clone()],
+            ..MaintenanceData::default()
+        };
+        let key = Key::Device {
+            kind: DeviceKind::Printer,
+            id: p.id.0,
+        };
+        let mut old_row = printer_value(&p);
+        old_row.as_object_mut().unwrap().remove("build");
+
+        let mut now = device_state(&data);
+        let rows = [published(&key, old_row.clone())];
+        assert_eq!(super::super::state::diff(&rows, &now).len(), 1);
+        match_rows_without_build(&mut now, &rows);
+        assert!(super::super::state::diff(&rows, &now).is_empty());
+
+        // Something else changed here: the row goes out, with the volume.
+        let mut edited = p.clone();
+        edited.notes = "here".into();
+        let mut now = device_state(&MaintenanceData {
+            printers: vec![edited.clone()],
+            ..MaintenanceData::default()
+        });
+        match_rows_without_build(&mut now, &rows);
+        let out = super::super::state::diff(&rows, &now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].value, printer_value(&edited));
+    }
+
+    #[test]
     fn rows_round_trip() {
         let mut p = Printer::new("MK4");
         p.model = Some("prusa-mk4".into());
         p.preset_revision = Some(1);
         p.added_at = 5;
-        assert_eq!(printer_from(p.id.0, &printer_value(&p)), Some(p.clone()));
+        p.build_volume = Some(Volume([250, 210, 220]));
+        assert_eq!(
+            printer_from(p.id.0, &printer_value(&p)),
+            Some((p.clone(), true))
+        );
         let mut j = Job::new(p.id, "Lube", 7);
         j.every.hours = Some(200);
         j.source_url = Some("https://x".into());

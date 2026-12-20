@@ -48,7 +48,7 @@ const COLLECTION_SORTS: [SortChoice; 3] = [
 ];
 
 /// "Format" / "STL" for a chip.
-fn chip_text(chip: Chip) -> (String, String) {
+fn chip_text(app: &App, chip: Chip) -> (String, String) {
     match chip {
         Chip::Format(f) => (
             t("filter-format"),
@@ -62,7 +62,33 @@ fn chip_text(chip: Chip) -> (String, String) {
         Chip::MultiPart(false) => (t("filter-parts"), t("filter-single")),
         Chip::MultiPart(true) => (t("filter-parts"), t("filter-multi")),
         Chip::Material(m) => (t("filter-material"), m.material().label().to_owned()),
+        Chip::FitsOn(id) => (t("filter-fits-on"), printer_name(app, id)),
     }
+}
+
+/// What an active chip shows: an optional muted key and the value. A fits
+/// chip reads as one phrase, "Fits P1S".
+fn active_chip_text(app: &App, chip: Chip) -> (Option<String>, String) {
+    match chip {
+        Chip::FitsOn(id) => (
+            None,
+            t_args(
+                "filter-fits-chip",
+                &[("name", Arg::str(printer_name(app, id)))],
+            ),
+        ),
+        _ => {
+            let (key, value) = chip_text(app, chip);
+            (Some(key), value)
+        }
+    }
+}
+
+fn printer_name(app: &App, id: printdex_core::PrinterId) -> String {
+    app.printers
+        .printer(id)
+        .map(|v| v.printer.name.clone())
+        .unwrap_or_default()
 }
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
@@ -101,7 +127,12 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     let mut left = row![search].spacing(theme::S4).align_y(Alignment::Center);
     // Material chips show as the lit pills beside the heading instead.
     for chip in app.chips.iter().filter(|c| !matches!(c, Chip::Material(_))) {
-        left = left.push(active_chip(p, *chip, app.motion.chip_scale(*chip)));
+        left = left.push(active_chip(
+            p,
+            active_chip_text(app, *chip),
+            *chip,
+            app.motion.chip_scale(*chip),
+        ));
     }
     let menu_open = app.filter_menu;
     left = left.push(
@@ -277,27 +308,35 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
 
 /// An active chip; `scale` is its scale-in (sizes scale, as iced 0.14
 /// cannot transform a widget smaller).
-fn active_chip<'a>(p: Palette, chip: Chip, scale: f32) -> Element<'a, Message> {
-    let (key, value) = chip_text(chip);
+fn active_chip<'a>(
+    p: Palette,
+    (key, value): (Option<String>, String),
+    chip: Chip,
+    scale: f32,
+) -> Element<'a, Message> {
     let size = theme::SIZE_CAPTION * scale;
+    let mut content = row![].spacing(theme::S3 * scale).align_y(Alignment::Center);
+    if let Some(key) = key {
+        content = content.push(text(key).size(size).color(p.n.ink_3));
+    }
     container(
-        row![
-            text(key).size(size).color(p.n.ink_3),
-            text(value)
-                .size(size)
-                .font(theme::FONT_STRONG)
-                .color(p.n.ink),
-            button(icons::icon(
-                Icon::Close,
-                theme::ICON_CHIP * scale,
-                p.n.ink_3
-            ))
-            .padding(2)
-            .style(move |_, status| p.button_ghost(status))
-            .on_press(Message::ToggleChip(chip)),
-        ]
-        .spacing(theme::S3 * scale)
-        .align_y(Alignment::Center),
+        content
+            .push(
+                text(value)
+                    .size(size)
+                    .font(theme::FONT_STRONG)
+                    .color(p.n.ink),
+            )
+            .push(
+                button(icons::icon(
+                    Icon::Close,
+                    theme::ICON_CHIP * scale,
+                    p.n.ink_3,
+                ))
+                .padding(2)
+                .style(move |_, status| p.button_ghost(status))
+                .on_press(Message::ToggleChip(chip)),
+            ),
     )
     .padding([3.0 * scale, (theme::S2 + theme::S3) * scale])
     .style(move |_| p.chip())
@@ -308,8 +347,9 @@ fn active_chip<'a>(p: Palette, chip: Chip, scale: f32) -> Element<'a, Message> {
 pub fn filter_bar(app: &App, p: Palette) -> Element<'_, Message> {
     let mut r = row![].spacing(theme::S3).align_y(Alignment::Center);
     let mut last_key = String::new();
-    for chip in filters::MENU {
-        let (key, value) = chip_text(chip);
+    let fits = filters::fits_menu(&app.fit_printers());
+    for chip in filters::MENU.into_iter().chain(fits) {
+        let (key, value) = chip_text(app, chip);
         if key != last_key {
             if !last_key.is_empty() {
                 r = r.push(Space::new().width(theme::S6));
@@ -428,6 +468,17 @@ pub fn header(app: &App, p: Palette) -> Element<'_, Message> {
             .wrapping(text::Wrapping::None)
             .into(),
     };
+    let mut caption = caption;
+    if app.unmeasured_here > 0 && !app.search.query.filter.fits_on.is_empty() {
+        caption.push(' ');
+        caption.push_str(&t_args(
+            "header-unmeasured",
+            &[
+                ("count", Arg::count(app.unmeasured_here)),
+                ("n", Arg::str(group(app.unmeasured_here))),
+            ],
+        ));
+    }
     let mut r = row![
         title,
         text(caption).size(theme::SIZE_CAPTION).color(p.n.ink_2),
@@ -555,4 +606,39 @@ fn quick_filters<'a>(app: &App, p: Palette) -> Element<'a, Message> {
         );
     }
     r.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use printdex_core::maintenance::{Printer, Usage};
+
+    #[test]
+    fn fits_chip_reads_as_one_phrase() {
+        let mut a = crate::app::tests::app();
+        let printer = Printer::new("P1S");
+        let id = printer.id;
+        a.printers.page.printers.push(printdex_core::PrinterView {
+            printer,
+            total: Usage::default(),
+            since_added: Usage::default(),
+            last_reading: None,
+            jobs: Vec::new(),
+            preset_updated: false,
+        });
+        // The chip is "Fits P1S"; the menu keeps "Fits on" as its heading.
+        assert_eq!(
+            active_chip_text(&a, Chip::FitsOn(id)),
+            (None, "Fits P1S".to_owned())
+        );
+        assert_eq!(
+            chip_text(&a, Chip::FitsOn(id)),
+            ("Fits on".to_owned(), "P1S".to_owned())
+        );
+        // Other chips keep their key.
+        assert_eq!(
+            active_chip_text(&a, Chip::Format(PrintableFormat::Stl)),
+            (Some("Format".to_owned()), "STL".to_owned())
+        );
+    }
 }

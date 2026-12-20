@@ -1052,6 +1052,19 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
             .await
             .unwrap();
         for sql in [
+            // Fit maxima on the model row (0025) came later.
+            "DROP TRIGGER parts_fit_ai",
+            "DROP TRIGGER parts_fit_ai_measured",
+            "DROP TRIGGER parts_fit_arrive",
+            "DROP TRIGGER parts_fit_arrive_pending",
+            "DROP TRIGGER parts_fit_change",
+            "DROP TRIGGER parts_fit_leave",
+            "DROP TRIGGER parts_fit_ad",
+            "DROP INDEX parts_fit_pending",
+            "DROP INDEX parts_fit",
+            "ALTER TABLE models DROP COLUMN fit_max_a",
+            "ALTER TABLE models DROP COLUMN fit_max_b",
+            "ALTER TABLE models DROP COLUMN fit_max_c",
             // Fit sizes and build volumes (0024) came later.
             "DROP INDEX parts_unfit",
             "ALTER TABLE parts DROP COLUMN fit_a",

@@ -725,6 +725,7 @@ fn detail<'a>(
                 .color(p.t.accent_ink),
         );
     }
+    col = col.push(volume_row(ui, p, pv, model));
     if pv
         .jobs
         .iter()
@@ -758,6 +759,71 @@ fn detail<'a>(
     }
     col = col.push(history(ui, p));
     pane(p, col)
+}
+
+/// The Build volume row: X × Y × Z in mm. Edits stay local until Enter or
+/// leaving the printer; wrong values are drawn in the error style.
+fn volume_row<'a>(
+    ui: &'a PrintersUi,
+    p: Palette,
+    pv: &'a PrinterView,
+    model: Option<&presets::Preset>,
+) -> Element<'a, Message> {
+    let draft = ui.volume.as_ref().filter(|d| d.printer == pv.printer.id);
+    let vals = draft
+        .map(|d| d.text.clone())
+        .unwrap_or_else(|| crate::printers_ui::volume_text(pv.printer.build_volume));
+    let invalid = draft.map(|d| d.invalid).unwrap_or_default();
+    let shown = crate::printers_ui::parse_volume(&vals).ok().flatten();
+    let from_preset = shown.is_some() && shown.map(|v| v.0) == model.and_then(|m| m.volume);
+    let axes = [
+        "printers-volume-x",
+        "printers-volume-y",
+        "printers-volume-z",
+    ];
+    let mut r = row![
+        text(t("printers-volume"))
+            .size(theme::SIZE_BODY)
+            .font(theme::FONT_MEDIUM)
+            .color(p.n.ink)
+    ]
+    .spacing(theme::S3)
+    .align_y(Alignment::Center);
+    for (i, ((key, value), bad)) in axes.into_iter().zip(&vals).zip(invalid).enumerate() {
+        if i > 0 {
+            r = r.push(text("×").size(theme::SIZE_BODY).color(p.n.ink_3));
+        }
+        r = r.push(
+            text_input(&t(key), value)
+                .on_input(move |v| px(Px::VolumeInput(i, v)))
+                .on_submit(px(Px::VolumeCommit))
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_DATA)
+                .padding([6.0, theme::S4])
+                .width(72)
+                .style(move |_, status| {
+                    let mut s = p.search_field(status);
+                    if bad {
+                        s.border.color = p.status.fail;
+                        s.border.width = 1.5;
+                    }
+                    s
+                }),
+        );
+    }
+    r = r.push(
+        text(t("printers-volume-mm"))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_3),
+    );
+    if from_preset {
+        r = r.push(
+            text(t("printers-volume-from-preset"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        );
+    }
+    r.into()
 }
 
 /// A job in the detail: what to do, how often, where it stands.

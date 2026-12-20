@@ -227,32 +227,35 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
     .max_height(NAME_LINES)
     .clip(true);
     let meta = column![
-        container(super::prints::card_chips(p, hit).unwrap_or_else(|| {
-            // A folder is a word, not measured data: Figtree, not mono.
-            // Models at the library root have no folder to show.
-            if folder.is_empty() {
-                return Space::new().into();
-            }
-            // The folder opens in the library: the press goes to it, not
-            // the card.
-            mouse_area(
-                row![
-                    icons::icon(Icon::Folder, theme::ICON_CHIP, p.n.ink_3),
-                    text(folder.to_owned())
-                        .size(theme::SIZE_CAPTION)
-                        .color(p.n.ink_3)
-                        .wrapping(text::Wrapping::None),
-                ]
-                .spacing(theme::S2)
-                .align_y(Alignment::Center),
-            )
-            .on_press(Message::SelectScope(printdex_core::Scope::Folder(
-                hit.library_id,
-                folder.to_owned(),
-            )))
-            .interaction(iced::mouse::Interaction::Pointer)
-            .into()
-        }))
+        container(
+            super::prints::card_chips(p, hit, !app.search.query.filter.fits_on.is_empty())
+                .unwrap_or_else(|| {
+                    // A folder is a word, not measured data: Figtree, not mono.
+                    // Models at the library root have no folder to show.
+                    if folder.is_empty() {
+                        return Space::new().into();
+                    }
+                    // The folder opens in the library: the press goes to it, not
+                    // the card.
+                    mouse_area(
+                        row![
+                            icons::icon(Icon::Folder, theme::ICON_CHIP, p.n.ink_3),
+                            text(folder.to_owned())
+                                .size(theme::SIZE_CAPTION)
+                                .color(p.n.ink_3)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(theme::S2)
+                        .align_y(Alignment::Center),
+                    )
+                    .on_press(Message::SelectScope(printdex_core::Scope::Folder(
+                        hit.library_id,
+                        folder.to_owned(),
+                    )))
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .into()
+                })
+        )
         .height(CHIP_LINE)
         .align_y(Alignment::Center)
         .clip(true),

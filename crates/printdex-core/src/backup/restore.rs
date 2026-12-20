@@ -561,6 +561,7 @@ impl Engine {
         snapshot: &str,
         remember: bool,
     ) -> Result<RestoredData> {
+        let _measuring = self.thumbnails().pause_measuring();
         let staging = self.data_dir.join(STAGING);
         // Safe because a staging folder is only a restore not yet applied; the backup still has it.
         if staging.exists() {
@@ -694,6 +695,7 @@ impl Engine {
         snapshot: &str,
         dest: &Path,
     ) -> Result<ScanSummary> {
+        let _measuring = self.thumbnails().pause_measuring();
         let mut repo = self.current_repo().await?;
         let (snap, out) = (snapshot.to_owned(), dest.to_path_buf());
         tokio::task::spawn_blocking(move || {
@@ -871,6 +873,7 @@ impl Engine {
         snapshot: &str,
         dest: ModelRestoreDest,
     ) -> Result<Vec<FileDiff>> {
+        let _measuring = self.thumbnails().pause_measuring();
         let place = self.model_place(model).await?;
         let (tmp, files) = self.stage_model(&place, snapshot).await?;
         let into = match &dest {

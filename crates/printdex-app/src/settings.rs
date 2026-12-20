@@ -87,6 +87,8 @@ pub struct Settings {
     pub group_by_folder: bool,
     /// Keep a history of slicer presets.
     pub presets_enabled: bool,
+    /// Measure every model's parts in the background while idle, for "Fits my printer".
+    pub measure_in_background: bool,
     /// Thumbnail cache size limit, one of [`CACHE_LIMITS_MB`].
     pub cache_mb: u32,
     /// Check for updates automatically: `None` until the user answered.
@@ -111,6 +113,7 @@ impl Default for Settings {
             reduce_motion: false,
             group_by_folder: true,
             presets_enabled: true,
+            measure_in_background: true,
             cache_mb: DEFAULT_CACHE_MB,
             update_checks: None,
             update_prereleases: false,
@@ -307,6 +310,12 @@ impl Settings {
             s.presets_enabled = v;
         }
         if let Some(v) = table
+            .get("measure-in-background")
+            .and_then(toml::Value::as_bool)
+        {
+            s.measure_in_background = v;
+        }
+        if let Some(v) = table
             .get("cache-limit-mb")
             .and_then(toml::Value::as_integer)
             .and_then(|v| u32::try_from(v).ok())
@@ -340,6 +349,10 @@ impl Settings {
         t.insert("reduce-motion".into(), self.reduce_motion.into());
         t.insert("group-by-folder".into(), self.group_by_folder.into());
         t.insert("presets-enabled".into(), self.presets_enabled.into());
+        t.insert(
+            "measure-in-background".into(),
+            self.measure_in_background.into(),
+        );
         t.insert("cache-limit-mb".into(), i64::from(self.cache_mb).into());
         if let Some(v) = self.update_checks {
             t.insert("update-checks".into(), v.into());
@@ -471,6 +484,7 @@ mod tests {
             reduce_motion: true,
             group_by_folder: false,
             presets_enabled: false,
+            measure_in_background: false,
             cache_mb: 5000,
             update_checks: Some(true),
             update_prereleases: true,
@@ -508,6 +522,18 @@ mod tests {
         assert!(off.to_toml().contains("presets-enabled = false"));
         assert_eq!(Settings::parse(&off.to_toml()), off);
         assert!(Settings::parse("").presets_enabled);
+    }
+
+    #[test]
+    fn measure_in_background_defaults_on_and_round_trips() {
+        assert!(Settings::default().measure_in_background);
+        let off = Settings {
+            measure_in_background: false,
+            ..Settings::default()
+        };
+        assert!(off.to_toml().contains("measure-in-background = false"));
+        assert_eq!(Settings::parse(&off.to_toml()), off);
+        assert!(Settings::parse("").measure_in_background);
     }
 
     #[test]

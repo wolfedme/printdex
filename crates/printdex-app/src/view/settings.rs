@@ -943,6 +943,15 @@ fn storage(app: &App, p: Palette) -> Element<'_, Message> {
             .size(theme::SIZE_CAPTION)
             .color(p.n.ink_3)
     });
+    let measure = toggler(s.measure_in_background)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(move |measure_in_background| {
+            Message::SettingsChanged(Settings {
+                measure_in_background,
+                ..s
+            })
+        });
     column![
         text(t("settings-storage"))
             .size(theme::SIZE_TITLE)
@@ -955,6 +964,12 @@ fn storage(app: &App, p: Palette) -> Element<'_, Message> {
         t("settings-cache-limit"),
         t("settings-cache-limit-body"),
         limits,
+    ))
+    .push(setting(
+        p,
+        t("settings-measure"),
+        t("settings-measure-body"),
+        measure.into(),
     ))
     .push(setting(p, t("settings-cache"), usage, clear.into()))
     .push(
