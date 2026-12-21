@@ -72,3 +72,36 @@ impl Db {
         Ok(())
     }
 }
+
+impl Db {
+    /// Settings of up to `limit` successful attempts in `material` (key),
+    /// models closest to `fit` (sorted size) first, newest first among
+    /// equals.
+    pub(crate) async fn advice_history(
+        &self,
+        material: &str,
+        fit: [f64; 3],
+        limit: i64,
+    ) -> Result<Vec<crate::model_data::PrintSettings>> {
+        let [a, b, c] = fit;
+        let rows = sqlx::query!(
+            r#"SELECT at.settings
+               FROM attempts at JOIN models m ON m.id = at.model_id
+               WHERE at.result = 'success' AND at.material = ?1
+               ORDER BY abs(coalesce(m.fit_max_a, 0) - ?2) + abs(coalesce(m.fit_max_b, 0) - ?3)
+                        + abs(coalesce(m.fit_max_c, 0) - ?4), at.printed_at DESC
+               LIMIT ?5"#,
+            material,
+            a,
+            b,
+            c,
+            limit
+        )
+        .fetch_all(self.reader())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| serde_json::from_str(&r.settings).ok())
+            .collect())
+    }
+}

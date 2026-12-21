@@ -2,8 +2,14 @@
 //! rule-based findings, the request sent to the user's chosen AI and the
 //! answer it gives back. Nothing here changes a model file.
 
+pub mod answer;
+pub mod context;
 pub mod facts;
 pub mod findings;
 
+pub use answer::{Answer, BadAnswer, SuggestedField, answer_schema, parse_answer};
+pub use context::{
+    AdviceContext, AttemptContext, Moment, PartContext, PrinterContext, last_component,
+};
 pub use facts::{Axis, OrientationFacts, PartFacts, Turn, facts_of};
 pub use findings::{Finding, FindingKind, findings, scale_to_fit};

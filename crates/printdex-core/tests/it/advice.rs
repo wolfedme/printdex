@@ -112,3 +112,85 @@ async fn model_facts_is_cached() {
     remove(&fx.root().join("m/cube.stl"));
     assert!(fx.engine.model_facts(id).await.unwrap()[0].1.is_some());
 }
+
+fn attempt(
+    result: printdex_core::AttemptResult,
+    material: &str,
+    layer: f32,
+) -> printdex_core::NewAttempt {
+    printdex_core::NewAttempt {
+        printed_at: 1_700_000_000_000,
+        result,
+        settings: printdex_core::PrintSettings {
+            material: printdex_core::Material::parse(material),
+            layer_mm: Some(layer),
+            ..Default::default()
+        },
+        duration_min: None,
+        notes: "stringing on the hull".to_owned(),
+        parts: Vec::new(),
+        spools: Vec::new(),
+        queue_count: false,
+        sliced_from: None,
+    }
+}
+
+#[tokio::test]
+async fn context_has_no_paths() {
+    let fx = Fx::new(&[(
+        "secret/folder/Benchy/hull.stl",
+        box_stl([0.0; 3], [20.0; 3]),
+    )])
+    .await;
+    let id = fx.only_model().await;
+    let ctx = fx
+        .engine
+        .advice_context(id, printdex_core::advice::Moment::StartingSettings)
+        .await
+        .unwrap();
+    let json = serde_json::to_string(&ctx).unwrap();
+    assert!(json.contains("hull.stl"), "{json}");
+    assert!(!json.contains('/'), "{json}");
+    assert!(!json.contains('\\'), "{json}");
+    assert!(!json.contains("secret"), "{json}");
+    assert!(
+        !json.contains(&fx.dir.path().display().to_string()),
+        "{json}"
+    );
+}
+
+#[tokio::test]
+async fn history_picks_same_material_successes() {
+    use printdex_core::AttemptResult::{Failed, Success};
+    let fx = Fx::new(&[
+        ("a/a.stl", box_stl([0.0; 3], [20.0; 3])),
+        ("b/b.stl", box_stl([0.0; 3], [21.0; 3])),
+    ])
+    .await;
+    let hits = fx.engine.search("", 10).await.unwrap();
+    let (a, b) = (hits[0].id, hits[1].id);
+    fx.engine
+        .log_attempt(b, &attempt(Success, "PETG", 0.2))
+        .await
+        .unwrap();
+    fx.engine
+        .log_attempt(b, &attempt(Success, "PLA", 0.12))
+        .await
+        .unwrap();
+    fx.engine
+        .log_attempt(b, &attempt(Failed, "PETG", 0.28))
+        .await
+        .unwrap();
+    fx.engine
+        .log_attempt(a, &attempt(Failed, "PETG", 0.16))
+        .await
+        .unwrap();
+    let ctx = fx
+        .engine
+        .advice_context(a, printdex_core::advice::Moment::StartingSettings)
+        .await
+        .unwrap();
+    assert_eq!(ctx.material.as_deref(), Some("PETG"));
+    let layers: Vec<Option<f32>> = ctx.history.iter().map(|s| s.layer_mm).collect();
+    assert_eq!(layers, vec![Some(0.2)]);
+}
