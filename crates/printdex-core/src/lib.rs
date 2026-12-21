@@ -16,6 +16,7 @@
 )]
 
 pub mod advice;
+mod advice_api;
 pub mod backup;
 pub mod cpu;
 pub mod db;
