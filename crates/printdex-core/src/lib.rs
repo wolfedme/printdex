@@ -57,6 +57,7 @@ mod user_data;
 pub mod volume;
 pub mod walk;
 
+pub use advice_api::Advice;
 pub use db::{
     AssetInfo, ChangeMode, FolderCount, Grouping, Library, LibraryKind, ModelDetail, ModelHit,
     ModelRef, PartInfo, RecipeFacts, Scope, SearchFilter, SearchRefs, Section, SkippedFile, Smart,

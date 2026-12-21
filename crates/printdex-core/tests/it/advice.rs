@@ -194,3 +194,147 @@ async fn history_picks_same_material_successes() {
     let layers: Vec<Option<f32>> = ctx.history.iter().map(|s| s.layer_mm).collect();
     assert_eq!(layers, vec![Some(0.2)]);
 }
+
+/// A provider that answers with fixed text and records what it got.
+struct Canned {
+    replies: std::sync::Mutex<Vec<String>>,
+    images: std::sync::Mutex<Vec<usize>>,
+    vision: bool,
+}
+
+impl Canned {
+    fn new(replies: &[&str], vision: bool) -> Canned {
+        Canned {
+            replies: std::sync::Mutex::new(replies.iter().rev().map(|s| (*s).to_owned()).collect()),
+            images: std::sync::Mutex::new(Vec::new()),
+            vision,
+        }
+    }
+}
+
+impl printdex_core::advice::AdviceProvider for Canned {
+    fn label(&self) -> String {
+        "canned".to_owned()
+    }
+    fn reads_images(&self) -> bool {
+        self.vision
+    }
+    fn advise<'a>(
+        &'a self,
+        _ctx: &'a printdex_core::advice::AdviceContext,
+        images: &'a [printdex_core::advice::Image],
+    ) -> printdex_core::advice::provider::AdviceFuture<'a> {
+        self.images.lock().unwrap().push(images.len());
+        let r = self.replies.lock().unwrap().pop().unwrap_or_default();
+        Box::pin(async move { Ok(r) })
+    }
+}
+
+const GOOD: &str = r#"{"summary":"Start here","settings":[{"field":"layer_mm","value":"0.2","reason":"fine"}],"notes":[],"findings":[]}"#;
+
+#[tokio::test]
+async fn advise_off_is_off_error() {
+    let fx = Fx::new(&[("m/cube.stl", box_stl([0.0; 3], [20.0; 3]))]).await;
+    let id = fx.only_model().await;
+    let r = fx
+        .engine
+        .advise(
+            id,
+            printdex_core::advice::Moment::StartingSettings,
+            &printdex_core::advice::AiConfig::Off,
+            true,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(r.unwrap_err(), printdex_core::advice::AdviceError::Off);
+}
+
+#[tokio::test]
+async fn advise_claude_without_key_is_no_key() {
+    let fx = Fx::new(&[("m/cube.stl", box_stl([0.0; 3], [20.0; 3]))]).await;
+    let id = fx.only_model().await;
+    fx.engine.set_ai_key(None);
+    let cfg = printdex_core::advice::AiConfig::Claude {
+        model: "claude-opus-5-5".into(),
+    };
+    let r = fx
+        .engine
+        .advise(
+            id,
+            printdex_core::advice::Moment::StartingSettings,
+            &cfg,
+            false,
+            Default::default(),
+        )
+        .await;
+    assert_eq!(r.unwrap_err(), printdex_core::advice::AdviceError::NoKey);
+}
+
+#[tokio::test]
+async fn advise_retries_once_on_junk_then_reads() {
+    let fx = Fx::new(&[("m/cube.stl", box_stl([0.0; 3], [20.0; 3]))]).await;
+    let id = fx.only_model().await;
+    let p = Canned::new(&["Sure! here you go", GOOD], false);
+    let a = fx
+        .engine
+        .advise_with(
+            &p,
+            id,
+            printdex_core::advice::Moment::StartingSettings,
+            false,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(a.answer.summary, "Start here");
+    assert_eq!(a.label, "canned");
+    assert!(a.sent.contains("cube.stl"));
+}
+
+#[tokio::test]
+async fn advise_sends_pictures_only_when_on_and_read() {
+    let fx = Fx::new(&[("m/cube.stl", box_stl([0.0; 3], [20.0; 3]))]).await;
+    let id = fx.only_model().await;
+    let m = printdex_core::advice::Moment::StartingSettings;
+    let on = Canned::new(&[GOOD], true);
+    fx.engine
+        .advise_with(&on, id, m, true, Default::default())
+        .await
+        .unwrap();
+    let off = Canned::new(&[GOOD], true);
+    fx.engine
+        .advise_with(&off, id, m, false, Default::default())
+        .await
+        .unwrap();
+    let blind = Canned::new(&[GOOD], false);
+    fx.engine
+        .advise_with(&blind, id, m, true, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(*on.images.lock().unwrap(), vec![4]);
+    assert_eq!(*off.images.lock().unwrap(), vec![0]);
+    assert_eq!(*blind.images.lock().unwrap(), vec![0]);
+}
+
+#[tokio::test]
+async fn advise_cancelled_is_cancelled() {
+    let fx = Fx::new(&[("m/cube.stl", box_stl([0.0; 3], [20.0; 3]))]).await;
+    let id = fx.only_model().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let p = Canned::new(&[GOOD], false);
+    let r = fx
+        .engine
+        .advise_with(
+            &p,
+            id,
+            printdex_core::advice::Moment::StartingSettings,
+            false,
+            cancel,
+        )
+        .await;
+    assert_eq!(
+        r.unwrap_err(),
+        printdex_core::advice::AdviceError::Cancelled
+    );
+}

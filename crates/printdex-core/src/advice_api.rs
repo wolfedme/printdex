@@ -161,3 +161,182 @@ impl Engine {
         })
     }
 }
+
+/// Where the Claude key is kept in the secrets store.
+const CLAUDE_KEY: &str = "ai-claude-key";
+
+/// One advice answer, who gave it, and the request as sent (pictures left
+/// out), for Settings › AI "What gets sent".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Advice {
+    pub answer: crate::advice::Answer,
+    pub label: String,
+    pub sent: String,
+}
+
+impl Engine {
+    /// Keeps the Claude API key in the OS keychain (`None` forgets it).
+    pub fn set_ai_key(&self, key: Option<&str>) {
+        match key.map(str::trim).filter(|k| !k.is_empty()) {
+            Some(k) => {
+                self.secrets.set(CLAUDE_KEY, k, true);
+            }
+            None => self.secrets.delete(CLAUDE_KEY),
+        }
+    }
+
+    pub fn has_ai_key(&self) -> bool {
+        self.secrets.get(CLAUDE_KEY).is_some()
+    }
+
+    async fn provider(
+        &self,
+        cfg: &crate::advice::AiConfig,
+    ) -> std::result::Result<Box<dyn crate::advice::AdviceProvider>, crate::advice::AdviceError>
+    {
+        use crate::advice::{AdviceError, AiConfig, claude::Claude, ollama};
+        match cfg {
+            AiConfig::Off => Err(AdviceError::Off),
+            AiConfig::Local { url, model } => {
+                let vision = ollama::ollama_vision(url, model).await;
+                Ok(Box::new(ollama::Ollama::new(url, model, vision)))
+            }
+            AiConfig::Claude { model } => {
+                let key = self.secrets.get(CLAUDE_KEY).ok_or(AdviceError::NoKey)?;
+                Ok(Box::new(Claude::new(&key, model)?))
+            }
+        }
+    }
+
+    /// Checks that `cfg` answers: lists the server's models (local) or
+    /// sends a tiny request (Claude). The label on success.
+    pub async fn ai_test(
+        &self,
+        cfg: &crate::advice::AiConfig,
+    ) -> std::result::Result<String, crate::advice::AdviceError> {
+        use crate::advice::{AdviceError, AiConfig, ollama};
+        if let AiConfig::Local { url, model } = cfg {
+            let models = ollama::ollama_models(url).await?;
+            return if models.iter().any(|(m, _)| m == model) {
+                Ok(model.clone())
+            } else {
+                Err(AdviceError::ModelNotFound(model.clone()))
+            };
+        }
+        let p = self.provider(cfg).await?;
+        let ctx = crate::advice::AdviceContext {
+            moment: "test",
+            model: "Test cube".to_owned(),
+            parts: Vec::new(),
+            findings: Vec::new(),
+            material: None,
+            printers: Vec::new(),
+            filament: None,
+            recipe: crate::model_data::PrintSettings::default(),
+            recipe_notes: Vec::new(),
+            attempt: None,
+            history: Vec::new(),
+        };
+        p.advise(&ctx, &[]).await.map(|_| p.label())
+    }
+
+    /// Asks the AI in `cfg` for advice on `id` at `moment`. Pictures go
+    /// along when `pictures` is on and the model reads them.
+    pub async fn advise(
+        &self,
+        id: ModelId,
+        moment: crate::advice::Moment,
+        cfg: &crate::advice::AiConfig,
+        pictures: bool,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<Advice, crate::advice::AdviceError> {
+        let p = self.provider(cfg).await?;
+        self.advise_with(&*p, id, moment, pictures, cancel).await
+    }
+
+    /// [`Engine::advise`] with a given provider.
+    pub async fn advise_with(
+        &self,
+        p: &dyn crate::advice::AdviceProvider,
+        id: ModelId,
+        moment: crate::advice::Moment,
+        pictures: bool,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<Advice, crate::advice::AdviceError> {
+        use crate::advice::{AdviceError, Moment, parse_answer};
+        if cancel.is_cancelled() {
+            return Err(AdviceError::Cancelled);
+        }
+        let other = |e: crate::error::CoreError| AdviceError::Other(e.to_string());
+        let ctx = self.advice_context(id, moment).await.map_err(other)?;
+        let images = if pictures && p.reads_images() {
+            self.advice_images(id).await.map_err(other)?
+        } else {
+            Vec::new()
+        };
+        let sent = serde_json::to_string_pretty(&serde_json::json!({
+            "instructions": crate::advice::provider::INSTRUCTIONS,
+            "context": ctx,
+            "pictures": images.len(),
+        }))
+        .unwrap_or_default();
+        let empty_only = matches!(moment, Moment::StartingSettings).then_some(&ctx.recipe);
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let text = tokio::select! {
+                () = cancel.cancelled() => return Err(AdviceError::Cancelled),
+                r = p.advise(&ctx, &images) => r?,
+            };
+            match parse_answer(&text, empty_only) {
+                Ok(answer) => {
+                    return Ok(Advice {
+                        answer,
+                        label: p.label(),
+                        sent,
+                    });
+                }
+                Err(_) if tries < 2 => continue,
+                Err(_) => return Err(AdviceError::BadAnswer),
+            }
+        }
+    }
+
+    /// Renders of the model's largest readable part.
+    async fn advice_images(&self, id: ModelId) -> Result<Vec<crate::advice::Image>> {
+        let facts = self.model_facts(id).await?;
+        let mut parts = self.db.facts_parts(id).await?;
+        parts.sort_by_key(|p| std::cmp::Reverse(p.size));
+        for p in parts {
+            let Some(best) = facts
+                .iter()
+                .find(|(pid, _)| *pid == p.id)
+                .and_then(|(_, f)| f.map(|f| f.best.turn))
+            else {
+                continue;
+            };
+            let path = self.db.library(p.library_id).await?.path.join(&p.rel_path);
+            let format = format_of(&p.format);
+            let images = tokio::task::spawn_blocking(move || {
+                let (mesh, _, _) = crate::thumbs::load_or_reduce(
+                    &path,
+                    format,
+                    printdex_mesh::Limits::default(),
+                    VIEW_TRIANGLES,
+                )
+                .ok()?;
+                Some(crate::advice::views::views(&mesh, best))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(i) = images {
+                return Ok(i);
+            }
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// Triangles kept for renders sent to the AI.
+const VIEW_TRIANGLES: usize = 200_000;

@@ -122,6 +122,20 @@ impl AdviceProvider for Ollama {
     }
 }
 
+/// Whether `model` on the server reads images (`false` when unknown).
+pub async fn ollama_vision(url: &str, model: &str) -> bool {
+    let url = url.trim_end_matches('/');
+    let http = client(Duration::from_secs(10));
+    post(&http, url, "/api/show", &json!({"model": model}), model)
+        .await
+        .ok()
+        .is_some_and(|v| {
+            v.get("capabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|c| c.iter().any(|x| x.as_str() == Some("vision")))
+        })
+}
+
 /// Installed models, each with whether it reads images.
 pub async fn ollama_models(url: &str) -> Result<Vec<(String, bool)>, AdviceError> {
     let url = url.trim_end_matches('/');
