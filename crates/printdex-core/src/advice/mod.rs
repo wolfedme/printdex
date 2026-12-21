@@ -11,7 +11,7 @@ pub mod ollama;
 pub mod provider;
 pub mod views;
 
-pub use answer::{Answer, BadAnswer, SuggestedField, answer_schema, parse_answer};
+pub use answer::{Answer, BadAnswer, FIELDS, SuggestedField, answer_schema, parse_answer};
 pub use context::{
     AdviceContext, AttemptContext, Moment, PartContext, PrinterContext, last_component,
 };

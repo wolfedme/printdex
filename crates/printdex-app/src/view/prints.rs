@@ -127,7 +127,7 @@ fn setting_chips<'a>(p: Palette, s: &PrintSettings, duration: Option<u32>) -> El
 }
 
 /// The recipe values shown as a grid: (label, value, value is a number).
-fn recipe_rows(s: &PrintSettings) -> Vec<(String, String, bool)> {
+pub(super) fn recipe_rows(s: &PrintSettings) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     let mut push = |label: &str, v: Option<String>, mono: bool| {
         if let Some(v) = v {
@@ -157,7 +157,7 @@ fn recipe_rows(s: &PrintSettings) -> Vec<(String, String, bool)> {
     out
 }
 
-fn section_head<'a>(
+pub(super) fn section_head<'a>(
     p: Palette,
     icon: Icon,
     title: String,
@@ -178,7 +178,10 @@ fn section_head<'a>(
     r.push(Space::new().width(Length::Fill))
 }
 
-fn pane<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+pub(super) fn pane<'a>(
+    p: Palette,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
     container(content)
         .padding(theme::S6)
         .width(Length::Fill)

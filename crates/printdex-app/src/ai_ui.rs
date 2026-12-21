@@ -5,11 +5,15 @@
 use std::path::{Path, PathBuf};
 
 use iced::Task;
+use std::collections::HashMap;
+
+use printdex_core::ModelId;
 use printdex_core::advice::{
-    AiConfig,
+    AdviceError, AiConfig, Moment,
     provider::{CLAUDE_MODEL, OLLAMA_URL},
 };
 
+use crate::advice_ui::AdviceState;
 use crate::app::{App, Message};
 
 /// File name inside the config folder.
@@ -128,6 +132,9 @@ pub struct AiUi {
     /// The last request as sent, for "What gets sent".
     pub last_sent: Option<String>,
     pub show_sent: bool,
+    /// Advice panels per model and moment (`Moment::key`). Kept in memory
+    /// only, until used or dismissed.
+    pub advice: HashMap<(ModelId, &'static str), AdviceState>,
 }
 
 /// Settings › AI messages.
@@ -146,6 +153,21 @@ pub enum Ax {
     Test,
     Tested(Result<String, String>),
     ShowSent(bool),
+    /// "Suggest settings" on the recipe card.
+    Suggest(ModelId),
+    Answered(
+        ModelId,
+        &'static str,
+        Result<printdex_core::Advice, AdviceError>,
+    ),
+    Cancel(ModelId, &'static str),
+    Tick(ModelId, &'static str, usize, bool),
+    /// "Use suggestions": fills recipe settings that are still empty.
+    UseSuggestions(ModelId),
+    /// Closes an answer or an error.
+    Dismiss(ModelId, &'static str),
+    /// Settings › AI, from the "Set up AI" hint.
+    OpenSettings,
 }
 
 impl From<Ax> for Message {
@@ -307,8 +329,91 @@ impl App {
                 self.ai.show_sent = on;
                 Task::none()
             }
+            Ax::Suggest(id) => self.ask(id, Moment::StartingSettings),
+            Ax::Answered(id, key, r) => {
+                // Dropped when cancelled meanwhile (the panel is gone).
+                if !matches!(self.ai.advice.get(&(id, key)), Some(AdviceState::Asking(_))) {
+                    return Task::none();
+                }
+                let state = match r {
+                    Ok(advice) => {
+                        self.ai.last_sent = Some(advice.sent.clone());
+                        let ticked = vec![true; advice.answer.fields.len()];
+                        AdviceState::Answered { advice, ticked }
+                    }
+                    Err(AdviceError::Cancelled) => {
+                        self.ai.advice.remove(&(id, key));
+                        return Task::none();
+                    }
+                    Err(e) => AdviceState::Failed(e),
+                };
+                self.ai.advice.insert((id, key), state);
+                Task::none()
+            }
+            Ax::Cancel(id, key) => {
+                if let Some(AdviceState::Asking(token)) = self.ai.advice.remove(&(id, key)) {
+                    token.cancel();
+                }
+                Task::none()
+            }
+            Ax::Tick(id, key, i, on) => {
+                if let Some(AdviceState::Answered { ticked, .. }) =
+                    self.ai.advice.get_mut(&(id, key))
+                    && let Some(t) = ticked.get_mut(i)
+                {
+                    *t = on;
+                }
+                Task::none()
+            }
+            Ax::UseSuggestions(id) => {
+                let key = Moment::StartingSettings.key();
+                let Some(AdviceState::Answered { advice, ticked }) =
+                    self.ai.advice.remove(&(id, key))
+                else {
+                    return Task::none();
+                };
+                let answer = advice.answer;
+                // Re-read the recipe: it may have changed while asking.
+                crate::prints::run(self.engine.as_ref(), move |e| async move {
+                    let current = e.model_data(id).await?.and_then(|d| d.recipe);
+                    match crate::advice_ui::use_suggestions(current.as_ref(), &answer, &ticked) {
+                        Some(recipe) => e.set_recipe(id, Some(&recipe)).await,
+                        None => Ok(()),
+                    }
+                })
+            }
+            Ax::Dismiss(id, key) => {
+                self.ai.advice.remove(&(id, key));
+                Task::none()
+            }
+            Ax::OpenSettings => Task::batch([
+                self.update(Message::OpenSettings),
+                self.update(Message::ShowSection(crate::app::SettingsSection::Ai)),
+            ]),
             _ => Task::none(),
         }
+    }
+
+    /// Asks the AI for `moment` on model `id`; one question at a time per
+    /// panel.
+    fn ask(&mut self, id: ModelId, moment: Moment) -> Task<Message> {
+        let key = moment.key();
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        if matches!(self.ai.advice.get(&(id, key)), Some(AdviceState::Asking(_))) {
+            return Task::none();
+        }
+        let token = tokio_util::sync::CancellationToken::new();
+        self.ai
+            .advice
+            .insert((id, key), AdviceState::Asking(token.clone()));
+        let cfg = self.ai.file.config.clone();
+        let pictures = self.ai.file.pictures;
+        Task::perform(
+            async move { engine.advise(id, moment, &cfg, pictures, token).await },
+            move |r| Message::Ai(Ax::Answered(id, key, r)),
+        )
     }
 }
 

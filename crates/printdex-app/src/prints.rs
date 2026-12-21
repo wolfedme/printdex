@@ -334,7 +334,10 @@ fn is_image(p: &std::path::Path) -> bool {
     })
 }
 
-fn run<F>(engine: Option<&Engine>, f: impl FnOnce(Engine) -> F + Send + 'static) -> Task<Message>
+pub(crate) fn run<F>(
+    engine: Option<&Engine>,
+    f: impl FnOnce(Engine) -> F + Send + 'static,
+) -> Task<Message>
 where
     F: std::future::Future<Output = Result<(), CoreError>> + Send + 'static,
 {

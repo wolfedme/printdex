@@ -3,15 +3,18 @@
 
 use iced::widget::{Space, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
-use printdex_core::advice::{AdviceError, AiConfig};
+use printdex_core::advice::{AdviceError, AiConfig, Moment};
+use printdex_core::{ModelData, ModelId};
 
 use super::backup::input;
 use super::focus::{button, toggler};
 use super::settings::{heading, setting, small_button};
 use super::widgets::{self, segmented};
+use crate::advice_ui::{AdviceState, SuggestView, model_label, suggest_view};
 use crate::ai_ui::{Ax, Kind};
 use crate::app::{App, Message};
 use crate::i18n::{Arg, t, t_args};
+use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 
 fn ax(m: Ax) -> Message {
@@ -245,4 +248,188 @@ pub fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         );
     }
     col.into()
+}
+
+/// "Suggest settings" under the recipe card while a recipe setting is
+/// empty (AI print advice spec, moment 1); `None` when it has nothing to
+/// show.
+pub fn suggest_panel<'a>(
+    app: &'a App,
+    p: Palette,
+    id: ModelId,
+    data: &'a ModelData,
+) -> Option<Element<'a, Message>> {
+    let key = Moment::StartingSettings.key();
+    let cfg = &app.ai.file.config;
+    let state = app.ai.advice.get(&(id, key));
+    let view = suggest_view(cfg, data.recipe.as_ref(), state);
+    let head = super::prints::section_head(p, Icon::Tip, t("ai-suggest-title"), None);
+    let caption = |s: String| text(s).size(theme::SIZE_CAPTION).color(p.n.ink_2);
+    let body: Element<'a, Message> = match (view, state) {
+        (SuggestView::Hidden, _) => return None,
+        (SuggestView::SetUp, _) => column![
+            caption(t("ai-suggest-body")),
+            row![widgets::icon_button(
+                p,
+                Icon::Settings,
+                t("ai-suggest-setup"),
+                Palette::button_secondary,
+                Some(ax(Ax::OpenSettings)),
+            )],
+        ]
+        .spacing(theme::S4)
+        .into(),
+        (SuggestView::Ready, _) => column![
+            caption(t("ai-suggest-body")),
+            row![widgets::icon_button(
+                p,
+                Icon::Tip,
+                t("ai-suggest"),
+                Palette::button_secondary,
+                Some(ax(Ax::Suggest(id))),
+            )],
+        ]
+        .spacing(theme::S4)
+        .into(),
+        (SuggestView::Asking, _) => row![
+            caption(t_args(
+                "ai-asking",
+                &[("model", Arg::str(model_label(cfg)))]
+            ))
+            .width(Length::Fill),
+            small_button(p, t("ai-cancel"), ax(Ax::Cancel(id, key))),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center)
+        .into(),
+        (SuggestView::Failed, Some(AdviceState::Failed(e))) => column![
+            text(error_text(e))
+                .size(theme::SIZE_CAPTION)
+                .color(p.status.fail),
+            row![
+                small_button(p, t("ai-retry"), ax(Ax::Suggest(id))),
+                small_button(p, t("ai-dismiss"), ax(Ax::Dismiss(id, key))),
+            ]
+            .spacing(theme::S3),
+        ]
+        .spacing(theme::S3)
+        .into(),
+        (SuggestView::Answered, Some(AdviceState::Answered { advice, ticked })) => {
+            answer_view(p, id, key, data, advice, ticked)
+        }
+        _ => return None,
+    };
+    Some(super::prints::pane(
+        p,
+        column![head, body].spacing(theme::S5),
+    ))
+}
+
+/// An answer: summary, tickable fields with reasons, notes, who suggested
+/// it, and "Use suggestions".
+fn answer_view<'a>(
+    p: Palette,
+    id: ModelId,
+    key: &'static str,
+    data: &'a ModelData,
+    advice: &'a printdex_core::Advice,
+    ticked: &'a [bool],
+) -> Element<'a, Message> {
+    let a = &advice.answer;
+    let current = data.recipe.as_ref().map(|r| &r.settings);
+    let mut col = column![].spacing(theme::S4);
+    if !a.summary.trim().is_empty() {
+        col = col.push(
+            text(a.summary.clone())
+                .size(theme::SIZE_BODY)
+                .color(p.n.ink),
+        );
+    }
+    let mut fields = column![].spacing(theme::S3);
+    for (i, f) in a.fields.iter().enumerate() {
+        let (label, value) =
+            field_text(&f.settings).unwrap_or_else(|| (f.field.to_owned(), String::new()));
+        // A field the recipe has meanwhile is kept as it is.
+        let taken = current.is_some_and(|s| crate::advice_ui::is_set(s, f.field));
+        let on = ticked.get(i).copied().unwrap_or(false) && !taken;
+        let mut check = iced::widget::checkbox(on)
+            .label(format!("{label}: {value}"))
+            .size(theme::ICON)
+            .text_size(theme::SIZE_BODY)
+            .spacing(theme::S3)
+            .style(move |_, s| p.checkbox(s));
+        if !taken {
+            check = check.on_toggle(move |v| ax(Ax::Tick(id, key, i, v)));
+        }
+        let mut line = column![super::focus::wrap(check, 4.0)].spacing(theme::S1);
+        let reason = if taken {
+            t("ai-field-kept")
+        } else {
+            f.reason.clone()
+        };
+        if !reason.trim().is_empty() {
+            line = line.push(
+                container(text(reason).size(theme::SIZE_CAPTION).color(p.n.ink_2))
+                    .padding(iced::Padding::ZERO.left(theme::ICON + theme::S3)),
+            );
+        }
+        fields = fields.push(line);
+    }
+    if !a.fields.is_empty() {
+        col = col.push(fields);
+    }
+    let known = |n: &str| {
+        data.recipe
+            .as_ref()
+            .is_some_and(|r| r.notes.iter().any(|x| x.text == n.trim()))
+    };
+    for n in a.notes.iter().filter(|n| !known(n)) {
+        col = col.push(
+            row![
+                icons::icon(Icon::Notes, theme::ICON, p.n.ink_3),
+                text(n.clone()).size(theme::SIZE_CAPTION).color(p.n.ink_2),
+            ]
+            .spacing(theme::S2),
+        );
+    }
+    col = col.push(
+        text(t_args(
+            "ai-suggested-by",
+            &[("model", Arg::str(advice.label.clone()))],
+        ))
+        .size(theme::SIZE_DATA)
+        .color(p.n.ink_3),
+    );
+    let usable = crate::advice_ui::use_suggestions(data.recipe.as_ref(), a, ticked).is_some();
+    let use_button = button(
+        row![
+            icons::icon(Icon::Check, theme::ICON, p.t.on_primary),
+            text(t("ai-use")).size(theme::SIZE_BODY),
+        ]
+        .spacing(theme::ICON_GAP)
+        .align_y(Alignment::Center),
+    )
+    .height(theme::CONTROL_HEIGHT)
+    .padding([8.0, theme::S5])
+    .style(move |_, status| p.button_primary(status))
+    .on_press_maybe(usable.then(|| ax(Ax::UseSuggestions(id))));
+    col.push(
+        row![
+            use_button,
+            small_button(p, t("ai-dismiss"), ax(Ax::Dismiss(id, key)))
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+    )
+    .into()
+}
+
+/// The label and value of the one field `s` sets.
+fn field_text(s: &printdex_core::PrintSettings) -> Option<(String, String)> {
+    if let Some((label, value, _)) = super::prints::recipe_rows(s).into_iter().next() {
+        return Some((label, value));
+    }
+    s.supports_where
+        .clone()
+        .map(|w| (t("ai-supports-where"), w))
 }
