@@ -15,6 +15,7 @@
     )
 )]
 
+pub mod advice;
 pub mod backup;
 pub mod cpu;
 pub mod db;
