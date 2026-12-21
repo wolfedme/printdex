@@ -121,12 +121,11 @@ fn finite(p: &[f32; 3]) -> bool {
 fn orientation(mesh: &Mesh, turn: Turn) -> Option<OrientationFacts> {
     let tris = || {
         mesh.positions
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter(|t| t.iter().all(finite))
-            .filter_map(move |t| match t {
-                &[a, b, c] => Some([rotate(a, turn), rotate(b, turn), rotate(c, turn)]),
-                _ => None,
-            })
+            .map(move |&[a, b, c]| [rotate(a, turn), rotate(b, turn), rotate(c, turn)])
     };
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     for t in tris() {
