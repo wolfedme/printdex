@@ -135,6 +135,8 @@ pub struct AiUi {
     /// Advice panels per model and moment (`Moment::key`). Kept in memory
     /// only, until used or dismissed.
     pub advice: HashMap<(ModelId, &'static str), AdviceState>,
+    /// Numbers questions, so a late answer to an older one is dropped.
+    pub next_req: u64,
 }
 
 /// Settings › AI messages.
@@ -155,9 +157,11 @@ pub enum Ax {
     ShowSent(bool),
     /// "Suggest settings" on the recipe card.
     Suggest(ModelId),
+    /// An answer to question number `u64`.
     Answered(
         ModelId,
         &'static str,
+        u64,
         Result<printdex_core::Advice, AdviceError>,
     ),
     Cancel(ModelId, &'static str),
@@ -330,30 +334,12 @@ impl App {
                 Task::none()
             }
             Ax::Suggest(id) => self.ask(id, Moment::StartingSettings),
-            Ax::Answered(id, key, r) => {
-                // Dropped when cancelled meanwhile (the panel is gone).
-                if !matches!(self.ai.advice.get(&(id, key)), Some(AdviceState::Asking(_))) {
-                    return Task::none();
-                }
-                let state = match r {
-                    Ok(advice) => {
-                        self.ai.last_sent = Some(advice.sent.clone());
-                        let ticked = vec![true; advice.answer.fields.len()];
-                        AdviceState::Answered { advice, ticked }
-                    }
-                    Err(AdviceError::Cancelled) => {
-                        self.ai.advice.remove(&(id, key));
-                        return Task::none();
-                    }
-                    Err(e) => AdviceState::Failed(e),
-                };
-                self.ai.advice.insert((id, key), state);
+            Ax::Answered(id, key, req, r) => {
+                self.ai.answered(id, key, req, r);
                 Task::none()
             }
             Ax::Cancel(id, key) => {
-                if let Some(AdviceState::Asking(token)) = self.ai.advice.remove(&(id, key)) {
-                    token.cancel();
-                }
+                self.ai.cancel(id, key);
                 Task::none()
             }
             Ax::Tick(id, key, i, on) => {
@@ -401,18 +387,14 @@ impl App {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
-        if matches!(self.ai.advice.get(&(id, key)), Some(AdviceState::Asking(_))) {
+        let Some((req, token)) = self.ai.start_asking(id, key) else {
             return Task::none();
-        }
-        let token = tokio_util::sync::CancellationToken::new();
-        self.ai
-            .advice
-            .insert((id, key), AdviceState::Asking(token.clone()));
+        };
         let cfg = self.ai.file.config.clone();
         let pictures = self.ai.file.pictures;
         Task::perform(
             async move { engine.advise(id, moment, &cfg, pictures, token).await },
-            move |r| Message::Ai(Ax::Answered(id, key, r)),
+            move |r| Message::Ai(Ax::Answered(id, key, req, r)),
         )
     }
 }

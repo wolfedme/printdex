@@ -52,7 +52,13 @@ impl Fx {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, body).unwrap();
         }
-        let engine = Engine::open(&dir.path().join("data")).await.unwrap();
+        // Never the real OS keychain: a test must not touch the user's key.
+        let engine = Engine::open(&dir.path().join("data"))
+            .await
+            .unwrap()
+            .with_secret_store(std::sync::Arc::new(
+                printdex_core::backup::secrets::Store::with_backend(None),
+            ));
         let lib = engine.add_library(&root, None).await.unwrap();
         engine
             .rescan(lib.id, tokio_util::sync::CancellationToken::new())
@@ -337,4 +343,27 @@ async fn advise_cancelled_is_cancelled() {
         r.unwrap_err(),
         printdex_core::advice::AdviceError::Cancelled
     );
+}
+
+#[tokio::test]
+async fn advise_names_parts_it_could_not_measure() {
+    let fx = Fx::new(&[
+        ("m/cube.stl", box_stl([0.0; 3], [20.0; 3])),
+        ("m/broken.stl", "solid nope\nthis is not an stl".to_owned()),
+    ])
+    .await;
+    let id = fx.only_model().await;
+    let p = Canned::new(&[GOOD], false);
+    let a = fx
+        .engine
+        .advise_with(
+            &p,
+            id,
+            printdex_core::advice::Moment::StartingSettings,
+            false,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(a.unmeasured, vec!["broken.stl".to_owned()]);
 }

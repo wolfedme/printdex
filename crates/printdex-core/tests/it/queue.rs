@@ -1052,6 +1052,8 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
             .await
             .unwrap();
         for sql in [
+            // The advice facts cache (0026) came later.
+            "DROP TABLE advice_facts",
             // Fit maxima on the model row (0025) came later.
             "DROP TRIGGER parts_fit_ai",
             "DROP TRIGGER parts_fit_ai_measured",

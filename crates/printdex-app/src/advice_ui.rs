@@ -7,7 +7,11 @@ use printdex_core::{PrintSettings, Recipe};
 /// One advice panel's state.
 #[derive(Clone, Debug)]
 pub enum AdviceState {
-    Asking(tokio_util::sync::CancellationToken),
+    /// A question in flight; `req` tells its answer from an older one.
+    Asking {
+        req: u64,
+        token: tokio_util::sync::CancellationToken,
+    },
     Answered {
         advice: printdex_core::Advice,
         /// Ticks per suggested field, in order.
@@ -38,7 +42,7 @@ pub fn suggest_view(
     state: Option<&AdviceState>,
 ) -> SuggestView {
     match state {
-        Some(AdviceState::Asking(_)) => return SuggestView::Asking,
+        Some(AdviceState::Asking { .. }) => return SuggestView::Asking,
         Some(AdviceState::Answered { .. }) => return SuggestView::Answered,
         Some(AdviceState::Failed(_)) => return SuggestView::Failed,
         None => {}
@@ -129,6 +133,69 @@ pub fn use_suggestions(
     }
     r.from_attempt = None;
     Some(r)
+}
+
+impl crate::ai_ui::AiUi {
+    /// Marks a question as asked; its request number and cancel token, or
+    /// `None` while one is already in flight for that panel.
+    pub fn start_asking(
+        &mut self,
+        id: printdex_core::ModelId,
+        key: &'static str,
+    ) -> Option<(u64, tokio_util::sync::CancellationToken)> {
+        if matches!(
+            self.advice.get(&(id, key)),
+            Some(AdviceState::Asking { .. })
+        ) {
+            return None;
+        }
+        self.next_req += 1;
+        let token = tokio_util::sync::CancellationToken::new();
+        let req = self.next_req;
+        self.advice.insert(
+            (id, key),
+            AdviceState::Asking {
+                req,
+                token: token.clone(),
+            },
+        );
+        Some((req, token))
+    }
+
+    /// Cancel: stops the call and closes the panel.
+    pub fn cancel(&mut self, id: printdex_core::ModelId, key: &'static str) {
+        if let Some(AdviceState::Asking { token, .. }) = self.advice.remove(&(id, key)) {
+            token.cancel();
+        }
+    }
+
+    /// An answer to request `req`; dropped unless that request is still
+    /// the one asking (it was cancelled, or asked again meanwhile).
+    pub fn answered(
+        &mut self,
+        id: printdex_core::ModelId,
+        key: &'static str,
+        req: u64,
+        r: Result<printdex_core::Advice, AdviceError>,
+    ) {
+        if !matches!(self.advice.get(&(id, key)), Some(AdviceState::Asking { req: r0, .. }) if *r0 == req)
+        {
+            return;
+        }
+        let state = match r {
+            Ok(advice) => {
+                self.last_sent = Some(advice.sent.clone());
+                let ticked = vec![true; advice.answer.fields.len()];
+                AdviceState::Answered { advice, ticked }
+            }
+            Err(AdviceError::Cancelled) => {
+                self.advice.remove(&(id, key));
+                return;
+            }
+            Err(e) => AdviceState::Failed(e),
+        };
+        self.advice.insert((id, key), state);
+    }
 }
 
 /// The model name an answer or a busy line names.
@@ -234,6 +301,29 @@ mod tests {
     }
 
     #[test]
+    fn late_cancel_keeps_the_new_question() {
+        // Suggest, Cancel, Suggest again: the first call's late
+        // "Cancelled" must not close the second one.
+        let mut ui = crate::ai_ui::AiUi::default();
+        let id = printdex_core::ModelId::new();
+        let key = "starting_settings";
+        let first = ui.start_asking(id, key).expect("asks");
+        ui.cancel(id, key);
+        let second = ui.start_asking(id, key).expect("asks again");
+        assert_ne!(first.0, second.0);
+        ui.answered(id, key, first.0, Err(AdviceError::Cancelled));
+        assert!(matches!(
+            ui.advice.get(&(id, key)),
+            Some(AdviceState::Asking { .. })
+        ));
+        ui.answered(id, key, second.0, Err(AdviceError::RateLimited));
+        assert!(matches!(
+            ui.advice.get(&(id, key)),
+            Some(AdviceState::Failed(_))
+        ));
+    }
+
+    #[test]
     fn off_shows_setup_hint() {
         assert_eq!(suggest_view(&AiConfig::Off, None, None), SuggestView::SetUp);
     }
@@ -267,7 +357,10 @@ mod tests {
             suggest_view(&AiConfig::Off, Some(&full), None),
             SuggestView::Hidden
         );
-        let asking = AdviceState::Asking(Default::default());
+        let asking = AdviceState::Asking {
+            req: 1,
+            token: Default::default(),
+        };
         assert_eq!(
             suggest_view(&claude, None, Some(&asking)),
             SuggestView::Asking

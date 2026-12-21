@@ -172,6 +172,9 @@ pub struct Advice {
     pub answer: crate::advice::Answer,
     pub label: String,
     pub sent: String,
+    /// Parts that couldn't be measured (file names), so the answer can say
+    /// it rests on the rest of the model.
+    pub unmeasured: Vec<String>,
 }
 
 impl Engine {
@@ -290,10 +293,17 @@ impl Engine {
             };
             match parse_answer(&text, empty_only) {
                 Ok(answer) => {
+                    let unmeasured = ctx
+                        .findings
+                        .iter()
+                        .filter(|f| matches!(f.kind, crate::advice::FindingKind::NotMeasured))
+                        .map(|f| f.part.clone())
+                        .collect();
                     return Ok(Advice {
                         answer,
                         label: p.label(),
                         sent,
+                        unmeasured,
                     });
                 }
                 Err(_) if tries < 2 => continue,

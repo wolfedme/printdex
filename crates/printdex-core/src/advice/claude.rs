@@ -29,7 +29,8 @@ impl Claude {
     pub fn new(key: &str, model: &str) -> Result<Claude, AdviceError> {
         let client = anthropic::Client::builder()
             .api_key(key)
-            .timeout(CLOUD_TIMEOUT)
+            // The whole call, retries included (the spec's 60 s).
+            .total_timeout(CLOUD_TIMEOUT)
             .build()
             .map_err(|e| AdviceError::Other(e.to_string()))?;
         Ok(Claude::with_client(client, model))

@@ -345,6 +345,16 @@ fn answer_view<'a>(
                 .color(p.n.ink),
         );
     }
+    if !advice.unmeasured.is_empty() {
+        col = col.push(
+            text(t_args(
+                "ai-not-measured",
+                &[("parts", Arg::str(advice.unmeasured.join(", ")))],
+            ))
+            .size(theme::SIZE_CAPTION)
+            .color(p.status.partial),
+        );
+    }
     let mut fields = column![].spacing(theme::S3);
     for (i, f) in a.fields.iter().enumerate() {
         let (label, value) =

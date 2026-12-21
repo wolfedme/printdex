@@ -22,7 +22,7 @@ Turn chaotic folders of STL/3MF/OBJ files into an organized, searchable library 
 
 ## Positioning
 
-Existing tools (Manyfold, STL Shelf and others) have roughly the right features but fail on delivery: they need a self-hosted server, are tied to one OS, are unmaintained, or are slow and overcomplicated. Printdex is native on Windows, macOS and Linux, needs no server, is lightweight and fast on large NAS libraries, and speeds up the workflow instead of adding steps. It never uploads anything.
+Existing tools (Manyfold, STL Shelf and others) have roughly the right features but fail on delivery: they need a self-hosted server, are tied to one OS, are unmaintained, or are slow and overcomplicated. Printdex is native on Windows, macOS and Linux, needs no server, is lightweight and fast on large NAS libraries, and speeds up the workflow instead of adding steps. It sends nothing anywhere unless you set up backup, sync or an AI helper, and never uploads model files.
 
 ## Operating Context
 
@@ -40,7 +40,7 @@ Existing tools (Manyfold, STL Shelf and others) have roughly the right features 
 - Performance targets: start to usable < 1 s, search per keystroke < 50 ms, scrolling never blocks on thumbnails, a 300 MB STL never freezes the UI.
 - Must run without a capable GPU (software rendering fallback).
 - Every user-visible string goes through Fluent translations; English only at launch.
-- Never: slicing, printer control, cloud upload, accounts, telemetry, modifying model files, silent moving/renaming of files.
+- Never: slicing, printer control, uploading model files, accounts, telemetry, modifying model files, silent moving/renaming of files.
 - Post-MVP: downloading from model sites, sync between machines.
 
 ## Brand Commitments

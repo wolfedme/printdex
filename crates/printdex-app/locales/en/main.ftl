@@ -1545,3 +1545,4 @@ ai-use = Use suggestions
 ai-suggested-by = Suggested by { $model }
 ai-field-kept = Already in the recipe, kept as it is.
 ai-supports-where = Supports where
+ai-not-measured = Couldn’t measure { $parts }, so this rests on the rest of the model.
