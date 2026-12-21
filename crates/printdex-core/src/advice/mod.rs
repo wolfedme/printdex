@@ -9,6 +9,7 @@ pub mod facts;
 pub mod findings;
 pub mod ollama;
 pub mod provider;
+pub mod views;
 
 pub use answer::{Answer, BadAnswer, SuggestedField, answer_schema, parse_answer};
 pub use context::{
