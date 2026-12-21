@@ -7,7 +7,7 @@ exclude = ["vendor"]
 version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
-rust-version = "1.94"
+rust-version = "1.94.1"
 repository = "https://github.com/wolfedme/printdex"
 
 [workspace.dependencies]
@@ -17,6 +17,9 @@ mimalloc = { version = "0.1.52", default-features = false }
 printdex-core = { path = "crates/printdex-core" }
 printdex-mesh = { path = "crates/printdex-mesh" }
 printdex-render = { path = "crates/printdex-render" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+anthropic = "0.3"
+base64 = "0.22"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "signal", "fs", "time"] }
 tokio-util = "0.7"
 pin-project-lite = "0.2"

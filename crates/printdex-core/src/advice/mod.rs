@@ -3,9 +3,12 @@
 //! answer it gives back. Nothing here changes a model file.
 
 pub mod answer;
+pub mod claude;
 pub mod context;
 pub mod facts;
 pub mod findings;
+pub mod ollama;
+pub mod provider;
 
 pub use answer::{Answer, BadAnswer, SuggestedField, answer_schema, parse_answer};
 pub use context::{
@@ -13,3 +16,4 @@ pub use context::{
 };
 pub use facts::{Axis, OrientationFacts, PartFacts, Turn, facts_of};
 pub use findings::{Finding, FindingKind, findings, scale_to_fit};
+pub use provider::{AdviceError, AdviceProvider, AiConfig, Image};
