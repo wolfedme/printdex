@@ -12,6 +12,7 @@
     )
 )]
 
+mod ai_ui;
 mod app;
 mod apps;
 mod backup_ui;

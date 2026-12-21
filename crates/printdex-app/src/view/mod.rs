@@ -1,5 +1,6 @@
 //! Views: turn [`App`] state into widgets. No logic beyond layout.
 
+pub mod ai;
 mod anim;
 mod backup;
 mod drawer;

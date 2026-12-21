@@ -173,6 +173,7 @@ pub enum SettingsSection {
     Libraries,
     Appearance,
     Apps,
+    Ai,
     Storage,
     Backup,
     Sync,
@@ -322,6 +323,8 @@ pub struct App {
     pub updates: crate::updates::Updates,
     /// Release notes shown over the app ("What's new").
     pub whats_new: Option<Vec<crate::whats_new::Release>>,
+    /// Settings › AI and the advice panels.
+    pub ai: crate::ai_ui::AiUi,
     /// Settings › Backup and the sidebar status line.
     pub backup: crate::backup_ui::BackupUi,
     /// Settings › Sync, the sidebar sync line and the model view's
@@ -626,6 +629,7 @@ pub enum Message {
     WhatsNew(crate::whats_new::Wx),
     Backup(crate::backup_ui::Bx),
     Sync(crate::sync_ui::Sx),
+    Ai(crate::ai_ui::Ax),
     Filament(crate::filament_ui::Fx),
     OpenFilament,
     Printers(crate::printers_ui::Px),
@@ -762,6 +766,11 @@ impl App {
         let config_notice = (!notices.is_empty()).then(|| notices.join(". "));
         let settings = options.settings;
         let crash = options.crash.clone();
+        let ai_file = options
+            .config_dir
+            .as_deref()
+            .map(crate::ai_ui::AiFile::load)
+            .unwrap_or_default();
         let mut search = SearchState::default();
         search.query.sort = settings.sort;
         search.query.grouping = grouping_for(&settings, &search.query.scope, settings.sort);
@@ -774,6 +783,10 @@ impl App {
             whats_new: None,
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
+            ai: crate::ai_ui::AiUi {
+                file: ai_file,
+                ..Default::default()
+            },
             filament: crate::filament_ui::FilamentUi::default(),
             printers: crate::printers_ui::PrintersUi::default(),
             presets: crate::presets_ui::PresetsUi::default(),
@@ -1204,6 +1217,7 @@ impl App {
             Message::WhatsNew(w) => self.on_whats_new(w),
             Message::Backup(b) => self.on_backup(b),
             Message::Sync(m) => self.on_sync(m),
+            Message::Ai(m) => self.on_ai(m),
             Message::Filament(m) => self.on_filament(m),
             Message::OpenFilament => self.open_filament(),
             Message::Printers(m) => self.on_printers(m),
@@ -1668,6 +1682,7 @@ impl App {
                     SettingsSection::Storage => self.measure_cache(),
                     SettingsSection::Backup => self.load_backup(),
                     SettingsSection::Sync => self.load_sync(),
+                    SettingsSection::Ai => self.load_ai(),
                     SettingsSection::Presets => {
                         self.presets.pending_folder = None;
                         self.presets.settings_error = None;
