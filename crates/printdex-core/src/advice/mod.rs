@@ -3,5 +3,7 @@
 //! answer it gives back. Nothing here changes a model file.
 
 pub mod facts;
+pub mod findings;
 
 pub use facts::{Axis, OrientationFacts, PartFacts, Turn, facts_of};
+pub use findings::{Finding, FindingKind, findings, scale_to_fit};
