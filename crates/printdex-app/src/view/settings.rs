@@ -59,6 +59,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             t("settings-appearance"),
         ),
         (SettingsSection::Apps, Icon::App, t("settings-apps")),
+        (SettingsSection::Ai, Icon::Tip, t("settings-ai")),
         (
             SettingsSection::Storage,
             Icon::Layers,
@@ -111,6 +112,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         SettingsSection::Libraries => libraries(app, p),
         SettingsSection::Appearance => appearance(app, p),
         SettingsSection::Apps => apps(app, p),
+        SettingsSection::Ai => super::ai::settings(app, p),
         SettingsSection::Storage => storage(app, p),
         SettingsSection::Backup => super::backup::view(app, p),
         SettingsSection::Sync => super::sync::view(app, p),

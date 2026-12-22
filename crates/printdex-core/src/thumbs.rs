@@ -1230,7 +1230,7 @@ const THUMB_REDUCED_TRIANGLES: usize = 2_000_000;
 /// The part at `path`, its exact bounds and its own triangle count. A
 /// binary STL too large to load whole is read in chunks and reduced to at
 /// most `target` triangles within the same memory (#208).
-fn load_or_reduce(
+pub(crate) fn load_or_reduce(
     path: &Path,
     format: PrintableFormat,
     limits: printdex_mesh::Limits,

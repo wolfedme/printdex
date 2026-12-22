@@ -334,7 +334,10 @@ fn is_image(p: &std::path::Path) -> bool {
     })
 }
 
-fn run<F>(engine: Option<&Engine>, f: impl FnOnce(Engine) -> F + Send + 'static) -> Task<Message>
+pub(crate) fn run<F>(
+    engine: Option<&Engine>,
+    f: impl FnOnce(Engine) -> F + Send + 'static,
+) -> Task<Message>
 where
     F: std::future::Future<Output = Result<(), CoreError>> + Send + 'static,
 {
@@ -347,7 +350,7 @@ where
 }
 
 impl App {
-    fn open_model_id(&self) -> Option<ModelId> {
+    pub(crate) fn open_model_id(&self) -> Option<ModelId> {
         match self.screen {
             Screen::Model(id) => Some(id),
             _ => None,
@@ -409,6 +412,16 @@ impl App {
             })
             .collect();
         Task::batch(tasks)
+    }
+
+    /// Shows `text` in the print log's toast for a moment.
+    pub fn toast(&mut self, text: String) -> Task<Message> {
+        self.prints.toast_seq += 1;
+        let seq = self.prints.toast_seq;
+        self.prints.toast = Some(text);
+        Task::perform(tokio::time::sleep(TOAST), move |()| {
+            Message::Prints(Pr::HideToast(seq))
+        })
     }
 
     /// Closes the form (Esc or ×); a new log with something in it is kept

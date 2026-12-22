@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT at.settings\n               FROM attempts at JOIN models m ON m.id = at.model_id\n               WHERE at.result = 'success' AND at.material = ?1\n               ORDER BY abs(coalesce(m.fit_max_a, 0) - ?2) + abs(coalesce(m.fit_max_b, 0) - ?3)\n                        + abs(coalesce(m.fit_max_c, 0) - ?4), at.printed_at DESC\n               LIMIT ?5",
+  "describe": {
+    "columns": [
+      {
+        "name": "settings",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attempts",
+            "name": "settings"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "298f625ab1ac3844b327ff9a27251ae84c1b89c439647f2b074b23cdf6e9da3a"
+}

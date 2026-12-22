@@ -12,6 +12,8 @@
     )
 )]
 
+mod advice_ui;
+mod ai_ui;
 mod app;
 mod apps;
 mod backup_ui;

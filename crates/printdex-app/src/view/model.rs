@@ -635,9 +635,12 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             if let Some(item) = app.page_entry() {
                 side = side.push(super::queue_popover::side_strip(p, item));
             }
-            side.push(prints::recipe_card(p, data, app.prints.suggestion.as_ref()))
-                .push(prints::print_log(app, p, data))
-                .push(details)
+            side = side.push(prints::recipe_card(p, data, app.prints.suggestion.as_ref()));
+            if let Some(panel) = super::ai::suggest_panel(app, p, d.id, data) {
+                side = side.push(panel);
+            }
+            side = side.push(super::ai::model_check_panel(app, p, d.id));
+            side.push(prints::print_log(app, p, data)).push(details)
         }
         (None, None) => side.push(details),
     };
