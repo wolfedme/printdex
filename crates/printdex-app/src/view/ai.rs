@@ -328,12 +328,7 @@ pub fn suggest_panel<'a>(
 /// The Model check panel (AI print advice spec, moment 3): local
 /// findings per part on request, "Show" for a suggested turn (viewer
 /// only), and Explain when AI is set up.
-pub fn model_check_panel<'a>(
-    app: &'a App,
-    p: Palette,
-    id: ModelId,
-    data: &'a ModelData,
-) -> Element<'a, Message> {
+pub fn model_check_panel<'a>(app: &'a App, p: Palette, id: ModelId) -> Element<'a, Message> {
     use crate::ai_ui::CheckState;
     let head = super::prints::section_head(p, Icon::Tip, t("check-title"), None);
     let caption = |s: String| text(s).size(theme::SIZE_CAPTION).color(p.n.ink_2);
@@ -359,7 +354,7 @@ pub fn model_check_panel<'a>(
         ]
         .spacing(theme::S3)
         .into(),
-        Some(CheckState::Done(findings)) => check_body(app, p, id, data, findings),
+        Some(CheckState::Done(findings)) => check_body(app, p, id, findings),
     };
     super::prints::pane(p, column![head, body].spacing(theme::S5))
 }
@@ -369,7 +364,6 @@ fn check_body<'a>(
     app: &'a App,
     p: Palette,
     id: ModelId,
-    data: &'a ModelData,
     findings: &'a [printdex_core::advice::Finding],
 ) -> Element<'a, Message> {
     let key = Moment::ModelCheck;
@@ -397,15 +391,19 @@ fn check_body<'a>(
                 .color(p.status.ok),
         );
     }
-    // "Show" only for the part the 3D view shows.
-    let shown_part = app.viewer.part.and_then(|pid| match &app.model {
-        Some(crate::app::ModelView::Loaded { detail, .. }) => detail
-            .parts
-            .iter()
-            .find(|x| x.id == pid)
-            .map(|x| printdex_core::advice::context::last_component(&x.rel_path).to_owned()),
+    // "Show" only for the part the 3D view shows, and only when its file
+    // name is unique (findings are named by file name).
+    let shown_part = match &app.model {
+        Some(crate::app::ModelView::Loaded { detail, .. }) => {
+            let parts: Vec<_> = detail
+                .parts
+                .iter()
+                .map(|x| (x.id, x.rel_path.as_str()))
+                .collect();
+            crate::advice_ui::shown_part_name(&parts, app.viewer.part)
+        }
         _ => None,
-    });
+    };
     let several = {
         let mut parts: Vec<&str> = rows.iter().map(|r| r.part.as_str()).collect();
         parts.dedup();
@@ -474,18 +472,23 @@ fn check_body<'a>(
             }
         }
     }
+    let again = small_button(p, t("check-again"), ax(Ax::Check(id)));
     if !crate::advice_ui::explain_shown(cfg) {
-        return col.into();
+        return col.push(row![again]).into();
     }
-    let _ = data;
     let explain: Element<'a, Message> = match state {
-        None => row![widgets::icon_button(
-            p,
-            Icon::Tip,
-            t("check-explain"),
-            Palette::button_secondary,
-            Some(ax(Ax::Explain(id))),
-        )]
+        None => row![
+            widgets::icon_button(
+                p,
+                Icon::Tip,
+                t("check-explain"),
+                Palette::button_secondary,
+                Some(ax(Ax::Explain(id))),
+            ),
+            again,
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center)
         .into(),
         Some(AdviceState::Asking { .. }) => row![
             text(t_args(

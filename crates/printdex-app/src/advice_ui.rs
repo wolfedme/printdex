@@ -337,6 +337,33 @@ pub fn turn_text(turn: printdex_core::advice::Turn) -> String {
     )
 }
 
+/// The name the Model check matches the part in the 3D view by, or `None`
+/// when no part is shown or another part has the same file name (then a
+/// finding can't be told apart, so Show is hidden).
+pub fn shown_part_name(
+    parts: &[(printdex_core::PartId, &str)],
+    shown: Option<printdex_core::PartId>,
+) -> Option<String> {
+    use printdex_core::advice::context::last_component;
+    let shown = shown?;
+    let name = last_component(parts.iter().find(|(id, _)| *id == shown)?.1);
+    let same = parts
+        .iter()
+        .filter(|(_, rel)| last_component(rel) == name)
+        .count();
+    (same == 1).then(|| name.to_owned())
+}
+
+impl crate::ai_ui::AiUi {
+    /// Forgets the Model check of `models` (their parts were measured or
+    /// scanned again), so the panel offers a fresh check.
+    pub fn forget_checks(&mut self, models: &[printdex_core::ModelId]) {
+        for m in models {
+            self.checks.remove(m);
+        }
+    }
+}
+
 /// Whether the Model check offers Explain.
 pub fn explain_shown(cfg: &AiConfig) -> bool {
     !matches!(cfg, AiConfig::Off)
@@ -543,6 +570,38 @@ mod tests {
         let rows = check_rows(&findings, Some(&a));
         assert_eq!(rows[0].advice, vec!["Print it on its back.".to_owned()]);
         assert!(rows[1].advice.is_empty());
+    }
+
+    #[test]
+    fn show_hidden_when_file_names_repeat() {
+        use printdex_core::PartId;
+        let a = PartId(printdex_core::ids::Uuid::from_bytes([1; 16]));
+        let b = PartId(printdex_core::ids::Uuid::from_bytes([2; 16]));
+        let c = PartId(printdex_core::ids::Uuid::from_bytes([3; 16]));
+        let parts = [
+            (a, "left/hull.stl"),
+            (b, "right/hull.stl"),
+            (c, "parts/lid.stl"),
+        ];
+        assert_eq!(shown_part_name(&parts, Some(c)), Some("lid.stl".to_owned()));
+        assert_eq!(
+            shown_part_name(&parts, Some(a)),
+            None,
+            "two hull.stl: ambiguous"
+        );
+        assert_eq!(shown_part_name(&parts, None), None);
+    }
+
+    #[test]
+    fn rescan_forgets_model_check() {
+        use crate::ai_ui::CheckState;
+        let mut ai = crate::ai_ui::AiUi::default();
+        let (m1, m2) = (printdex_core::ModelId::new(), printdex_core::ModelId::new());
+        ai.checks.insert(m1, CheckState::Done(Vec::new()));
+        ai.checks.insert(m2, CheckState::Done(Vec::new()));
+        ai.forget_checks(&[m1]);
+        assert!(!ai.checks.contains_key(&m1));
+        assert!(ai.checks.contains_key(&m2));
     }
 
     #[test]

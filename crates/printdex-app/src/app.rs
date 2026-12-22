@@ -2363,6 +2363,7 @@ impl App {
                 };
                 // Their sizes are new: cards on screen are read again.
                 self.search.drop_cards(&models);
+                self.ai.forget_checks(&models);
                 let plan = self.count_gate.on_measured(
                     std::time::Instant::now(),
                     models.is_empty(),
@@ -2405,6 +2406,10 @@ impl App {
             }
             EngineEvent::ScanFinished { library, summary } => {
                 self.scans.remove(&library);
+                if summary.fingerprinted > 0 {
+                    // Files changed: Model check findings may be stale.
+                    self.ai.checks.clear();
+                }
                 if summary.fingerprinted > 0 {
                     // New or changed files: their thumbnails are new.
                     self.thumbs.clear();

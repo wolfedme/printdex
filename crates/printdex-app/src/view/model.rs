@@ -639,7 +639,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             if let Some(panel) = super::ai::suggest_panel(app, p, d.id, data) {
                 side = side.push(panel);
             }
-            side = side.push(super::ai::model_check_panel(app, p, d.id, data));
+            side = side.push(super::ai::model_check_panel(app, p, d.id));
             side.push(prints::print_log(app, p, data)).push(details)
         }
         (None, None) => side.push(details),

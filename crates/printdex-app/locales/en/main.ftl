@@ -1567,4 +1567,5 @@ check-show = Show
 check-showing = Showing
 check-as-is = As is
 check-explain = Explain
+check-again = Check again
 check-explain-body = Ask an AI to explain the findings in plain words.
