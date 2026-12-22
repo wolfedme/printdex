@@ -2,6 +2,48 @@
 
 All notable changes to Printdex. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.3.0 (2026-12-22)
+
+### Features
+
+- **backup:** FTPS (FTP over TLS) targets for backups and sync
+- **printers:** Autofill the printer model and add newer Bambu Lab presets
+- **printers:** Add H2C, A2L, H3C and P3C presets; check X2D/P2S against Bambu's wiki
+- **mesh:** Read Bambu/Orca sliced G-code and 3MF settings (#272)
+- **core:** Sliced files attach to models, never become models (#272)
+- **core:** Hand fake .gcode models' data to the real model (#272)
+- **core:** Sliced sources, cached reads, printer match, attempt sliced_from (#272)
+- **app:** Log a print fills from the sliced file (#272)
+- **app:** Sliced files on the model page (#272)
+- **engine:** Keep the folder model beside a 3MF project file (#219)
+- **app:** Split-stage model detail layout (#297)
+- **mesh:** Per-object fit size for 3MF
+- **core:** Store part fit sizes, fit rule
+- **ai:** AI print advice: suggested settings, failure advice and Model check (#310)
+
+### Fixes
+
+- **sync:** Keep photos removed by sync for 30 days before deleting
+- **core:** Keep the fake's queue note and re-point its sync id (#272)
+- **core:** Re-point a merged fake's id without beating newer edits (#272)
+- **core:** Keep real models' data on the sliced upgrade, never cut merged notes
+- **app:** Drop a reopened draft's sliced pick whose file is gone
+- **core:** Keep the sliced merge pending while a folder with models is unreadable
+- **app:** Notes and files under the preview, review fixes (#297)
+- **core:** Fit size of reduced STL uses exact bounds
+
+### Backup
+
+- Keep deleted models and replaced data restorable longer (#153)
+
+### Engine
+
+- First successful print becomes an empty recipe (#295)
+
+### Polish
+
+- Fix blank Log a print form, unify page bars and empty states (#266)
+
 ## 0.2.0 (2026-12-08)
 
 ### Features

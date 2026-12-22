@@ -4940,7 +4940,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "printdex-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4975,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "printdex-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4996,7 +4996,7 @@ dependencies = [
 
 [[package]]
 name = "printdex-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anthropic",
  "base64 0.22.1",
@@ -5046,7 +5046,7 @@ dependencies = [
 
 [[package]]
 name = "printdex-mesh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fastrand",
  "quick-xml 0.41.0",
@@ -5058,7 +5058,7 @@ dependencies = [
 
 [[package]]
 name = "printdex-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "image",
