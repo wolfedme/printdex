@@ -81,9 +81,19 @@ pub fn is_set(s: &PrintSettings, field: &str) -> bool {
 /// Copies `field` from `from` into `to` where `to` doesn't set it yet;
 /// whether it did.
 fn fill(to: &mut PrintSettings, from: &PrintSettings, field: &str) -> bool {
-    if is_set(to, field) || !is_set(from, field) {
+    if is_set(to, field) {
         return false;
     }
+    put(to, from, field)
+}
+
+/// Copies `field` from `from` into `to`, replacing what `to` has; whether
+/// that changed anything.
+fn put(to: &mut PrintSettings, from: &PrintSettings, field: &str) -> bool {
+    if !is_set(from, field) {
+        return false;
+    }
+    let before = to.clone();
     match field {
         "material" => to.material = from.material.clone(),
         "filament" => to.filament = from.filament.clone(),
@@ -99,7 +109,7 @@ fn fill(to: &mut PrintSettings, from: &PrintSettings, field: &str) -> bool {
         "orientation" => to.orientation = from.orientation.clone(),
         _ => return false,
     }
-    true
+    *to != before
 }
 
 /// The recipe after "Use suggestions": the ticked fields go into
@@ -111,11 +121,22 @@ pub fn use_suggestions(
     answer: &Answer,
     ticked: &[bool],
 ) -> Option<Recipe> {
+    apply(current, answer, ticked, fill)
+}
+
+/// The recipe with the ticked fields copied in by `copy` and the notes
+/// added once; `None` when nothing changed or the result isn't valid.
+fn apply(
+    current: Option<&Recipe>,
+    answer: &Answer,
+    ticked: &[bool],
+    copy: fn(&mut PrintSettings, &PrintSettings, &str) -> bool,
+) -> Option<Recipe> {
     let mut r = current.cloned().unwrap_or_default();
     let mut changed = false;
     for (f, on) in answer.fields.iter().zip(ticked) {
         if *on {
-            changed |= fill(&mut r.settings, &f.settings, f.field);
+            changed |= copy(&mut r.settings, &f.settings, f.field);
         }
     }
     for note in &answer.notes {
@@ -141,7 +162,7 @@ impl crate::ai_ui::AiUi {
     pub fn start_asking(
         &mut self,
         id: printdex_core::ModelId,
-        key: &'static str,
+        key: printdex_core::advice::Moment,
     ) -> Option<(u64, tokio_util::sync::CancellationToken)> {
         if matches!(
             self.advice.get(&(id, key)),
@@ -163,7 +184,7 @@ impl crate::ai_ui::AiUi {
     }
 
     /// Cancel: stops the call and closes the panel.
-    pub fn cancel(&mut self, id: printdex_core::ModelId, key: &'static str) {
+    pub fn cancel(&mut self, id: printdex_core::ModelId, key: printdex_core::advice::Moment) {
         if let Some(AdviceState::Asking { token, .. }) = self.advice.remove(&(id, key)) {
             token.cancel();
         }
@@ -174,7 +195,7 @@ impl crate::ai_ui::AiUi {
     pub fn answered(
         &mut self,
         id: printdex_core::ModelId,
-        key: &'static str,
+        key: printdex_core::advice::Moment,
         req: u64,
         r: Result<printdex_core::Advice, AdviceError>,
     ) {
@@ -196,6 +217,24 @@ impl crate::ai_ui::AiUi {
         };
         self.advice.insert((id, key), state);
     }
+}
+
+/// Whether an attempt with this result offers "What should I change?".
+pub fn can_ask_after(result: printdex_core::AttemptResult) -> bool {
+    use printdex_core::AttemptResult::{Failed, Partial};
+    matches!(result, Failed | Partial)
+}
+
+/// The recipe after "Try these next": the ticked fields replace the
+/// recipe's values (whole model), everything else is kept, and the notes
+/// are added once. `None` when nothing would change or it wouldn't be
+/// valid.
+pub fn try_these_next(
+    current: Option<&Recipe>,
+    answer: &Answer,
+    ticked: &[bool],
+) -> Option<Recipe> {
+    apply(current, answer, ticked, put)
 }
 
 /// The model name an answer or a busy line names.
@@ -306,7 +345,7 @@ mod tests {
         // "Cancelled" must not close the second one.
         let mut ui = crate::ai_ui::AiUi::default();
         let id = printdex_core::ModelId::new();
-        let key = "starting_settings";
+        let key = printdex_core::advice::Moment::StartingSettings;
         let first = ui.start_asking(id, key).expect("asks");
         ui.cancel(id, key);
         let second = ui.start_asking(id, key).expect("asks again");
@@ -321,6 +360,31 @@ mod tests {
             ui.advice.get(&(id, key)),
             Some(AdviceState::Failed(_))
         ));
+    }
+
+    #[test]
+    fn try_these_next_replaces_ticked_fields_only() {
+        let current = recipe(PrintSettings {
+            layer_mm: Some(0.28),
+            walls: Some(2),
+            infill_pct: Some(20),
+            ..Default::default()
+        });
+        // Layer ticked, walls unticked.
+        let r = try_these_next(Some(&current), &answer(), &[true, false]).expect("changed");
+        assert_eq!(r.settings.layer_mm, Some(0.2));
+        assert_eq!(r.settings.walls, Some(2));
+        assert_eq!(r.settings.infill_pct, Some(20));
+        assert_eq!(r.notes.len(), 1);
+        assert_eq!(try_these_next(Some(&r), &answer(), &[true, false]), None);
+    }
+
+    #[test]
+    fn button_only_on_failed_or_partial() {
+        use printdex_core::AttemptResult::{Failed, Partial, Success};
+        assert!(can_ask_after(Failed));
+        assert!(can_ask_after(Partial));
+        assert!(!can_ask_after(Success));
     }
 
     #[test]

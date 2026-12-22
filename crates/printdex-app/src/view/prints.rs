@@ -645,10 +645,21 @@ fn entry<'a>(
                 }
                 _ => None,
             };
-            if let Some(action) = action {
-                col = col.push(row![action]);
+            let ask = app
+                .open_model_id()
+                .and_then(|id| super::ai::after_failure_button(app, p, id, a));
+            match (action, ask) {
+                (Some(action), Some(ask)) => col = col.push(row![action, ask].spacing(theme::S3)),
+                (Some(one), None) | (None, Some(one)) => col = col.push(row![one]),
+                (None, None) => {}
             }
         }
+    }
+    if let Some(panel) = app
+        .open_model_id()
+        .and_then(|id| super::ai::after_failure_panel(app, p, id, data, a.id))
+    {
+        col = col.push(panel);
     }
     let fresh = app.prints.fresh == Some(a.id);
     // The new entry wears the accent ring while it lands, then the ring

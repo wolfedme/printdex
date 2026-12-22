@@ -134,7 +134,7 @@ pub struct AiUi {
     pub show_sent: bool,
     /// Advice panels per model and moment (`Moment::key`). Kept in memory
     /// only, until used or dismissed.
-    pub advice: HashMap<(ModelId, &'static str), AdviceState>,
+    pub advice: HashMap<(ModelId, Moment), AdviceState>,
     /// Numbers questions, so a late answer to an older one is dropped.
     pub next_req: u64,
 }
@@ -160,16 +160,22 @@ pub enum Ax {
     /// An answer to question number `u64`.
     Answered(
         ModelId,
-        &'static str,
+        Moment,
         u64,
         Result<printdex_core::Advice, AdviceError>,
     ),
-    Cancel(ModelId, &'static str),
-    Tick(ModelId, &'static str, usize, bool),
+    Cancel(ModelId, Moment),
+    Tick(ModelId, Moment, usize, bool),
+    /// "What should I change?" on a failed or partial attempt.
+    AskAfter(ModelId, printdex_core::AttemptId),
+    /// "Try these next": the ticked values replace recipe settings.
+    TryNext(ModelId, printdex_core::AttemptId),
     /// "Use suggestions": fills recipe settings that are still empty.
     UseSuggestions(ModelId),
+    /// "Try these next" saved (true) or had nothing to change, or why not.
+    Saved(Result<bool, String>),
     /// Closes an answer or an error.
-    Dismiss(ModelId, &'static str),
+    Dismiss(ModelId, Moment),
     /// Settings › AI, from the "Set up AI" hint.
     OpenSettings,
 }
@@ -352,7 +358,7 @@ impl App {
                 Task::none()
             }
             Ax::UseSuggestions(id) => {
-                let key = Moment::StartingSettings.key();
+                let key = Moment::StartingSettings;
                 let Some(AdviceState::Answered { advice, ticked }) =
                     self.ai.advice.remove(&(id, key))
                 else {
@@ -368,6 +374,41 @@ impl App {
                     }
                 })
             }
+            Ax::AskAfter(id, aid) => self.ask(id, Moment::AfterFailure(aid)),
+            Ax::TryNext(id, aid) => {
+                let key = Moment::AfterFailure(aid);
+                let Some(AdviceState::Answered { advice, ticked }) =
+                    self.ai.advice.remove(&(id, key))
+                else {
+                    return Task::none();
+                };
+                let answer = advice.answer;
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        let current = engine.model_data(id).await?.and_then(|d| d.recipe);
+                        match crate::advice_ui::try_these_next(current.as_ref(), &answer, &ticked) {
+                            Some(recipe) => {
+                                engine.set_recipe(id, Some(&recipe)).await.map(|()| true)
+                            }
+                            None => Ok(false),
+                        }
+                    },
+                    |r: Result<bool, printdex_core::CoreError>| {
+                        Message::Ai(Ax::Saved(r.map_err(|e| e.to_string())))
+                    },
+                )
+            }
+            Ax::Saved(r) => match r {
+                Ok(true) => self.toast(crate::i18n::t("ai-saved-to-recipe")),
+                Ok(false) => Task::none(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "saving the AI's settings failed");
+                    self.toast(e)
+                }
+            },
             Ax::Dismiss(id, key) => {
                 self.ai.advice.remove(&(id, key));
                 Task::none()
@@ -383,7 +424,7 @@ impl App {
     /// Asks the AI for `moment` on model `id`; one question at a time per
     /// panel.
     fn ask(&mut self, id: ModelId, moment: Moment) -> Task<Message> {
-        let key = moment.key();
+        let key = moment;
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };

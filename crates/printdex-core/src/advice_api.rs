@@ -273,7 +273,11 @@ impl Engine {
         let other = |e: crate::error::CoreError| AdviceError::Other(e.to_string());
         let ctx = self.advice_context(id, moment).await.map_err(other)?;
         let images = if pictures && p.reads_images() {
-            self.advice_images(id).await.map_err(other)?
+            let mut images = self.advice_images(id).await.map_err(other)?;
+            if let Moment::AfterFailure(aid) = moment {
+                images.extend(self.attempt_photos(id, aid).await.map_err(other)?);
+            }
+            images
         } else {
             Vec::new()
         };
@@ -310,6 +314,35 @@ impl Engine {
                 Err(_) => return Err(AdviceError::BadAnswer),
             }
         }
+    }
+
+    /// The failed attempt's photos, shrunk for the AI (at most
+    /// [`MAX_PHOTOS`]); photos that can't be read are skipped.
+    async fn attempt_photos(
+        &self,
+        id: ModelId,
+        aid: crate::AttemptId,
+    ) -> Result<Vec<crate::advice::Image>> {
+        let paths: Vec<std::path::PathBuf> = self
+            .model_data(id)
+            .await?
+            .and_then(|d| d.attempts.into_iter().find(|a| a.id == aid))
+            .map(|a| {
+                a.photos
+                    .into_iter()
+                    .map(|p| p.path)
+                    .take(MAX_PHOTOS)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(tokio::task::spawn_blocking(move || {
+            paths
+                .iter()
+                .filter_map(|p| crate::advice::views::photo_for_ai(p))
+                .collect()
+        })
+        .await
+        .unwrap_or_default())
     }
 
     /// Renders of the model's largest readable part.
@@ -350,3 +383,6 @@ impl Engine {
 
 /// Triangles kept for renders sent to the AI.
 const VIEW_TRIANGLES: usize = 200_000;
+
+/// Photos of a failed print sent with "What should I change?".
+const MAX_PHOTOS: usize = 3;

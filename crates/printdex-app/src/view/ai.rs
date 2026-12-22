@@ -259,7 +259,7 @@ pub fn suggest_panel<'a>(
     id: ModelId,
     data: &'a ModelData,
 ) -> Option<Element<'a, Message>> {
-    let key = Moment::StartingSettings.key();
+    let key = Moment::StartingSettings;
     let cfg = &app.ai.file.config;
     let state = app.ai.advice.get(&(id, key));
     let view = suggest_view(cfg, data.recipe.as_ref(), state);
@@ -325,18 +325,93 @@ pub fn suggest_panel<'a>(
     ))
 }
 
+/// "What should I change?" under a failed or partial attempt (AI print
+/// advice spec, moment 2): busy line, error, or the answer with "Try
+/// these next"; `None` before it is asked.
+pub fn after_failure_panel<'a>(
+    app: &'a App,
+    p: Palette,
+    id: ModelId,
+    data: &'a ModelData,
+    aid: printdex_core::AttemptId,
+) -> Option<Element<'a, Message>> {
+    let key = Moment::AfterFailure(aid);
+    let cfg = &app.ai.file.config;
+    let caption = |s: String| text(s).size(theme::SIZE_CAPTION).color(p.n.ink_2);
+    let body: Element<'a, Message> = match app.ai.advice.get(&(id, key))? {
+        AdviceState::Asking { .. } => row![
+            caption(t_args(
+                "ai-asking",
+                &[("model", Arg::str(model_label(cfg)))]
+            ))
+            .width(Length::Fill),
+            small_button(p, t("ai-cancel"), ax(Ax::Cancel(id, key))),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center)
+        .into(),
+        AdviceState::Failed(e) => column![
+            text(error_text(e))
+                .size(theme::SIZE_CAPTION)
+                .color(p.status.fail),
+            row![
+                small_button(p, t("ai-retry"), ax(Ax::AskAfter(id, aid))),
+                small_button(p, t("ai-dismiss"), ax(Ax::Dismiss(id, key))),
+            ]
+            .spacing(theme::S3),
+        ]
+        .spacing(theme::S3)
+        .into(),
+        AdviceState::Answered { advice, ticked } => answer_view(p, id, key, data, advice, ticked),
+    };
+    Some(
+        container(body)
+            .padding(theme::S4)
+            .width(Length::Fill)
+            .style(move |_| p.pane(false, false))
+            .into(),
+    )
+}
+
+/// The "What should I change?" button for an attempt row, when it fits:
+/// a failed or partial print, AI set up, and nothing asked yet.
+pub fn after_failure_button<'a>(
+    app: &'a App,
+    p: Palette,
+    id: ModelId,
+    a: &'a printdex_core::Attempt,
+) -> Option<Element<'a, Message>> {
+    let show = crate::advice_ui::can_ask_after(a.result)
+        && !matches!(app.ai.file.config, AiConfig::Off)
+        && !app
+            .ai
+            .advice
+            .contains_key(&(id, Moment::AfterFailure(a.id)));
+    show.then(|| small_button(p, t("ai-ask-after"), ax(Ax::AskAfter(id, a.id))))
+}
+
 /// An answer: summary, tickable fields with reasons, notes, who suggested
-/// it, and "Use suggestions".
+/// it, and "Use suggestions" (or "Try these next" after a failure).
 fn answer_view<'a>(
     p: Palette,
     id: ModelId,
-    key: &'static str,
+    key: Moment,
     data: &'a ModelData,
     advice: &'a printdex_core::Advice,
     ticked: &'a [bool],
 ) -> Element<'a, Message> {
     let a = &advice.answer;
-    let current = data.recipe.as_ref().map(|r| &r.settings);
+    // Suggest fills empty fields (one set meanwhile is kept); "Try these
+    // next" replaces them.
+    let after = match key {
+        Moment::AfterFailure(aid) => Some(aid),
+        _ => None,
+    };
+    let current = data
+        .recipe
+        .as_ref()
+        .map(|r| &r.settings)
+        .filter(|_| after.is_none());
     let mut col = column![].spacing(theme::S4);
     if !a.summary.trim().is_empty() {
         col = col.push(
@@ -410,11 +485,22 @@ fn answer_view<'a>(
         .size(theme::SIZE_DATA)
         .color(p.n.ink_3),
     );
-    let usable = crate::advice_ui::use_suggestions(data.recipe.as_ref(), a, ticked).is_some();
+    let (usable, label, msg) = match after {
+        Some(aid) => (
+            crate::advice_ui::try_these_next(data.recipe.as_ref(), a, ticked).is_some(),
+            t("ai-try-next"),
+            ax(Ax::TryNext(id, aid)),
+        ),
+        None => (
+            crate::advice_ui::use_suggestions(data.recipe.as_ref(), a, ticked).is_some(),
+            t("ai-use"),
+            ax(Ax::UseSuggestions(id)),
+        ),
+    };
     let use_button = button(
         row![
             icons::icon(Icon::Check, theme::ICON, p.t.on_primary),
-            text(t("ai-use")).size(theme::SIZE_BODY),
+            text(label).size(theme::SIZE_BODY),
         ]
         .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center),
@@ -422,7 +508,7 @@ fn answer_view<'a>(
     .height(theme::CONTROL_HEIGHT)
     .padding([8.0, theme::S5])
     .style(move |_, status| p.button_primary(status))
-    .on_press_maybe(usable.then(|| ax(Ax::UseSuggestions(id))));
+    .on_press_maybe(usable.then_some(msg));
     col.push(
         row![
             use_button,

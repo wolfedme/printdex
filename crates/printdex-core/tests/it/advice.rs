@@ -367,3 +367,56 @@ async fn advise_names_parts_it_could_not_measure() {
         .unwrap();
     assert_eq!(a.unmeasured, vec!["broken.stl".to_owned()]);
 }
+
+#[tokio::test]
+async fn after_failure_context_has_attempt_and_notes() {
+    use printdex_core::AttemptResult::Failed;
+    let fx = Fx::new(&[("m/cube.stl", box_stl([0.0; 3], [20.0; 3]))]).await;
+    let id = fx.only_model().await;
+    let aid = fx
+        .engine
+        .log_attempt(id, &attempt(Failed, "PETG", 0.28))
+        .await
+        .unwrap();
+    let ctx = fx
+        .engine
+        .advice_context(id, printdex_core::advice::Moment::AfterFailure(aid))
+        .await
+        .unwrap();
+    assert_eq!(ctx.moment, "after_failure");
+    let a = ctx.attempt.expect("the failed attempt");
+    assert_eq!(a.result, "failed");
+    assert_eq!(a.notes, "stringing on the hull");
+    assert_eq!(a.settings.layer_mm, Some(0.28));
+}
+
+#[tokio::test]
+async fn after_failure_sends_photos_only_when_pictures_on() {
+    use printdex_core::AttemptResult::Failed;
+    let fx = Fx::new(&[("m/cube.stl", box_stl([0.0; 3], [20.0; 3]))]).await;
+    let id = fx.only_model().await;
+    let aid = fx
+        .engine
+        .log_attempt(id, &attempt(Failed, "PLA", 0.2))
+        .await
+        .unwrap();
+    let photo = fx.dir.path().join("spaghetti.png");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]))
+        .save(&photo)
+        .unwrap();
+    fx.engine.add_photo(aid, &photo).await.unwrap();
+    let m = printdex_core::advice::Moment::AfterFailure(aid);
+    let on = Canned::new(&[GOOD], true);
+    fx.engine
+        .advise_with(&on, id, m, true, Default::default())
+        .await
+        .unwrap();
+    let off = Canned::new(&[GOOD], true);
+    fx.engine
+        .advise_with(&off, id, m, false, Default::default())
+        .await
+        .unwrap();
+    // Four renders plus the attempt's photo; nothing with pictures off.
+    assert_eq!(*on.images.lock().unwrap(), vec![5]);
+    assert_eq!(*off.images.lock().unwrap(), vec![0]);
+}

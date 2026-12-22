@@ -1546,3 +1546,6 @@ ai-suggested-by = Suggested by { $model }
 ai-field-kept = Already in the recipe, kept as it is.
 ai-supports-where = Supports where
 ai-not-measured = Couldn’t measure { $parts }, so this rests on the rest of the model.
+ai-ask-after = What should I change?
+ai-try-next = Try these next
+ai-saved-to-recipe = Saved to the recipe. Log a print starts from it.
