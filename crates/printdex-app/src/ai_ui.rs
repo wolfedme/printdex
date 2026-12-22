@@ -135,8 +135,18 @@ pub struct AiUi {
     /// Advice panels per model and moment (`Moment::key`). Kept in memory
     /// only, until used or dismissed.
     pub advice: HashMap<(ModelId, Moment), AdviceState>,
+    /// Model check findings per model, measured on request.
+    pub checks: HashMap<ModelId, CheckState>,
     /// Numbers questions, so a late answer to an older one is dropped.
     pub next_req: u64,
+}
+
+/// The Model check panel's local findings.
+#[derive(Clone, Debug)]
+pub enum CheckState {
+    Running,
+    Done(Vec<printdex_core::advice::Finding>),
+    Failed(String),
 }
 
 /// Settings › AI messages.
@@ -166,6 +176,11 @@ pub enum Ax {
     ),
     Cancel(ModelId, Moment),
     Tick(ModelId, Moment, usize, bool),
+    /// "Check model": measure locally.
+    Check(ModelId),
+    Checked(ModelId, Result<Vec<printdex_core::advice::Finding>, String>),
+    /// "Explain" on the Model check.
+    Explain(ModelId),
     /// "What should I change?" on a failed or partial attempt.
     AskAfter(ModelId, printdex_core::AttemptId),
     /// "Try these next": the ticked values replace recipe settings.
@@ -374,6 +389,30 @@ impl App {
                     }
                 })
             }
+            Ax::Check(id) => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                if matches!(self.ai.checks.get(&id), Some(CheckState::Running)) {
+                    return Task::none();
+                }
+                self.ai.checks.insert(id, CheckState::Running);
+                Task::perform(
+                    async move { engine.model_findings(id).await.map_err(|e| e.to_string()) },
+                    move |r| Message::Ai(Ax::Checked(id, r)),
+                )
+            }
+            Ax::Checked(id, r) => {
+                self.ai.checks.insert(
+                    id,
+                    match r {
+                        Ok(f) => CheckState::Done(f),
+                        Err(e) => CheckState::Failed(e),
+                    },
+                );
+                Task::none()
+            }
+            Ax::Explain(id) => self.ask(id, Moment::ModelCheck),
             Ax::AskAfter(id, aid) => self.ask(id, Moment::AfterFailure(aid)),
             Ax::TryNext(id, aid) => {
                 let key = Moment::AfterFailure(aid);

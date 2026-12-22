@@ -237,6 +237,111 @@ pub fn try_these_next(
     apply(current, answer, ticked, put)
 }
 
+/// One line of the Model check panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckRow {
+    pub part: String,
+    pub text: String,
+    /// A turn "Show" can preview.
+    pub turn: Option<printdex_core::advice::Turn>,
+    /// The AI's advice for this part (first row of a part only).
+    pub advice: Vec<String>,
+}
+
+/// The Model check rows for `findings`, with the AI's per-part advice
+/// when it was asked.
+pub fn check_rows(
+    findings: &[printdex_core::advice::Finding],
+    answer: Option<&Answer>,
+) -> Vec<CheckRow> {
+    let mut seen: Vec<&str> = Vec::new();
+    findings
+        .iter()
+        .map(|f| {
+            let first = !seen.contains(&f.part.as_str());
+            if first {
+                seen.push(&f.part);
+            }
+            let advice = match (first, answer) {
+                (true, Some(a)) => a
+                    .advice_for(&f.part)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let turn = match &f.kind {
+                printdex_core::advice::FindingKind::BetterOrientation { turn, .. } => Some(*turn),
+                _ => None,
+            };
+            CheckRow {
+                part: f.part.clone(),
+                text: finding_text(&f.kind),
+                turn,
+                advice,
+            }
+        })
+        .collect()
+}
+
+/// A finding in plain words.
+fn finding_text(k: &printdex_core::advice::FindingKind) -> String {
+    use crate::i18n::{Arg, t, t_args};
+    use printdex_core::advice::FindingKind as K;
+    let pct = |v: f32| Arg::str(format!("{:.0}", (v * 100.0).clamp(0.0, 100.0)));
+    match k {
+        K::NeedsSupports { share } => t_args("check-supports", &[("pct", pct(*share))]),
+        K::SmallContact => t("check-contact"),
+        K::TallNarrow { ratio } => {
+            t_args("check-tall", &[("ratio", Arg::str(format!("{ratio:.0}")))])
+        }
+        K::BetterOrientation { turn, share } => t_args(
+            "check-turn",
+            &[("turn", Arg::str(turn_text(*turn))), ("pct", pct(*share))],
+        ),
+        K::TooBig {
+            printers,
+            scale_pct: Some(s),
+        } => t_args(
+            "check-too-big-scale",
+            &[
+                ("printers", Arg::str(printers.join(", "))),
+                ("pct", Arg::str(s.to_string())),
+            ],
+        ),
+        K::TooBig {
+            printers,
+            scale_pct: None,
+        } => t_args(
+            "check-too-big-split",
+            &[("printers", Arg::str(printers.join(", ")))],
+        ),
+        K::NotMeasured => t("check-not-measured"),
+    }
+}
+
+/// "90° around X".
+pub fn turn_text(turn: printdex_core::advice::Turn) -> String {
+    use printdex_core::advice::Axis;
+    let axis = match turn.axis {
+        Axis::X => "X",
+        Axis::Y => "Y",
+        Axis::Z => "Z",
+    };
+    crate::i18n::t_args(
+        "check-turn-name",
+        &[
+            ("deg", crate::i18n::Arg::str(turn.degrees.to_string())),
+            ("axis", crate::i18n::Arg::str(axis)),
+        ],
+    )
+}
+
+/// Whether the Model check offers Explain.
+pub fn explain_shown(cfg: &AiConfig) -> bool {
+    !matches!(cfg, AiConfig::Off)
+}
+
 /// The model name an answer or a busy line names.
 pub fn model_label(cfg: &AiConfig) -> String {
     match cfg {
@@ -385,6 +490,67 @@ mod tests {
         assert!(can_ask_after(Failed));
         assert!(can_ask_after(Partial));
         assert!(!can_ask_after(Success));
+    }
+
+    #[test]
+    fn panel_lists_local_findings_without_ai() {
+        use printdex_core::advice::{Axis, Finding, FindingKind, Turn};
+        let x90 = Turn {
+            axis: Axis::X,
+            degrees: 90,
+        };
+        let findings = vec![
+            Finding {
+                part: "hull.stl".into(),
+                kind: FindingKind::NeedsSupports { share: 0.22 },
+            },
+            Finding {
+                part: "hull.stl".into(),
+                kind: FindingKind::BetterOrientation {
+                    turn: x90,
+                    share: 0.04,
+                },
+            },
+            Finding {
+                part: "hull.stl".into(),
+                kind: FindingKind::TooBig {
+                    printers: vec!["MK4".into()],
+                    scale_pct: Some(72),
+                },
+            },
+            Finding {
+                part: "lid.stl".into(),
+                kind: FindingKind::NotMeasured,
+            },
+        ];
+        let rows = check_rows(&findings, None);
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].text.contains("22"), "{}", rows[0].text);
+        assert_eq!(rows[1].turn, Some(x90));
+        assert!(rows[1].text.contains('4'), "{}", rows[1].text);
+        assert!(
+            rows[2].text.contains("MK4") && rows[2].text.contains("72"),
+            "{}",
+            rows[2].text
+        );
+        assert_eq!(rows[3].part, "lid.stl");
+        assert!(rows.iter().all(|r| r.advice.is_empty()));
+        // With an answer, advice lands on the part's first row.
+        let a = Answer {
+            findings: vec![("hull.stl".into(), "Print it on its back.".into())],
+            ..Answer::default()
+        };
+        let rows = check_rows(&findings, Some(&a));
+        assert_eq!(rows[0].advice, vec!["Print it on its back.".to_owned()]);
+        assert!(rows[1].advice.is_empty());
+    }
+
+    #[test]
+    fn explain_hidden_when_off() {
+        assert!(!explain_shown(&AiConfig::Off));
+        assert!(explain_shown(&AiConfig::Claude {
+            model: "claude-opus-5-5".into()
+        }));
     }
 
     #[test]

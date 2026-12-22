@@ -15,6 +15,6 @@ pub use answer::{Answer, BadAnswer, FIELDS, SuggestedField, answer_schema, parse
 pub use context::{
     AdviceContext, AttemptContext, Moment, PartContext, PrinterContext, last_component,
 };
-pub use facts::{Axis, OrientationFacts, PartFacts, Turn, facts_of};
+pub use facts::{AS_IS, Axis, OrientationFacts, PartFacts, Turn, facts_of, rotate};
 pub use findings::{Finding, FindingKind, findings, scale_to_fit};
 pub use provider::{AdviceError, AdviceProvider, AiConfig, Image};

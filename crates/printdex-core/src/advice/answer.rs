@@ -50,6 +50,18 @@ pub struct Answer {
     pub findings: Vec<(String, String)>,
 }
 
+impl Answer {
+    /// The answer's advice for the part named `part` (a file name).
+    pub fn advice_for(&self, part: &str) -> Vec<&str> {
+        let part = crate::advice::context::last_component(part.trim());
+        self.findings
+            .iter()
+            .filter(|(p, _)| crate::advice::context::last_component(p.trim()) == part)
+            .map(|(_, a)| a.as_str())
+            .collect()
+    }
+}
+
 /// Why an answer couldn't be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BadAnswer;
@@ -189,6 +201,25 @@ fn one_field(field: &str, value: &Value) -> Option<PrintSettings> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn model_check_answer_maps_findings_by_part_name() {
+        let a = parse_answer(
+            r#"{"summary":"s","settings":[],"notes":[],"findings":[
+                {"part":"hull.stl","advice":"Turn it on its back."},
+                {"part":"pin.stl","advice":"Add a brim."},
+                {"part":"hull.stl","advice":"Supports under the bow."}]}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            a.advice_for("hull.stl"),
+            vec!["Turn it on its back.", "Supports under the bow."]
+        );
+        assert_eq!(a.advice_for("pin.stl"), vec!["Add a brim."]);
+        assert!(a.advice_for("lid.stl").is_empty());
+    }
+
     use super::*;
 
     fn answer(settings: &str) -> String {

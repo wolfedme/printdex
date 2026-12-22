@@ -21,6 +21,12 @@ pub struct Turn {
     pub degrees: u16,
 }
 
+impl Default for Turn {
+    fn default() -> Self {
+        AS_IS
+    }
+}
+
 /// The file's own orientation.
 pub const AS_IS: Turn = Turn {
     axis: Axis::Z,

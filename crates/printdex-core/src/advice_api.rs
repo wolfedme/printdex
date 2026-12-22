@@ -178,6 +178,14 @@ pub struct Advice {
 }
 
 impl Engine {
+    /// The Model check's findings for model `id`: measured locally, no AI.
+    pub async fn model_findings(&self, id: ModelId) -> Result<Vec<crate::advice::Finding>> {
+        Ok(self
+            .advice_context(id, crate::advice::Moment::ModelCheck)
+            .await?
+            .findings)
+    }
+
     /// Keeps the Claude API key in the OS keychain (`None` forgets it).
     pub fn set_ai_key(&self, key: Option<&str>) {
         match key.map(str::trim).filter(|k| !k.is_empty()) {
