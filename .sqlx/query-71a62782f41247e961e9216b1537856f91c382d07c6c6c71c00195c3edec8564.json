@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT q.attempt_id as \"a!: AttemptId\" FROM queue_printed q\n           JOIN attempts a ON a.id = q.attempt_id WHERE a.model_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "a!: AttemptId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "queue_printed",
+            "name": "attempt_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "71a62782f41247e961e9216b1537856f91c382d07c6c6c71c00195c3edec8564"
+}

@@ -1,20 +1,26 @@
 //! SQLite store: one writer connection, a small pool of readers, WAL mode.
 
+mod advice;
 pub(crate) mod backup;
 pub(crate) mod filament;
 pub mod file_ops;
 mod files;
+mod fit;
 mod libraries;
 pub mod maintenance;
+mod measure;
 mod missing;
 mod models;
 pub(crate) mod numbers;
 pub(crate) mod organize;
+pub mod presets;
 mod prints;
 pub(crate) mod queue;
 mod search;
 mod sidecars;
 mod skips;
+pub(crate) mod sliced;
+mod sliced_merge;
 pub(crate) mod sync;
 mod thumbs;
 
@@ -48,17 +54,20 @@ pub(crate) fn index_to_db(v: usize) -> i64 {
 pub use files::KnownFile;
 pub(crate) use files::KnownModel;
 pub use libraries::{ChangeMode, Library, LibraryKind};
+pub(crate) use measure::MeasureCursor;
 pub use missing::{MISSING_GRACE_MS, Purged};
 pub use models::{AssetInfo, ModelDetail, PartInfo};
 pub use numbers::{NumberQuery, format_number, parse_number_query};
 pub use organize::Organize;
 pub use prints::MAX_PHOTOS;
 pub use search::{
-    FolderCount, ModelHit, RecipeFacts, Scope, SearchFilter, Smart, SmartCounts, SortOrder, Stats,
-    WEEK_MS, to_fts_query,
+    FolderCount, Grouping, ModelHit, ModelRef, RecipeFacts, Scope, SearchFilter, SearchRefs,
+    Section, Smart, SmartCounts, SortOrder, Stats, WEEK_MS, to_fts_query,
 };
 pub use sidecars::{SidecarState, SidecarTarget};
 pub use skips::SkippedFile;
+pub(crate) use sliced_merge::is_fake_sliced_path;
+pub use sliced_merge::{MergeReport, RemovedFake};
 pub use sync::{DeviceRow, EditEntry, FieldRow, SpaceKind, SpaceRow};
 pub use thumbs::{
     IMAGE_EXTENSIONS, ImageSource, ModelSources, PartSource, ramp as preview_ramp, render_material,
@@ -137,7 +146,9 @@ impl Db {
                 SqliteSynchronous::Full
             })
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(5))
+            // Folder sections sort "Part 2" before "Part 10".
+            .collation("NATURAL_ORDER", crate::sections::natural_cmp);
 
         let writer = SqlitePoolOptions::new()
             .max_connections(1)

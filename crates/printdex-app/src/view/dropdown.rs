@@ -1,6 +1,8 @@
 //! A button with a menu that drops down over the content below it, so
 //! opening it never pushes the layout around. The menu's right edge lines
-//! up with the button's; it opens upwards when there is no room below.
+//! up with the button's; it opens upwards when there is no room below, and
+//! when it fits neither way it takes the roomier side at that side's
+//! height (a menu that can scroll then scrolls).
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::overlay;
@@ -11,6 +13,8 @@ use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, mouse};
 
 /// Space between the button and the menu.
 const GAP: f32 = 4.0;
+/// Space a menu keeps from the window's edge when it has to shrink.
+const MARGIN: f32 = 8.0;
 
 pub struct Dropdown<'a, Message, Theme, Renderer> {
     anchor: Element<'a, Message, Theme, Renderer>,
@@ -18,6 +22,7 @@ pub struct Dropdown<'a, Message, Theme, Renderer> {
     width: f32,
     on_dismiss: Option<Message>,
     drop: f32,
+    capture_dismiss: bool,
 }
 
 /// `anchor` with `menu` below it while `menu` is `Some`; the menu is laid
@@ -33,6 +38,7 @@ pub fn dropdown<'a, Message, Theme, Renderer>(
         width,
         on_dismiss: None,
         drop: 0.0,
+        capture_dismiss: false,
     }
 }
 
@@ -40,6 +46,13 @@ impl<Message, Theme, Renderer> Dropdown<'_, Message, Theme, Renderer> {
     /// Sent on a click outside the menu and the anchor.
     pub fn on_dismiss(mut self, msg: Message) -> Self {
         self.on_dismiss = Some(msg);
+        self
+    }
+
+    /// The click that dismisses the menu goes no further: it doesn't also
+    /// press (or select) what is under it.
+    pub fn capture_dismiss(mut self) -> Self {
+        self.capture_dismiss = true;
         self
     }
 
@@ -187,6 +200,7 @@ where
             width: self.width,
             on_dismiss: self.on_dismiss.clone(),
             drop: self.drop,
+            capture_dismiss: self.capture_dismiss,
         })))
     }
 }
@@ -201,6 +215,20 @@ struct Menu<'a, 'b, Message, Theme, Renderer> {
     width: f32,
     on_dismiss: Option<Message>,
     drop: f32,
+    capture_dismiss: bool,
+}
+
+impl<Message, Theme, Renderer> Menu<'_, '_, Message, Theme, Renderer>
+where
+    Renderer: renderer::Renderer,
+{
+    /// The menu laid out at most `max_height` tall.
+    fn lay_out(&mut self, renderer: &Renderer, max_height: f32) -> layout::Node {
+        let limits = layout::Limits::new(Size::ZERO, Size::new(self.width, max_height));
+        self.menu
+            .as_widget_mut()
+            .layout(self.tree, renderer, &limits.width(self.width))
+    }
 }
 
 impl<Message, Theme, Renderer> overlay::Overlay<Message, Theme, Renderer>
@@ -210,24 +238,30 @@ where
     Renderer: renderer::Renderer,
 {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
-        let limits = layout::Limits::new(Size::ZERO, Size::new(self.width, bounds.height));
-        let node = self
-            .menu
-            .as_widget_mut()
-            .layout(self.tree, renderer, &limits.width(self.width));
-        let Size {
-            width: w,
-            height: h,
-        } = node.size();
+        let below = (bounds.height - self.anchor.y - MARGIN).max(0.0);
+        let above = (self.button.y - GAP - MARGIN).max(0.0);
+        let mut node = self.lay_out(renderer, bounds.height);
+        let mut h = node.size().height;
+        // Below if it fits, else above if it fits there; else on the
+        // roomier side, as tall as that side allows (the menu scrolls).
+        let up = if h <= below {
+            false
+        } else if h <= above {
+            true
+        } else {
+            let up = above > below;
+            node = self.lay_out(renderer, if up { above } else { below });
+            h = node.size().height;
+            up
+        };
+        let w = node.size().width;
         let x = (self.anchor.x - w).clamp(0.0, (bounds.width - w).max(0.0));
-        // No room below (a button near the bottom of the window): open
-        // upwards instead.
-        let y = if self.anchor.y + h > bounds.height && self.button.y - GAP - h >= 0.0 {
+        let y = if up {
             self.button.y - GAP - h + self.drop
         } else {
             self.anchor.y - self.drop
         };
-        node.move_to(Point::new(x, y))
+        node.move_to(Point::new(x, y.clamp(0.0, (bounds.height - h).max(0.0))))
     }
 
     fn draw(
@@ -279,6 +313,10 @@ where
             && !cursor.is_over(self.button)
         {
             shell.publish(msg.clone());
+            if self.capture_dismiss {
+                shell.capture_event();
+                return;
+            }
         }
         self.menu.as_widget_mut().update(
             self.tree, event, layout, cursor, renderer, clipboard, shell, &bounds,

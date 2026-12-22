@@ -66,6 +66,7 @@ fn read_binary<R: Read>(r: R, count: u64, limits: Limits) -> Result<Mesh> {
     let n = usize::try_from(count).map_err(|_| MeshError::TooLarge { triangles: count })?;
     let mut mesh = Mesh {
         positions: Vec::with_capacity(n * 3),
+        object_starts: Vec::new(),
     };
     each_binary_triangle(r, count, |a, b, c| {
         mesh.push_triangle(a, b, c);

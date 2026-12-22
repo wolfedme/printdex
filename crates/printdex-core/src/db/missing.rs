@@ -2,8 +2,19 @@
 //! forgetting on request.
 
 use crate::db::Db;
+use crate::db::organize::push_ids;
 use crate::error::{CoreError, Result};
 use crate::ids::{LibraryId, ModelId};
+use sqlx::QueryBuilder;
+
+/// SQL condition on `models`: nothing the user wrote is attached.
+const NO_USER_DATA: &str = "notes = '' AND source_url IS NULL
+    AND NOT EXISTS (SELECT 1 FROM model_tags t WHERE t.model_id = models.id)
+    AND NOT EXISTS (SELECT 1 FROM collection_models c WHERE c.model_id = models.id)
+    AND NOT EXISTS (SELECT 1 FROM recipes r WHERE r.model_id = models.id)
+    AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.model_id = models.id)
+    AND favourite = 0
+    AND NOT EXISTS (SELECT 1 FROM queue_entries q WHERE q.model_id = models.id)";
 
 /// How long a missing file or model is kept before a scan forgets it.
 pub const MISSING_GRACE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -67,11 +78,52 @@ impl Db {
         .await?
         .rows_affected();
         tx.commit().await?;
+        // The cache can be rebuilt, so a failed prune is not a failed purge.
+        if let Err(e) = self.prune_sliced_cache(lib).await {
+            tracing::warn!(error = %e, "pruning the sliced cache failed");
+        }
         Ok(Purged {
             models,
             parts,
             assets,
         })
+    }
+
+    /// Which of `ids` hold anything the user wrote (notes, source, tags,
+    /// collections, recipe, attempts, a star, a queue entry).
+    pub(crate) async fn which_have_user_data(
+        &self,
+        ids: &[ModelId],
+    ) -> Result<std::collections::HashSet<ModelId>> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in ids.chunks(500) {
+            let mut q = QueryBuilder::new("SELECT id FROM models WHERE id IN (");
+            push_ids(&mut q, chunk);
+            q.push(") AND NOT (");
+            q.push(NO_USER_DATA);
+            q.push(")");
+            let found: Vec<ModelId> = q.build_query_scalar().fetch_all(self.writer()).await?;
+            out.extend(found);
+        }
+        Ok(out)
+    }
+
+    /// Forgets former single-file models whose parts a folder model took
+    /// over (grouping rule change), unless the user wrote anything about
+    /// them meanwhile.
+    pub(crate) async fn drop_superseded(&self, ids: &[ModelId]) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        for chunk in ids.chunks(500) {
+            // Safe because only models without user data whose files now belong to another model.
+            let mut q =
+                QueryBuilder::new("DELETE FROM models WHERE missing_since IS NOT NULL AND id IN (");
+            push_ids(&mut q, chunk);
+            q.push(") AND ");
+            q.push(NO_USER_DATA);
+            q.build().execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Forgets a missing model and everything recorded about it. Present

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE parts SET dim_x = ?, dim_y = ?, dim_z = ?, fit_a = ?, fit_b = ?, fit_c = ?,\n                    triangles = ?, measured_fp = ?, measure_failed_fp = NULL\n             WHERE id = ?\n             RETURNING model_id as \"m!: ModelId\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "m!: ModelId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "model_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "17b383bfed276b161e640ac2135625b6a2e04c50b4f163bc25f087c7b62ad99b"
+}

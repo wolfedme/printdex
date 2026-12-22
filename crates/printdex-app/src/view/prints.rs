@@ -4,11 +4,12 @@
 use super::anim::{Indicator, Slide};
 use super::focus::button;
 use iced::widget::{
-    Space, column, container, image, mouse_area, row, text, text_editor, text_input,
+    Space, column, container, image, mouse_area, pick_list, row, text, text_editor, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Padding, keyboard};
 use printdex_core::{
-    Adhesion, Attempt, AttemptResult, Material, ModelData, PrintSettings, Supports,
+    Adhesion, Attempt, AttemptResult, Material, ModelData, PrintSettings, SlicedChoice, SourcePath,
+    Supports,
 };
 
 use super::widgets::{self, date, ghost_icon, segmented};
@@ -16,7 +17,9 @@ use crate::app::{App, Message};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
 use crate::log_form::{Field, FormMode, LogForm, REQUIRABLE, format_duration};
-use crate::prints::{Input, Pr, SHOWN_ATTEMPTS, has_error, note_input_id, printer_input_id};
+use crate::prints::{
+    Input, Pr, SHOWN_ATTEMPTS, Suggestion, has_error, note_input_id, printer_input_id,
+};
 use crate::theme::{self, Palette};
 
 const PHOTO: f32 = 56.0;
@@ -124,7 +127,7 @@ fn setting_chips<'a>(p: Palette, s: &PrintSettings, duration: Option<u32>) -> El
 }
 
 /// The recipe values shown as a grid: (label, value, value is a number).
-fn recipe_rows(s: &PrintSettings) -> Vec<(String, String, bool)> {
+pub(super) fn recipe_rows(s: &PrintSettings) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     let mut push = |label: &str, v: Option<String>, mono: bool| {
         if let Some(v) = v {
@@ -154,7 +157,7 @@ fn recipe_rows(s: &PrintSettings) -> Vec<(String, String, bool)> {
     out
 }
 
-fn section_head<'a>(
+pub(super) fn section_head<'a>(
     p: Palette,
     icon: Icon,
     title: String,
@@ -175,7 +178,10 @@ fn section_head<'a>(
     r.push(Space::new().width(Length::Fill))
 }
 
-fn pane<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+pub(super) fn pane<'a>(
+    p: Palette,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
     container(content)
         .padding(theme::S6)
         .width(Length::Fill)
@@ -184,7 +190,16 @@ fn pane<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Element<'a,
 }
 
 /// The recipe card at the top of the side column.
-pub fn recipe_card<'a>(p: Palette, data: &'a ModelData) -> Element<'a, Message> {
+pub fn recipe_card<'a>(
+    p: Palette,
+    data: &'a ModelData,
+    suggestion: Option<&'a Suggestion>,
+) -> Element<'a, Message> {
+    if let Some(s) = suggestion
+        && data.recipe.as_ref().is_none_or(|r| r.settings.is_empty())
+    {
+        return suggestion_card(p, data, s);
+    }
     let Some(r) = &data.recipe else {
         return pane(
             p,
@@ -224,6 +239,58 @@ pub fn recipe_card<'a>(p: Palette, data: &'a ModelData) -> Element<'a, Message> 
     ));
 
     let rows = recipe_rows(&r.settings);
+    let grid = settings_grid(p, &rows);
+    let mut col = column![head].spacing(theme::S5);
+    if !rows.is_empty() {
+        col = col.push(grid);
+    }
+    recipe_extras(p, r, col)
+}
+
+/// The recipe card while the recipe has no settings but a sliced file
+/// does: its settings, where they come from, and one click to keep them
+/// (recipe autofill spec, goal 1). Nothing is saved until then.
+fn suggestion_card<'a>(p: Palette, data: &'a ModelData, s: &'a Suggestion) -> Element<'a, Message> {
+    let caption = t_args("recipe-suggest-from", &[("file", Arg::str(s.file.clone()))]);
+    let rows = recipe_rows(&s.settings);
+    let col = column![
+        section_head(p, Icon::Notes, t("recipe-title"), Some(caption)),
+        text(t("recipe-suggest-body"))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_2),
+        settings_grid(p, &rows),
+        row![
+            button(
+                row![
+                    icons::icon(Icon::Check, theme::ICON, p.t.on_primary),
+                    text(t("recipe-suggest-use")).size(theme::SIZE_BODY),
+                ]
+                .spacing(theme::ICON_GAP)
+                .align_y(Alignment::Center),
+            )
+            .height(theme::CONTROL_HEIGHT)
+            .padding([8.0, theme::S5])
+            .style(move |_, status| p.button_primary(status))
+            .on_press(pr(Pr::UseSuggestion)),
+            widgets::icon_button(
+                p,
+                Icon::Rename,
+                t("recipe-write"),
+                Palette::button_secondary,
+                Some(pr(Pr::OpenRecipe)),
+            ),
+        ]
+        .spacing(theme::S3),
+    ]
+    .spacing(theme::S5);
+    match &data.recipe {
+        Some(r) => recipe_extras(p, r, col),
+        None => pane(p, col),
+    }
+}
+
+/// Recipe settings in rows of three: label over value.
+fn settings_grid<'a>(p: Palette, rows: &[(String, String, bool)]) -> Element<'a, Message> {
     let mut grid = column![].spacing(theme::S4);
     for chunk in rows.chunks(3) {
         let mut line = row![].spacing(theme::S4);
@@ -249,10 +316,16 @@ pub fn recipe_card<'a>(p: Palette, data: &'a ModelData) -> Element<'a, Message> 
         }
         grid = grid.push(line);
     }
-    let mut col = column![head].spacing(theme::S5);
-    if !rows.is_empty() {
-        col = col.push(grid);
-    }
+    grid.into()
+}
+
+/// The rest of a recipe card under its settings: required fields, notes
+/// and part settings.
+fn recipe_extras<'a>(
+    p: Palette,
+    r: &'a printdex_core::Recipe,
+    mut col: iced::widget::Column<'a, Message>,
+) -> Element<'a, Message> {
     if !r.required.is_empty() {
         let names: Vec<String> = REQUIRABLE
             .iter()
@@ -412,6 +485,16 @@ fn entry<'a>(
         meta.push(printer.clone());
     }
 
+    // A print that came off the queue: the queue's list icon, quiet.
+    let queued: Element<'a, Message> = if a.from_queue {
+        super::widgets::with_tip(
+            p,
+            icons::icon(Icon::List, theme::ICON_DENSE, p.n.ink_3),
+            t("log-from-queue"),
+        )
+    } else {
+        Space::new().into()
+    };
     let head = row![
         icons::icon(icon, theme::ICON_DENSE, color),
         text(word)
@@ -423,6 +506,7 @@ fn entry<'a>(
             .color(p.n.ink_2)
             .wrapping(text::Wrapping::None)
             .width(Length::Fill),
+        queued,
         text(t_args(
             "log-attempt",
             &[("n", Arg::str(a.number.to_string()))]
@@ -561,28 +645,49 @@ fn entry<'a>(
                 }
                 _ => None,
             };
-            if let Some(action) = action {
-                col = col.push(row![action]);
+            let ask = app
+                .open_model_id()
+                .and_then(|id| super::ai::after_failure_button(app, p, id, a));
+            match (action, ask) {
+                (Some(action), Some(ask)) => col = col.push(row![action, ask].spacing(theme::S3)),
+                (Some(one), None) | (None, Some(one)) => col = col.push(row![one]),
+                (None, None) => {}
             }
         }
     }
+    if let Some(panel) = app
+        .open_model_id()
+        .and_then(|id| super::ai::after_failure_panel(app, p, id, data, a.id))
+    {
+        col = col.push(panel);
+    }
     let fresh = app.prints.fresh == Some(a.id);
-    let entry = container(col)
-        .padding(if fresh { theme::S3 } else { 0.0 })
-        .style(move |_| {
-            if fresh {
-                p.pane(true, false)
-            } else {
-                container::Style::default()
-            }
-        });
-    // The new entry slots in: it comes up out of the ground (280ms).
-    let veil = if fresh {
-        1.0 - app.motion.appear(crate::motion::Cue::Entry)
+    // The new entry wears the accent ring while it lands, then the ring
+    // fades and it settles in with the others.
+    let ring = if fresh {
+        app.motion.ring() * app.motion.entry_fade()
     } else {
         0.0
     };
-    super::anim::veil(entry, p.t.ground, veil)
+    // The ring's inset goes with it, so the entry eases into line with
+    // the others instead of jumping.
+    let entry = container(col).padding(theme::S3 * ring).style(move |_| {
+        if ring > 0.0 {
+            p.faded(ring).pane(true, false)
+        } else {
+            container::Style::default()
+        }
+    });
+    if !fresh {
+        return entry.into();
+    }
+    // The slot opens at the top (280ms), then the entry comes up out of
+    // the ground.
+    let veil = 1.0 - app.motion.entry_fade();
+    super::anim::grow(
+        super::anim::veil(entry, p.t.ground, veil),
+        app.motion.slot(),
+    )
 }
 
 /// A labelled field.
@@ -631,16 +736,18 @@ fn suggestion_row<'a>(
     items: Vec<String>,
     on: impl Fn(String) -> Message,
 ) -> Element<'a, Message> {
-    let mut r = row![].spacing(theme::S2);
+    let mut r = row![].spacing(theme::S3);
     for s in items {
         r = r.push(
-            button(text(s.clone()).size(theme::SIZE_DATA))
-                .padding([2.0, theme::S3])
-                .style(move |_, status| p.button_ghost(status))
+            // Pills like the material quick filters, so they read as
+            // choices to click rather than loose text under the field.
+            button(text(s.clone()).size(theme::SIZE_CAPTION))
+                .padding([2.0, theme::S4])
+                .style(move |_, status| p.quick_filter(false, status))
                 .on_press(on(s)),
         );
     }
-    r.wrap().vertical_spacing(theme::S1).into()
+    r.wrap().vertical_spacing(theme::S3).into()
 }
 
 /// Recipe editor: whether the fields are for the whole model or one part.
@@ -708,9 +815,38 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
     ));
     let mut body = column![head].spacing(theme::S5);
     let is_recipe = f.mode == FormMode::Recipe;
+    let is_log = f.mode == FormMode::Log;
+    // "recipe says X" for fields the sliced file filled.
+    let hints: Vec<(Field, String, bool)> = if is_log {
+        app.org
+            .data
+            .as_ref()
+            .and_then(|(_, d)| d.recipe.as_ref())
+            .map(|r| f.recipe_hints(r))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // While a part is shown, the fields are the part's: a sliced file
+    // only ever filled the whole model's.
+    let whole = !(is_recipe && f.scope.is_some());
+    let mark = |field: Field| {
+        if whole {
+            slicer_mark(p, f, field, &hints)
+        } else {
+            None
+        }
+    };
+
+    if is_log && !f.sliced.is_empty() {
+        body = body.push(sliced_row(p, f));
+    }
 
     if is_recipe && f.has_part_choice() {
         body = body.push(part_picker(p, f));
+    }
+    if is_recipe && whole && !f.sliced.is_empty() {
+        body = body.push(sliced_row(p, f));
     }
 
     if !is_recipe {
@@ -799,13 +935,19 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         if let Some(line) = f.queue {
             body = body.push(queue_line(p, f, line));
         }
+        if f.recipe_tick_shown() {
+            body = body.push(recipe_tick(p, f));
+        }
         if f.prefilled && !f.settings_folded() {
+            let note = if f.from_slicer.is_empty() {
+                t("form-prefilled")
+            } else {
+                t("form-prefilled-slicer")
+            };
             body = body.push(
                 row![
                     icons::icon(Icon::Sparkle, theme::ICON_DENSE, p.t.accent_ink),
-                    text(t("form-prefilled"))
-                        .size(theme::SIZE_CAPTION)
-                        .color(p.n.ink_2),
+                    text(note).size(theme::SIZE_CAPTION).color(p.n.ink_2),
                 ]
                 .spacing(theme::S3)
                 .align_y(Alignment::Center),
@@ -814,14 +956,17 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
     }
 
     // Printer (+ date).
-    let printer = field(
-        p,
-        t("form-printer"),
-        Input::Printer,
-        &f.printer,
-        &f.hint(Input::Printer),
-        None,
-        false,
+    let printer = marked(
+        field(
+            p,
+            t("form-printer"),
+            Input::Printer,
+            &f.printer,
+            &f.hint(Input::Printer),
+            None,
+            false,
+        ),
+        mark(Field::Printer),
     );
     if is_recipe {
         body = body.push(printer);
@@ -842,6 +987,13 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
             .spacing(theme::S4),
         );
     }
+    if is_log && let Some(name) = &f.slicer_printer_hint {
+        body = body.push(note_line(
+            Icon::Info,
+            p.n.ink_2,
+            t_args("form-sliced-for", &[("printer", Arg::str(name.clone()))]),
+        ));
+    }
     let printers = app.prints.printer_suggestions(&f.printer);
     if !printers.is_empty() && !f.printer.is_empty() || f.printer.is_empty() && !printers.is_empty()
     {
@@ -854,29 +1006,35 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
     // them into one summary line: most prints follow the recipe, and the
     // outcome and notes are what the user came to write.
     if f.settings_folded() {
-        body = body.push(folded_settings(p, f));
+        body = body.push(folded_settings(p, f, &hints));
     } else {
         let mut settings = column![].spacing(theme::S5);
         // Material.
         settings = settings.push(
             row![
-                field(
-                    p,
-                    t("form-material"),
-                    Input::Material,
-                    &f.material,
-                    &f.hint(Input::Material),
-                    None,
-                    false
+                marked(
+                    field(
+                        p,
+                        t("form-material"),
+                        Input::Material,
+                        &f.material,
+                        &f.hint(Input::Material),
+                        None,
+                        false
+                    ),
+                    mark(Field::Material),
                 ),
-                field(
-                    p,
-                    t("form-filament"),
-                    Input::Filament,
-                    &f.filament,
-                    &f.hint(Input::Filament),
-                    None,
-                    false
+                marked(
+                    field(
+                        p,
+                        t("form-filament"),
+                        Input::Filament,
+                        &f.filament,
+                        &f.hint(Input::Filament),
+                        None,
+                        false
+                    ),
+                    mark(Field::Filament),
                 ),
             ]
             .spacing(theme::S4),
@@ -893,64 +1051,82 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         // Numbers.
         settings = settings.push(
             row![
-                field(
-                    p,
-                    t("form-layer"),
-                    Input::Layer,
-                    &f.layer,
-                    &f.hint(Input::Layer),
-                    Some("mm"),
-                    has_error(f, Field::Layer)
+                marked(
+                    field(
+                        p,
+                        t("form-layer"),
+                        Input::Layer,
+                        &f.layer,
+                        &f.hint(Input::Layer),
+                        Some("mm"),
+                        has_error(f, Field::Layer)
+                    ),
+                    mark(Field::Layer),
                 ),
-                field(
-                    p,
-                    t("form-nozzle"),
-                    Input::Nozzle,
-                    &f.nozzle,
-                    &f.hint(Input::Nozzle),
-                    Some("mm"),
-                    has_error(f, Field::Nozzle)
+                marked(
+                    field(
+                        p,
+                        t("form-nozzle"),
+                        Input::Nozzle,
+                        &f.nozzle,
+                        &f.hint(Input::Nozzle),
+                        Some("mm"),
+                        has_error(f, Field::Nozzle)
+                    ),
+                    mark(Field::Nozzle),
                 ),
-                field(
-                    p,
-                    t("form-infill"),
-                    Input::Infill,
-                    &f.infill,
-                    &f.hint(Input::Infill),
-                    Some("%"),
-                    has_error(f, Field::Infill)
+                marked(
+                    field(
+                        p,
+                        t("form-infill"),
+                        Input::Infill,
+                        &f.infill,
+                        &f.hint(Input::Infill),
+                        Some("%"),
+                        has_error(f, Field::Infill)
+                    ),
+                    mark(Field::Infill),
                 ),
             ]
             .spacing(theme::S4),
         );
         settings = settings.push(
             row![
-                field(
-                    p,
-                    t("form-bed"),
-                    Input::Bed,
-                    &f.bed,
-                    &f.hint(Input::Bed),
-                    Some("°C"),
-                    has_error(f, Field::Bed)
+                marked(
+                    field(
+                        p,
+                        t("form-bed"),
+                        Input::Bed,
+                        &f.bed,
+                        &f.hint(Input::Bed),
+                        Some("°C"),
+                        has_error(f, Field::Bed)
+                    ),
+                    mark(Field::Bed),
                 ),
-                field(
-                    p,
-                    t("form-hotend"),
-                    Input::Hotend,
-                    &f.hotend,
-                    &f.hint(Input::Hotend),
-                    Some("°C"),
-                    has_error(f, Field::Hotend)
+                marked(
+                    field(
+                        p,
+                        t("form-hotend"),
+                        Input::Hotend,
+                        &f.hotend,
+                        &f.hint(Input::Hotend),
+                        Some("°C"),
+                        has_error(f, Field::Hotend)
+                    ),
+                    mark(Field::Hotend),
                 ),
-                field(
-                    p,
-                    t("form-walls"),
-                    Input::Walls,
-                    &f.walls,
-                    &f.hint(Input::Walls),
-                    None,
-                    has_error(f, Field::Walls)
+                marked(
+                    field(
+                        p,
+                        t("form-walls"),
+                        Input::Walls,
+                        &f.walls,
+                        &f.hint(Input::Walls),
+                        None,
+                        has_error(f, Field::Walls)
+                    ),
+                    mark(Field::Walls),
                 ),
             ]
             .spacing(theme::S4),
@@ -964,9 +1140,7 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         };
         settings = settings.push(
             column![
-                text(t("form-supports"))
-                    .size(theme::SIZE_DATA)
-                    .color(p.n.ink_2),
+                label_with_mark(p, t("form-supports"), mark(Field::Supports)),
                 segmented(
                     p,
                     &[
@@ -983,9 +1157,7 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
         );
         settings = settings.push(
             column![
-                text(t("form-adhesion"))
-                    .size(theme::SIZE_DATA)
-                    .color(p.n.ink_2),
+                label_with_mark(p, t("form-adhesion"), mark(Field::Adhesion)),
                 segmented(
                     p,
                     &[
@@ -1115,13 +1287,15 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
                     None => Space::new().into(),
                 })
                 .width(Length::FillPortion(1))
-                .height(Length::Fill)
-                .align_y(Alignment::End)
                 .padding(iced::Padding {
                     bottom: 7.0,
                     ..iced::Padding::ZERO
                 }),
             )
+            // Bottom-aligned, so the note sits on the input's line. A
+            // `Fill` height here would stretch the row to the scrollable's
+            // unbounded height and blank the whole form.
+            .align_y(Alignment::End)
             .spacing(theme::S5),
         );
         let label = match f.outcome {
@@ -1300,21 +1474,95 @@ pub fn toast<'a>(p: Palette, msg: &str) -> Element<'a, Message> {
     .into()
 }
 
-/// Card chips, at most two: the recipe material, then "Supports" when the
-/// recipe needs supports, else the layer height.
-pub fn card_chips<'a>(p: Palette, hit: &printdex_core::ModelHit) -> Option<Element<'a, Message>> {
-    let r = hit.recipe.as_ref()?;
-    let mut chips: Vec<Element<'a, Message>> = Vec::new();
-    if let Some(m) = &r.material {
-        chips.push(material_chip(p, m));
+/// The fit chip of a card, if it has one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FitChip {
+    /// No part fits any printer; the model's longest side in mm.
+    TooBig(Option<f32>),
+    /// Some parts fit, some don't (shown with a "Fits on" filter only).
+    Partly,
+}
+
+/// Which fit chip `hit` shows. "Too big" always (it is only judged for
+/// models measured end to end); "Partly fits" only while a fits filter is
+/// active, as the filter also keeps those.
+pub fn fit_chip(hit: &printdex_core::ModelHit, fits_filter: bool) -> Option<FitChip> {
+    match hit.fit {
+        printdex_core::FitState::TooBig => Some(FitChip::TooBig(hit.fit_largest)),
+        printdex_core::FitState::Partly if fits_filter => Some(FitChip::Partly),
+        _ => None,
     }
-    match (r.supports, r.layer_mm) {
-        (Some(Supports::Normal | Supports::Tree), _) => {
-            chips.push(chip(p, t("card-supports"), false));
+}
+
+/// A chip in the warning tone.
+fn warning_chip<'a>(p: Palette, s: String) -> Element<'a, Message> {
+    container(
+        text(s)
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_MEDIUM)
+            .color(p.status.partial)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([1.0, 6.0])
+    .style(move |_| container::Style {
+        background: Some(p.status.partial_soft.into()),
+        ..p.chip()
+    })
+    .into()
+}
+
+fn fit_chip_element<'a>(p: Palette, chip: FitChip) -> Element<'a, Message> {
+    match chip {
+        FitChip::Partly => self::chip(p, t("card-partly-fits"), false),
+        FitChip::TooBig(mm) => {
+            let label = warning_chip(p, t("card-too-big"));
+            let Some(mm) = mm else {
+                return label;
+            };
+            iced::widget::tooltip(
+                label,
+                container(
+                    text(t_args(
+                        "card-too-big-tip",
+                        &[("mm", Arg::str(format!("{mm:.0}")))],
+                    ))
+                    .size(theme::SIZE_CAPTION),
+                )
+                .padding([3.0, theme::S3])
+                .style(move |_| p.tooltip()),
+                iced::widget::tooltip::Position::Bottom,
+            )
+            .into()
         }
-        (_, Some(l)) => chips.push(chip(p, layer_text(l), true)),
-        _ => {}
     }
+}
+
+/// Card chips, at most two: "Too big" or "Partly fits" when `hit` has
+/// one (see [`fit_chip`]), the recipe material, then "Supports" when the
+/// recipe needs supports, else the layer height. Models without a recipe
+/// still get the fit chip.
+pub fn card_chips<'a>(
+    p: Palette,
+    hit: &printdex_core::ModelHit,
+    fits_filter: bool,
+) -> Option<Element<'a, Message>> {
+    let mut chips: Vec<Element<'a, Message>> = Vec::new();
+    if let Some(f) = fit_chip(hit, fits_filter) {
+        chips.push(fit_chip_element(p, f));
+    }
+    if let Some(r) = &hit.recipe {
+        if let Some(m) = &r.material {
+            chips.push(material_chip(p, m));
+        }
+        match (r.supports, r.layer_mm) {
+            (Some(Supports::Normal | Supports::Tree), _) => {
+                chips.push(chip(p, t("card-supports"), false));
+            }
+            (_, Some(l)) => chips.push(chip(p, layer_text(l), true)),
+            _ => {}
+        }
+    }
+    chips.truncate(2);
     if chips.is_empty() {
         return None;
     }
@@ -1423,38 +1671,330 @@ pub fn form_foot<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Me
     .into()
 }
 
+/// A small icon and caption: a mark or hint under a field.
+fn note_line<'a>(icon: Icon, color: Color, words: String) -> Element<'a, Message> {
+    row![
+        icons::icon(icon, theme::ICON_CHIP, color),
+        text(words).size(theme::SIZE_DATA).color(color),
+    ]
+    .spacing(theme::S2)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// "recipe says 0.20 mm" (warning colour when the recipe requires the
+/// field) or "from slicer", for a field the sliced file filled.
+fn slicer_mark<'a>(
+    p: Palette,
+    f: &LogForm,
+    field: Field,
+    hints: &[(Field, String, bool)],
+) -> Option<Element<'a, Message>> {
+    if let Some((_, value, required)) = hints.iter().find(|h| h.0 == field) {
+        let (icon, color) = if *required {
+            (Icon::Alert, p.status.partial)
+        } else {
+            (Icon::Info, p.n.ink_2)
+        };
+        let words = t_args("form-recipe-says", &[("value", Arg::str(value.clone()))]);
+        return Some(note_line(icon, color, words));
+    }
+    f.from_slicer
+        .contains(&field)
+        .then(|| note_line(Icon::Layers, p.n.ink_3, t("form-from-slicer")))
+}
+
+/// A field with its mark under it.
+fn marked<'a>(
+    field: Element<'a, Message>,
+    mark: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    match mark {
+        Some(m) => column![field, m]
+            .spacing(theme::S1)
+            .width(Length::Fill)
+            .into(),
+        None => field,
+    }
+}
+
+/// A field label with its mark at the end of the line.
+fn label_with_mark<'a>(
+    p: Palette,
+    label: String,
+    mark: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut r = row![
+        text(label)
+            .size(theme::SIZE_DATA)
+            .color(p.n.ink_2)
+            .width(Length::Fill)
+    ]
+    .spacing(theme::S3)
+    .align_y(Alignment::Center);
+    if let Some(m) = mark {
+        r = r.push(m);
+    }
+    r.into()
+}
+
+/// The translated name of a settings field.
+fn field_name(field: Field) -> String {
+    t(match field {
+        Field::Printer => "form-printer",
+        Field::Material => "form-material",
+        Field::Filament => "form-filament",
+        Field::Layer => "form-layer",
+        Field::Nozzle => "form-nozzle",
+        Field::Bed => "form-bed",
+        Field::Hotend => "form-hotend",
+        Field::Infill => "form-infill",
+        Field::Walls => "form-walls",
+        Field::Supports => "form-supports",
+        Field::Adhesion => "form-adhesion",
+        _ => "form-notes",
+    })
+}
+
+/// A choice in the Sliced file pick.
+#[derive(Clone, Debug, PartialEq)]
+enum SlicedPick {
+    /// A file, with its label ("Benchy.gcode.3mf · 2 days ago").
+    File(SourcePath, String),
+    Choose,
+    /// No file: "None (use recipe)" in a log, "None" in the recipe editor.
+    Off(bool),
+}
+
+impl std::fmt::Display for SlicedPick {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SlicedPick::File(_, label) => out.write_str(label),
+            SlicedPick::Choose => out.write_str(&t("form-sliced-choose")),
+            SlicedPick::Off(false) => out.write_str(&t("form-sliced-none")),
+            SlicedPick::Off(true) => out.write_str(&t("recipe-fill-none")),
+        }
+    }
+}
+
+/// A plate in the Plate pick: its number, and its name when it has one.
+#[derive(Clone, Debug, PartialEq)]
+struct PlatePick(u32, String);
+
+impl std::fmt::Display for PlatePick {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.1)
+    }
+}
+
+/// `name` cut to at most `max` characters by dropping the middle, so the
+/// start and the extension stay (a pick list cannot ellipsize by itself).
+fn shorten_middle(name: &str, max: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max {
+        return name.to_string();
+    }
+    let tail = max / 2;
+    let head = max.saturating_sub(tail).saturating_sub(1);
+    let start: String = chars.iter().take(head).collect();
+    let end: String = chars
+        .iter()
+        .skip(chars.len().saturating_sub(tail))
+        .collect();
+    format!("{start}…{end}")
+}
+
+/// The Sliced file row at the top of a new log: the file (and plate)
+/// the settings, time and grams come from, and what it says.
+fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
+    let now = crate::format::now_ms();
+    let in_recipe = f.mode == FormMode::Recipe;
+    let mut picks: Vec<SlicedPick> = f
+        .sliced
+        .iter()
+        .map(|s| {
+            let label = match s.path {
+                SourcePath::Library(..) => {
+                    format!(
+                        "{} · {}",
+                        shorten_middle(&s.file_name, 18),
+                        crate::sync_ui::ago(s.mtime_ms, now)
+                    )
+                }
+                SourcePath::External(_) => shorten_middle(&s.file_name, 40),
+            };
+            SlicedPick::File(s.path.clone(), label)
+        })
+        .collect();
+    let selected = match &f.choice {
+        Some(c) => picks
+            .iter()
+            .find(|x| matches!(x, SlicedPick::File(path, _) if *path == c.source))
+            .cloned(),
+        None => Some(SlicedPick::Off(in_recipe)),
+    };
+    picks.push(SlicedPick::Choose);
+    picks.push(SlicedPick::Off(in_recipe));
+    let file_pick = pick_list(picks, selected, |x| match x {
+        SlicedPick::File(source, _) => pr(Pr::PickSliced(Some(SlicedChoice {
+            source,
+            plate: None,
+        }))),
+        SlicedPick::Choose => pr(Pr::ChooseSlicedFile),
+        SlicedPick::Off(_) => pr(Pr::PickSliced(None)),
+    })
+    .width(Length::Fill)
+    .text_size(theme::SIZE_BODY)
+    .padding([5.0, theme::S4])
+    .style(move |_, st| p.pick(st))
+    .menu_style(move |_| p.pick_menu());
+    let mut line = row![
+        column![
+            text(t(if in_recipe {
+                "recipe-fill-from"
+            } else {
+                "form-sliced-file"
+            }))
+            .size(theme::SIZE_DATA)
+            .color(p.n.ink_2),
+            file_pick,
+        ]
+        .spacing(theme::S1)
+        .width(Length::Fill)
+    ]
+    .spacing(theme::S4);
+    if let (Some(read), Some(c)) = (&f.sliced_read, &f.choice)
+        && read.plates.len() > 1
+    {
+        let plates: Vec<PlatePick> = read
+            .plates
+            .iter()
+            .map(|pl| {
+                let label = match pl.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(name) => format!("{} · {name}", pl.index),
+                    None => pl.index.to_string(),
+                };
+                PlatePick(pl.index, label)
+            })
+            .collect();
+        let shown = crate::log_form::chosen_plate(read).map(|pl| pl.index);
+        let selected = plates.iter().find(|x| Some(x.0) == shown).cloned();
+        let source = c.source.clone();
+        line = line.push(
+            column![
+                text(t("form-sliced-plate"))
+                    .size(theme::SIZE_DATA)
+                    .color(p.n.ink_2),
+                pick_list(plates, selected, move |x: PlatePick| {
+                    pr(Pr::PickSliced(Some(SlicedChoice {
+                        source: source.clone(),
+                        plate: Some(x.0),
+                    })))
+                })
+                .width(Length::Fill)
+                .text_size(theme::SIZE_BODY)
+                .padding([5.0, theme::S4])
+                .style(move |_, st| p.pick(st))
+                .menu_style(move |_| p.pick_menu()),
+            ]
+            .spacing(theme::S1)
+            .width(112),
+        );
+    }
+    let mut col = column![line].spacing(theme::S1);
+    if f.choice.is_some() {
+        let caption = if f.sliced_failed {
+            Some(t("form-sliced-unreadable"))
+        } else {
+            f.sliced_read.as_ref().map(crate::log_form::sliced_summary)
+        };
+        if let Some(c) = caption {
+            col = col.push(text(c).size(theme::SIZE_CAPTION).color(p.n.ink_3));
+        }
+        if !in_recipe && let Some(at) = f.sliced_stale() {
+            col = col.push(note_line(
+                Icon::Recent,
+                p.n.ink_2,
+                t_args("form-sliced-stale", &[("date", Arg::str(date(at)))]),
+            ));
+        }
+    }
+    if in_recipe && f.choice.is_none() {
+        col = col.push(
+            text(t("recipe-fill-caption"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        );
+    }
+    col.into()
+}
+
 /// One line standing in for the settings of a log filled in from the
-/// recipe: what will be saved, and a way to change it.
-fn folded_settings<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
+/// recipe or a sliced file: what will be saved, where it came from, how
+/// it differs from the recipe, and a way to change it.
+fn folded_settings<'a>(
+    p: Palette,
+    f: &'a LogForm,
+    hints: &[(Field, String, bool)],
+) -> Element<'a, Message> {
     let summary = f
         .settings()
         .map(|s| setting_chips(p, &s, None))
         .unwrap_or_else(|_| Space::new().into());
-    button(
-        column![
-            row![
-                icons::icon(Icon::Sparkle, theme::ICON_DENSE, p.t.accent_ink),
-                text(t("form-settings-folded"))
-                    .size(theme::SIZE_CAPTION)
-                    .color(p.n.ink_2)
-                    .width(Length::Fill),
-                text(t("form-settings-change"))
-                    .size(theme::SIZE_CAPTION)
-                    .font(theme::FONT_MEDIUM)
-                    .color(p.n.ink),
-                icons::icon(Icon::ChevronDown, theme::ICON_DENSE, p.n.ink_2),
-            ]
-            .spacing(theme::S3)
-            .align_y(Alignment::Center),
-            summary,
+    let heading = if f.from_slicer.is_empty() {
+        t("form-settings-folded")
+    } else {
+        t("form-settings-folded-slicer")
+    };
+    let mut marks = row![].spacing(theme::S4);
+    if !f.from_slicer.is_empty() {
+        marks = marks.push(note_line(Icon::Layers, p.n.ink_3, t("form-from-slicer")));
+    }
+    for (field, value, required) in hints {
+        let (icon, color) = if *required {
+            (Icon::Alert, p.status.partial)
+        } else {
+            (Icon::Info, p.n.ink_2)
+        };
+        marks = marks.push(note_line(
+            icon,
+            color,
+            t_args(
+                "form-recipe-says-field",
+                &[
+                    ("field", Arg::str(field_name(*field))),
+                    ("value", Arg::str(value.clone())),
+                ],
+            ),
+        ));
+    }
+    let mut inner = column![
+        row![
+            icons::icon(Icon::Sparkle, theme::ICON_DENSE, p.t.accent_ink),
+            text(heading)
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_2)
+                .width(Length::Fill),
+            text(t("form-settings-change"))
+                .size(theme::SIZE_CAPTION)
+                .font(theme::FONT_MEDIUM)
+                .color(p.n.ink),
+            icons::icon(Icon::ChevronDown, theme::ICON_DENSE, p.n.ink_2),
         ]
-        .spacing(theme::S3),
-    )
-    .width(Length::Fill)
-    .padding([theme::S4, theme::S4])
-    .style(move |_, status| p.button_secondary(status))
-    .on_press(pr(Pr::ShowSettings))
-    .into()
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+        summary,
+    ]
+    .spacing(theme::S3);
+    if !f.from_slicer.is_empty() || !hints.is_empty() {
+        inner = inner.push(marks.wrap().vertical_spacing(theme::S2));
+    }
+    button(inner)
+        .width(Length::Fill)
+        .padding([theme::S4, theme::S4])
+        .style(move |_, status| p.button_secondary(status))
+        .on_press(pr(Pr::ShowSettings))
+        .into()
 }
 
 /// "Takes one off the queue (2 of 4 left)" with its switch: on for a
@@ -1494,4 +2034,70 @@ fn queue_line<'a>(p: Palette, f: &LogForm, line: printdex_core::QueueLine) -> El
         );
     }
     col.into()
+}
+
+/// "Save as recipe" in a new log of a success, while the model's recipe
+/// has no settings (recipe autofill spec, goal 2).
+fn recipe_tick<'a>(p: Palette, f: &LogForm) -> Element<'a, Message> {
+    let switch = super::focus::toggler(f.save_recipe)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(|on| pr(Pr::SaveRecipeTick(on)));
+    column![
+        row![
+            icons::icon(Icon::Notes, theme::ICON_DENSE, p.n.ink_2),
+            text(t("log-recipe-tick"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink)
+                .width(Length::Fill),
+            switch,
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+        text(t("log-recipe-tick-caption"))
+            .size(theme::SIZE_DATA)
+            .color(p.n.ink_3),
+    ]
+    .spacing(theme::S1)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FitChip, card_chips, fit_chip, shorten_middle};
+    use crate::theme::{ColorTheme, Mode, Palette, Surface};
+    use printdex_core::{FitState, ModelHit};
+
+    fn hit(fit: FitState) -> ModelHit {
+        let mut h = crate::search::test_hit("Big");
+        h.fit = fit;
+        h.fit_largest = Some(412.0);
+        h
+    }
+
+    #[test]
+    fn card_shows_too_big_without_recipe() {
+        let p = Palette::new(ColorTheme::default(), Mode::Light, Surface::Solid);
+        let big = hit(FitState::TooBig);
+        assert!(big.recipe.is_none());
+        assert_eq!(fit_chip(&big, false), Some(FitChip::TooBig(Some(412.0))));
+        assert!(card_chips(p, &big, false).is_some());
+        assert!(card_chips(p, &hit(FitState::Fits), false).is_none());
+        assert!(card_chips(p, &hit(FitState::Unknown), true).is_none());
+    }
+
+    #[test]
+    fn partly_chip_only_with_fits_filter() {
+        let partly = hit(FitState::Partly);
+        assert_eq!(fit_chip(&partly, false), None);
+        assert_eq!(fit_chip(&partly, true), Some(FitChip::Partly));
+    }
+
+    #[test]
+    fn long_names_lose_their_middle_and_keep_the_extension() {
+        assert_eq!(shorten_middle("Clip.gcode", 18), "Clip.gcode");
+        let s = shorten_middle("Benchy_PLA_0.2mm.gcode.3mf", 18);
+        assert_eq!(s.chars().count(), 18);
+        assert!(s.starts_with("Benchy_") && s.ends_with("gcode.3mf") && s.contains('…'));
+    }
 }

@@ -10,7 +10,7 @@ use iced::keyboard::Modifiers;
 use iced::widget::{Id, operation};
 use indexmap::IndexSet;
 use printdex_core::{
-    CoreError, LibraryId, Material, ModelId, OpKind, OpState, OpSummary, PrintableFormat,
+    AssetId, CoreError, LibraryId, Material, ModelId, OpKind, OpState, OpSummary, PrintableFormat,
 };
 
 use crate::app::{App, Message, ModelView, Screen};
@@ -71,6 +71,8 @@ pub struct FilesUi {
     pub apps: Apps,
     /// The Open button's menu.
     pub open_menu: bool,
+    /// The Open menu of one sliced file on the model page.
+    pub sliced_menu: Option<AssetId>,
     /// A short success note in the toast's place ("PETG set on 12 models").
     pub info: Option<String>,
     /// The selection bar's "Set material" menu.
@@ -107,6 +109,11 @@ pub enum Fx {
     HideToast(u64),
     ToggleOpenMenu,
     CloseOpenMenu,
+    /// Open or close a sliced file's menu.
+    ToggleSlicedMenu(AssetId),
+    /// Open a sliced file (its path in the library) in the slicer chosen
+    /// for 3MF files, or the system default app (`default`).
+    OpenSliced(String, bool),
     /// Open the current part (or all parts) with the system default app.
     OpenDefault,
     ChooseApp(PrintableFormat),
@@ -158,6 +165,20 @@ pub fn toast_text(op: &OpSummary) -> String {
     let args = [("count", Arg::count(n)), ("name", Arg::str(first))];
     match (op.kind, op.state) {
         (_, OpState::Undone) => t("files-undone"),
+        (kind, OpState::Partial) => {
+            let args = [
+                ("done", Arg::count(n)),
+                ("count", Arg::count(op.planned as u64)),
+            ];
+            match kind {
+                OpKind::Rename => t_args("files-renamed-partial", &args),
+                OpKind::Move => t_args("files-moved-partial", &args),
+                OpKind::Trash if printdex_core::CAN_RESTORE => {
+                    t_args("files-trashed-partial", &args)
+                }
+                OpKind::Trash => t_args("files-trashed-partial-finder", &args),
+            }
+        }
         (OpKind::Rename, _) => t_args("files-renamed", &args),
         (OpKind::Move, _) => t_args("files-moved", &args),
         (OpKind::Trash, _) if op.undoable => t_args("files-trashed", &args),
@@ -186,7 +207,7 @@ pub fn error_text(e: &CoreError) -> String {
         CoreError::LibraryReadOnly(_) => t("files-error-read-only"),
         CoreError::LibraryOffline(_) => t("files-error-source-offline"),
         CoreError::AlreadyScanning(_) => t("files-error-busy"),
-        CoreError::TrashUnavailable => t("files-error-trash"),
+        CoreError::TrashUnavailable(_) => t("files-error-trash"),
         CoreError::UndoUnavailable => t("files-error-undo"),
         CoreError::ModelNotFound => t("files-error-gone"),
         _ => t("files-error-other"),
@@ -242,9 +263,9 @@ impl App {
             && !self.files.picked.is_empty()
             && self
                 .search
-                .hits
+                .refs()
                 .iter()
-                .any(|h| ro.contains(&h.library_id) && self.files.picked.contains(&h.id));
+                .any(|r| ro.contains(&r.library_id) && self.files.picked.contains(&r.id));
     }
 
     pub(crate) fn name_of(&self, id: ModelId) -> String {
@@ -254,9 +275,7 @@ impl App {
             return detail.name.clone();
         }
         self.search
-            .hits
-            .iter()
-            .find(|h| h.id == id)
+            .card_of(id)
             .map(|h| h.name.clone())
             .or_else(|| self.queue.board.item(id).map(|i| i.hit.name.clone()))
             .unwrap_or_default()
@@ -269,10 +288,10 @@ impl App {
             return Some(detail.library_id);
         }
         self.search
-            .hits
+            .refs()
             .iter()
-            .find(|h| h.id == id)
-            .map(|h| h.library_id)
+            .find(|r| r.id == id)
+            .map(|r| r.library_id)
     }
 
     /// A click on card `id`, with the current modifier keys: Ctrl/Cmd
@@ -296,13 +315,17 @@ impl App {
             false
         } else if m.shift() {
             let anchor = self.files.anchor.or(self.selected).unwrap_or(id);
-            let pos = |x: ModelId| self.search.hits.iter().position(|h| h.id == x);
+            let pos = |x: ModelId| self.search.position(x);
             if let (Some(a), Some(b)) = (pos(anchor), pos(id)) {
                 let (lo, hi) = (a.min(b), a.max(b));
-                if let Some(span) = self.search.hits.get(lo..=hi) {
-                    let ids: Vec<ModelId> = span.iter().map(|h| h.id).collect();
-                    self.set_picked(ids);
-                }
+                // Only models on show: a folded section in between stays out.
+                let layout = self.layout();
+                let ids: Vec<ModelId> = layout
+                    .items(0..layout.rows().len())
+                    .filter(|i| (lo..=hi).contains(i))
+                    .filter_map(|i| self.search.id(i))
+                    .collect();
+                self.set_picked(ids);
             }
             false
         } else {
@@ -321,7 +344,8 @@ impl App {
             }
             Fx::SelectAll => {
                 if self.screen == Screen::Library {
-                    let ids: Vec<ModelId> = self.search.hits.iter().map(|h| h.id).collect();
+                    // Every match, not only the cards read so far.
+                    let ids: Vec<ModelId> = self.search.refs().iter().map(|r| r.id).collect();
                     self.set_picked(ids);
                 }
                 Task::none()
@@ -440,6 +464,7 @@ impl App {
             Fx::Cancel => {
                 self.files.dialog = None;
                 self.files.open_menu = false;
+                self.files.sliced_menu = None;
                 self.files.material_menu = false;
                 self.files.tag_menu = false;
                 self.files.collection_menu = false;
@@ -483,11 +508,12 @@ impl App {
             Fx::Done(Err(e)) => {
                 self.files.busy = false;
                 let mut text = error_text(&e);
-                if matches!(e.as_ref(), CoreError::TrashUnavailable)
+                // The library whose folder has no trash; for an older
+                // error without one, the first library in the batch.
+                if let CoreError::TrashUnavailable(failed) = e.as_ref()
                     && let Some(Dialog::Trash { ids, .. }) = &self.files.dialog
-                    && let Some(lib) = ids
-                        .iter()
-                        .find_map(|id| self.lib_of(*id))
+                    && let Some(lib) = failed
+                        .or_else(|| ids.iter().find_map(|id| self.lib_of(*id)))
                         .and_then(|l| self.library(l))
                 {
                     text = no_trash_text(&lib.display_name);
@@ -694,7 +720,25 @@ impl App {
             }
             Fx::CloseOpenMenu => {
                 self.files.open_menu = false;
+                self.files.sliced_menu = None;
                 Task::none()
+            }
+            Fx::ToggleSlicedMenu(id) => {
+                self.files.sliced_menu = (self.files.sliced_menu != Some(id)).then_some(id);
+                Task::none()
+            }
+            Fx::OpenSliced(rel, default) => {
+                self.files.sliced_menu = None;
+                let Some(path) = self.model_path(&rel) else {
+                    return Task::none();
+                };
+                // A sliced file has no format of its own to choose an app
+                // for: the slicer chosen for 3MF files opens it.
+                let app = (!default)
+                    .then(|| self.files.apps.get(PrintableFormat::ThreeMf))
+                    .flatten()
+                    .map(std::path::Path::to_path_buf);
+                open_files(app, vec![path])
             }
             Fx::OpenDefault => {
                 self.files.open_menu = false;
@@ -705,6 +749,7 @@ impl App {
             }
             Fx::ChooseApp(format) => {
                 self.files.open_menu = false;
+                self.files.sliced_menu = None;
                 Task::perform(
                     async move {
                         rfd::AsyncFileDialog::new()

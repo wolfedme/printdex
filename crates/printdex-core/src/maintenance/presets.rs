@@ -16,6 +16,14 @@ const FILES: &[&str] = &[
     include_str!("../../presets/maintenance/bambu-p1.toml"),
     include_str!("../../presets/maintenance/bambu-a1.toml"),
     include_str!("../../presets/maintenance/bambu-a1-mini.toml"),
+    include_str!("../../presets/maintenance/bambu-x2d.toml"),
+    include_str!("../../presets/maintenance/bambu-p2s.toml"),
+    include_str!("../../presets/maintenance/bambu-h2d.toml"),
+    include_str!("../../presets/maintenance/bambu-h2s.toml"),
+    include_str!("../../presets/maintenance/bambu-h2c.toml"),
+    include_str!("../../presets/maintenance/bambu-a2l.toml"),
+    include_str!("../../presets/maintenance/bambu-h3c.toml"),
+    include_str!("../../presets/maintenance/bambu-p3c.toml"),
     include_str!("../../presets/maintenance/generic.toml"),
 ];
 
@@ -37,6 +45,9 @@ pub struct Preset {
     /// Intervals are Printdex's suggestions, not the maker's.
     #[serde(default)]
     pub suggested: bool,
+    /// Single-nozzle build volume in mm (X, Y, Z).
+    #[serde(default)]
+    pub volume: Option<[u16; 3]>,
     #[serde(rename = "job")]
     pub jobs: Vec<PresetJob>,
 }
@@ -195,12 +206,43 @@ mod tests {
     }
 
     #[test]
+    fn presets_have_known_volumes() {
+        assert_eq!(get("bambu-p1").unwrap().volume, Some([256, 256, 256]));
+        assert_eq!(get("bambu-a1-mini").unwrap().volume, Some([180; 3]));
+        assert_eq!(get("prusa-mk4").unwrap().volume, Some([250, 210, 220]));
+        assert_eq!(get("bambu-h2s").unwrap().volume, Some([340, 320, 340]));
+        assert_eq!(get(GENERIC).unwrap().volume, None);
+        for p in all() {
+            assert!(
+                p.volume
+                    .is_none_or(|v| v.iter().all(|s| (1..=2000).contains(s))),
+                "{} volume out of range",
+                p.key
+            );
+        }
+    }
+
+    #[test]
     fn search_and_guess() {
         assert_eq!(
             search("mk4s").first().map(|p| p.key.as_str()),
             Some("prusa-mk4")
         );
-        assert_eq!(search("bambu").len(), 4);
+        assert_eq!(search("bambu").len(), 12);
+        assert_eq!(
+            search("x2d").first().map(|p| p.key.as_str()),
+            Some("bambu-x2d")
+        );
+        assert_eq!(guess("X2D").map(|p| p.key.as_str()), Some("bambu-x2d"));
+        assert_eq!(
+            guess("Bambu Lab P2S").map(|p| p.key.as_str()),
+            Some("bambu-p2s")
+        );
+        assert_eq!(guess("H2D Pro").map(|p| p.key.as_str()), Some("bambu-h2d"));
+        assert_eq!(
+            guess("Workshop H2S").map(|p| p.key.as_str()),
+            Some("bambu-h2s")
+        );
         assert_eq!(guess("MK4S").map(|p| p.key.as_str()), Some("prusa-mk4"));
         assert_eq!(guess("Bambu P1S").map(|p| p.key.as_str()), Some("bambu-p1"));
         assert_eq!(

@@ -6,7 +6,7 @@ use std::fs;
 use printdex_core::maintenance::State;
 use printdex_core::{
     AttemptResult, CoreError, DurationSource, Engine, HistoryEntry, LastMaintained, Maintenance,
-    ModelId, NewAttempt, PrintSettings,
+    ModelId, NewAttempt, PrintSettings, Volume,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -43,7 +43,20 @@ fn print(printer: &str, hours_ago: i64, minutes: Option<u32>) -> NewAttempt {
         parts: vec![],
         spools: vec![],
         queue_count: false,
+        sliced_from: None,
     }
+}
+
+async fn printer_of(
+    e: &Engine,
+    id: printdex_core::PrinterId,
+) -> printdex_core::maintenance::Printer {
+    let p = e.maintenance().await.unwrap();
+    p.printers
+        .into_iter()
+        .find(|v| v.printer.id == id)
+        .unwrap()
+        .printer
 }
 
 async fn page(e: &Engine) -> Maintenance {
@@ -209,19 +222,31 @@ async fn duration_comes_from_the_slicer_then_the_last_print() {
     let e = Engine::open(&dir.path().join("data")).await.unwrap();
     let lib = e.add_library(&dir.path().join("lib"), None).await.unwrap();
     e.rescan(lib.id, CancellationToken::new()).await.unwrap();
-    let m = e.search("clip", 1).await.unwrap()[0].id;
+    // The 3MF is its own model beside the folder model "Clip" (b.stl).
+    let m = e
+        .search("clip", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.name == "clip")
+        .unwrap()
+        .id;
     assert_eq!(
-        e.duration_estimate(m, &[]).await.unwrap(),
+        e.duration_estimate(m, &[], None).await.unwrap(),
         Some((53, DurationSource::Slicer))
     );
     // Printing only the STL: no slicer estimate, no earlier print.
     assert_eq!(
-        e.duration_estimate(m, &["b.stl".into()]).await.unwrap(),
+        e.duration_estimate(m, &["b.stl".into()], None)
+            .await
+            .unwrap(),
         None
     );
     e.log_attempt(m, &print("MK4", 1, Some(95))).await.unwrap();
     assert_eq!(
-        e.duration_estimate(m, &["b.stl".into()]).await.unwrap(),
+        e.duration_estimate(m, &["b.stl".into()], None)
+            .await
+            .unwrap(),
         Some((95, DurationSource::LastPrint))
     );
 }
@@ -293,4 +318,114 @@ async fn maintenance_demo() {
                 .unwrap();
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Build volume
+
+#[tokio::test]
+async fn add_printer_fills_volume_from_preset() {
+    let (_d, e, _) = fx().await;
+    let id = e
+        .add_printer("P1S", Some("bambu-p1"), LastMaintained::Today)
+        .await
+        .unwrap();
+    assert_eq!(
+        printer_of(&e, id).await.build_volume,
+        Some(Volume([256; 3]))
+    );
+    let g = e
+        .add_printer("Other", None, LastMaintained::Today)
+        .await
+        .unwrap();
+    assert_eq!(printer_of(&e, g).await.build_volume, None);
+}
+
+#[tokio::test]
+async fn changing_model_updates_untouched_volume() {
+    let (_d, e, _) = fx().await;
+    let id = e
+        .add_printer("X", Some("bambu-p1"), LastMaintained::Today)
+        .await
+        .unwrap();
+    let mut p = printer_of(&e, id).await;
+    p.model = Some("prusa-mk4".into());
+    e.update_printer(&p).await.unwrap();
+    assert_eq!(
+        printer_of(&e, id).await.build_volume,
+        Some(Volume([250, 210, 220]))
+    );
+}
+
+#[tokio::test]
+async fn changing_model_keeps_custom_volume() {
+    let (_d, e, _) = fx().await;
+    let id = e
+        .add_printer("X", Some("bambu-p1"), LastMaintained::Today)
+        .await
+        .unwrap();
+    let mut p = printer_of(&e, id).await;
+    p.build_volume = Some(Volume([300, 300, 300]));
+    e.update_printer(&p).await.unwrap();
+    p.model = Some("prusa-mk4".into());
+    e.update_printer(&p).await.unwrap();
+    assert_eq!(
+        printer_of(&e, id).await.build_volume,
+        Some(Volume([300; 3]))
+    );
+    // Changed in the same call as the model: the caller's value wins.
+    let mut q = printer_of(&e, id).await;
+    q.model = Some("bambu-a1-mini".into());
+    q.build_volume = Some(Volume([111, 112, 113]));
+    e.update_printer(&q).await.unwrap();
+    assert_eq!(
+        printer_of(&e, id).await.build_volume,
+        Some(Volume([111, 112, 113]))
+    );
+    // Out of range is refused.
+    q.build_volume = Some(Volume([0, 100, 100]));
+    assert!(e.update_printer(&q).await.is_err());
+    q.build_volume = Some(Volume([100, 2001, 100]));
+    assert!(e.update_printer(&q).await.is_err());
+}
+
+/// Runs `sql` on the database in `data`, with no engine open.
+async fn raw_sql(data: &std::path::Path, sql: &'static str) {
+    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(data.join("printdex.db"));
+    let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+    sqlx::query(sql).execute(&pool).await.unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn open_backfills_preset_volume_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let id = {
+        let e = Engine::open(&data).await.unwrap();
+        e.add_printer("MK4", Some("prusa-mk4"), LastMaintained::Today)
+            .await
+            .unwrap()
+    };
+    // As a database from before build volumes: no volume, never filled.
+    raw_sql(
+        &data,
+        "UPDATE printers SET build_x = NULL, build_y = NULL, build_z = NULL;
+         DELETE FROM meta WHERE key = 'preset_volumes_filled';",
+    )
+    .await;
+    {
+        let e = Engine::open(&data).await.unwrap();
+        let mut p = printer_of(&e, id).await;
+        assert_eq!(p.build_volume, Some(Volume([250, 210, 220])));
+        // The user clears it.
+        p.build_volume = None;
+        e.update_printer(&p).await.unwrap();
+    }
+    let e = Engine::open(&data).await.unwrap();
+    assert_eq!(
+        printer_of(&e, id).await.build_volume,
+        None,
+        "a cleared volume stays cleared"
+    );
 }

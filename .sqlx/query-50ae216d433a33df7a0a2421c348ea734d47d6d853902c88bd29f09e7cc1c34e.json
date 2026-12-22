@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO advice_facts (size, fp_hash, version, facts) VALUES (?, ?, ?, ?)\n             ON CONFLICT (size, fp_hash) DO UPDATE SET version = excluded.version, facts = excluded.facts",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "50ae216d433a33df7a0a2421c348ea734d47d6d853902c88bd29f09e7cc1c34e"
+}

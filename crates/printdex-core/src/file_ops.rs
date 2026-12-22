@@ -29,8 +29,11 @@ pub struct OpSummary {
     pub id: i64,
     pub kind: OpKind,
     pub state: OpState,
-    /// The models' names after the action.
+    /// The models' names after the action: for a [`OpState::Partial`] one,
+    /// only the models that went.
     pub names: Vec<String>,
+    /// How many models the action was asked to change.
+    pub planned: usize,
     /// Whether [`Engine::undo`] can undo it on this system (a trash can
     /// only be restored programmatically on Linux and Windows).
     pub undoable: bool,
@@ -43,7 +46,9 @@ impl OpSummary {
             kind: row.kind,
             state: row.state,
             names: row.steps.iter().map(|s| s.new_name.clone()).collect(),
-            undoable: row.state == OpState::Done && (row.kind != OpKind::Trash || CAN_RESTORE),
+            planned: row.planned,
+            undoable: matches!(row.state, OpState::Done | OpState::Partial)
+                && (row.kind != OpKind::Trash || CAN_RESTORE),
         }
     }
 
@@ -53,6 +58,7 @@ impl OpSummary {
             kind,
             state: OpState::Done,
             names: Vec::new(),
+            planned: 0,
             undoable: false,
         }
     }
@@ -417,8 +423,10 @@ impl Engine {
             }
             let roots = self.roots(&op.steps).await?;
             let mut applied = 0;
+            // Steps whose model is at its target.
+            let mut went: Vec<usize> = Vec::new();
             let mut rescans: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
-            for s in &op.steps {
+            for (seq, s) in op.steps.iter().enumerate() {
                 let from = join_rel(&roots[&s.from_lib], &s.from_rel);
                 let to = join_rel(&roots[&s.to_lib], &s.to_rel);
                 match s.how {
@@ -427,6 +435,7 @@ impl Engine {
                             && self.fs.metadata(&roots[&s.from_lib]).is_ok()
                         {
                             applied += 1;
+                            went.push(seq);
                             finished.push(s.name.clone());
                             rescans
                                 .entry(s.from_lib)
@@ -472,6 +481,7 @@ impl Engine {
                                 )
                                 .await?;
                             applied += 1;
+                            went.push(seq);
                             finished.push(s.new_name.clone());
                         }
                     }
@@ -498,12 +508,17 @@ impl Engine {
                     continue;
                 }
             }
-            let state = if applied > 0 {
-                OpState::Done
+            // Some models went and some didn't: only those that went stay
+            // in the journal, for undo (#198).
+            if applied == 0 {
+                self.db.set_op_state(op.id, OpState::Failed).await?;
+            } else if applied < op.steps.len() || op.steps.len() < op.planned {
+                self.db
+                    .keep_stuck_steps(op.id, &went, OpState::Partial)
+                    .await?;
             } else {
-                OpState::Failed
-            };
-            self.db.set_op_state(op.id, state).await?;
+                self.db.set_op_state(op.id, OpState::Done).await?;
+            }
             for (lib, paths) in rescans {
                 let _ = self
                     .rescan_paths(lib, paths, tokio_util::sync::CancellationToken::new())
@@ -727,19 +742,34 @@ impl Engine {
                     tracing::warn!(path = %path.display(), error = %e, "file action failed; undone");
                 } else {
                     // What could not be put back (say, the share dropped
-                    // mid-move) stays undoable, for when it is back. A model
-                    // apart from its sidecar keeps the action Planned, so
+                    // mid-move) stays where it went: the action is Partial
+                    // and undoable, for when it is back. A model apart from
+                    // its sidecar keeps the action Planned, so
                     // `reconcile_ops` brings the sidecar to it as soon as the
                     // library is reachable (on open, when the monitor sees it
                     // back online, or before the next file action); it then
-                    // becomes Done and undoable.
-                    let seqs: Vec<usize> = stuck.iter().map(|(j, _, _)| *j).collect();
-                    let state = if stuck.iter().any(|(_, _, apart)| *apart) {
+                    // becomes Partial and undoable.
+                    let mut seqs: Vec<usize> = stuck.iter().map(|(j, _, _)| *j).collect();
+                    seqs.sort_unstable();
+                    let planned = stuck.iter().any(|(_, _, apart)| *apart);
+                    let state = if planned {
                         OpState::Planned
                     } else {
-                        OpState::Done
+                        OpState::Partial
                     };
                     self.db.keep_stuck_steps(op, &seqs, state).await?;
+                    if !reverse {
+                        // The error says why it stopped; the toast says
+                        // what went, and offers to put it back (#198).
+                        let _ = self.events.send(EngineEvent::FileOpDone(OpSummary {
+                            id: op,
+                            kind,
+                            state: OpState::Partial,
+                            names: seqs.iter().map(|j| steps[*j].new_name.clone()).collect(),
+                            planned: steps.len(),
+                            undoable: !planned && (kind != OpKind::Trash || CAN_RESTORE),
+                        }));
+                    }
                     tracing::error!(
                         path = %path.display(),
                         error = %e,
@@ -818,6 +848,7 @@ impl Engine {
             kind,
             state: OpState::Done,
             names: steps.iter().map(|s| s.new_name.clone()).collect(),
+            planned: steps.len(),
             undoable: !reverse && (kind != OpKind::Trash || CAN_RESTORE),
         };
         if !reverse {
@@ -878,7 +909,7 @@ impl Engine {
             .collect();
         tokio::task::spawn_blocking(move || restore_with_formats(&paths, &formats))
             .await
-            .map_err(|_| CoreError::TrashUnavailable)??;
+            .map_err(|_| CoreError::TrashUnavailable(None))??;
         let mut by_lib: BTreeMap<LibraryId, Vec<String>> = BTreeMap::new();
         for s in &row.steps {
             by_lib
@@ -922,7 +953,7 @@ fn restore(paths: &[PathBuf]) -> Result<()> {
 ))]
 fn restore_with_formats(paths: &[PathBuf], files: &[PathBuf]) -> Result<()> {
     // Safe because listing the trash changes nothing.
-    let items = trash::os_limited::list().map_err(|_| CoreError::TrashUnavailable)?;
+    let items = trash::os_limited::list().map_err(|_| CoreError::TrashUnavailable(None))?;
     let newest = |p: &Path| {
         items
             .iter()
@@ -1046,7 +1077,7 @@ fn step_error(path: &Path, e: io::Error, s: &Step) -> CoreError {
     }
     // Only a refused trash step says the system has no trash.
     if s.how == How::Trash && e.kind() == io::ErrorKind::Unsupported {
-        return CoreError::TrashUnavailable;
+        return CoreError::TrashUnavailable(Some(s.from_lib));
     }
     match e.kind() {
         io::ErrorKind::AlreadyExists => CoreError::NameTaken(path.file_name().map_or_else(
@@ -1480,6 +1511,74 @@ fn drop_copy(a: &Path, b: &Path) -> Option<bool> {
     }
 }
 
+/// A sidecar left behind by a model Printdex removed, for
+/// [`trash_sidecars`]: the model, its name and the sidecar's path relative
+/// to the library.
+pub(crate) struct LeftSidecar {
+    pub model: ModelId,
+    pub name: String,
+    pub rel_path: String,
+}
+
+/// Moves the sidecars in `items` (under library `lib` at `root`) that exist
+/// to the system trash as one journaled trash action, so a crash halfway is
+/// settled by `reconcile_ops` and undo can bring them back. Each step names
+/// the sidecar itself with kind `folder`, so neither undo nor reconcile
+/// looks for other files next to it. Called by a scan, which already holds
+/// the library.
+pub(crate) async fn trash_sidecars(
+    db: &crate::db::Db,
+    lib: LibraryId,
+    root: &Path,
+    items: Vec<LeftSidecar>,
+) -> Result<()> {
+    let steps: Vec<Step> = items
+        .into_iter()
+        .filter(|s| join_rel(root, &s.rel_path).is_file())
+        .map(|s| Step {
+            model: s.model,
+            kind: ModelKind::Folder,
+            new_name: s.name.clone(),
+            name: s.name,
+            from_lib: lib,
+            from_rel: s.rel_path.clone(),
+            to_lib: lib,
+            to_rel: s.rel_path,
+            how: How::Trash,
+        })
+        .collect();
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let op = db.insert_op(OpKind::Trash, &steps).await?;
+    let paths: Vec<PathBuf> = steps.iter().map(|s| join_rel(root, &s.from_rel)).collect();
+    let trashed = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        // Checked one by one, then trashed together; a test's `Instead`
+        // takes a path out of the batch.
+        let mut real = Vec::new();
+        for p in &paths {
+            faults::perform(Op::Trash, p, || {
+                real.push(p.clone());
+                Ok(())
+            })?;
+        }
+        if !real.is_empty() {
+            // Safe because the trash keeps them and the action is journaled (undo restores them).
+            trash::delete_all(&real).map_err(|e| trash_error(e, &real))?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+    match trashed {
+        Ok(()) => db.set_op_state(op, OpState::Done).await,
+        Err(e) => {
+            db.set_op_state(op, OpState::Failed).await?;
+            Err(io_err(root, e))
+        }
+    }
+}
+
 fn trash_path(p: &Path) -> io::Result<()> {
     faults::perform(Op::Trash, p, || {
         // Safe because only originals whose verified copy is in place are trashed, and the trash keeps them.
@@ -1601,13 +1700,19 @@ mod tests {
             trash_error(fs(K::NotFound), &[]),
             &trash_step(),
         );
-        assert!(matches!(gone, CoreError::TrashUnavailable), "{gone:?}");
+        assert!(
+            matches!(gone, CoreError::TrashUnavailable(Some(_))),
+            "{gone:?}"
+        );
         let other = step_error(
             Path::new("/a/b"),
             trash_error(fs(K::Other), &[]),
             &trash_step(),
         );
-        assert!(!matches!(other, CoreError::TrashUnavailable), "{other:?}");
+        assert!(
+            !matches!(other, CoreError::TrashUnavailable(_)),
+            "{other:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]

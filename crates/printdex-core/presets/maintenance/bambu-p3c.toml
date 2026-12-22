@@ -1,0 +1,54 @@
+key = "bambu-p3c"
+name = "Bambu Lab P3C"
+maker = "Bambu Lab"
+aliases = ["p3c", "bambu p3c", "bambulab p3c"]
+revision = 1
+source = "https://wiki.bambulab.com/en/p3c/maintenance/periodic-maintenance"
+
+[[job]]
+key = "filter"
+title = "Replace the air filter"
+how_to = "Bambu rates it for 1440 hours of printing (60 days nonstop)."
+every_hours = 1440
+
+[[job]]
+key = "xyz-axes"
+title = "Clean and lubricate the XYZ axes"
+how_to = "The printer checks the axes itself and prompts you when they need it."
+as_needed = true
+
+[[job]]
+key = "toolhead"
+title = "Grease the toolhead mechanisms"
+how_to = "Apply toolhead grease to the FlexFeed and ToolLock assemblies."
+as_needed = true
+
+[[job]]
+key = "rack"
+title = "Oil the Swaptek rack bearings"
+how_to = "One drop of lubricant oil on the bearings at both sides, then push the rack up and down."
+as_needed = true
+
+[[job]]
+key = "hotends"
+title = "Wipe the hotends"
+how_to = "Heat each hotend above the filament's softening point and wipe it with the cleaning sponge."
+as_needed = true
+
+[[job]]
+key = "cameras"
+title = "Clean the camera lenses"
+how_to = "Smudged lenses can confuse the printer's vision checks."
+as_needed = true
+
+[[job]]
+key = "fans"
+title = "Clean the fans"
+how_to = "Part cooling and hotend cooling fans, and the rear adaptive airflow assembly."
+as_needed = true
+
+[[job]]
+key = "ptfe"
+title = "Check the PTFE tubes"
+how_to = "Straighten or replace a tube that has deformed in the hot chamber."
+as_needed = true

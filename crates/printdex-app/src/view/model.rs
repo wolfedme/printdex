@@ -4,8 +4,8 @@ use super::focus::button;
 use iced::widget::{Space, column, container, image, row, scrollable, stack, text};
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 use printdex_core::{
-    Detail, ModelDetail, ModelKind, PartInfo, PrintableFormat, ThumbFailure, ThumbTarget,
-    format_number,
+    AssetInfo, Detail, FitState, ModelDetail, ModelKind, PartInfo, PrintableFormat, ThumbFailure,
+    ThumbTarget, format_number,
 };
 
 use super::organize;
@@ -14,49 +14,86 @@ use super::prints;
 use super::statusbar::hint;
 use super::viewer::{self, Scene};
 use super::widgets::{self, date, icon_button};
-use crate::app::{App, Message, ModelView};
+use crate::app::{App, Message, ModelView, Screen};
 use crate::files::Fx;
 use crate::format::{file_name, group, parent_path, size};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::log_form::FormMode;
 use crate::motion::{Cue, DROP, RISE};
 use crate::org::Org;
 use crate::theme::{self, Palette};
 use crate::viewer::Load;
 
-/// Width of the details column.
-const SIDE_WIDTH: f32 = 384.0;
+/// Width of the side column (queue, recipe, print log, details).
+const SIDE_WIDTH: f32 = 440.0;
+/// Below this main-column width the side column goes under the preview.
+const STACK_BELOW: f32 = 480.0;
 /// Space kept below the log form for its pinned Save row.
 const FOOT_ROOM: f32 = 56.0;
-/// Height of the large preview well.
-const PREVIEW_HEIGHT: f32 = 340.0;
-/// Width of the preview inside the well (4:3 of its inner height).
-const PREVIEW_WIDTH: f32 = (PREVIEW_HEIGHT - 2.0 * theme::S9) * 4.0 / 3.0;
-/// Narrowest a part tile gets; tiles widen to fill the main column.
-const TILE_MIN_WIDTH: f32 = 100.0;
-/// Preview well height per pixel of tile width.
-const TILE_WELL_RATIO: f32 = 0.68;
+/// The preview well never gets shorter than this.
+const PREVIEW_MIN: f32 = 340.0;
+/// Notes and Files sit side by side from this main-column width.
+const PAIR_FROM: f32 = 900.0;
+/// A part thumbnail in the preview's strip.
+const THUMB_W: f32 = 64.0;
+const THUMB_H: f32 = 52.0;
+/// The header without extras: padding, crumbs, title row.
+const HEADER_BASE: f32 = 2.0 * theme::S5 + 24.0 + theme::S3 + theme::CONTROL_HEIGHT;
+/// The chip row under the title.
+const CHIP_ROW: f32 = theme::S3 + 26.0;
+/// The caption under the well, with its gap.
+const CAPTION_ROW: f32 = theme::S4 + 18.0;
+/// The fit line under the caption, with its gap.
+const FIT_ROW: f32 = theme::S4 + 18.0;
 /// Side gutter of the header, body and status bar; the same as the
 /// library's toolbar and grid, so content keeps its left edge.
 const GUTTER: f32 = theme::S7;
 /// Space between groups in the main column (and between the columns).
 const GROUP_GAP: f32 = theme::S8;
 
-/// Width of each part tile so a row of them fills `main` exactly.
-fn tile_width(main: f32) -> f32 {
-    let n = ((main + theme::S4) / (TILE_MIN_WIDTH + theme::S4))
-        .floor()
-        .max(1.0);
-    // Whole pixels, rounded down so a full row never wraps.
-    ((main - theme::S4 * (n - 1.0)) / n)
-        .floor()
-        .max(TILE_MIN_WIDTH)
+/// How the page divides the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Layout {
+    /// The side column sits under the preview instead of beside it.
+    stacked: bool,
+    main_width: f32,
+    side_width: f32,
+    /// Height of the preview well.
+    preview_height: f32,
+}
+
+/// The page's columns and preview height for a window, given the height
+/// of everything above the scrolling body (title bar, header, banners).
+/// The preview fills the window's height, so the page's top half is the
+/// model and how to print it; it never shrinks below [`PREVIEW_MIN`].
+fn layout(window: iced::Size, chrome: f32) -> Layout {
+    let content = (window.width - theme::SIDEBAR_WIDTH - 1.0 - 2.0 * GUTTER).max(1.0);
+    let beside = content - SIDE_WIDTH - GROUP_GAP;
+    let stacked = beside < STACK_BELOW;
+    let main_width = if stacked { content } else { beside };
+    let side_width = if stacked { content } else { SIDE_WIDTH };
+    // Body: window less chrome, status bar and the two hairlines; then
+    // the body's padding, the pane's padding and the caption.
+    let body = window.height - chrome - theme::STATUSBAR_HEIGHT - 2.0;
+    let fill = body - 2.0 * GROUP_GAP - 2.0 * theme::S5 - CAPTION_ROW;
+    let mut preview_height = fill;
+    if stacked {
+        // Leave the side column in sight under a narrow preview.
+        preview_height = preview_height.min(main_width * 0.75);
+    }
+    Layout {
+        stacked,
+        main_width,
+        side_width,
+        preview_height: preview_height.max(PREVIEW_MIN).floor(),
+    }
 }
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     match &app.model {
         Some(ModelView::Loaded { detail, part }) => loaded(app, p, detail, *part),
-        Some(ModelView::Missing(_)) => missing(p),
+        Some(ModelView::Missing(_)) => missing(app, p),
         Some(ModelView::Loading(_)) | None => container(Space::new())
             .width(Length::Fill)
             .height(Length::Fill)
@@ -72,6 +109,52 @@ fn mm(v: f32) -> String {
     } else {
         format!("{v:.0}")
     }
+}
+
+/// "Fits MK4, Ender · partly fits Mini · too big for Voron", or "Fits all
+/// your printers"; `None` when no printer has a verdict.
+fn fit_line(fit: &[(printdex_core::PrinterId, String, FitState)]) -> Option<String> {
+    let names = |state: FitState| -> Vec<&str> {
+        fit.iter()
+            .filter(|(_, _, s)| *s == state)
+            .map(|(_, n, _)| n.as_str())
+            .collect()
+    };
+    if !fit.is_empty() && fit.iter().all(|(_, _, s)| *s == FitState::Fits) {
+        return Some(t("model-fit-all"));
+    }
+    let mut segments = Vec::new();
+    for (state, key) in [
+        (FitState::Fits, "model-fit-fits"),
+        (FitState::Partly, "model-fit-partly"),
+        (FitState::TooBig, "model-fit-too-big"),
+    ] {
+        // The group that leads the line starts a sentence.
+        let key = if segments.is_empty() {
+            format!("{key}-lead")
+        } else {
+            key.to_owned()
+        };
+        let names = names(state);
+        if !names.is_empty() {
+            segments.push(t_args(&key, &[("names", Arg::str(names.join(", ")))]));
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join(&t("model-fit-sep")))
+}
+
+/// "Too big for MK4, Mini" for a part, when some printer can't take it.
+/// Only with several parts: a lone part's verdict is the model's fit line.
+fn part_note(pt: &PartInfo, several_parts: bool) -> Option<String> {
+    (several_parts && !pt.too_big_for.is_empty()).then(|| {
+        t_args(
+            "model-part-too-big",
+            &[("names", Arg::str(pt.too_big_for.join(", ")))],
+        )
+    })
 }
 
 /// The material a part's preview is drawn in, so its well matches it:
@@ -96,20 +179,21 @@ fn part_material(app: &App, pt: &PartInfo) -> printdex_render::Material {
 /// The large preview: the interactive 3D viewer once the part's mesh is
 /// loaded, the thumbnail until then. The flag says whether the viewer
 /// shows (it fills the well with less padding).
-/// `width` is the most the still picture may take: [`PREVIEW_WIDTH`], or
-/// less when the main column is narrow, so the picture is never clipped.
+/// `width` × `height` is the room the still picture may take, so it is
+/// never clipped.
 fn preview_well<'a>(
     app: &'a App,
     p: Palette,
     pt: &PartInfo,
     width: f32,
+    height: f32,
 ) -> (Element<'a, Message>, bool) {
     let thumb = |label: Option<String>| -> Element<'a, Message> {
         let picture = preview::preview(
             app,
             p,
             ThumbTarget::Part(pt.id),
-            Look::still(width, PREVIEW_HEIGHT - 2.0 * theme::S9).labelled(),
+            Look::still(width, height - 2.0 * theme::S9).labelled(),
         );
         match label {
             Some(l) => stack![
@@ -130,7 +214,7 @@ fn preview_well<'a>(
             app,
             p,
             ThumbTarget::Part(pt.id),
-            Look::still(width, PREVIEW_HEIGHT - 2.0 * theme::S9),
+            Look::still(width, height - 2.0 * theme::S9),
         );
         return (picture, false);
     }
@@ -156,8 +240,12 @@ fn preview_well<'a>(
     } else {
         Space::new().into()
     };
-    let shader =
-        viewer::shader_view(Some(Scene::new(loaded, v.view, v.material))).map(Message::Viewer);
+    let shader = viewer::shader_view(Some(Scene::new(
+        loaded,
+        app.motion.camera(v.view),
+        v.material,
+    )))
+    .map(Message::Viewer);
     let mut actions = row![Space::new().width(Length::Fill)].spacing(theme::S3);
     if loaded.decimated && loaded.detail == Detail::Preview {
         actions = actions.push(small_button(
@@ -184,18 +272,25 @@ fn preview_well<'a>(
 /// open it shows pressed (Signal Wash, accent border) rather than greyed
 /// out, so it reads as "this is open", not "you can't" (DESIGN.md
 /// "Buttons").
-fn log_button<'a>(p: Palette, enabled: bool) -> Element<'a, Message> {
+fn log_button<'a>(p: Palette, form: Option<FormMode>) -> Element<'a, Message> {
+    // Pressed only while its own panel (a log or an attempt being edited)
+    // is open. With the recipe editor open it is just unavailable, so it
+    // does not claim the recipe editor is the log form.
+    let enabled = form.is_none();
+    let pressed = matches!(form, Some(FormMode::Log | FormMode::Edit(_)));
     let fg = if enabled {
         p.t.on_primary
-    } else {
+    } else if pressed {
         p.t.accent_ink
+    } else {
+        p.n.ink_3
     };
     button(
         row![
             icons::icon(Icon::LogPrint, theme::ICON, fg),
             text(t("log-a-print")).size(theme::SIZE_BODY),
         ]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center),
     )
     .height(theme::CONTROL_HEIGHT)
@@ -203,8 +298,10 @@ fn log_button<'a>(p: Palette, enabled: bool) -> Element<'a, Message> {
     .style(move |_, status| {
         if enabled {
             p.button_primary(status)
-        } else {
+        } else if pressed {
             p.button_secondary(iced::widget::button::Status::Pressed)
+        } else {
+            p.button_primary(iced::widget::button::Status::Disabled)
         }
     })
     .on_press_maybe(enabled.then_some(Message::Prints(crate::prints::Pr::OpenLog)))
@@ -235,6 +332,55 @@ fn format_label(f: PrintableFormat) -> &'static str {
     }
 }
 
+/// "Back to library", or "Back to queue" for a model opened from there.
+fn back_label(app: &App) -> String {
+    t(if app.back_screen() == Screen::Queue {
+        "status-key-back-queue"
+    } else {
+        "status-key-back"
+    })
+}
+
+/// Mono digits are about this wide for their size.
+const MONO_ADVANCE: f32 = 0.62;
+
+/// The name, catalogue number and star. A long name is clipped rather
+/// than pushing the actions (and Log a print) out of the window, and it
+/// gives way first: the number and star always keep their room.
+fn title<'a>(p: Palette, d: &ModelDetail, favourite: bool) -> Element<'a, Message> {
+    let name = d.name.clone();
+    let number = d.number.map(format_number).unwrap_or_default();
+    let id = d.id;
+    // The star button is its icon and padding.
+    let star_w = theme::ICON + 2.0 * theme::S2;
+    let number_w = number.chars().count() as f32 * theme::SIZE_BODY * MONO_ADVANCE;
+    let tail = number_w + star_w + 2.0 * theme::S4;
+    iced::widget::responsive(move |size| {
+        row![
+            container(
+                text(name.clone())
+                    .size(theme::SIZE_DISPLAY)
+                    .font(theme::FONT_BOLD)
+                    .color(p.n.ink)
+                    .wrapping(text::Wrapping::None),
+            )
+            .max_width((size.width - tail).max(0.0))
+            .clip(true),
+            text(number.clone())
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_DATA)
+                .color(p.n.ink_3)
+                .wrapping(text::Wrapping::None),
+            super::queue_popover::header_star(p, id, favourite),
+        ]
+        .spacing(theme::S4)
+        .align_y(Alignment::Center)
+        .into()
+    })
+    .height(Length::Shrink)
+    .into()
+}
+
 fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Element<'a, Message> {
     let lib_name = app
         .library(d.library_id)
@@ -243,7 +389,11 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
 
     // Header: back, breadcrumb, name, actions. Every crumb opens that
     // folder in the library.
-    let back = super::toolbar::scope_title(app).0;
+    let back = if app.back_screen() == Screen::Queue {
+        t("queue-title")
+    } else {
+        super::toolbar::scope_title(app).0
+    };
     let crumbs = row![
         widgets::back_button(p, back),
         container(Space::new().width(1).height(14)).style(move |_| container::Style {
@@ -269,27 +419,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         column![
             crumbs,
             row![
-                // A long name is clipped rather than pushing the actions
-                // (and Log a print) out of the window.
-                container(
-                    row![
-                        text(d.name.clone())
-                            .size(theme::SIZE_DISPLAY)
-                            .font(theme::FONT_BOLD)
-                            .color(p.n.ink)
-                            .wrapping(text::Wrapping::None),
-                        text(d.number.map(format_number).unwrap_or_default())
-                            .size(theme::SIZE_BODY)
-                            .font(theme::FONT_DATA)
-                            .color(p.n.ink_3)
-                            .wrapping(text::Wrapping::None),
-                        super::queue_popover::header_star(p, d.id, favourite),
-                    ]
-                    .spacing(theme::S4)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .clip(true),
+                title(p, d, favourite),
                 if compact {
                     tip(p, Icon::FolderOpen, t("model-show-in-folder"), reveal)
                 } else {
@@ -305,12 +435,13 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                 restore_button(app, p, d.id),
                 open_button(app, p, open),
                 super::queue_popover::header_button(app, p, d.id, compact),
-                log_button(p, app.prints.form.is_none()),
+                log_button(p, app.prints.form.as_ref().map(|f| f.mode)),
             ]
             .spacing(theme::S4)
             .align_y(Alignment::Center),
+            organize::header_row(&app.org, &app.motion, p, d.id),
         ]
-        .spacing(theme::S2),
+        .spacing(theme::S3),
     )
     .padding([theme::S5, GUTTER])
     .width(Length::Fill)
@@ -323,6 +454,19 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
         header = header.push(panel);
     }
     let header: Element<'a, Message> = header.into();
+    // Banners and open editors make the header taller; the page then
+    // scrolls a little rather than the preview guessing their height.
+    let title_bar = if app.settings.own_title_bar {
+        super::titlebar::HEIGHT
+    } else {
+        0.0
+    };
+    let fit_row = if fit_line(&d.fit).is_some() {
+        FIT_ROW
+    } else {
+        0.0
+    };
+    let lay = layout(app.window, title_bar + HEADER_BASE + CHIP_ROW + fit_row);
 
     // Main column: preview, parts, other files.
     let caption = current.map_or_else(String::new, |pt| {
@@ -361,93 +505,87 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                 &[("shown", Arg::str(group(l.mesh.triangles() as u64)))],
             ));
         }
+        parts.extend(part_note(pt, d.parts.len() > 1));
         parts.join(" · ")
     });
-    // The main column's width: the part tiles fill it edge to edge, and
-    // the still preview shrinks to fit it.
-    let main_width =
-        app.window.width - theme::SIDEBAR_WIDTH - 1.0 - 2.0 * GUTTER - SIDE_WIDTH - GROUP_GAP;
-    let picture_w = PREVIEW_WIDTH
-        .min(main_width - 2.0 * theme::S5 - 2.0 * theme::S9)
-        .max(1.0);
+    let fit_text = fit_line(&d.fit);
+    let picture_w = (lay.main_width - 2.0 * theme::S5 - 2.0 * theme::S9).max(1.0);
     let (well, three_d) = match current {
-        Some(pt) => preview_well(app, p, pt, picture_w),
+        Some(pt) => preview_well(app, p, pt, picture_w, lay.preview_height),
         None => (icons::placeholder().into(), false),
     };
     let tray = current.map_or_else(Default::default, |pt| part_material(app, pt));
-    let preview = container(
-        column![
+    let groups = part_groups(&d.parts);
+    // Several parts: thumbnails along the bottom of the well. One part
+    // needs no picker.
+    let well: Element<'a, Message> = if groups.len() > 1 {
+        stack![
             container(well)
                 .padding(if three_d { theme::S2 } else { theme::S9 })
                 .center_x(Length::Fill)
-                .height(PREVIEW_HEIGHT)
-                .style(move |_| p.material_well(tray)),
-            text(caption)
-                .size(theme::SIZE_DATA)
-                .font(theme::FONT_DATA)
-                .color(p.n.ink_3),
+                .height(Length::Fill),
+            container(part_strip(app, p, &d.parts, &groups, part))
+                .padding(theme::S4)
+                .align_bottom(Length::Fill),
         ]
-        .spacing(theme::S4),
-    )
-    .padding(theme::S5)
-    .style(move |_| p.pane(false, false));
-
-    let parts_size: u64 = d.parts.iter().map(|pt| pt.size).sum();
-    let n = d.parts.len() as u64;
-    let tile_w = tile_width(main_width);
-    let mut tiles = row![].spacing(theme::S4);
-    let groups = part_groups(&d.parts);
-    for members in &groups {
-        tiles = tiles.push(tile(app, p, &d.parts, members, part, tile_w));
+        .into()
+    } else {
+        container(well)
+            .padding(if three_d { theme::S2 } else { theme::S9 })
+            .center_x(Length::Fill)
+            .into()
+    };
+    let mut caption_row = row![
+        text(caption)
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_3)
+            .width(Length::Fill),
+    ]
+    .spacing(theme::S4)
+    .align_y(Alignment::Center);
+    if let Some(pills) = format_pills(p, &d.parts, &groups, part) {
+        caption_row = caption_row.push(pills);
     }
-    // A heading sits close to what it names and apart from the group
-    // before it.
-    let parts = column![
-        widgets::section(
-            p,
-            t("model-parts"),
-            Some(t_args(
-                "model-parts-summary",
-                &[
-                    ("count", Arg::count(n)),
-                    ("n", Arg::str(group(n))),
-                    ("size", Arg::str(size(parts_size))),
-                ],
-            )),
-        ),
-        tiles.wrap().vertical_spacing(theme::S4),
+    let mut preview_col = column![
+        container(well)
+            .height(lay.preview_height)
+            .width(Length::Fill)
+            .style(move |_| p.material_well(tray)),
+        caption_row,
     ]
     .spacing(theme::S4);
-    let mut main = column![
-        preview,
-        parts,
-        organize::notes(&app.org, p, d.id, super::sync::notes_device(app, d.id))
-    ]
-    .spacing(GROUP_GAP);
-    if let Some(e) = super::sync::edited_elsewhere(app, p, d.id) {
-        main = main.push(e);
-    }
-
-    if !d.assets.is_empty() {
-        let mut files = column![].spacing(0);
-        for (i, a) in d.assets.iter().enumerate() {
-            if i > 0 {
-                files = files.push(widgets::hairline(p));
-            }
-            files = files.push(asset_row(app, p, &a.rel_path, a.size));
-        }
-        main = main.push(
-            column![
-                widgets::section(p, t("model-other-files"), None),
-                container(files)
-                    .padding([theme::S2, theme::S5])
-                    .style(move |_| p.pane(false, false)),
-            ]
-            .spacing(theme::S4),
+    if let Some(line) = fit_text {
+        preview_col = preview_col.push(
+            text(line)
+                .size(theme::SIZE_DATA)
+                .font(theme::FONT_DATA)
+                .color(p.n.ink_2),
         );
     }
+    let preview = container(preview_col)
+        .padding(theme::S5)
+        .style(move |_| p.pane(false, false));
 
-    // Side column: details.
+    // Notes and the model's other files, side by side when there's room.
+    let notes = organize::notes(&app.org, p, d.id, super::sync::notes_device(app, d.id));
+    let files = files_pane(app, p, &d.assets);
+    let lower: Element<'a, Message> = match files {
+        Some(files) if lay.main_width >= PAIR_FROM => row![
+            container(notes).width(Length::FillPortion(1)),
+            container(files).width(Length::FillPortion(1)),
+        ]
+        .spacing(GROUP_GAP)
+        .into(),
+        Some(files) => column![notes, files].spacing(GROUP_GAP).into(),
+        None => notes,
+    };
+    let mut below = column![lower].spacing(GROUP_GAP);
+    if let Some(e) = super::sync::edited_elsewhere(app, p, d.id) {
+        below = below.push(e);
+    }
+
+    // Side column: queue, recipe, print log, then the facts in one line.
     let kind = match d.kind {
         ModelKind::Folder => t("model-kind-folder"),
         ModelKind::SingleFile => t("model-kind-file"),
@@ -457,37 +595,35 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     } else {
         parent_path(&d.rel_path).to_owned()
     };
-    let organize = container(organize::side(&app.org, &app.motion, p, d.id))
-        .padding(theme::S6)
-        .width(SIDE_WIDTH)
-        .style(move |_| p.pane(false, false));
-    let details = container(
-        column![
-            widgets::section(p, t("model-details"), None),
-            detail_row(p, t("model-detail-library"), lib_name, false),
-            detail_row(p, t("model-detail-folder"), format!("/{folder}"), true),
-            detail_row(
-                p,
-                t("model-detail-parts"),
-                group(groups.len() as u64),
-                false
+    // The facts wrap between items, never inside one.
+    let mut details = row![].spacing(theme::S3);
+    for (i, fact) in details_facts(&lib_name, &folder, &kind, &date(d.created_at))
+        .into_iter()
+        .enumerate()
+    {
+        let mut item = row![].spacing(theme::S3);
+        if i > 0 {
+            item = item.push(text("·").size(theme::SIZE_DATA).color(p.n.ink_3));
+        }
+        details = details.push(
+            item.push(
+                text(fact)
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink_3)
+                    .wrapping(text::Wrapping::None),
             ),
-            detail_row(p, t("model-detail-size"), size(d.total_size()), false),
-            detail_row(p, t("model-detail-added"), date(d.created_at), false),
-            detail_row(p, t("model-detail-kind"), kind, false),
-        ]
-        .spacing(theme::S4),
-    )
-    .padding(theme::S6)
-    .width(SIDE_WIDTH)
-    .style(move |_| p.pane(false, false));
+        );
+    }
+    let details = details.wrap().vertical_spacing(theme::S2);
     let data = app
         .org
         .data
         .as_ref()
         .filter(|(id, _)| *id == d.id)
         .map(|(_, data)| data);
-    let mut side = column![].spacing(theme::S6).width(SIDE_WIDTH);
+    let side_w = lay.side_width;
+    let mut side = column![].spacing(theme::S6).width(side_w);
     side = match (&app.prints.form, data) {
         // Room under the form for the pinned Save row.
         (Some(f), _) => side
@@ -497,31 +633,46 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             // What is planned, then the core loop: how to print it, how
             // it went.
             if let Some(item) = app.page_entry() {
-                side = side.push(super::queue_popover::side_pane(p, item, SIDE_WIDTH));
+                side = side.push(super::queue_popover::side_strip(p, item));
             }
-            side.push(prints::recipe_card(p, data))
-                .push(prints::print_log(app, p, data))
-                .push(organize)
-                .push(details)
+            side = side.push(prints::recipe_card(p, data, app.prints.suggestion.as_ref()));
+            if let Some(panel) = super::ai::suggest_panel(app, p, d.id, data) {
+                side = side.push(panel);
+            }
+            side = side.push(super::ai::model_check_panel(app, p, d.id));
+            side.push(prints::print_log(app, p, data)).push(details)
         }
-        (None, None) => side.push(organize).push(details),
+        (None, None) => side.push(details),
     };
     // As the log form leaves, the column it covered fades back (170ms,
     // faster than the form came in).
     let side = super::anim::veil(side, p.t.ground, 1.0 - app.motion.appear(Cue::PanelOut));
 
-    let body = scrollable(
-        row![main.width(Length::Fill), side]
-            .spacing(GROUP_GAP)
-            .padding([GROUP_GAP, GUTTER]),
-    )
-    .height(Length::Fill)
-    .style(move |_, status| p.scrollbar(status));
+    let content: Element<'a, Message> = if lay.stacked {
+        // With Log a print open, the form comes first so it is in view.
+        if app.prints.form.is_some() {
+            column![side, preview, below].spacing(GROUP_GAP).into()
+        } else {
+            column![preview, side, below].spacing(GROUP_GAP).into()
+        }
+    } else {
+        row![
+            column![preview, below]
+                .spacing(GROUP_GAP)
+                .width(Length::Fill),
+            side,
+        ]
+        .spacing(GROUP_GAP)
+        .into()
+    };
+    let body = scrollable(container(content).padding([GROUP_GAP, GUTTER]))
+        .height(Length::Fill)
+        .style(move |_, status| p.scrollbar(status));
 
     // Key hints only; the added date lives in Details. The viewer hint
     // goes first when the window narrows.
     let mut hints = row![
-        hint(p, "Esc", t("status-key-back")),
+        hint(p, "Esc", back_label(app)),
         hint(p, "←→", t("status-key-part")),
         hint(p, "O", t("status-key-open-file")),
         hint(p, "T", t("status-key-tag")),
@@ -555,7 +706,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
             // The form's Save row stays pinned to the bottom of the side
             // column while the form scrolls under it.
             match &app.prints.form {
-                Some(f) => container(container(prints::form_foot(app, p, f)).width(SIDE_WIDTH))
+                Some(f) => container(container(prints::form_foot(app, p, f)).width(lay.side_width))
                     .padding(Padding {
                         right: GUTTER,
                         bottom: theme::S5,
@@ -573,7 +724,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                         p.faded(app.motion.appear(Cue::SavedToast)),
                         m,
                     ))
-                    .width(SIDE_WIDTH),
+                    .width(lay.side_width),
                 )
                 .padding(Padding {
                     top: GROUP_GAP,
@@ -626,103 +777,278 @@ pub(crate) fn part_groups(parts: &[PartInfo]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// One part: its preview and name, and when it is saved in several
-/// formats, a pill per format (the selected one shows in the preview).
-fn tile<'a>(
+/// The part thumbnails along the bottom of the preview well, one per part
+/// (a part saved in several formats is one thumbnail). The selected one
+/// has the accent ring; the name shows on hover. Many parts scroll
+/// sideways.
+fn part_strip<'a>(
     app: &App,
     p: Palette,
     parts: &[PartInfo],
-    members: &[usize],
+    groups: &[Vec<usize>],
     current: usize,
-    width: f32,
 ) -> Element<'a, Message> {
-    let shown = members
-        .iter()
-        .copied()
-        .find(|&i| i == current)
-        .or_else(|| members.first().copied())
-        .unwrap_or(0);
-    let Some(pt) = parts.get(shown) else {
-        return Space::new().into();
-    };
-    let selected = app.motion.part(shown, current);
-    let inner = width - 2.0 * theme::S3 - 2.0 * theme::S4;
-    let well = (width * TILE_WELL_RATIO).round();
-    let tray = part_material(app, pt);
-    let several = members.len() > 1;
-    let name = if several {
-        let n = file_name(&pt.rel_path);
-        n.rsplit_once('.').map_or(n, |(s, _)| s).to_owned()
-    } else {
-        file_name(&pt.rel_path).to_owned()
-    };
-    let meta: Element<'a, Message> = if several {
-        let mut pills = row![].spacing(theme::S1);
-        for &i in members {
-            let Some(m) = parts.get(i) else { continue };
-            let active = i == shown;
-            pills = pills.push(
-                iced::widget::button(
-                    text(format_label(m.format))
-                        .size(theme::SIZE_DATA)
-                        .font(theme::FONT_DATA),
-                )
-                .padding([1.0, theme::S3])
-                .style(move |_, status| p.segment(active, status))
-                .on_press(Message::SelectPart(i)),
-            );
+    let mut thumbs = row![].spacing(theme::S3);
+    for members in groups {
+        let shown = members
+            .iter()
+            .copied()
+            .find(|&i| i == current)
+            .or_else(|| members.first().copied())
+            .unwrap_or(0);
+        let Some(pt) = parts.get(shown) else { continue };
+        let selected = app.motion.part(shown, current);
+        let tray = part_material(app, pt);
+        let name = match part_note(pt, parts.len() > 1) {
+            Some(note) => format!("{}\n{note}", file_name(&pt.rel_path)),
+            None => file_name(&pt.rel_path).to_owned(),
+        };
+        let thumb = button(
+            container(preview::preview(
+                app,
+                p,
+                ThumbTarget::Part(pt.id),
+                Look::still(THUMB_W - 2.0 * theme::S2, THUMB_H - 2.0 * theme::S2),
+            ))
+            .padding(theme::S2)
+            .width(THUMB_W)
+            .height(THUMB_H)
+            .center_x(THUMB_W)
+            .style(move |_| {
+                let mut s = p.part_tile(selected, false);
+                s.background = p.material_well(tray).background;
+                s
+            }),
+        )
+        .padding(0)
+        .style(move |_, _| p.bare())
+        .radius(theme::RADIUS_WELL)
+        .on_press(Message::SelectPart(shown));
+        thumbs = thumbs.push(iced::widget::tooltip(
+            thumb,
+            container(text(name).size(theme::SIZE_CAPTION))
+                .padding([3.0, theme::S3])
+                .style(move |_| p.tooltip()),
+            iced::widget::tooltip::Position::Top,
+        ));
+    }
+    let n = groups.len() as u64;
+    let count = container(
+        text(t_args(
+            "model-parts-count",
+            &[("count", Arg::count(n)), ("n", Arg::str(group(n)))],
+        ))
+        .size(theme::SIZE_DATA)
+        .font(theme::FONT_DATA)
+        .color(p.n.ink_2)
+        .wrapping(text::Wrapping::None),
+    )
+    .padding([2.0, theme::S3])
+    .style(move |_| p.chip());
+    row![
+        container(
+            scrollable(thumbs)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                ))
+                .spacing(theme::S2)
+                .style(move |_, status| p.scrollbar(status)),
+        )
+        .max_width((THUMB_W + theme::S3) * n as f32),
+        count,
+    ]
+    .spacing(theme::S4)
+    .align_y(Alignment::End)
+    .into()
+}
+
+/// When the selected part is saved in several formats, a pill per format
+/// (the selected one shows in the preview).
+fn format_pills<'a>(
+    p: Palette,
+    parts: &[PartInfo],
+    groups: &[Vec<usize>],
+    current: usize,
+) -> Option<Element<'a, Message>> {
+    let members = groups.iter().find(|m| m.contains(&current))?;
+    if members.len() < 2 {
+        return None;
+    }
+    let mut pills = row![].spacing(theme::S1);
+    for &i in members {
+        let Some(m) = parts.get(i) else { continue };
+        let active = i == current;
+        pills = pills.push(
+            button(
+                text(format_label(m.format))
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA),
+            )
+            .padding([1.0, theme::S3])
+            .style(move |_, status| p.segment(active, status))
+            .on_press(Message::SelectPart(i)),
+        );
+    }
+    Some(pills.into())
+}
+
+/// "Projekte", "/Deko/Spiele", "Single file", "Added 19 Dec 2026".
+fn details_facts(library: &str, folder: &str, kind: &str, added: &str) -> Vec<String> {
+    let added = t_args(
+        "model-detail-added-on",
+        &[("date", Arg::str(added.to_owned()))],
+    );
+    [
+        library.to_owned(),
+        format!("/{folder}"),
+        kind.to_owned(),
+        added,
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect()
+}
+
+/// One pane for the model's other files: sliced ones first (newest
+/// first), then the rest. None when there are none.
+fn files_pane<'a>(
+    app: &'a App,
+    p: Palette,
+    assets: &'a [AssetInfo],
+) -> Option<Element<'a, Message>> {
+    let (others, sliced) = split_assets(assets);
+    if others.is_empty() && sliced.is_empty() {
+        return None;
+    }
+    let now = crate::format::now_ms();
+    let mut rows = column![].spacing(0);
+    let mut first = true;
+    for a in &sliced {
+        if !first {
+            rows = rows.push(widgets::hairline(p));
         }
-        row![
-            pills,
-            Space::new().width(Length::Fill),
-            text(size(pt.size))
-                .size(theme::SIZE_DATA)
-                .font(theme::FONT_DATA)
-                .color(p.n.ink_3)
-                .wrapping(text::Wrapping::None),
-        ]
-        .spacing(theme::S3)
-        .align_y(Alignment::Center)
-        .into()
+        first = false;
+        rows = rows.push(sliced_row(app, p, a, now));
+    }
+    for a in &others {
+        if !first {
+            rows = rows.push(widgets::hairline(p));
+        }
+        first = false;
+        rows = rows.push(asset_row(app, p, &a.rel_path, a.size));
+    }
+    let n = (others.len() + sliced.len()) as u64;
+    // Heading inside the pane, like Notes beside it.
+    Some(
+        container(
+            column![widgets::section(p, t("model-files"), Some(group(n))), rows].spacing(theme::S2),
+        )
+        .padding(theme::S6)
+        .width(Length::Fill)
+        .style(move |_| p.pane(false, false))
+        .into(),
+    )
+}
+
+/// A model's files other than parts: the plain ones, then the sliced
+/// ones (newest first, so the one to print comes first).
+pub(crate) fn split_assets(assets: &[AssetInfo]) -> (Vec<&AssetInfo>, Vec<&AssetInfo>) {
+    let (sliced, others): (Vec<_>, Vec<_>) = assets.iter().partition(|a| a.sliced);
+    let mut sliced = sliced;
+    sliced.sort_by_key(|a| std::cmp::Reverse(a.mtime_ms));
+    (others, sliced)
+}
+
+/// The format pill of a sliced file: "G-code" or "Sliced 3MF".
+pub(crate) fn sliced_pill(rel: &str) -> String {
+    let gcode = rel.to_ascii_lowercase().ends_with(".gcode");
+    t(if gcode {
+        "model-sliced-gcode"
     } else {
-        text(size(pt.size))
+        "model-sliced-3mf"
+    })
+}
+
+/// A sliced file: name, format pill, age and size, and Open in slicer
+/// with a menu for the default app and choosing the slicer.
+fn sliced_row<'a>(app: &'a App, p: Palette, a: &'a AssetInfo, now: i64) -> Element<'a, Message> {
+    let name = file_name(&a.rel_path);
+    let chosen = app.files.apps.get(PrintableFormat::ThreeMf);
+    let label = match chosen {
+        Some(c) => t_args(
+            "model-open-in",
+            &[("app", Arg::str(crate::apps::app_name(c)))],
+        ),
+        None => t("model-sliced-open"),
+    };
+    let enabled = app.model_path(&a.rel_path).is_some();
+    let rel = a.rel_path.clone();
+    let main = button(text(label).size(theme::SIZE_CAPTION))
+        .padding([2.0, theme::S4])
+        .style(move |_, status| p.button_ghost(status))
+        .on_press_maybe(enabled.then(|| Message::Files(Fx::OpenSliced(rel, false))));
+    let chevron = button(icons::icon(
+        Icon::ChevronDown,
+        theme::ICON_DENSE,
+        if enabled { p.n.ink_2 } else { p.n.ink_3 },
+    ))
+    .padding([2.0, theme::S2])
+    .style(move |_, status| p.button_ghost(status))
+    .on_press_maybe(enabled.then_some(Message::Files(Fx::ToggleSlicedMenu(a.id))));
+    let menu = (app.files.sliced_menu == Some(a.id) && enabled).then(|| {
+        let p = p.faded(app.motion.appear(Cue::Menu));
+        let mut menu = column![].spacing(theme::S1);
+        if chosen.is_some() {
+            menu = menu.push(menu_item(
+                p,
+                Icon::ExternalLink,
+                t("model-open-default"),
+                Message::Files(Fx::OpenSliced(a.rel_path.clone(), true)),
+            ));
+        }
+        menu = menu.push(menu_item(
+            p,
+            Icon::App,
+            t_args(
+                "model-open-choose",
+                &[(
+                    "format",
+                    Arg::str(format_label(PrintableFormat::ThreeMf).to_owned()),
+                )],
+            ),
+            Message::Files(Fx::ChooseApp(PrintableFormat::ThreeMf)),
+        ));
+        container(menu)
+            .padding(theme::S2)
+            .width(Length::Fill)
+            .style(move |_| p.dialog())
+            .into()
+    });
+    let open = super::dropdown::dropdown(row![main, chevron].spacing(1), menu, OPEN_MENU_WIDTH)
+        .drop(app.motion.travel(Cue::Menu, DROP))
+        .on_dismiss(Message::Files(Fx::CloseOpenMenu));
+    row![
+        icons::icon(Icon::File, theme::ICON, p.n.ink_3),
+        text(name.to_owned())
+            .size(theme::SIZE_BODY)
+            .wrapping(text::Wrapping::None)
+            .width(Length::Fill),
+        text(sliced_pill(&a.rel_path))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_2),
+        text(crate::sync_ui::ago(a.mtime_ms, now))
             .size(theme::SIZE_DATA)
             .font(theme::FONT_DATA)
-            .color(p.n.ink_3)
-            .into()
-    };
-    let body = column![
-        container(preview::preview(
-            app,
-            p,
-            ThumbTarget::Part(pt.id),
-            Look::still(inner, well - 2.0 * theme::S4),
-        ))
-        .padding(theme::S4)
-        .width(Length::Fill)
-        .height(well)
-        .style(move |_| p.material_well(tray)),
-        container(
-            text(name)
-                .size(theme::SIZE_CAPTION)
-                .font(theme::FONT_MEDIUM)
-                .wrapping(text::Wrapping::None)
-        )
-        .clip(true),
-        meta,
+            .color(p.n.ink_3),
+        text(size(a.size))
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_3),
+        open,
     ]
-    .spacing(theme::S2);
-    button(
-        container(body)
-            .padding(theme::S3)
-            .width(width)
-            .clip(true)
-            .style(move |_| p.part_tile(selected, false)),
-    )
-    .padding(0)
-    .style(move |_, _| p.bare())
-    .radius(theme::RADIUS_PANE)
-    .on_press(Message::SelectPart(shown))
+    .spacing(theme::S4)
+    .padding([theme::S3, 0.0])
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -763,33 +1089,6 @@ fn asset_row<'a>(app: &App, p: Palette, rel: &str, bytes: u64) -> Element<'a, Me
     .into()
 }
 
-fn detail_row<'a>(p: Palette, label: String, value: String, mono: bool) -> Element<'a, Message> {
-    let value = text(value)
-        .size(if mono {
-            theme::SIZE_DATA
-        } else {
-            theme::SIZE_BODY
-        })
-        .font(if mono {
-            theme::FONT_DATA
-        } else {
-            theme::FONT_MEDIUM
-        })
-        .color(p.n.ink);
-    row![
-        text(label)
-            .size(theme::SIZE_CAPTION)
-            .color(p.n.ink_3)
-            .width(110),
-        value.width(Length::Fill),
-    ]
-    .spacing(theme::S4)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-/// Rename, Move to…, Move to trash: icon buttons with tooltips.
-/// In a read-only library they are off, and say why.
 fn file_actions<'a>(p: Palette, gone: bool, read_only: bool) -> Element<'a, Message> {
     let msg = |f: Fx| (!gone && !read_only).then_some(Message::Files(f));
     let label = |key: &str| {
@@ -869,19 +1168,36 @@ pub(super) fn open_split<'a>(app: &'a App, p: Palette, o: OpenSplit) -> Element<
         p,
         Icon::ExternalLink,
         o.label,
-        Palette::button_secondary,
+        |p, s| Palette::split_half(p.button_secondary(s), true),
         o.open,
     );
+    let pressed = app.files.open_menu && enabled;
     let chevron = button(icons::icon(
         Icon::ChevronDown,
         theme::ICON_DENSE,
-        if enabled { p.n.ink_2 } else { p.n.ink_3 },
+        if pressed {
+            p.t.accent_ink
+        } else if enabled {
+            p.n.ink_2
+        } else {
+            p.n.ink_3
+        },
     ))
     .height(theme::CONTROL_HEIGHT)
     .padding([8.0, theme::S2])
-    .style(move |_, status| p.button_secondary(status))
+    // Pressed while its menu is open.
+    .style(move |_, status| {
+        Palette::split_half(
+            p.button_secondary(if pressed {
+                iced::widget::button::Status::Pressed
+            } else {
+                status
+            }),
+            false,
+        )
+    })
     .on_press_maybe(enabled.then_some(Message::Files(Fx::ToggleOpenMenu)));
-    let r = row![main, chevron].spacing(1);
+    let r = row![main, chevron];
     let menu = (app.files.open_menu && enabled).then(|| {
         let p = p.faded(app.motion.appear(Cue::Menu));
         let mut menu = column![].spacing(theme::S1);
@@ -1004,7 +1320,7 @@ fn missing_banner<'a>(
         .into()
 }
 
-fn missing<'a>(p: Palette) -> Element<'a, Message> {
+fn missing<'a>(app: &App, p: Palette) -> Element<'a, Message> {
     container(
         column![
             icons::icon(Icon::Alert, theme::S9, p.n.ink_3),
@@ -1015,7 +1331,7 @@ fn missing<'a>(p: Palette) -> Element<'a, Message> {
             text(t("model-missing-body"))
                 .size(theme::SIZE_BODY)
                 .color(p.n.ink_2),
-            button(text(t("model-back")).size(theme::SIZE_BODY))
+            button(text(back_label(app)).size(theme::SIZE_BODY))
                 .height(theme::CONTROL_HEIGHT)
                 .padding([8.0, theme::S5])
                 .style(move |_, status| p.button_secondary(status))
@@ -1057,6 +1373,8 @@ mod tests {
             dims: None,
             triangles: None,
             material: None,
+            fit: None,
+            too_big_for: vec![],
         };
         use PrintableFormat::{Obj, Stl, ThreeMf};
         let parts = [
@@ -1071,15 +1389,142 @@ mod tests {
     }
 
     #[test]
-    fn part_tiles_fill_the_main_column() {
-        for main in [343.0_f32, 420.0, 599.0, 1000.0] {
-            let w = tile_width(main);
-            let n = ((main + theme::S4) / (w + theme::S4)).floor();
-            let row = n * w + (n - 1.0) * theme::S4;
-            assert!(w >= TILE_MIN_WIDTH, "{main}: {w}");
-            assert!(row <= main && main - row < n, "{main}: {n} × {w} = {row}");
+    fn model_fit_line_text() {
+        use printdex_core::PrinterId;
+        let row = |n: &str, s| (PrinterId::new(), n.to_owned(), s);
+        // Nothing judged, or no printers: hidden.
+        assert_eq!(fit_line(&[]), None);
+        assert_eq!(fit_line(&[row("MK4", FitState::Unknown)]), None);
+        // Every printer takes it.
+        let all = [row("MK4", FitState::Fits), row("Mini", FitState::Fits)];
+        assert_eq!(fit_line(&all).as_deref(), Some("Fits all your printers"));
+        // All three groups, in order, unknown ones left out.
+        let mixed = [
+            row("MK4", FitState::Fits),
+            row("Ender", FitState::Fits),
+            row("Mini", FitState::Partly),
+            row("Voron", FitState::TooBig),
+            row("Old", FitState::Unknown),
+        ];
+        assert_eq!(
+            fit_line(&mixed).as_deref(),
+            Some("Fits MK4, Ender · partly fits Mini · too big for Voron")
+        );
+        // The first group leads with its own capitalised key.
+        let two = [
+            row("Mini", FitState::Partly),
+            row("Voron", FitState::TooBig),
+        ];
+        assert_eq!(
+            fit_line(&two).as_deref(),
+            Some("Partly fits Mini · too big for Voron")
+        );
+        // One that fits and an unknown one is not "all".
+        let some = [row("MK4", FitState::Fits), row("Old", FitState::Unknown)];
+        assert_eq!(fit_line(&some).as_deref(), Some("Fits MK4"));
+    }
+
+    #[test]
+    fn part_note_names_printers_it_is_too_big_for() {
+        let mut pt = PartInfo {
+            id: printdex_core::PartId::new(),
+            rel_path: "a.stl".into(),
+            format: PrintableFormat::Stl,
+            size: 1,
+            dims: None,
+            triangles: None,
+            material: None,
+            fit: None,
+            too_big_for: vec![],
+        };
+        assert_eq!(part_note(&pt, true), None);
+        pt.too_big_for = vec!["MK4".into(), "Mini".into()];
+        assert_eq!(
+            part_note(&pt, true).as_deref(),
+            Some("Too big for MK4, Mini")
+        );
+        // A single-part model leaves it to the fit line.
+        assert_eq!(part_note(&pt, false), None);
+    }
+
+    fn asset(rel: &str, sliced: bool, mtime_ms: i64) -> AssetInfo {
+        AssetInfo {
+            id: printdex_core::AssetId::new(),
+            rel_path: rel.into(),
+            size: 1,
+            sliced,
+            mtime_ms,
         }
-        // Too narrow for even one tile: the minimum, never less.
-        assert_eq!(tile_width(40.0), TILE_MIN_WIDTH);
+    }
+
+    #[test]
+    fn sliced_assets_render_in_own_group() {
+        let assets = [
+            asset("K/readme.txt", false, 5),
+            asset("K/old.gcode", true, 1),
+            asset("K/new.gcode.3mf", true, 9),
+            asset("K/photo.png", false, 2),
+        ];
+        let (others, sliced) = split_assets(&assets);
+        let names = |v: &[&AssetInfo]| v.iter().map(|a| a.rel_path.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&others), ["K/readme.txt", "K/photo.png"]);
+        // Newest first.
+        assert_eq!(names(&sliced), ["K/new.gcode.3mf", "K/old.gcode"]);
+    }
+
+    #[test]
+    fn format_pill_for_sliced() {
+        assert_eq!(sliced_pill("K/a.gcode"), "G-code");
+        assert_eq!(sliced_pill("K/A.GCODE"), "G-code");
+        assert_eq!(sliced_pill("K/a.gcode.3mf"), "Sliced 3MF");
+        assert_eq!(sliced_pill("K/a.3mf"), "Sliced 3MF");
+    }
+
+    #[test]
+    fn layout_wide_fills_height() {
+        let l = layout(iced::Size::new(2556.0, 1345.0), 120.0);
+        assert!(!l.stacked);
+        assert_eq!(l.side_width, SIDE_WIDTH);
+        assert!(l.preview_height > 900.0, "{l:?}");
+        // The preview pane and its caption fit in the body exactly.
+        let used = 120.0
+            + theme::STATUSBAR_HEIGHT
+            + 2.0
+            + 2.0 * GROUP_GAP
+            + 2.0 * theme::S5
+            + CAPTION_ROW
+            + l.preview_height;
+        assert!((1345.0 - used).abs() < 1.0, "{used}");
+    }
+
+    #[test]
+    fn layout_small_window_keeps_min_preview() {
+        let l = layout(iced::Size::new(1280.0, 540.0), 120.0);
+        assert!(!l.stacked);
+        assert_eq!(l.preview_height, PREVIEW_MIN);
+    }
+
+    #[test]
+    fn layout_narrow_stacks() {
+        let l = layout(iced::Size::new(1100.0, 900.0), 120.0);
+        assert!(l.stacked, "{l:?}");
+        assert_eq!(l.side_width, l.main_width);
+        // The side column stays in reach under the preview.
+        assert!(l.preview_height <= l.main_width * 0.75 + 1.0);
+        let wide = layout(iced::Size::new(1240.0, 900.0), 120.0);
+        assert!(!wide.stacked, "{wide:?}");
+    }
+
+    #[test]
+    fn details_facts_in_order() {
+        assert_eq!(
+            details_facts("Projekte", "Deko/Spiele", "Single file", "19 Dec 2026"),
+            [
+                "Projekte",
+                "/Deko/Spiele",
+                "Single file",
+                "Added 19 Dec 2026"
+            ]
+        );
     }
 }

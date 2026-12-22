@@ -7,9 +7,11 @@ use sqlx::{QueryBuilder, Row, Sqlite};
 use crate::db::Db;
 use crate::db::numbers::{NumberQuery, parse_number_query};
 use crate::error::Result;
+use crate::fit::{EPSILON, FitState, Volume};
 use crate::grouping::ModelKind;
-use crate::ids::{CollectionId, LibraryId, ModelId};
+use crate::ids::{CollectionId, LibraryId, ModelId, PrinterId};
 use crate::model_data::{AttemptResult, LastPrint, Material, PrintSettings, Supports, name_key};
+use crate::sections::SectionKey;
 use crate::time::now_ms;
 use crate::walk::PrintableFormat;
 
@@ -93,6 +95,49 @@ pub struct ModelHit {
     /// Its place in the print queue, from 1 (next up); `None` when it
     /// isn't queued (or its entry is done).
     pub queue_place: Option<u32>,
+    /// How it fits the printers; `Unknown` until [`crate::Engine::hits_for`]
+    /// judges it.
+    pub fit: FitState,
+    /// The longest side of its biggest measured part, in mm; set along
+    /// with `fit`.
+    pub fit_largest: Option<f32>,
+}
+
+/// One model of an ordered search result, without its card facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModelRef {
+    pub id: ModelId,
+    pub library_id: LibraryId,
+}
+
+/// A run of results in one folder section: `refs[start..start + len]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub key: SectionKey,
+    pub start: usize,
+    pub len: usize,
+}
+
+/// Every match of a search, in order, as ids (see [`Db::search_refs`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchRefs {
+    pub refs: Vec<ModelRef>,
+    /// Folder sections of `refs`; empty when the search isn't grouped.
+    pub sections: Vec<Section>,
+}
+
+/// The section key of folder `folder` (`''`: loose) below `root`; what
+/// [`crate::section_key`] gives for a model in it.
+fn section_of(root: &str, library_id: LibraryId, folder: &str) -> SectionKey {
+    SectionKey {
+        library_id,
+        path: match (root.is_empty(), folder.is_empty()) {
+            (_, true) => root.to_owned(),
+            (true, false) => folder.to_owned(),
+            (false, false) => format!("{root}/{folder}"),
+        },
+        loose: folder.is_empty(),
+    }
 }
 
 /// Row counts across all libraries. `models`, `parts` and `assets` count
@@ -128,11 +173,18 @@ pub struct SearchFilter {
     /// either, any part's 3MF slicer material or path word) is one of
     /// these. Empty keeps every model.
     pub materials: Vec<Material>,
+    /// Keep models with at least one measured present part that fits one
+    /// of these printers' build volumes (fully fitting and partly fitting
+    /// models). The app passes the volumes; the db doesn't read printers.
+    pub fits_on: Vec<(PrinterId, Volume)>,
 }
 
 impl SearchFilter {
     pub fn is_empty(&self) -> bool {
-        self.formats.is_empty() && self.multi_part.is_none() && self.materials.is_empty()
+        self.formats.is_empty()
+            && self.multi_part.is_none()
+            && self.materials.is_empty()
+            && self.fits_on.is_empty()
     }
 }
 
@@ -145,6 +197,18 @@ pub enum SortOrder {
     RecentlyAdded,
     /// Order of adding, inside a collection; name elsewhere.
     Collection,
+}
+
+/// How results are arranged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Grouping {
+    /// One run, in the sort order.
+    #[default]
+    Flat,
+    /// In folder sections one level below the scope root (see
+    /// [`crate::sections`]), loose models first; the sort order applies
+    /// inside each section. A collection in its own order stays flat.
+    Folder,
 }
 
 /// Counts models per ancestor folder of each `rel_path`.
@@ -360,6 +424,36 @@ fn push_from_where_with(
     if let Some(multi) = filter.multi_part {
         q.push(" AND (m.part_count >= 2) = ").push_bind(multi);
     }
+    if !filter.fits_on.is_empty() {
+        // A part measured for an older version of its file doesn't count.
+        q.push(" AND (");
+        for (i, (_, vol)) in filter.fits_on.iter().enumerate() {
+            if i > 0 {
+                q.push(" OR ");
+            }
+            let [a, b, c] = vol.sorted().map(|v| f64::from(v) + f64::from(EPSILON));
+            // Every part fits whole (the model row's maxima, migration 0025)
+            // before the per-part check, which runs only for the rest.
+            q.push("(m.fit_max_a <= ")
+                .push_bind(a)
+                .push(" AND m.fit_max_b <= ")
+                .push_bind(b)
+                .push(" AND m.fit_max_c <= ")
+                .push_bind(c)
+                .push(") OR ");
+            q.push(
+                "EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
+                 AND p.measured_fp IS p.fp_hash AND p.fit_a <= ",
+            )
+            .push_bind(a)
+            .push(" AND p.fit_b <= ")
+            .push_bind(b)
+            .push(" AND p.fit_c <= ")
+            .push_bind(c)
+            .push(")");
+        }
+        q.push(")");
+    }
     if !filter.materials.is_empty() {
         // The recipe's (else latest print's) material decides; a model
         // with neither matches by what its parts' 3MF settings or paths name.
@@ -442,18 +536,81 @@ fn push_select(q: &mut QueryBuilder<Sqlite>) {
     ));
 }
 
-/// Pushes a whole search query (`SELECT … LIMIT limit`) onto `q`.
+/// Whether results keep a collection's own order.
+fn in_own_order(sort: SortOrder, scope: &Scope) -> bool {
+    matches!((sort, scope), (SortOrder::Collection, Scope::Collection(_)))
+}
+
+/// Pushes the order keys of folder sections (ending in `, `): library by
+/// name where several can show, then the first folder below the scope
+/// root, `''` (loose models) first. Mirrors [`crate::section_key`].
+fn push_section_order(q: &mut QueryBuilder<Sqlite>, scope: &Scope) {
+    if !matches!(scope, Scope::Library(_) | Scope::Folder(..)) {
+        q.push(
+            "(SELECT l.display_name FROM libraries l WHERE l.id = m.library_id) \
+             COLLATE NATURAL_ORDER, m.library_id, ",
+        );
+    }
+    q.push(section_sql(scope)).push(" COLLATE NATURAL_ORDER, ");
+}
+
+/// SQL for a model's section folder below the scope root: its first
+/// folder there, `''` for a loose model.
+fn section_sql(scope: &Scope) -> String {
+    let root = crate::scope_root(scope);
+    let rest = if root.is_empty() {
+        "m.rel_path".to_owned()
+    } else {
+        // Folder scopes only hold paths under `root/`; substr counts
+        // characters, not bytes.
+        format!("substr(m.rel_path, {})", root.chars().count() + 2)
+    };
+    format!(
+        "CASE WHEN instr({rest}, '/') > 0 THEN substr({rest}, 1, instr({rest}, '/') - 1) \
+         ELSE '' END"
+    )
+}
+
+/// What a search query selects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Columns {
+    /// Everything [`hit_from_row`] reads.
+    Hits,
+    /// `x`: the id and library id in hex (64 characters).
+    Refs,
+}
+
+/// Pushes a whole search query (`SELECT … LIMIT limit`) onto `q`; no
+/// limit when `limit` is `None`.
+#[allow(clippy::too_many_arguments)] // private; one call site per column set
 fn push_search(
     q: &mut QueryBuilder<Sqlite>,
+    columns: Columns,
     scope: &Scope,
     text: &Text,
     filter: &SearchFilter,
     sort: SortOrder,
-    limit: u32,
+    grouping: Grouping,
+    limit: Option<u32>,
 ) {
-    push_select(q);
+    let sections = grouping == Grouping::Folder && !in_own_order(sort, scope);
+    match columns {
+        Columns::Hits => push_select(q),
+        Columns::Refs => {
+            q.push("SELECT hex(m.id) || hex(m.library_id) AS x");
+        }
+    }
     push_from_where(q, scope, text, filter);
     q.push(" ORDER BY ");
+    // Sections stay whole: a numbered model leads its own section.
+    if sections && columns == Columns::Refs {
+        // Runs of one section, put in natural order in Rust: a natural
+        // collation in the sort costs a callback per comparison (1.4 s
+        // for 112k models).
+        q.push("m.library_id, ").push(section_sql(scope)).push(", ");
+    } else if sections {
+        push_section_order(q, scope);
+    }
     if let Text::Number(n, _) = text {
         // The model with that number first.
         q.push("(m.number = ")
@@ -466,8 +623,10 @@ fn push_search(
         (_, _, Text::Fts(_)) => q.push("bm25(models_fts, 10.0, 1.0, 4.0, 1.0, 1.0), "),
         _ => q.push(""),
     };
-    q.push("m.name COLLATE NOCASE, m.rel_path LIMIT ")
-        .push_bind(i64::from(limit));
+    q.push("m.name COLLATE NOCASE, m.rel_path");
+    if let Some(limit) = limit {
+        q.push(" LIMIT ").push_bind(i64::from(limit));
+    }
 }
 
 fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
@@ -534,6 +693,8 @@ fn hit_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<ModelHit> {
         queue_place: row
             .try_get::<Option<i64>, _>("queue_place")?
             .and_then(|n| u32::try_from(n).ok()),
+        fit: FitState::Unknown,
+        fit_largest: None,
     })
 }
 
@@ -567,20 +728,199 @@ impl Db {
         sort: SortOrder,
         limit: u32,
     ) -> Result<Vec<ModelHit>> {
-        self.search_models_with(scope, input, filter, sort, limit, BROAD_MATCHES)
+        self.search_models_with(
+            scope,
+            input,
+            filter,
+            sort,
+            Grouping::Flat,
+            limit,
+            BROAD_MATCHES,
+        )
+        .await
+    }
+
+    /// [`Db::search_models_in`] arranged by `grouping`.
+    pub async fn search_models_grouped(
+        &self,
+        scope: &Scope,
+        input: &str,
+        filter: &SearchFilter,
+        sort: SortOrder,
+        grouping: Grouping,
+        limit: u32,
+    ) -> Result<Vec<ModelHit>> {
+        self.search_models_with(scope, input, filter, sort, grouping, limit, BROAD_MATCHES)
             .await
     }
 
     /// [`Db::search_models_in`] with the bm25 threshold as a parameter.
+    #[allow(clippy::too_many_arguments)] // crate-private; `broad` is a test hook
     pub(crate) async fn search_models_with(
         &self,
         scope: &Scope,
         input: &str,
         filter: &SearchFilter,
         sort: SortOrder,
+        grouping: Grouping,
         limit: u32,
         broad: usize,
     ) -> Result<Vec<ModelHit>> {
+        let text = self.plan_text(scope, input, sort, broad).await?;
+        let mut q = QueryBuilder::<Sqlite>::new("");
+        push_search(
+            &mut q,
+            Columns::Hits,
+            scope,
+            &text,
+            filter,
+            sort,
+            grouping,
+            Some(limit),
+        );
+        let rows = q.build().fetch_all(self.reader()).await?;
+        rows.iter().map(hit_from_row).collect()
+    }
+
+    /// Every model matching, in the order [`Db::search_models_grouped`]
+    /// gives, as ids only (no card facts), with their folder sections when
+    /// grouped. No limit: the app loads card facts per visible page with
+    /// [`Db::hits_by_id`].
+    pub async fn search_refs(
+        &self,
+        scope: &Scope,
+        input: &str,
+        filter: &SearchFilter,
+        sort: SortOrder,
+        grouping: Grouping,
+    ) -> Result<SearchRefs> {
+        self.search_refs_with(scope, input, filter, sort, grouping, BROAD_MATCHES)
+            .await
+    }
+
+    /// [`Db::search_refs`] with the bm25 threshold as a parameter.
+    pub(crate) async fn search_refs_with(
+        &self,
+        scope: &Scope,
+        input: &str,
+        filter: &SearchFilter,
+        sort: SortOrder,
+        grouping: Grouping,
+        broad: usize,
+    ) -> Result<SearchRefs> {
+        let text = self.plan_text(scope, input, sort, broad).await?;
+        let grouped = grouping == Grouping::Folder && !in_own_order(sort, scope);
+        // One string, not a row per model: sqlx hands rows over one by one
+        // (1.2 s for 112k rows, 0.1 s as one string). An aggregate over a
+        // subquery keeps its ORDER BY (SQLite drops it only for count(),
+        // min() and max()); `refs_match_hits_and_section_key` checks.
+        let mut q = QueryBuilder::<Sqlite>::new("SELECT group_concat(x, '') FROM (");
+        push_search(
+            &mut q,
+            Columns::Refs,
+            scope,
+            &text,
+            filter,
+            sort,
+            grouping,
+            None,
+        );
+        q.push(")");
+        // Both reads see the same snapshot.
+        let mut tx = self.reader().begin().await?;
+        let packed: Option<String> = q.build_query_scalar().fetch_one(&mut *tx).await?;
+        let packed = packed.unwrap_or_default();
+        let mut refs = Vec::with_capacity(packed.len() / 64);
+        for chunk in packed.as_bytes().chunks(64) {
+            let (id, lib) = chunk.split_at(chunk.len().min(32));
+            let parse = |b: &[u8]| {
+                std::str::from_utf8(b)
+                    .ok()
+                    .and_then(|s| uuid::Uuid::try_parse(s).ok())
+            };
+            if let (Some(id), Some(lib)) = (parse(id), parse(lib)) {
+                refs.push(ModelRef {
+                    id: ModelId(id),
+                    library_id: LibraryId(lib),
+                });
+            }
+        }
+        // Runs of one section, in the order the search gave them (library
+        // id, then folder, byte order): (library, folder, start, len).
+        let mut runs: Vec<(LibraryId, String, usize, usize)> = Vec::new();
+        if grouped {
+            let sec = section_sql(scope);
+            let mut q = QueryBuilder::<Sqlite>::new(format!(
+                "SELECT m.library_id, {sec} AS section, count(*)"
+            ));
+            push_from_where(&mut q, scope, &text, filter);
+            q.push(" GROUP BY m.library_id, section ORDER BY m.library_id, section");
+            let rows: Vec<(LibraryId, String, i64)> =
+                q.build_query_as().fetch_all(&mut *tx).await?;
+            let mut start = 0;
+            for (lib, folder, n) in rows {
+                let n = usize::try_from(n).unwrap_or(0);
+                runs.push((lib, folder, start, n));
+                start += n;
+            }
+            if start != refs.len() {
+                return Err(sqlx::Error::Protocol(format!(
+                    "folder sections hold {start} models, the search {}",
+                    refs.len()
+                ))
+                .into());
+            }
+        }
+        tx.rollback().await?;
+        if runs.is_empty() {
+            return Ok(SearchRefs {
+                refs,
+                sections: Vec::new(),
+            });
+        }
+        // Sections in the order `push_section_order` gives: library by
+        // name where several can show, then folder, loose first.
+        let names: HashMap<LibraryId, String> =
+            if matches!(scope, Scope::Library(_) | Scope::Folder(..)) {
+                HashMap::new()
+            } else {
+                self.libraries()
+                    .await?
+                    .into_iter()
+                    .map(|l| (l.id, l.display_name))
+                    .collect()
+            };
+        let name = |id: &LibraryId| names.get(id).map_or("", String::as_str);
+        runs.sort_by(|a, b| {
+            crate::natural_cmp(name(&a.0), name(&b.0))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| crate::natural_cmp(&a.1, &b.1))
+        });
+        let root = crate::scope_root(scope);
+        let mut out = SearchRefs {
+            refs: Vec::with_capacity(refs.len()),
+            sections: Vec::with_capacity(runs.len()),
+        };
+        for (library_id, folder, start, len) in runs {
+            out.sections.push(Section {
+                key: section_of(root, library_id, &folder),
+                start: out.refs.len(),
+                len,
+            });
+            out.refs
+                .extend_from_slice(refs.get(start..start + len).unwrap_or_default());
+        }
+        Ok(out)
+    }
+
+    /// How text `input` is searched: ranked when few enough models match.
+    async fn plan_text(
+        &self,
+        scope: &Scope,
+        input: &str,
+        sort: SortOrder,
+        broad: usize,
+    ) -> Result<Text> {
         let mut text = text_query(input);
         if let Text::Fts(fts) = &text
             && ranks(sort, scope)
@@ -606,15 +946,12 @@ impl Db {
                 text = Text::Broad(fts.clone());
             }
         }
-        let mut q = QueryBuilder::<Sqlite>::new("");
-        push_search(&mut q, scope, &text, filter, sort, limit);
-        let rows = q.build().fetch_all(self.reader()).await?;
-        rows.iter().map(hit_from_row).collect()
+        Ok(text)
     }
 
     /// Hits for models `ids`, missing ones included, in no set order.
     /// Ids of models that don't exist are left out.
-    pub(crate) async fn hits_by_id(&self, ids: &[ModelId]) -> Result<Vec<ModelHit>> {
+    pub async fn hits_by_id(&self, ids: &[ModelId]) -> Result<Vec<ModelHit>> {
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(500) {
             let mut q = QueryBuilder::<Sqlite>::new("");
@@ -651,6 +988,30 @@ impl Db {
         .unwrap_or(-1)
     }
 
+    /// Models whose stored fit maxima (migration 0025) differ from their
+    /// present parts: the largest fit size per position, NULL when a part
+    /// is unmeasured or there are none.
+    #[cfg(test)]
+    pub(crate) async fn fit_columns_drift(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM models m WHERE m.fit_max_a IS NOT (SELECT CASE WHEN count(*) = 0
+                   OR sum(p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) > 0
+                   THEN NULL ELSE max(p.fit_a) END
+                 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL)
+             OR m.fit_max_b IS NOT (SELECT CASE WHEN count(*) = 0
+                   OR sum(p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) > 0
+                   THEN NULL ELSE max(p.fit_b) END
+                 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL)
+             OR m.fit_max_c IS NOT (SELECT CASE WHEN count(*) = 0
+                   OR sum(p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) > 0
+                   THEN NULL ELSE max(p.fit_c) END
+                 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL)",
+        )
+        .fetch_one(self.reader())
+        .await
+        .unwrap_or(-1)
+    }
+
     /// How many present models match (all of them when `input` is blank),
     /// with the same narrowing as search and no limit.
     pub async fn count_models(
@@ -662,6 +1023,32 @@ impl Db {
         let text = text_query(input);
         let mut q = QueryBuilder::<Sqlite>::new("");
         push_count(&mut q, scope, &text, filter);
+        let n: i64 = q.build_query_scalar().fetch_one(self.reader()).await?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// How many present models a search matches (ignoring its `fits_on`)
+    /// that have a present part waiting to be measured: not measured yet,
+    /// or measured for an older version of its file, and not already
+    /// failed for this version (as [`Db::unmeasured_count`] counts parts).
+    pub async fn count_unmeasured(
+        &self,
+        scope: &Scope,
+        input: &str,
+        filter: &SearchFilter,
+    ) -> Result<u64> {
+        let text = text_query(input);
+        let filter = SearchFilter {
+            fits_on: Vec::new(),
+            ..filter.clone()
+        };
+        let mut q = QueryBuilder::<Sqlite>::new("");
+        push_count(&mut q, scope, &text, &filter);
+        q.push(
+            " AND EXISTS (SELECT 1 FROM parts p WHERE p.model_id = m.id AND p.missing_since IS NULL \
+             AND (p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash) \
+             AND p.measure_failed_fp IS NOT p.fp_hash)",
+        );
         let n: i64 = q.build_query_scalar().fetch_one(self.reader()).await?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
@@ -955,6 +1342,253 @@ mod tests {
         }
     }
 
+    async fn grouped(f: &Fx, scope: &Scope, q: &str, limit: u32) -> Vec<String> {
+        f.db.search_models_grouped(
+            scope,
+            q,
+            &SearchFilter::default(),
+            SortOrder::Name,
+            Grouping::Folder,
+            limit,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| h.name)
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn grouped_all_orders_loose_then_folders() {
+        let f = fx().await;
+        f.model("Vase", "Vase", false).await;
+        f.model("Part 10/Red", "Red", false).await;
+        f.model("Part 2/Blue", "Blue", false).await;
+        f.model("Minis/Knight", "Knight", false).await;
+        assert_eq!(
+            grouped(&f, &Scope::All, "", 50).await,
+            ["Vase", "Knight", "Blue", "Red"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_folder_scope_sections_below_it() {
+        let f = fx().await;
+        f.model("Minis/Knight", "Knight", false).await;
+        f.model("Minis/Dragons/Red", "Red", false).await;
+        f.model("Minis/Dragons/Green", "Green", false).await;
+        f.model("Minis/Bases/Round", "Round", false).await;
+        f.model("Other/Vase", "Vase", false).await;
+        assert_eq!(
+            grouped(&f, &Scope::Folder(f.lib, "Minis".into()), "", 50).await,
+            ["Knight", "Round", "Green", "Red"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_order_matches_section_key() {
+        let f = fx().await;
+        let other = f.second_library().await;
+        for p in ["b/x/1", "a/2", "B/3", "a/b/4", "5", "c10/6", "c9/7", "A/8"] {
+            f.model(p, p, false).await;
+            f.model_in(other, p).await;
+        }
+        let hits =
+            f.db.search_models_grouped(
+                &Scope::All,
+                "",
+                &SearchFilter::default(),
+                SortOrder::Name,
+                Grouping::Folder,
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 16);
+        let keys: Vec<_> = hits
+            .iter()
+            .map(|h| crate::section_key(&Scope::All, h.library_id, &h.rel_path))
+            .collect();
+        let mut seen = Vec::new();
+        for k in keys {
+            if seen.last() != Some(&k) {
+                assert!(!seen.contains(&k), "section {k:?} split in two");
+                seen.push(k);
+            }
+        }
+    }
+
+    /// The ids search gives the hits search's order, and its sections are
+    /// the runs `section_key` splits the hits into, in every scope kind.
+    #[tokio::test]
+    async fn refs_match_hits_and_section_key() {
+        let f = fx().await;
+        let other = f.second_library().await;
+        for p in [
+            "b/x/1", "a/2", "B/3", "a/b/4", "5", "c10/6", "c9/7", "A/8", "a/b/c/9",
+        ] {
+            f.model(p, p, false).await;
+            f.model_in(other, p).await;
+        }
+        let scopes = [
+            Scope::All,
+            Scope::Library(f.lib),
+            Scope::Folder(f.lib, "a".into()),
+            Scope::Folder(f.lib, "a/b".into()),
+        ];
+        for scope in &scopes {
+            for (grouping, sort) in [
+                (Grouping::Folder, SortOrder::Name),
+                (Grouping::Folder, SortOrder::RecentlyAdded),
+                (Grouping::Flat, SortOrder::Name),
+            ] {
+                for q in ["", "a", "1"] {
+                    let filter = SearchFilter::default();
+                    let hits =
+                        f.db.search_models_grouped(scope, q, &filter, sort, grouping, 1_000)
+                            .await
+                            .unwrap();
+                    let refs =
+                        f.db.search_refs(scope, q, &filter, sort, grouping)
+                            .await
+                            .unwrap();
+                    let ids: Vec<ModelId> = refs.refs.iter().map(|r| r.id).collect();
+                    let want: Vec<ModelId> = hits.iter().map(|h| h.id).collect();
+                    assert_eq!(ids, want, "{scope:?} {grouping:?} {q:?}");
+                    assert!(
+                        refs.refs
+                            .iter()
+                            .zip(&hits)
+                            .all(|(r, h)| r.library_id == h.library_id)
+                    );
+                    let mut runs: Vec<Section> = Vec::new();
+                    if grouping == Grouping::Folder {
+                        for (i, h) in hits.iter().enumerate() {
+                            let key = crate::section_key(scope, h.library_id, &h.rel_path);
+                            match runs.last_mut() {
+                                Some(last) if last.key == key => last.len += 1,
+                                _ => runs.push(Section {
+                                    key,
+                                    start: i,
+                                    len: 1,
+                                }),
+                            }
+                        }
+                    }
+                    assert_eq!(refs.sections, runs, "{scope:?} {grouping:?} {q:?}");
+                }
+            }
+        }
+    }
+
+    /// No cap: every match comes back.
+    #[tokio::test]
+    async fn refs_are_not_capped() {
+        let f = fx().await;
+        for i in 0..120 {
+            f.model(&format!("F{}/m{i}", i % 7), &format!("m{i}"), false)
+                .await;
+        }
+        let refs =
+            f.db.search_refs(
+                &Scope::All,
+                "",
+                &SearchFilter::default(),
+                SortOrder::Name,
+                Grouping::Folder,
+            )
+            .await
+            .unwrap();
+        assert_eq!(refs.refs.len(), 120);
+        assert_eq!(refs.sections.len(), 7);
+        assert_eq!(refs.sections.iter().map(|s| s.len).sum::<usize>(), 120);
+    }
+
+    #[tokio::test]
+    async fn grouped_text_search_keeps_relevance_inside_sections() {
+        let f = fx().await;
+        f.model("A/dragon/Aa", "Aa", false).await;
+        f.model("A/Zz dragon", "Zz dragon", false).await;
+        f.model("B/dragon/Bb", "Bb", false).await;
+        f.model("B/Zy dragon", "Zy dragon", false).await;
+        f.model("C/Vase", "Vase", false).await;
+        assert_eq!(
+            grouped(&f, &Scope::All, "dragon", 50).await,
+            ["Zz dragon", "Aa", "Zy dragon", "Bb"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_number_search_keeps_sections_whole() {
+        let f = fx().await;
+        f.model("A/one", "part 2 one", false).await;
+        let b = f.model("B/two", "part 2 two", false).await;
+        f.model("A/three", "part 2 three", false).await;
+        sqlx::query("UPDATE models SET number = 2 WHERE id = ?")
+            .bind(b)
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        // №2 lives in B: it leads B, not the whole page.
+        assert_eq!(
+            grouped(&f, &Scope::All, "2", 50).await,
+            ["part 2 one", "part 2 three", "part 2 two"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_cap_drops_trailing_sections_only() {
+        let f = fx().await;
+        f.model("B/One", "One", false).await;
+        f.model("B/Two", "Two", false).await;
+        f.model("A/Three", "Three", false).await;
+        f.model("A/Four", "Four", false).await;
+        assert_eq!(
+            grouped(&f, &Scope::All, "", 3).await,
+            ["Four", "Three", "One"]
+        );
+    }
+
+    #[tokio::test]
+    async fn grouped_several_libraries_by_library_name() {
+        let f = fx().await;
+        // "/lib2" sorts before "lib".
+        let other = f.second_library().await;
+        f.model("A/Mine", "Mine", false).await;
+        f.model_in(other, "Z/Theirs").await;
+        assert_eq!(grouped(&f, &Scope::All, "", 50).await, ["Z/Theirs", "Mine"]);
+    }
+
+    #[tokio::test]
+    async fn flat_unchanged() {
+        let f = fx().await;
+        for p in ["b/x/1", "a/2", "B/3", "5", "c10/6"] {
+            f.model(p, p, false).await;
+        }
+        let flat =
+            f.db.search_models_grouped(
+                &Scope::All,
+                "",
+                &SearchFilter::default(),
+                SortOrder::Name,
+                Grouping::Flat,
+                50,
+            )
+            .await
+            .unwrap();
+        let before =
+            f.db.search_models_in(
+                &Scope::All,
+                "",
+                &SearchFilter::default(),
+                SortOrder::Name,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(flat, before);
+    }
+
     #[tokio::test]
     async fn search_filters_by_library() {
         let f = fx().await;
@@ -1176,6 +1810,54 @@ mod tests {
         assert_eq!(f.db.count_models(&Scope::All, "", &multi).await.unwrap(), 1);
     }
 
+    /// The triggers keeping `models.fit_max_*` (migration 0025) follow a
+    /// 20k-part model changed one statement at a time (going missing,
+    /// coming back, sizes going stale and fresh, parts deleted): the
+    /// maxima stay right and the whole run stays fast.
+    #[tokio::test]
+    async fn fit_maxima_follow_a_big_model_in_one_pass() {
+        let f = fx().await;
+        let m = f.model("M", "M", false).await;
+        let db = f.db.writer();
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+             INSERT INTO parts (id, model_id, library_id, rel_path, format, size, mtime_ns, fp_hash,
+                                measured_fp, fit_a, fit_b, fit_c, created_at, updated_at)
+             SELECT randomblob(16), ?1, ?2, 'M/p' || i, 'stl', 1, 1, i, i, i, i, i, 1, 1 FROM n",
+        )
+        .bind(m)
+        .bind(f.lib)
+        .execute(db)
+        .await
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        let max_a = || async move {
+            sqlx::query_scalar::<_, Option<f64>>("SELECT fit_max_a FROM models WHERE id = ?")
+                .bind(m)
+                .fetch_one(db)
+                .await
+                .unwrap()
+        };
+        assert_eq!(max_a().await, Some(20_000.0));
+        let set = |sql: &'static str| async move {
+            sqlx::query(sql).bind(m).execute(db).await.unwrap();
+        };
+        set("UPDATE parts SET missing_since = 9 WHERE model_id = ?").await;
+        assert_eq!(max_a().await, None);
+        set("UPDATE parts SET missing_since = NULL WHERE model_id = ?").await;
+        assert_eq!(max_a().await, Some(20_000.0));
+        set("UPDATE parts SET measured_fp = NULL WHERE model_id = ?").await;
+        assert_eq!(max_a().await, None);
+        set("UPDATE parts SET measured_fp = fp_hash WHERE model_id = ?").await;
+        assert_eq!(max_a().await, Some(20_000.0));
+        set("DELETE FROM parts WHERE model_id = ? AND fit_a > 19000").await;
+        assert_eq!(max_a().await, Some(19_000.0));
+        assert_eq!(f.db.fit_columns_drift().await, 0);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
     /// The triggers keeping `models.part_count` and `models.formats` cost
     /// O(1) per changed part: a 20k-part model going missing and coming
     /// back (one statement each, as a scan writes them) stays fast, and
@@ -1335,6 +2017,7 @@ mod tests {
             parts: vec![],
             spools: vec![],
             queue_count: false,
+            sliced_from: None,
         }
     }
 
@@ -1573,11 +2256,13 @@ mod tests {
         let mut q = QueryBuilder::<Sqlite>::new("EXPLAIN QUERY PLAN ");
         push_search(
             &mut q,
+            Columns::Refs,
             &Scope::All,
             text,
             &SearchFilter::default(),
             SortOrder::Name,
-            5_000,
+            Grouping::Flat,
+            None,
         );
         q.build()
             .fetch_all(f.db.reader())
@@ -1619,6 +2304,7 @@ mod tests {
             "st",
             &SearchFilter::default(),
             SortOrder::Name,
+            Grouping::Flat,
             50,
             broad,
         )

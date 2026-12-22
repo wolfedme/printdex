@@ -11,6 +11,7 @@
     "rss_rescan_peak_mb": 150,
     "search_broad_p95_us": 50000,
     "chip_ms": 300,
+    "grouped_ms": 300,
     "settle_ms": 10000
   },
   "tolerance": 0.5,

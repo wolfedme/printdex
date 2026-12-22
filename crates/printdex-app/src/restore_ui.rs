@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::Task;
-use printdex_core::backup::{FileChange, FileDiff, ModelRestoreDest, RestoredData, SnapshotInfo};
+use printdex_core::backup::{
+    FileChange, FileDiff, ModelRestoreDest, ReplacedData, RestoredData, SnapshotInfo,
+};
 use printdex_core::{CoreError, Library, LibraryId, ModelId};
 
 use crate::app::{App, Message, Screen, SettingsSection};
@@ -121,6 +123,10 @@ pub struct RestoreUi {
     /// The library whose relink or file restore runs.
     pub busy: Option<LibraryId>,
     pub model: ModelRestore,
+    /// The data a restore replaced, kept aside for 30 days.
+    pub replaced: Option<ReplacedData>,
+    /// "Remove it now" was pressed once and waits for the confirm.
+    pub confirm_discard: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +166,12 @@ pub enum Rx {
     RestoreElsewhere,
     ElsewherePicked(Option<PathBuf>),
     ModelRestored(bool, Result<Vec<FileDiff>, Arc<CoreError>>),
+    Replaced(Result<Option<ReplacedData>, Arc<CoreError>>),
+    /// "Restored data looks right": asks to confirm.
+    Discard,
+    DiscardCancel,
+    DiscardConfirm,
+    Discarded(Result<bool, Arc<CoreError>>),
 }
 
 fn err_text(e: &CoreError) -> String {
@@ -200,12 +212,20 @@ impl App {
         self.libraries.is_empty() && self.search.loaded && self.backup.target().is_none()
     }
 
-    /// Loads the libraries waiting for "where does it live now?".
+    /// Loads the libraries waiting for "where does it live now?", and the
+    /// data a restore replaced.
     pub(crate) fn load_pending(&self) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
-        Task::perform(
+        let replaced = {
+            let engine = engine.clone();
+            Task::perform(
+                async move { engine.replaced_data().await.map_err(Arc::new) },
+                |r| Message::Restore(Rx::Replaced(r)),
+            )
+        };
+        let pending = Task::perform(
             async move {
                 let libs = engine.pending_relinks().await?;
                 let mut out = Vec::new();
@@ -222,7 +242,8 @@ impl App {
                 Ok(out)
             },
             |r: Result<_, CoreError>| Message::Restore(Rx::Pending(r.map_err(Arc::new))),
-        )
+        );
+        Task::batch([pending, replaced])
     }
 
     fn relink(&mut self, id: LibraryId, path: PathBuf, from: Option<String>) -> Task<Message> {
@@ -310,6 +331,10 @@ impl App {
             Rx::Input(f, v) => {
                 if let Some(w) = self.wizard() {
                     w.form.set(f, v);
+                    // The refusal was about the certificate just trusted.
+                    if f == Field::TrustedCert {
+                        w.error = None;
+                    }
                 }
                 Task::none()
             }
@@ -373,6 +398,7 @@ impl App {
                         }
                         Err(e) => {
                             w.step = Step::Target;
+                            w.form.note_error(&e);
                             w.error = Some(err_text(&e));
                         }
                     }
@@ -455,6 +481,39 @@ impl App {
                 None => restart(),
             },
             Rx::Restarting => restart(),
+            Rx::Replaced(Ok(r)) => {
+                self.restore.replaced = r;
+                Task::none()
+            }
+            Rx::Replaced(Err(e)) => {
+                tracing::warn!(error = %e, "could not look for data a restore replaced");
+                Task::none()
+            }
+            Rx::Discard => {
+                self.restore.confirm_discard = true;
+                Task::none()
+            }
+            Rx::DiscardCancel => {
+                self.restore.confirm_discard = false;
+                Task::none()
+            }
+            Rx::DiscardConfirm => {
+                self.restore.confirm_discard = false;
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move { engine.discard_replaced_data().await.map_err(Arc::new) },
+                    |r| Message::Restore(Rx::Discarded(r)),
+                )
+            }
+            Rx::Discarded(r) => {
+                if let Err(e) = r {
+                    self.error = Some(err_text(&e));
+                }
+                // Reload: a folder that couldn't be removed is still there.
+                self.load_pending()
+            }
             Rx::Pending(Ok(p)) => {
                 self.restore.pending = p;
                 Task::none()

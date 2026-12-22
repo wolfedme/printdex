@@ -105,7 +105,7 @@ fn open(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>> {
     zip::ZipArchive::new(file).map_err(zip_err)
 }
 
-fn zip_err(e: zip::result::ZipError) -> MeshError {
+pub(crate) fn zip_err(e: zip::result::ZipError) -> MeshError {
     match e {
         zip::result::ZipError::Io(e) => MeshError::Io(e),
         other => malformed(format!("bad 3MF package: {other}")),
@@ -113,7 +113,7 @@ fn zip_err(e: zip::result::ZipError) -> MeshError {
 }
 
 /// Entry name for a package path such as `/3D/3dmodel.model`.
-fn entry_name<R: Read + Seek>(zip: &zip::ZipArchive<R>, target: &str) -> Option<String> {
+pub(crate) fn entry_name<R: Read + Seek>(zip: &zip::ZipArchive<R>, target: &str) -> Option<String> {
     let want = target.trim_start_matches('/');
     if zip.index_for_name(want).is_some() {
         return Some(want.to_owned());
@@ -124,7 +124,7 @@ fn entry_name<R: Read + Seek>(zip: &zip::ZipArchive<R>, target: &str) -> Option<
         .map(|n| n.into_owned())
 }
 
-fn read_entry<R: Read + Seek>(
+pub(crate) fn read_entry<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
     cap: u64,
@@ -141,7 +141,7 @@ fn read_entry<R: Read + Seek>(
     Ok(out)
 }
 
-fn attr(e: &BytesStart<'_>, name: &[u8]) -> Option<String> {
+pub(crate) fn attr(e: &BytesStart<'_>, name: &[u8]) -> Option<String> {
     e.attributes()
         .flatten()
         .find(|a| a.key.local_name().as_ref() == name)
@@ -556,6 +556,7 @@ fn read_from<R: Read + Seek>(mut zip: zip::ZipArchive<R>, limits: Limits) -> Res
         .try_reserve_exact(positions)
         .map_err(|_| MeshError::TooLarge { triangles: total })?;
     for (id, mat) in build {
+        mesh.object_starts.push(mesh.positions.len());
         flatten(&files, &root, id, &mat, 0, limits, &mut mesh)?;
     }
     Ok(mesh)
@@ -587,7 +588,7 @@ fn thumbnail_from<R: Read + Seek>(
 }
 
 /// Largest slicer config entry read for the filament, in bytes.
-const MAX_CONFIG: u64 = 8 << 20;
+pub(crate) const MAX_CONFIG: u64 = 8 << 20;
 
 /// The filament type a slicer saved in the 3MF package `reader` ("PLA",
 /// "PETG-CF", as written), for the first object's extruder. Reads only
@@ -1256,5 +1257,50 @@ mod tests {
         let xml = br#"<config><plate><metadata key="index" value="1"/><metadata key="prediction" value="3164"/></plate><plate><metadata key="prediction" value="600"/></plate></config>"#;
         assert_eq!(slice_info_seconds(xml), Some(3764));
         assert_eq!(slice_info_seconds(b"<config><plate/></config>"), None);
+    }
+
+    fn cuboid(id: u32, x: f32, y: f32, z: f32) -> String {
+        format!(
+            r#"<object id="{id}" type="model"><mesh><vertices>
+<vertex x="0" y="0" z="0"/><vertex x="{x}" y="0" z="0"/><vertex x="0" y="{y}" z="0"/><vertex x="0" y="0" z="{z}"/><vertex x="{x}" y="{y}" z="{z}"/>
+</vertices><triangles>
+<triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/><triangle v1="1" v2="2" v3="4"/><triangle v1="0" v2="3" v3="2"/>
+</triangles></mesh></object>"#
+        )
+    }
+
+    #[test]
+    fn fit_size_of_two_build_items_is_per_object() {
+        let res = format!(
+            "{}{}",
+            cuboid(1, 100.0, 100.0, 10.0),
+            cuboid(2, 100.0, 100.0, 10.0)
+        );
+        let m = read_from(
+            simple(&model(
+                &res,
+                r#"<item objectid="1"/><item objectid="2" transform="1 0 0 0 1 0 0 0 1 400 0 0"/>"#,
+            )),
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(m.object_starts.len(), 2);
+        assert!(m.bounds().unwrap().size()[0] > 400.0);
+        assert_eq!(crate::fit_size(&m), Some([100.0, 100.0, 10.0]));
+    }
+
+    #[test]
+    fn fit_size_takes_largest_per_position() {
+        let res = format!(
+            "{}{}",
+            cuboid(1, 300.0, 10.0, 10.0),
+            cuboid(2, 50.0, 200.0, 50.0)
+        );
+        let m = read_from(
+            simple(&model(&res, r#"<item objectid="1"/><item objectid="2"/>"#)),
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(crate::fit_size(&m), Some([300.0, 50.0, 50.0]));
     }
 }

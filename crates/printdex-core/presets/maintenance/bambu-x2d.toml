@@ -1,0 +1,54 @@
+key = "bambu-x2d"
+name = "Bambu Lab X2D"
+maker = "Bambu Lab"
+aliases = ["x2d", "x2", "bambu x2d", "bambulab x2d"]
+revision = 1
+source = "https://wiki.bambulab.com/en/x2d/maintenance/periodic-maintenance"
+
+[[job]]
+key = "xy-axes"
+title = "Clean and oil the X and Y axes"
+how_to = "Wipe the rails and rods, then apply lubricant oil. Bambu's interval follows use: every 3 months under 1 h a day, every 2 months at 1–5 h a day, monthly at 5 h a day or more."
+every_days = 60
+
+[[job]]
+key = "z-axis"
+title = "Clean and grease the Z axis"
+how_to = "Clean the Z rods and lead screws; grease the lead screws. Bambu's interval follows use: every 5 months under 1 h a day, every 4 months at 1–5 h a day, every 3 months at 5 h a day or more."
+every_days = 120
+
+[[job]]
+key = "cutter"
+title = "Check the filament cutters"
+how_to = "Check both cutter blades every 8–12 spools, or every 6–10 spools of filled filament (CF, GF). Replace a dull blade. This uses 8 kg."
+every_grams = 8000
+
+[[job]]
+key = "camera"
+title = "Clean the chamber camera"
+how_to = "Wipe the lens with a cloth lightly dampened with alcohol. More often when printing ABS."
+every_days = 180
+
+[[job]]
+key = "carbon-filter"
+title = "Replace the activated carbon filter"
+how_to = "When it is badly clogged."
+as_needed = true
+
+[[job]]
+key = "wiper"
+title = "Replace the nozzle wiper"
+how_to = "When it is damaged or deformed."
+as_needed = true
+
+[[job]]
+key = "ptfe-nut"
+title = "Check the PTFE tube locking nut"
+how_to = "When the tube moves under its tightened nut."
+as_needed = true
+
+[[job]]
+key = "sock"
+title = "Replace the silicone sock"
+how_to = "When it is worn or no longer stays on."
+as_needed = true

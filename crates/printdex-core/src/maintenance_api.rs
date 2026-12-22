@@ -8,11 +8,13 @@ use crate::db::maintenance::{LoggedPrint, MaintenanceData};
 use crate::engine::Engine;
 use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
+use crate::fit::Volume;
 use crate::ids::{DoneId, JobId, ModelId, PrinterId, ReadingId};
 use crate::maintenance::{
     Done, Job, JobStatus, PrintUse, Printer, Reading, State, Usage, job_status, name_key,
     period_start, presets, usage_between,
 };
+use crate::sliced_api::{SlicedChoice, chosen_plate};
 use crate::time::now_ms;
 use crate::walk::PrintableFormat;
 
@@ -226,6 +228,7 @@ impl Engine {
             };
             p.model = preset.map(|pre| pre.key.clone());
             p.preset_revision = preset.map(|pre| pre.revision);
+            p.build_volume = preset.and_then(|pre| pre.volume).map(Volume);
             let since = match last {
                 LastMaintained::Today => now,
                 LastMaintained::Unknown => {
@@ -256,7 +259,21 @@ impl Engine {
         self.user_write(async {
             let old = self.db.printer(p.id).await?;
             let mut p = p.clone();
-            p.name = old.name;
+            p.name = old.name.clone();
+            // A new model brings its volume, unless the volume was set by
+            // hand (before, or in this same call).
+            if p.model != old.model && p.build_volume == old.build_volume {
+                let of = |m: &Option<String>| {
+                    m.as_deref()
+                        .and_then(presets::get)
+                        .and_then(|pre| pre.volume)
+                        .map(Volume)
+                };
+                let untouched = old.build_volume.is_none() || old.build_volume == of(&old.model);
+                if untouched && let Some(v) = of(&p.model) {
+                    p.build_volume = Some(v);
+                }
+            }
             self.db.save_printer(&p, &[]).await?;
             self.printers_changed();
             Ok(())
@@ -484,16 +501,30 @@ pub enum DurationSource {
 
 impl Engine {
     /// A duration to start Log a print with, for model `model` printing
-    /// `parts` (file names; empty: the whole model): the sliced 3MFs'
-    /// estimate, else the model's last print with a duration.
+    /// `parts` (file names; empty: the whole model): the chosen sliced
+    /// file's plate (`from`), else the sliced 3MFs' estimate, else the
+    /// model's last print with a duration.
     pub async fn duration_estimate(
         &self,
         model: ModelId,
         parts: &[String],
+        from: Option<&SlicedChoice>,
     ) -> Result<Option<(u32, DurationSource)>> {
         let Some(detail) = self.db.model_detail(model).await? else {
             return Ok(None);
         };
+        if let Some(c) = from {
+            match self.read_sliced(c).await {
+                Ok(s) => {
+                    if let Some(secs) = chosen_plate(&s).and_then(|p| p.seconds).filter(|s| *s > 0)
+                    {
+                        let min = u32::try_from(secs.div_ceil(60)).unwrap_or(u32::MAX);
+                        return Ok(Some((min, DurationSource::Slicer)));
+                    }
+                }
+                Err(e) => tracing::debug!(error = %e, "no sliced print time"),
+            }
+        }
         let lib = self.db.library(detail.library_id).await?;
         let files: Vec<std::path::PathBuf> = detail
             .parts

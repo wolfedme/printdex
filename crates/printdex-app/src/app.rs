@@ -1,6 +1,6 @@
 //! Application state and update logic (Elm style). Views live in `view`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,19 +12,21 @@ use iced::widget::{Id, operation};
 use iced::{Event, Size, Subscription, Task, event, mouse, window};
 use printdex_core::diagnostics::{self, CrashReport};
 use printdex_core::{
-    AttemptResult, CoreError, Engine, EngineEvent, Library, LibraryId, LibraryStatus, ModelDetail,
-    ModelHit, ModelId, PartInfo, ScanPhase, ScanSummary, Scope, SortOrder, TaskName, ThumbTarget,
+    AttemptResult, CoreError, Engine, EngineEvent, Grouping, Library, LibraryId, LibraryStatus,
+    ModelDetail, ModelHit, ModelId, PartInfo, ScanPhase, ScanSummary, Scope, SectionKey, SortOrder,
+    TaskName, ThumbTarget,
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::filters::{self, Chip};
-use crate::grid::{self, GridMetrics};
+use crate::grid::GridMetrics;
 use crate::i18n::{Arg, t, t_args};
 use crate::motion::{Cue, Motion};
 use crate::nav::{self, Move};
 use crate::org::{Org, OrgState};
 use crate::prints::{Pr, PrintsUi};
-use crate::search::{SEARCH_LIMIT, SearchState, Ticket};
+use crate::search::{CardPage, Found, PAGE, SearchState, Ticket};
+use crate::sections::{Layout, SECTION_GAP, SECTION_HEADING};
 use crate::settings::{Settings, ThemeMode, Translucency, ViewMode};
 use crate::theme::{self, ColorTheme, Mode, Palette, Surface};
 use crate::thumbs::Thumbs;
@@ -171,9 +173,11 @@ pub enum SettingsSection {
     Libraries,
     Appearance,
     Apps,
+    Ai,
     Storage,
     Backup,
     Sync,
+    Presets,
     About,
 }
 
@@ -187,6 +191,8 @@ pub enum Screen {
     Filament,
     /// Printers and their maintenance.
     Printers,
+    /// Slicer presets and their history.
+    Presets,
     /// The print queue page.
     Queue,
 }
@@ -298,6 +304,17 @@ pub struct GridViewport {
     pub height: f32,
 }
 
+/// How the overview arranges results: folder sections when the setting is
+/// on, except a collection shown in its own order.
+fn grouping_for(settings: &Settings, scope: &Scope, sort: SortOrder) -> Grouping {
+    let own_order = matches!(scope, Scope::Collection(_)) && sort == SortOrder::Collection;
+    if settings.group_by_folder && !own_order {
+        Grouping::Folder
+    } else {
+        Grouping::Flat
+    }
+}
+
 pub struct App {
     pub options: Options,
     pub engine: Option<Engine>,
@@ -306,6 +323,8 @@ pub struct App {
     pub updates: crate::updates::Updates,
     /// Release notes shown over the app ("What's new").
     pub whats_new: Option<Vec<crate::whats_new::Release>>,
+    /// Settings › AI and the advice panels.
+    pub ai: crate::ai_ui::AiUi,
     /// Settings › Backup and the sidebar status line.
     pub backup: crate::backup_ui::BackupUi,
     /// Settings › Sync, the sidebar sync line and the model view's
@@ -315,10 +334,14 @@ pub struct App {
     pub filament: crate::filament_ui::FilamentUi,
     /// The Printers screen: maintenance, panels and the Done toast.
     pub printers: crate::printers_ui::PrintersUi,
+    /// The Presets screen and Settings › Presets.
+    pub presets: crate::presets_ui::PresetsUi,
     /// Restore wizard, library relinks and single-model restore.
     pub restore: crate::restore_ui::RestoreUi,
     /// Watches libraries for changes and offline shares while the app runs.
     pub monitor: Option<Arc<printdex_core::Monitor>>,
+    /// Keeps slicer preset history while the app runs.
+    pub preset_watch: Option<Arc<printdex_core::presets_api::PresetWatch>>,
     pub boot: Boot,
     /// Where a damaged database was set aside: shown once the engine opens,
     /// beside the stopped-task toasts, until dismissed.
@@ -326,11 +349,21 @@ pub struct App {
     pub libraries: Vec<Library>,
     pub counts: HashMap<LibraryId, u64>,
     pub scans: HashMap<LibraryId, ScanState>,
+    /// Parts still waiting to be measured (0 when idle or switched off).
+    pub measuring_left: u64,
+    /// With a "Fits on" chip: models of the results with a part not
+    /// measured yet (they can't show as fitting or not).
+    pub unmeasured_here: u64,
+    /// The query `unmeasured_here` was counted for.
+    unmeasured_for: Option<crate::search::Query>,
+    count_gate: crate::filters::CountGate,
     /// Libraries whose first scan is running (just added), so its
     /// summary says what was found rather than what changed.
     pub first_scans: std::collections::HashSet<LibraryId>,
     pub search: SearchState,
     pub selected: Option<ModelId>,
+    /// Folder sections folded in the overview (this session only).
+    pub folded: HashSet<SectionKey>,
     pub hovered: Option<ModelId>,
     pub error: Option<String>,
     pub screen: Screen,
@@ -410,6 +443,8 @@ struct Seen {
     section: SettingsSection,
     dialog: bool,
     menu: (bool, bool, bool, bool),
+    /// A list opened from inside a popover (the queue popover's "After…").
+    sub_menu: bool,
     toast: (Option<u64>, bool, bool),
     saved_toast: bool,
     notes: usize,
@@ -421,13 +456,19 @@ struct Seen {
     nav: Option<Scope>,
     /// The open model's tags.
     tags: Option<(ModelId, Vec<String>)>,
+    /// The queue drawer beside the library.
+    drawer: bool,
 }
 
 impl Seen {
     fn of(app: &App) -> Seen {
         let on_library = !matches!(
             app.screen,
-            Screen::Settings | Screen::Filament | Screen::Printers | Screen::Queue
+            Screen::Settings
+                | Screen::Filament
+                | Screen::Printers
+                | Screen::Presets
+                | Screen::Queue
         );
         Seen {
             screen: app.screen,
@@ -439,6 +480,7 @@ impl Seen {
                 app.sync.popover,
                 app.queue.popover.is_some() || app.queue.board.time_menu,
             ),
+            sub_menu: app.queue.popover.as_ref().is_some_and(|p| p.after_open),
             toast: (
                 app.files
                     .toast
@@ -459,6 +501,7 @@ impl Seen {
             error: app.error.is_some(),
             nav: on_library.then(|| app.search.query.scope.clone()),
             tags: app.org.data.as_ref().map(|(id, d)| (*id, d.tags.clone())),
+            drawer: app.drawer_shown() && app.screen == Screen::Library,
         }
     }
 
@@ -486,6 +529,9 @@ impl Seen {
         {
             motion.cue(Cue::Menu, now);
         }
+        if self.sub_menu && !before.sub_menu {
+            motion.cue(Cue::SubMenu, now);
+        }
         let toast_shown = self.toast.0.is_some() || self.toast.1 || self.toast.2;
         if toast_shown && self.toast != before.toast {
             motion.cue(Cue::Toast, now);
@@ -511,6 +557,11 @@ impl Seen {
         }
         if self.error && !before.error {
             motion.cue(Cue::Banner, now);
+        }
+        // Opened on the library (not arriving with a screen change, which
+        // brings its own fade).
+        if self.drawer && !before.drawer && self.screen == before.screen {
+            motion.cue(Cue::Drawer, now);
         }
         // A tag added to the model on show pops in.
         if let (Some((id, tags)), Some((was_id, was))) = (&self.tags, &before.tags)
@@ -540,6 +591,7 @@ pub(crate) fn task_stopped_text(task: TaskName, libraries: &[Library]) -> String
         }
         TaskName::BackupScheduler => t("task-backup"),
         TaskName::Sync => t("task-sync"),
+        TaskName::PresetWatch => t("task-presets"),
     };
     t_args("task-stopped", &[("task", Arg::str(label))])
 }
@@ -565,6 +617,7 @@ pub enum Message {
     /// Hide the "damaged database kept at …" note.
     DismissBootNote,
     MonitorStarted(Arc<printdex_core::Monitor>),
+    PresetWatchStarted(Arc<printdex_core::presets_api::PresetWatch>),
     Files(crate::files::Fx),
     CrashNotice(CrashUx),
     /// Hide the "stopped after repeated errors" toast of this task.
@@ -576,9 +629,12 @@ pub enum Message {
     WhatsNew(crate::whats_new::Wx),
     Backup(crate::backup_ui::Bx),
     Sync(crate::sync_ui::Sx),
+    Ai(crate::ai_ui::Ax),
     Filament(crate::filament_ui::Fx),
     OpenFilament,
     Printers(crate::printers_ui::Px),
+    Presets(crate::presets_ui::Pm),
+    OpenPresets,
     /// Opens a web link (http or https only) in the browser.
     OpenUrl(String),
     OpenPrinters,
@@ -591,16 +647,24 @@ pub enum Message {
     EventsLagged(u64),
     /// [`CHANGE_WINDOW`] closed: show the model changes gathered in it.
     ChangesSettled,
+    /// How many models of the results (this query) wait to be measured.
+    Unmeasured(crate::search::Query, u64, u64),
+    /// The trailing wait of the debounced unmeasured count is over.
+    UnmeasuredDue,
     SearchChanged(String),
     /// [`crate::search::SEARCH_DEBOUNCE`] passed after the keystroke that
     /// started this query run.
     SearchSettled(u64),
     /// Escape or "Clear search": clears the text and searches at once.
     ClearSearch,
-    Results(Ticket, Result<(Vec<ModelHit>, u64), Arc<CoreError>>),
+    Results(Ticket, Result<Found, Arc<CoreError>>),
+    /// Card facts of one page of the results (see [`crate::search::PAGE`]).
+    Cards(CardPage, Result<Vec<ModelHit>, Arc<CoreError>>),
     SelectScope(Scope),
     /// A sort picked inside a collection (not saved).
     QuerySort(SortOrder),
+    /// Folds or unfolds a folder section of the overview.
+    ToggleSection(SectionKey),
     Org(Org),
     Prints(Pr),
     /// Queue and favourite from cards, keys and the selection bar.
@@ -702,18 +766,30 @@ impl App {
         let config_notice = (!notices.is_empty()).then(|| notices.join(". "));
         let settings = options.settings;
         let crash = options.crash.clone();
+        let ai_file = options
+            .config_dir
+            .as_deref()
+            .map(crate::ai_ui::AiFile::load)
+            .unwrap_or_default();
         let mut search = SearchState::default();
         search.query.sort = settings.sort;
+        search.query.grouping = grouping_for(&settings, &search.query.scope, settings.sort);
         App {
             options,
             engine: None,
             monitor: None,
+            preset_watch: None,
             updates: crate::updates::Updates::default(),
             whats_new: None,
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
+            ai: crate::ai_ui::AiUi {
+                file: ai_file,
+                ..Default::default()
+            },
             filament: crate::filament_ui::FilamentUi::default(),
             printers: crate::printers_ui::PrintersUi::default(),
+            presets: crate::presets_ui::PresetsUi::default(),
             restore: crate::restore_ui::RestoreUi::default(),
             files: crate::files::FilesUi {
                 apps,
@@ -724,9 +800,14 @@ impl App {
             libraries: Vec::new(),
             counts: HashMap::new(),
             scans: HashMap::new(),
+            measuring_left: 0,
+            unmeasured_here: 0,
+            unmeasured_for: None,
+            count_gate: Default::default(),
             first_scans: Default::default(),
             search,
             selected: None,
+            folded: HashSet::new(),
             hovered: None,
             error: None,
             screen: Screen::Library,
@@ -882,7 +963,9 @@ impl App {
 
     /// Grid layout for the current window width.
     pub fn metrics(&self) -> GridMetrics {
-        GridMetrics::for_width(self.window.width - theme::SIDEBAR_WIDTH - 2.0 * GRID_PAD_X)
+        GridMetrics::for_width(
+            self.window.width - theme::SIDEBAR_WIDTH - self.drawer_width() - 2.0 * GRID_PAD_X,
+        )
     }
 
     /// Whether the content area is narrow enough for compact chrome.
@@ -899,9 +982,33 @@ impl App {
         })
     }
 
+    /// Rows of the grid or list: folder sections when the results are
+    /// grouped, plain rows otherwise.
+    pub fn layout(&self) -> Layout {
+        let (columns, stride) = match self.settings.view {
+            ViewMode::Grid => {
+                let m = self.metrics();
+                (m.columns, m.stride())
+            }
+            ViewMode::List => (1, crate::list::ROW_HEIGHT),
+        };
+        if self.search.query.grouping == Grouping::Flat {
+            Layout::flat(self.search.len(), columns, stride)
+        } else {
+            Layout::build(
+                &self.search.sections,
+                &self.folded,
+                columns,
+                SECTION_HEADING,
+                stride,
+                SECTION_GAP,
+            )
+        }
+    }
+
     pub fn selected_index(&self) -> Option<usize> {
         let id = self.selected?;
-        self.search.hits.iter().position(|h| h.id == id)
+        self.search.position(id)
     }
 
     pub fn library(&self, id: LibraryId) -> Option<&Library> {
@@ -914,12 +1021,23 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let before = Seen::of(self);
-        let task = self.handle(message);
+        let mut task = self.handle(message);
+        if before.screen == Screen::Printers && self.screen != Screen::Printers {
+            task = Task::batch([task, self.leave_printers()]);
+        }
         Seen::of(self).cue_changes(&before, &mut self.motion);
+        // Back on the library with the drawer: the queue may have changed
+        // while another screen showed.
+        let drawer = if self.drawer_shown() && before.screen != Screen::Library {
+            self.load_board()
+        } else {
+            Task::none()
+        };
         self.request_thumbnails();
         let viewer = self.sync_viewer();
         let photos = self.request_photos();
-        Task::batch([task, viewer, photos])
+        let cards = self.request_cards();
+        Task::batch([task, viewer, photos, cards, drawer])
     }
 
     /// Loads the selected part into the 3D preview, or closes the preview
@@ -961,26 +1079,66 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Screen::Settings | Screen::Filament | Screen::Printers => Vec::new(),
+            Screen::Settings | Screen::Filament | Screen::Printers | Screen::Presets => Vec::new(),
             Screen::Queue => self.queue_thumbnails(),
             Screen::Library => {
-                let hits = &self.search.hits;
-                let vp = self.grid_viewport();
-                let range = match self.settings.view {
-                    ViewMode::Grid => {
-                        let m = self.metrics();
-                        let rows = m.visible_rows(vp.offset - GRID_PAD_Y, vp.height, hits.len());
-                        grid::item_range(rows, m.columns, hits.len())
-                    }
-                    ViewMode::List => crate::list::visible_rows(vp.offset, vp.height, hits.len()),
-                };
-                hits.get(range)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|h| ThumbTarget::Model(h.id))
-                    .collect()
+                let mut out: Vec<ThumbTarget> = self
+                    .visible_items()
+                    .filter_map(|i| self.search.id(i))
+                    .map(ThumbTarget::Model)
+                    .collect();
+                if self.drawer_shown() {
+                    out.extend(self.drawer_thumbnails());
+                }
+                out
             }
         }
+    }
+
+    /// Indexes of the results the grid or list shows now, in order.
+    fn visible_items(&self) -> std::vec::IntoIter<usize> {
+        let vp = self.grid_viewport();
+        let pad = match self.settings.view {
+            ViewMode::Grid => GRID_PAD_Y,
+            ViewMode::List => 0.0,
+        };
+        let layout = self.layout();
+        layout
+            .items(layout.visible(vp.offset - pad, vp.height))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// Starts reading the cards of results on screen (and a page each
+    /// side) that weren't read for the current results yet.
+    fn request_cards(&mut self) -> Task<Message> {
+        if self.screen != Screen::Library {
+            return Task::none();
+        }
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let mut items = self.visible_items();
+        let Some(first) = items.next() else {
+            return Task::none();
+        };
+        let last = items.last().unwrap_or(first);
+        let pages = self.search.want(first..last + 1);
+        let scope = filters::fits_scope(&self.search.query.filter);
+        Task::batch(pages.into_iter().map(|page| {
+            let engine = engine.clone();
+            let scope = scope.clone();
+            Task::perform(
+                async move {
+                    let r = engine
+                        .hits_for(&page.ids, scope.as_deref())
+                        .await
+                        .map_err(Arc::new);
+                    (page, r)
+                },
+                |(page, r)| Message::Cards(page, r),
+            )
+        }))
     }
 
     /// Tells the engine what is on screen without a thumbnail, when that
@@ -1005,11 +1163,22 @@ impl App {
                         Message::MonitorStarted,
                     )
                 };
+                let preset_watch = {
+                    let engine = engine.clone();
+                    Task::perform(
+                        async move { Arc::new(engine.start_preset_watch()) },
+                        Message::PresetWatchStarted,
+                    )
+                };
+                engine.set_presets_enabled(self.settings.presets_enabled);
+                // The engine starts with measuring off.
+                engine.set_background_measuring(self.settings.measure_in_background);
                 self.engine = Some(engine);
                 self.boot = Boot::Ready;
                 let ticket = self.search.refresh();
                 Task::batch([
                     monitor,
+                    preset_watch,
                     self.load_libraries(),
                     self.run_search(ticket),
                     self.apply_cache_limit(),
@@ -1021,6 +1190,14 @@ impl App {
                     self.load_filament(),
                     // The sidebar shows how many jobs are due.
                     self.load_printers_page(),
+                    // The sidebar dot shows open preset alerts.
+                    self.load_presets_page(),
+                    // The drawer, when it was left open.
+                    if self.drawer_shown() {
+                        self.load_board()
+                    } else {
+                        Task::none()
+                    },
                 ])
             }
             Message::Prints(Pr::OpenLog) if self.screen == Screen::Queue => {
@@ -1040,14 +1217,21 @@ impl App {
             Message::WhatsNew(w) => self.on_whats_new(w),
             Message::Backup(b) => self.on_backup(b),
             Message::Sync(m) => self.on_sync(m),
+            Message::Ai(m) => self.on_ai(m),
             Message::Filament(m) => self.on_filament(m),
             Message::OpenFilament => self.open_filament(),
             Message::Printers(m) => self.on_printers(m),
             Message::OpenPrinters => self.open_printers(),
+            Message::Presets(m) => self.on_presets(m),
+            Message::OpenPresets => self.open_presets(),
             Message::OpenQueue => self.open_queue(),
             Message::Restore(r) => self.on_restore(r),
             Message::MonitorStarted(monitor) => {
                 self.monitor = Some(monitor);
+                Task::none()
+            }
+            Message::PresetWatchStarted(watch) => {
+                self.preset_watch = Some(watch);
                 Task::none()
             }
             Message::Booted(Err(e)) => {
@@ -1101,12 +1285,18 @@ impl App {
             }
             // A newer query started: drop these before any other work.
             Message::Results(ticket, _) if !self.search.is_current(&ticket) => Task::none(),
-            Message::Libraries(Err(e)) | Message::Results(_, Err(e)) => {
-                // A quick add's toast waited for these results.
-                self.queue.forget_pending();
+            // The library list says nothing about a queued model's place:
+            // a quick add's toast keeps waiting for the results.
+            Message::Libraries(Err(e)) => {
+                self.show_error(&e);
+                Task::none()
+            }
+            Message::Results(_, Err(e)) => {
                 self.show_error(&e);
                 self.search.loading = false;
-                Task::none()
+                // A quick add's toast waited for these results: the add
+                // happened, so it shows without the place.
+                self.queue_toast_without_place()
             }
             Message::Engine(event) => self.on_engine_event(event),
             Message::EventsLagged(n) => {
@@ -1121,10 +1311,34 @@ impl App {
                 self.arm_changes()
             }
             Message::ChangesSettled => self.refresh_changes(),
-            Message::QuerySort(sort) => match self.search.update(|q| q.sort = sort) {
-                Some(ticket) => self.run_search(ticket),
-                None => Task::none(),
-            },
+            Message::QuerySort(sort) => {
+                let grouping = grouping_for(&self.settings, &self.search.query.scope, sort);
+                match self.search.update(|q| {
+                    q.sort = sort;
+                    q.grouping = grouping;
+                }) {
+                    Some(ticket) => self.run_search(ticket),
+                    None => Task::none(),
+                }
+            }
+            Message::ToggleSection(key) => {
+                let folding = !self.folded.contains(&key);
+                self.motion
+                    .section_toggled(key.clone(), folding, std::time::Instant::now());
+                if !self.folded.remove(&key) {
+                    let selected_there = self.selected_index().is_some_and(|i| {
+                        self.search
+                            .sections
+                            .iter()
+                            .any(|s| s.key == key && (s.start..s.start + s.len).contains(&i))
+                    });
+                    if selected_there {
+                        self.set_selected(None);
+                    }
+                    self.folded.insert(key);
+                }
+                Task::none()
+            }
             Message::Org(msg) => self.handle_org(msg),
             Message::Prints(msg) => self.handle_prints(msg),
             Message::Queue(msg) => self.on_queue(msg),
@@ -1150,21 +1364,60 @@ impl App {
                 Some(ticket) => self.run_search(ticket),
                 None => Task::none(),
             },
-            Message::Results(ticket, Ok((hits, total))) => {
+            Message::Results(ticket, Ok(found)) => {
                 if !self.search.loaded {
                     tracing::info!(
                         ms = self.started.elapsed().as_millis(),
-                        models = total,
+                        models = found.refs.refs.len(),
                         "library browsable"
                     );
                 }
-                if self.search.accept(&ticket, hits, total) {
+                if self.search.accept(&ticket, found) {
                     if self.selected_index().is_none() {
                         self.selected = None;
                     }
                     self.sync_picked();
-                    return self.queue_results();
+                    let counted = if self.unmeasured_for.as_ref() == Some(&self.search.query) {
+                        // Same query again: the debounced count.
+                        let plan = self.count_gate.request(std::time::Instant::now());
+                        self.plan_count(plan)
+                    } else {
+                        self.load_unmeasured()
+                    };
+                    return Task::batch([self.queue_results(), counted]);
                 }
+                Task::none()
+            }
+            Message::Unmeasured(query, generation, n) => {
+                if !self.count_gate.is_current(generation) || query != self.search.query {
+                    return Task::none();
+                }
+                let changed = self.unmeasured_for.as_ref() == Some(&query)
+                    && n != self.unmeasured_here
+                    && !query.filter.fits_on.is_empty();
+                self.unmeasured_here = n;
+                self.unmeasured_for = Some(query);
+                if changed {
+                    // Newly measured models may fit now: read the results
+                    // again (at most as often as the count runs).
+                    let ticket = self.search.refresh();
+                    return self.run_search(ticket);
+                }
+                Task::none()
+            }
+            Message::UnmeasuredDue => {
+                self.count_gate.due();
+                self.load_unmeasured()
+            }
+            Message::Cards(page, Ok(cards)) => {
+                self.search.accept_cards(page.generation, page.page, cards);
+                Task::none()
+            }
+            Message::Cards(page, Err(e)) => {
+                // Placeholders stay; the page is read again when next on
+                // screen.
+                tracing::warn!(error = %e, page = page.page, "reading cards failed");
+                self.search.cards_failed(page.generation, page.page);
                 Task::none()
             }
             Message::SelectScope(scope) => {
@@ -1263,6 +1516,8 @@ impl App {
                 self.motion.pressed(id, std::time::Instant::now());
                 self.click_select(id);
                 self.set_selected(Some(id));
+                // With the drawer open, the press may become a drag.
+                self.card_pressed(id);
                 Task::none()
             }
             Message::Hover(id) => {
@@ -1276,6 +1531,24 @@ impl App {
                 Task::none()
             }
             Message::Nav(mv) if self.screen == Screen::Queue => self.board_nav(mv),
+            Message::Nav(mv) if self.screen == Screen::Presets => {
+                let step = match mv {
+                    Move::Up | Move::Left => -1,
+                    Move::Down | Move::Right => 1,
+                    Move::Home => isize::MIN / 2,
+                    Move::End => isize::MAX / 2,
+                };
+                match self.presets.step(step) {
+                    Some(id) => self.on_presets(crate::presets_ui::Pm::Select(id)),
+                    None => Task::none(),
+                }
+            }
+            Message::OpenSelected if self.screen == Screen::Presets => {
+                match self.presets.open.or_else(|| self.presets.step(0)) {
+                    Some(id) => self.on_presets(crate::presets_ui::Pm::Select(id)),
+                    None => Task::none(),
+                }
+            }
             Message::Nav(_)
                 if matches!(
                     self.screen,
@@ -1315,6 +1588,7 @@ impl App {
             Message::Escape
                 if self.files.dialog.is_some()
                     || self.files.open_menu
+                    || self.files.sliced_menu.is_some()
                     || self.files.material_menu
                     || self.files.tag_menu
                     || self.files.collection_menu =>
@@ -1344,8 +1618,11 @@ impl App {
                 if self.screen == Screen::Printers
                     && (self.printers.panel.is_some() || self.printers.open.is_some()) =>
             {
-                if self.printers.panel.take().is_none() {
-                    self.printers.open = None;
+                match &mut self.printers.panel {
+                    // The Model menu closes before the form.
+                    Some(crate::printers_ui::Panel::Add(f)) if f.menu => f.close_menu(),
+                    Some(_) => self.printers.panel = None,
+                    None => self.printers.open = None,
                 }
                 Task::none()
             }
@@ -1366,11 +1643,15 @@ impl App {
                 self.queue.board.drag = None;
                 Task::none()
             }
+            Message::Escape if self.screen == Screen::Presets && self.presets.open.is_some() => {
+                self.on_presets(crate::presets_ui::Pm::Close)
+            }
             Message::Escape if self.screen != Screen::Library => self.update(Message::Back),
             Message::Escape if self.filter_menu => {
                 self.filter_menu = false;
                 Task::none()
             }
+            Message::Escape if self.cancel_card_drag() => Task::none(),
             Message::Escape => {
                 if self.search.query.text.is_empty() {
                     self.set_selected(None);
@@ -1401,6 +1682,12 @@ impl App {
                     SettingsSection::Storage => self.measure_cache(),
                     SettingsSection::Backup => self.load_backup(),
                     SettingsSection::Sync => self.load_sync(),
+                    SettingsSection::Ai => self.load_ai(),
+                    SettingsSection::Presets => {
+                        self.presets.pending_folder = None;
+                        self.presets.settings_error = None;
+                        self.on_presets(crate::presets_ui::Pm::LoadSettings)
+                    }
                     _ => Task::none(),
                 }
             }
@@ -1541,7 +1828,8 @@ impl App {
             }
             Message::ClearChips => {
                 self.chips.clear();
-                match self.search.update(|q| q.filter = filters::to_filter(&[])) {
+                let filter = filters::to_filter(&[], &[]);
+                match self.search.update(|q| q.filter = filter) {
                     Some(ticket) => self.run_search(ticket),
                     None => Task::none(),
                 }
@@ -1551,7 +1839,7 @@ impl App {
                 if self.chips.contains(&chip) {
                     self.motion.chip_added(chip, std::time::Instant::now());
                 }
-                let filter = filters::to_filter(&self.chips);
+                let filter = filters::to_filter(&self.chips, &self.fit_printers());
                 match self.search.update(|q| q.filter = filter) {
                     Some(ticket) => self.run_search(ticket),
                     None => Task::none(),
@@ -1700,15 +1988,44 @@ impl App {
                 let mut old = self.settings;
                 self.fade_palette(|app| old = std::mem::replace(&mut app.settings, settings));
                 self.motion.reduce = settings.reduce_motion;
+                if old.presets_enabled != settings.presets_enabled
+                    && let Some(engine) = &self.engine
+                {
+                    engine.set_presets_enabled(settings.presets_enabled);
+                }
+                if old.measure_in_background != settings.measure_in_background
+                    && let Some(engine) = &self.engine
+                {
+                    engine.set_background_measuring(settings.measure_in_background);
+                    if !settings.measure_in_background {
+                        self.measuring_left = 0;
+                    }
+                }
                 if old.view != settings.view {
                     // The other layout starts at the top.
                     self.viewport = None;
                 }
-                let search = if old.sort == settings.sort {
+                let search = if old.sort == settings.sort
+                    && old.group_by_folder == settings.group_by_folder
+                {
                     Task::none()
                 } else {
-                    match self.search.update(|q| q.sort = settings.sort) {
-                        Some(ticket) => self.run_search(ticket),
+                    let grouping =
+                        grouping_for(&settings, &self.search.query.scope, self.search.query.sort);
+                    let in_collection_order = self.search.query.sort == SortOrder::Collection;
+                    match self.search.update(|q| {
+                        if !in_collection_order {
+                            q.sort = settings.sort;
+                        }
+                        q.grouping = grouping;
+                    }) {
+                        Some(ticket) => {
+                            // A new order or sections: start at the top.
+                            self.viewport =
+                                self.viewport.map(|v| GridViewport { offset: 0.0, ..v });
+                            let scroll = operation::snap_to(grid_id(), RelativeOffset::START);
+                            Task::batch([self.run_search(ticket), scroll])
+                        }
                         None => Task::none(),
                     }
                 };
@@ -1724,10 +2041,38 @@ impl App {
                 };
                 Task::batch([search, cache, title_bar, self.save_settings()])
             }
-            Message::Viewer(msg) => self
-                .viewer
-                .update(self.engine.as_ref(), msg)
-                .map(Message::Viewer),
+            Message::Viewer(msg) => {
+                // The GPU viewer glides: a model that just loaded turns into
+                // place, Reset swings back. The CPU picture (no GPU) would
+                // have to render every step, so it doesn't.
+                let now = std::time::Instant::now();
+                let before = self.viewer.view;
+                let was_ready = matches!(self.viewer.load, viewer::Load::Ready(_));
+                let kind = match &msg {
+                    viewer::Msg::Reset => Some(true),
+                    viewer::Msg::Orbit(..) | viewer::Msg::Pan(..) | viewer::Msg::Zoom(_) => {
+                        Some(false)
+                    }
+                    _ => None,
+                };
+                let task = self
+                    .viewer
+                    .update(self.engine.as_ref(), msg)
+                    .map(Message::Viewer);
+                // A first load, not the full-detail swap of the same part.
+                let ready = matches!(
+                    &self.viewer.load,
+                    viewer::Load::Ready(l) if l.detail == printdex_core::Detail::Preview
+                );
+                if self.viewer.software || kind == Some(false) {
+                    self.motion.camera_stop();
+                } else if kind == Some(true) {
+                    self.motion.camera_glide(before, now);
+                } else if ready && !was_ready && !self.viewer.touched {
+                    self.motion.camera_settle(self.viewer.view, now);
+                }
+                task
+            }
             Message::SettingsSaved(Ok(())) => Task::none(),
             Message::SettingsSaved(Err(e)) => {
                 tracing::warn!(error = %e, "could not save settings");
@@ -1823,7 +2168,7 @@ impl App {
         let ticket = self.search.refresh();
         let mut targets: Vec<ThumbTarget> = ids.iter().map(|&id| ThumbTarget::Model(id)).collect();
         if everything {
-            targets.extend(self.search.hits.iter().map(|h| ThumbTarget::Model(h.id)));
+            self.thumbs.refresh_all();
         }
         let mut tasks = vec![self.run_search(ticket), self.load_lists()];
         let open = self.model.as_ref().map(ModelView::id);
@@ -1926,6 +2271,53 @@ impl App {
         )
     }
 
+    /// The printers that count for fit (kept on the Printers page).
+    pub fn fit_printers(&self) -> Vec<printdex_core::maintenance::Printer> {
+        self.printers
+            .page
+            .printers
+            .iter()
+            .map(|v| v.printer.clone())
+            .collect()
+    }
+
+    /// With a "Fits on" chip, counts the models of the results that still
+    /// wait to be measured; without one there is nothing to count.
+    fn load_unmeasured(&mut self) -> Task<Message> {
+        let query = self.search.query.clone();
+        if query.filter.fits_on.is_empty() {
+            self.unmeasured_here = 0;
+            self.unmeasured_for = None;
+            return Task::none();
+        }
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let generation = self.count_gate.start(std::time::Instant::now());
+        Task::perform(
+            async move {
+                let n = engine
+                    .unmeasured_in(&query.scope, &query.text, &query.filter)
+                    .await
+                    .unwrap_or(0);
+                (query, n)
+            },
+            move |(query, n)| Message::Unmeasured(query, generation, n),
+        )
+    }
+
+    /// Acts on a [`crate::filters::CountPlan`].
+    fn plan_count(&mut self, plan: crate::filters::CountPlan) -> Task<Message> {
+        use crate::filters::CountPlan;
+        match plan {
+            CountPlan::Skip | CountPlan::Queued => Task::none(),
+            CountPlan::Now => self.load_unmeasured(),
+            CountPlan::Later(wait) => {
+                Task::perform(tokio::time::sleep(wait), |()| Message::UnmeasuredDue)
+            }
+        }
+    }
+
     fn on_engine_event(&mut self, event: EngineEvent) -> Task<Message> {
         match event {
             EngineEvent::LibraryAdded(_) => Task::none(),
@@ -1954,12 +2346,30 @@ impl App {
                 if self.skips_open == Some(id) {
                     self.skips_open = None;
                 }
-                let selected_there = self.selected_index().and_then(|i| self.search.hits.get(i));
-                if selected_there.is_some_and(|h| h.library_id == id) {
+                let selected_there = self
+                    .selected_index()
+                    .and_then(|i| self.search.refs().get(i));
+                if selected_there.is_some_and(|r| r.library_id == id) {
                     self.set_selected(None);
                 }
                 let ticket = self.search.refresh();
                 Task::batch([self.load_libraries(), self.run_search(ticket)])
+            }
+            EngineEvent::Measured { models, left } => {
+                self.measuring_left = if self.settings.measure_in_background {
+                    left
+                } else {
+                    0
+                };
+                // Their sizes are new: cards on screen are read again.
+                self.search.drop_cards(&models);
+                self.ai.forget_checks(&models);
+                let plan = self.count_gate.on_measured(
+                    std::time::Instant::now(),
+                    models.is_empty(),
+                    !self.search.query.filter.fits_on.is_empty(),
+                );
+                Task::batch([self.request_cards(), self.plan_count(plan)])
             }
             EngineEvent::ScanStarted { library } => {
                 self.scans.insert(library, scan_starting());
@@ -1971,11 +2381,35 @@ impl App {
                 done,
                 total,
             } => {
-                self.scans.insert(library, ScanState { phase, done, total });
+                // The bar glides between progress reports instead of
+                // jumping in steps.
+                let ratio = |s: &ScanState| {
+                    if s.total == 0 {
+                        0.0
+                    } else {
+                        s.done as f64 / s.total as f64
+                    }
+                };
+                let new = ScanState { phase, done, total };
+                if let Some(old) = self.scans.get(&library)
+                    && old.total == total
+                    && ratio(old) < ratio(&new)
+                {
+                    self.motion.value_changed(
+                        crate::motion::value_key("scan", library),
+                        ratio(old),
+                        std::time::Instant::now(),
+                    );
+                }
+                self.scans.insert(library, new);
                 Task::none()
             }
             EngineEvent::ScanFinished { library, summary } => {
                 self.scans.remove(&library);
+                if summary.fingerprinted > 0 {
+                    // Files changed: Model check findings may be stale.
+                    self.ai.checks.clear();
+                }
                 if summary.fingerprinted > 0 {
                     // New or changed files: their thumbnails are new.
                     self.thumbs.clear();
@@ -2034,7 +2468,7 @@ impl App {
                 }
                 let ticket = self.search.refresh();
                 // Its entry went with it.
-                let board = if self.screen == Screen::Queue {
+                let board = if self.screen == Screen::Queue || self.drawer_shown() {
                     self.load_board()
                 } else {
                     Task::none()
@@ -2054,12 +2488,15 @@ impl App {
             EngineEvent::PrintersChanged => {
                 Task::batch([self.load_printers_page(), self.check_newly_due()])
             }
+            EngineEvent::PresetsChanged => self.presets_changed(),
+            EngineEvent::PresetAlert(a) => self.on_presets(crate::presets_ui::Pm::Alerted(a)),
             // Badges, stars and the Favourites count follow the queue.
             EngineEvent::QueueChanged => {
                 let ticket = self.search.refresh();
                 let page = match self.screen {
                     Screen::Model(id) => self.load_page_entry(id),
                     Screen::Queue => self.load_board(),
+                    Screen::Library if self.drawer_shown() => self.load_board(),
                     _ => Task::none(),
                 };
                 Task::batch([
@@ -2145,9 +2582,11 @@ impl App {
         } else {
             self.settings.sort
         };
+        let grouping = grouping_for(&self.settings, &scope, sort);
         match self.search.update(|q| {
             q.scope = scope;
             q.sort = sort;
+            q.grouping = grouping;
         }) {
             Some(ticket) => Task::batch([self.run_search(ticket), scroll]),
             None => Task::none(),
@@ -2155,39 +2594,26 @@ impl App {
     }
 
     fn navigate(&mut self, mv: Move) -> Task<Message> {
-        let metrics = self.metrics();
-        let len = self.search.hits.len();
-        let columns = match self.settings.view {
-            ViewMode::Grid => metrics.columns,
-            ViewMode::List => 1,
-        };
-        let Some(index) = nav::step(self.selected_index(), mv, columns, len) else {
+        let layout = self.layout();
+        let Some(index) = nav::step_in(&layout, self.selected_index(), mv) else {
             return Task::none();
         };
-        let Some(hit) = self.search.hits.get(index) else {
+        let Some(id) = self.search.id(index) else {
             return Task::none();
         };
-        self.set_selected(Some(hit.id));
-        if self.settings.view == ViewMode::List {
-            let vp = self.grid_viewport();
-            return match crate::list::scroll_target(index, vp.offset, vp.height) {
-                Some(y) => operation::scroll_to(grid_id(), AbsoluteOffset { x: 0.0, y }),
-                None => Task::none(),
-            };
-        }
-        let row = index / metrics.columns.max(1);
+        self.set_selected(Some(id));
+        let Some(row) = layout.row_of_item(index) else {
+            return Task::none();
+        };
+        let (pad, row_height) = match self.settings.view {
+            ViewMode::Grid => (GRID_PAD_Y, self.metrics().row_height),
+            ViewMode::List => (0.0, crate::list::ROW_HEIGHT),
+        };
         let vp = self.grid_viewport();
-        // Rows start below the grid's top padding: row coordinates are
-        // content coordinates minus GRID_PAD_Y.
-        match metrics.scroll_target(row, vp.offset - GRID_PAD_Y, vp.height) {
-            Some(target) => {
-                let y = if row == 0 {
-                    0.0
-                } else {
-                    (target + GRID_PAD_Y).max(0.0)
-                };
-                operation::scroll_to(grid_id(), AbsoluteOffset { x: 0.0, y })
-            }
+        let target =
+            crate::sections::scroll_target(&layout, row, pad, row_height, vp.offset, vp.height);
+        match target {
+            Some(y) => operation::scroll_to(grid_id(), AbsoluteOffset { x: 0.0, y }),
             None => Task::none(),
         }
     }
@@ -2350,19 +2776,35 @@ impl App {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
+        // The first page, and the pages on screen now: a refresh keeps its
+        // place, so its cards show without a blank frame.
+        let mut wanted = vec![0];
+        if self.screen == Screen::Library {
+            let items: Vec<usize> = self.visible_items().collect();
+            if let (Some(&a), Some(&b)) = (items.first(), items.last()) {
+                wanted.extend(crate::search::pages_of(a..b + 1));
+            }
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
         Task::perform(
             async move {
                 let result = async {
                     let q = &ticket.query;
-                    let hits = engine
-                        .search_in(&q.scope, &q.text, &q.filter, q.sort, SEARCH_LIMIT)
+                    let refs = engine
+                        .search_refs(&q.scope, &q.text, &q.filter, q.sort, q.grouping)
                         .await?;
-                    let total = if hits.len() < SEARCH_LIMIT as usize {
-                        hits.len() as u64
-                    } else {
-                        engine.count(&q.scope, &q.text, &q.filter).await?
-                    };
-                    Ok::<_, CoreError>((hits, total))
+                    let last = refs.refs.len().div_ceil(PAGE);
+                    let pages: Vec<usize> = wanted.into_iter().filter(|&p| p < last).collect();
+                    let ids: Vec<ModelId> = pages
+                        .iter()
+                        .flat_map(|&p| refs.refs.iter().skip(p * PAGE).take(PAGE))
+                        .map(|r| r.id)
+                        .collect();
+                    let cards = engine
+                        .hits_for(&ids, filters::fits_scope(&q.filter).as_deref())
+                        .await?;
+                    Ok::<_, CoreError>(Found { refs, pages, cards })
                 }
                 .await;
                 (ticket, result.map_err(Arc::new))
@@ -2407,6 +2849,21 @@ impl App {
                     .map(|(token, p)| crate::queue_ui::PageMsg::DragPointer(token, p).into()),
             );
         }
+        // A card pressed with the drawer open: follow the pointer.
+        if let Some(c) = &self.queue.drawer.card {
+            subs.push(
+                event::listen_with(crate::drawer::card_event)
+                    .with(c.token)
+                    .map(|(token, p)| crate::drawer::DrawerMsg::Card(token, p).into()),
+            );
+        }
+        // Restore waits for the slicer to close: check while the page shows.
+        if self.screen == Screen::Presets {
+            subs.push(
+                iced::time::every(crate::presets_ui::RUNNING_POLL)
+                    .map(|_| Message::Presets(crate::presets_ui::Pm::Tick)),
+            );
+        }
         if let Some(engine) = &self.engine {
             subs.push(Subscription::run_with(
                 EngineSub(engine.clone()),
@@ -2419,7 +2876,7 @@ impl App {
 
 /// `path`, or its closest ancestor that still exists (a missing model's
 /// folder is gone; its parent usually is not).
-fn nearest_existing(path: &std::path::Path) -> PathBuf {
+pub(crate) fn nearest_existing(path: &std::path::Path) -> PathBuf {
     let mut p = path.to_path_buf();
     while !p.exists() && p.pop() {}
     p
@@ -2627,7 +3084,9 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
                     Some(Message::Prints(Pr::Outcome(o)))
                 }
                 // F is Failed while the form is open, else favourite
-                // (`App::route_key` decides); Q queues, Shift+Q asks how.
+                // (`App::route_key` decides; Shift+F too, so the bulk star
+                // works with Shift still held from picking); Q queues,
+                // Shift+Q asks how.
                 keyboard::Key::Character(c @ ("f" | "q"))
                     if free && !modifiers.command() && !modifiers.alt() =>
                 {
@@ -2696,6 +3155,7 @@ fn event_stream(rx: tokio::sync::broadcast::Receiver<EngineEvent>) -> impl Strea
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sections::LayoutRow;
 
     fn summary(added: u64, moved: u64, missing: u64, ms: u64) -> ScanSummary {
         ScanSummary {
@@ -2901,6 +3361,86 @@ pub(crate) mod tests {
         App::new(Options::in_memory(PathBuf::from("/nonexistent")))
     }
 
+    #[test]
+    fn overview_groups_by_folder_by_default() {
+        let a = app();
+        assert_eq!(a.search.query.grouping, Grouping::Folder);
+    }
+
+    #[test]
+    fn collection_order_stays_flat() {
+        let mut a = app();
+        let _ = a.update(Message::SelectScope(Scope::Collection(CollectionId::new())));
+        assert_eq!(a.search.query.sort, SortOrder::Collection);
+        assert_eq!(a.search.query.grouping, Grouping::Flat);
+        let _ = a.update(Message::QuerySort(SortOrder::Name));
+        assert_eq!(a.search.query.grouping, Grouping::Folder);
+        let _ = a.update(Message::SelectScope(Scope::All));
+        assert_eq!(a.search.query.grouping, Grouping::Folder);
+    }
+
+    #[test]
+    fn switching_grouping_off_runs_a_flat_search() {
+        let mut a = app();
+        let settings = Settings {
+            group_by_folder: false,
+            ..a.settings
+        };
+        let _ = a.update(Message::SettingsChanged(settings));
+        assert_eq!(a.search.query.grouping, Grouping::Flat);
+        assert!(
+            a.layout()
+                .rows()
+                .iter()
+                .all(|r| !matches!(r, LayoutRow::Heading(_)))
+        );
+    }
+
+    fn hit_at(lib: LibraryId, rel_path: &str) -> ModelHit {
+        let mut h = hit(rel_path);
+        h.library_id = lib;
+        h
+    }
+
+    #[test]
+    fn results_split_into_sections() {
+        let mut a = app();
+        let l = LibraryId::new();
+        let hits = vec![
+            hit_at(l, "Vase"),
+            hit_at(l, "A/x"),
+            hit_at(l, "A/y"),
+            hit_at(l, "B/z"),
+        ];
+        deliver(&mut a, hits);
+        let paths: Vec<_> = a
+            .search
+            .sections
+            .iter()
+            .map(|s| s.key.path.as_str())
+            .collect();
+        assert_eq!(paths, ["", "A", "B"]);
+        assert!(matches!(a.layout().rows()[0], LayoutRow::Heading(0)));
+    }
+
+    #[test]
+    fn folding_the_selected_models_section_clears_the_selection() {
+        let mut a = app();
+        let l = LibraryId::new();
+        let hits = vec![hit_at(l, "A/x"), hit_at(l, "B/y")];
+        let (x, y) = (hits[0].id, hits[1].id);
+        deliver(&mut a, hits);
+        a.selected = Some(x);
+        let a_key = a.search.sections[0].key.clone();
+        let _ = a.update(Message::ToggleSection(a_key.clone()));
+        assert!(a.folded.contains(&a_key));
+        assert_eq!(a.selected, None);
+        let _ = a.update(Message::Nav(Move::Down));
+        assert_eq!(a.selected, Some(y), "the folded section is skipped");
+        let _ = a.update(Message::ToggleSection(a_key.clone()));
+        assert!(!a.folded.contains(&a_key));
+    }
+
     pub(crate) fn hit(name: &str) -> ModelHit {
         ModelHit {
             id: ModelId::new(),
@@ -2918,14 +3458,16 @@ pub(crate) mod tests {
             last_print: None,
             favourite: false,
             queue_place: None,
+            fit: printdex_core::FitState::Unknown,
+            fit_largest: None,
         }
     }
 
     /// Delivers `hits` as the results of a fresh run of the current query.
     pub(crate) fn deliver(app: &mut App, hits: Vec<ModelHit>) {
         let ticket = app.search.refresh();
-        let total = hits.len() as u64;
-        let _ = app.update(Message::Results(ticket, Ok((hits, total))));
+        let found = Found::of(hits, &ticket.query);
+        let _ = app.update(Message::Results(ticket, Ok(found)));
     }
 
     fn four(a: &mut App) -> Vec<ModelId> {
@@ -2942,6 +3484,111 @@ pub(crate) mod tests {
 
     fn with_mods(a: &mut App, m: keyboard::Modifiers) {
         let _ = a.update(Message::Files(crate::files::Fx::Modifiers(m)));
+    }
+
+    /// Sections A (2), B (2), C (1) of one library, B folded.
+    fn folded_middle(a: &mut App) -> Vec<ModelId> {
+        let l = LibraryId::new();
+        let hits: Vec<_> = ["A/1", "A/2", "B/3", "B/4", "C/5"]
+            .iter()
+            .map(|p| hit_at(l, p))
+            .collect();
+        let ids = hits.iter().map(|h| h.id).collect();
+        deliver(a, hits);
+        let b = a.search.sections[1].key.clone();
+        let _ = a.update(Message::ToggleSection(b));
+        ids
+    }
+
+    #[test]
+    fn shift_click_skips_folded_sections() {
+        let mut a = app();
+        let ids = folded_middle(&mut a);
+        let _ = a.update(Message::Select(ids[0]));
+        with_mods(&mut a, keyboard::Modifiers::SHIFT);
+        let _ = a.update(Message::Select(ids[4]));
+        assert_eq!(picked(&a), [ids[0], ids[1], ids[4]]);
+    }
+
+    #[test]
+    fn thumbnails_follow_the_sectioned_layout() {
+        let mut a = app();
+        let ids = folded_middle(&mut a);
+        let shown: Vec<_> = a.visible_thumbnails();
+        for (i, id) in ids.iter().enumerate() {
+            let wanted = i != 2 && i != 3;
+            assert_eq!(
+                shown.contains(&ThumbTarget::Model(*id)),
+                wanted,
+                "model {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_settings_change_that_runs_no_search_keeps_the_viewport() {
+        let mut a = app();
+        let _ = a.update(Message::SelectScope(Scope::Collection(CollectionId::new())));
+        deliver(&mut a, vec![hit("m")]);
+        a.viewport = Some(GridViewport {
+            offset: 500.0,
+            height: 600.0,
+        });
+        let settings = Settings {
+            sort: SortOrder::RecentlyAdded,
+            ..a.settings
+        };
+        let _ = a.update(Message::SettingsChanged(settings));
+        assert_eq!(a.viewport.map(|v| v.offset), Some(500.0));
+    }
+
+    /// Results of `n` models in library `lib` whose cards weren't read.
+    fn deliver_bare(a: &mut App, lib: LibraryId, n: usize) -> Vec<ModelId> {
+        let ticket = a.search.refresh();
+        let refs: Vec<printdex_core::ModelRef> = (0..n)
+            .map(|_| printdex_core::ModelRef {
+                id: ModelId::new(),
+                library_id: lib,
+            })
+            .collect();
+        let ids = refs.iter().map(|r| r.id).collect();
+        let found = Found {
+            refs: printdex_core::SearchRefs {
+                refs,
+                sections: Vec::new(),
+            },
+            ..Found::default()
+        };
+        let _ = a.update(Message::Results(ticket, Ok(found)));
+        ids
+    }
+
+    #[test]
+    fn select_all_picks_every_match_not_only_read_cards() {
+        let mut a = app();
+        let mut lib = library("Big");
+        lib.read_only = true;
+        a.libraries.push(lib.clone());
+        let ids = deliver_bare(&mut a, lib.id, 12_000);
+        assert_eq!(a.search.len(), 12_000);
+        assert!(a.search.card(11_999).is_none());
+        let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
+        assert_eq!(a.files.picked.len(), 12_000);
+        assert_eq!(a.action_targets().last(), Some(&ids[11_999]));
+        // The library is known from the ids alone.
+        assert!(a.targets_read_only());
+        // Not starred as far as the screen knows: the action stars them.
+        assert!(!a.picked_all_favourite());
+    }
+
+    #[test]
+    fn arrows_move_over_cards_not_read_yet() {
+        let mut a = app();
+        a.search.query.grouping = Grouping::Flat;
+        let ids = deliver_bare(&mut a, LibraryId::new(), 500);
+        a.set_selected(Some(ids[0]));
+        let _ = a.update(Message::Nav(Move::Down));
+        assert!(a.selected_index().is_some_and(|i| i > 0));
     }
 
     #[test]
@@ -3012,8 +3659,31 @@ pub(crate) mod tests {
             kind: printdex_core::OpKind::Rename,
             state: printdex_core::OpState::Done,
             names: vec!["Wall hook".into()],
+            planned: 1,
             undoable: true,
         }
+    }
+
+    #[tokio::test]
+    async fn partial_action_toast_says_what_went_and_offers_undo() {
+        let mut a = app();
+        let op = printdex_core::OpSummary {
+            id: 9,
+            kind: printdex_core::OpKind::Move,
+            state: printdex_core::OpState::Partial,
+            names: vec!["a".into(), "b".into(), "c".into()],
+            planned: 5,
+            undoable: true,
+        };
+        let _ = a.update(Message::Engine(EngineEvent::FileOpDone(op)));
+        let (op, _) = a.files.toast.clone().unwrap();
+        assert_eq!(
+            crate::files::toast_text(&op),
+            "Moved 3 of 5 models before it stopped. The rest stayed where they were."
+        );
+        assert!(op.undoable);
+        let _ = a.update(Message::Files(crate::files::Fx::Undo(9)));
+        assert!(a.files.toast.is_none());
     }
 
     #[tokio::test]
@@ -3321,11 +3991,9 @@ pub(crate) mod tests {
         };
         let _ = a.update(Message::SearchSettled(old.generation));
         let _ = a.update(Message::SearchChanged("dr".into()));
-        let _ = a.update(Message::Results(
-            old.clone(),
-            Ok((vec![hit("Dog"), hit("Dragon")], 2)),
-        ));
-        assert!(a.search.hits.is_empty());
+        let found = Found::of(vec![hit("Dog"), hit("Dragon")], &old.query);
+        let _ = a.update(Message::Results(old.clone(), Ok(found)));
+        assert!(a.search.is_empty());
         assert!(a.search.loading);
         // A stale failure neither shows nor stops the newer query.
         let _ = a.update(Message::Results(
@@ -3352,6 +4020,81 @@ pub(crate) mod tests {
             summary: ScanSummary::default(),
         }));
         assert!(a.scans.is_empty());
+    }
+
+    #[test]
+    fn measured_event_sets_progress_until_zero() {
+        let mut a = app();
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![],
+            left: 40,
+        }));
+        assert_eq!(a.measuring_left, 40);
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![],
+            left: 0,
+        }));
+        assert_eq!(a.measuring_left, 0);
+    }
+
+    #[test]
+    fn measured_event_refreshes_cached_cards() {
+        let mut a = app();
+        let ids = four(&mut a);
+        assert!(a.search.card_of(ids[0]).is_some());
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![ids[0]],
+            left: 3,
+        }));
+        // The old card stays shown (no placeholder flash) while it re-reads.
+        assert!(a.search.card_of(ids[0]).is_some());
+        assert!(a.search.card_of(ids[1]).is_some(), "others stay");
+    }
+
+    #[test]
+    fn measured_events_skip_the_count_unless_a_fits_chip_has_models() {
+        let mut a = app();
+        let ids = four(&mut a);
+        let measured =
+            |models: Vec<ModelId>| Message::Engine(EngineEvent::Measured { models, left: 1 });
+        // No fits chip: nothing counted.
+        let _ = a.update(measured(vec![ids[0]]));
+        assert!(a.count_gate.is_current(0));
+        // A fits chip, but an empty event: still nothing.
+        a.search.query.filter.fits_on = vec![(
+            printdex_core::PrinterId::new(),
+            printdex_core::Volume([250, 210, 220]),
+        )];
+        let _ = a.update(measured(vec![]));
+        assert!(a.count_gate.is_current(0));
+    }
+
+    #[tokio::test]
+    async fn settings_switch_calls_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app();
+        a.engine = Some(printdex_core::Engine::open(dir.path()).await.unwrap());
+        a.measuring_left = 5;
+        let off = Settings {
+            measure_in_background: false,
+            ..a.settings
+        };
+        let _ = a.update(Message::SettingsChanged(off));
+        assert!(!a.settings.measure_in_background);
+        // Switching off drops the progress line at once.
+        assert_eq!(a.measuring_left, 0);
+        // A late event doesn't bring it back while off.
+        let _ = a.update(Message::Engine(EngineEvent::Measured {
+            models: vec![],
+            left: 3,
+        }));
+        assert_eq!(a.measuring_left, 0);
+        let on = Settings {
+            measure_in_background: true,
+            ..a.settings
+        };
+        let _ = a.update(Message::SettingsChanged(on));
+        assert!(a.settings.measure_in_background);
     }
 
     #[tokio::test]
@@ -3484,7 +4227,9 @@ pub(crate) mod tests {
     #[test]
     fn arrows_move_selection_through_the_grid() {
         let mut a = app();
-        let hits: Vec<_> = (0..12).map(|i| hit(&format!("m{i}"))).collect();
+        // One library's loose models: one section.
+        let lib = LibraryId::new();
+        let hits: Vec<_> = (0..12).map(|i| hit_at(lib, &format!("m{i}"))).collect();
         deliver(&mut a, hits.clone());
         assert_eq!(a.metrics().columns, 5);
         let _ = a.update(Message::Nav(Move::Right));
@@ -3860,9 +4605,12 @@ pub(crate) mod tests {
                     dims: None,
                     triangles: None,
                     material: None,
+                    fit: None,
+                    too_big_for: vec![],
                 })
                 .collect(),
             assets: vec![],
+            fit: vec![],
         }
     }
 
@@ -3992,7 +4740,7 @@ pub(crate) mod tests {
         in_ro.library_id = ro.id;
         in_rw.library_id = rw.id;
         a.libraries = vec![ro, rw];
-        a.search.hits = vec![in_ro.clone(), in_rw.clone()];
+        deliver(&mut a, vec![in_ro.clone(), in_rw.clone()]);
         a.selected = Some(in_rw.id);
         assert!(!a.targets_read_only());
         a.selected = Some(in_ro.id);
@@ -4033,7 +4781,7 @@ pub(crate) mod tests {
         assert!(a.offline.contains_key(&lib.id));
         assert!(a.scans.is_empty(), "no scan of an offline library");
         assert_eq!(a.libraries.len(), 1);
-        assert_eq!(a.search.hits, vec![h]);
+        assert_eq!(a.search.cards(), vec![&h]);
         assert_eq!(a.error, None);
     }
 
@@ -4243,7 +4991,9 @@ pub(crate) mod tests {
     #[test]
     fn scroll_requests_visible_models() {
         let mut a = app();
-        let hits: Vec<ModelHit> = (0..300).map(|i| hit(&format!("m{i:03}"))).collect();
+        // One library's loose models: one section.
+        let lib = LibraryId::new();
+        let hits: Vec<ModelHit> = (0..300).map(|i| hit_at(lib, &format!("m{i:03}"))).collect();
         deliver(&mut a, hits.clone());
         let first = ThumbTarget::Model(hits[0].id);
         let last = ThumbTarget::Model(hits[299].id);
@@ -4251,9 +5001,8 @@ pub(crate) mod tests {
         assert_eq!(seen.first(), Some(&first), "reading order");
         assert!(!seen.contains(&last));
         // Scrolled to the end.
-        let m = a.metrics();
         let _ = a.update(Message::Scrolled(GridViewport {
-            offset: m.rows(300) as f32 * m.stride() + 2.0 * GRID_PAD_Y - 600.0,
+            offset: a.layout().height() + 2.0 * GRID_PAD_Y - 600.0,
             height: 600.0,
         }));
         let seen = a.visible_thumbnails();
@@ -4489,11 +5238,11 @@ pub(crate) mod tests {
         );
         assert_eq!(a.libraries[1].change_mode, printdex_core::ChangeMode::Auto);
         assert_eq!(
-            crate::view::settings::change_summary(&a.libraries[0]),
+            crate::view::settings::change_summary(&a.libraries[0], &a.libraries),
             "Network share, checked every 60 minutes"
         );
         assert_eq!(
-            crate::view::settings::change_summary(&a.libraries[1]),
+            crate::view::settings::change_summary(&a.libraries[1], &a.libraries),
             "Local folder, watched for changes"
         );
         let shares = Library {
@@ -4501,7 +5250,7 @@ pub(crate) mod tests {
             ..other
         };
         assert_eq!(
-            crate::view::settings::change_summary(&shares),
+            crate::view::settings::change_summary(&shares, std::slice::from_ref(&shares)),
             "Network share, checked every 15 minutes"
         );
         assert_eq!(
@@ -4937,6 +5686,177 @@ pub(crate) mod tests {
             "{:?}",
             f.error
         );
+    }
+
+    fn lib_source(name: &str, mtime_ms: i64) -> printdex_core::SlicedSource {
+        printdex_core::SlicedSource {
+            path: printdex_core::SourcePath::Library(LibraryId::new(), format!("bins/{name}")),
+            file_name: name.into(),
+            kind: printdex_mesh::SlicedKind::GcodeThreeMf,
+            mtime_ms,
+            info: None,
+        }
+    }
+
+    #[test]
+    fn dropping_gcode_picks_it() {
+        use printdex_core::{SlicedChoice, SourcePath};
+        let mut a = app();
+        let id = model_open(&mut a);
+        // Nothing to pick for without the form.
+        let _ = a.update(Message::Prints(Pr::FileDropped(
+            "/tmp/Benchy.gcode.3mf".into(),
+        )));
+        assert!(a.prints.form.is_none());
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::FileDropped(
+            "/tmp/Benchy.GCODE.3mf".into(),
+        )));
+        let choice = SlicedChoice {
+            source: SourcePath::External(PathBuf::from("/tmp/Benchy.GCODE.3mf")),
+            plate: None,
+        };
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.choice.as_ref(), Some(&choice));
+        assert_eq!(f.sliced.len(), 1);
+        assert!(f.photos.is_empty());
+        // Its read fills the untouched fields.
+        let read = printdex_mesh::SlicedSettings {
+            layer_mm: Some(0.16),
+            ..printdex_mesh::SlicedSettings::default()
+        };
+        let _ = a.update(Message::Prints(Pr::SlicedRead(
+            choice.clone(),
+            Ok((read.clone(), None)),
+        )));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.layer, "0.16");
+        assert!(f.from_slicer.contains(&crate::log_form::Field::Layer));
+        // Other files are neither photos nor sliced files.
+        let _ = a.update(Message::Prints(Pr::FileDropped("/tmp/model.stl".into())));
+        assert_eq!(
+            a.prints.form.as_ref().unwrap().choice.as_ref(),
+            Some(&choice)
+        );
+        // The model's own files arriving later don't undo the drop.
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(
+            id,
+            vec![lib_source("Benchy.gcode.3mf", 5)],
+        )));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.choice.as_ref(), Some(&choice));
+        assert_eq!(f.sliced.len(), 2);
+        assert_eq!(f.sliced[0].path, choice.source, "the dropped file first");
+        // A read for an earlier pick is dropped.
+        let _ = a.update(Message::Prints(Pr::SlicedRead(
+            SlicedChoice {
+                source: SourcePath::External(PathBuf::from("/tmp/old.gcode")),
+                plate: None,
+            },
+            Ok((
+                printdex_mesh::SlicedSettings {
+                    layer_mm: Some(0.28),
+                    ..read
+                },
+                None,
+            )),
+        )));
+        assert_eq!(a.prints.form.as_ref().unwrap().layer, "0.16");
+    }
+
+    #[test]
+    fn dropping_image_still_adds_photo() {
+        let mut a = app();
+        model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::FileDropped("/tmp/a.png".into())));
+        let f = a.prints.form.as_ref().unwrap();
+        assert!(f.choice.is_none(), "an image is not a sliced file");
+        assert!(f.sliced.is_empty());
+        let _ = a.update(Message::Prints(Pr::PhotosChecked(
+            vec![PathBuf::from("/tmp/a.png")],
+            None,
+        )));
+        assert_eq!(
+            a.prints.form.as_ref().unwrap().photos,
+            vec![PathBuf::from("/tmp/a.png")]
+        );
+    }
+
+    #[test]
+    fn sliced_files_preselect_and_none_restores_the_recipe() {
+        use crate::log_form::Field;
+        let mut a = app();
+        let id = model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let newest = lib_source("new.gcode.3mf", 300);
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(
+            id,
+            vec![newest.clone(), lib_source("old.gcode.3mf", 100)],
+        )));
+        let f = a.prints.form.as_ref().unwrap();
+        let choice = f.choice.clone().expect("the newest is picked");
+        assert_eq!(choice.source, newest.path);
+        let read = printdex_mesh::SlicedSettings {
+            layer_mm: Some(0.16),
+            bed_temp: Some(80),
+            material: Some("PLA".into()),
+            ..printdex_mesh::SlicedSettings::default()
+        };
+        let _ = a.update(Message::Prints(Pr::SlicedRead(choice, Ok((read, None)))));
+        let _ = a.update(Message::Prints(Pr::Input(
+            crate::prints::Input::Bed,
+            "75".into(),
+        )));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!((f.layer.as_str(), f.material.as_str()), ("0.16", "PLA"));
+        assert!(
+            !f.from_slicer.contains(&Field::Bed),
+            "typed: not the slicer's"
+        );
+        let _ = crate::view::view(&a);
+        let _ = a.update(Message::Prints(Pr::PickSliced(None)));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.layer, "0.20", "back to the recipe");
+        assert_eq!(f.material, "PETG");
+        assert_eq!(f.bed, "75", "typed stays");
+        assert!(f.choice.is_none() && f.from_slicer.is_empty());
+        let _ = crate::view::view(&a);
+    }
+
+    #[test]
+    fn reopened_draft_drops_a_pick_whose_file_is_gone() {
+        use crate::log_form::Field;
+        let mut a = app();
+        let id = model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let file = lib_source("Benchy.gcode.3mf", 300);
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(id, vec![file.clone()])));
+        let choice = a.prints.form.as_ref().unwrap().choice.clone().unwrap();
+        let read = printdex_mesh::SlicedSettings {
+            layer_mm: Some(0.16),
+            ..printdex_mesh::SlicedSettings::default()
+        };
+        let _ = a.update(Message::Prints(Pr::SlicedRead(choice, Ok((read, None)))));
+        a.prints.form.as_mut().unwrap().outcome = Some(AttemptResult::Success);
+        assert!(a.prints.close_form(), "kept as a draft");
+
+        // Its file still there: the pick stays.
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(id, vec![file.clone()])));
+        let f = a.prints.form.as_ref().unwrap();
+        assert_eq!(f.choice.as_ref().map(|c| &c.source), Some(&file.path));
+        assert!(a.prints.close_form());
+
+        // Gone (moved or deleted): the pick and what it filled go too.
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        let _ = a.update(Message::Prints(Pr::SlicedLoaded(id, Vec::new())));
+        let f = a.prints.form.as_ref().unwrap();
+        assert!(f.choice.is_none(), "no stale pick");
+        assert!(f.sliced_read.is_none());
+        assert!(!f.from_slicer.contains(&Field::Layer));
+        assert_eq!(f.layer, "0.20", "back to the recipe");
+        assert_eq!(f.outcome, Some(AttemptResult::Success), "the draft stays");
     }
 
     #[test]

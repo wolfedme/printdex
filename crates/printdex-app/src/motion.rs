@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
 
-use printdex_core::{ModelId, Scope, ThumbTarget};
+use printdex_core::{ModelId, Scope, SectionKey, ThumbTarget};
 
 use crate::filters::Chip;
 use crate::theme::Palette;
@@ -139,7 +139,53 @@ pub struct Motion {
     nav: Option<(Option<Scope>, Option<Scope>, Instant)>,
     /// A tag just added to the open model.
     tag: Option<(String, Instant)>,
+    /// When the newest print-log entry (or queued row) slotted in: its
+    /// accent ring holds, then fades.
+    ring: Option<Instant>,
+    /// A folder section folded (`true`) or unfolded, and when.
+    fold: Option<(SectionKey, bool, Instant)>,
+    /// Numbers easing to a new value (a spool's grams, a job's progress):
+    /// what they showed before, and when they started to change.
+    values: HashMap<u64, (f64, Instant)>,
+    /// A model that just joined the queue, and when.
+    arrived: Option<(ModelId, Instant)>,
+    /// The queue count went up: the count bumps.
+    bump: Option<Instant>,
+    /// The 3D viewer's camera gliding from a view to the current one.
+    camera: Option<(printdex_render::View, Instant, Duration)>,
 }
+
+/// A model opened in the 3D viewer settles into its view with a short
+/// turntable turn.
+pub const SETTLE: Duration = Duration::from_millis(420);
+/// How far it turns as it settles, in radians (about 15°).
+pub const SETTLE_TURN: f32 = 0.26;
+/// Reset view glides back instead of jumping.
+pub const RESET: Duration = Duration::from_millis(380);
+
+/// The queue count's bump: up and back.
+pub const BUMP: Duration = Duration::from_millis(360);
+/// How far the count rises at the top of its bump, in px.
+pub const BUMP_RISE: f32 = 3.0;
+
+/// A measured amount easing to its new value: a spool winding down after
+/// weighing, a maintenance bar draining after Done.
+pub const VALUE: Duration = Duration::from_millis(420);
+
+/// The key [`Motion::value`] knows a number by: what it is, and whose.
+pub fn value_key(what: &str, id: impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one((what, id))
+}
+
+/// Rows of an unfolded section come up one after another, this far apart,
+/// and none waits longer than the cap.
+pub const ROW_STAGGER: Duration = Duration::from_millis(30);
+pub const ROW_STAGGER_CAP: Duration = Duration::from_millis(150);
+
+/// The accent ring on a new entry holds this long, then fades out.
+pub const RING_HOLD: Duration = Duration::from_millis(1400);
+pub const RING_FADE: Duration = Duration::from_millis(400);
 
 /// How far the log form slides in from, in px.
 pub const PANEL_SLIDE: f32 = 24.0;
@@ -171,6 +217,8 @@ pub enum Cue {
     Dialog,
     /// A menu or popover dropped from its button.
     Menu,
+    /// A list dropped from a control inside a menu or popover.
+    SubMenu,
     /// The undo toast or a short note at the bottom.
     Toast,
     /// "Attempt 4 saved".
@@ -187,6 +235,8 @@ pub enum Cue {
     SelectionBar,
     /// A one-line banner over the library (update, crash, relink, error).
     Banner,
+    /// The queue drawer beside the library.
+    Drawer,
 }
 
 impl Cue {
@@ -194,9 +244,10 @@ impl Cue {
         match self {
             Cue::Screen | Cue::Section => SCREEN,
             Cue::Dialog | Cue::Toast | Cue::SavedToast | Cue::Note | Cue::SelectionBar => ARRIVE,
-            Cue::Menu | Cue::FilterBar | Cue::Banner => QUICK,
+            Cue::Menu | Cue::SubMenu | Cue::FilterBar | Cue::Banner => QUICK,
             Cue::PanelOut => PANEL_OUT,
             Cue::Entry => SLOT,
+            Cue::Drawer => MOVE,
         }
     }
 }
@@ -219,6 +270,12 @@ impl Motion {
             cues: HashMap::new(),
             nav: None,
             tag: None,
+            ring: None,
+            fold: None,
+            values: HashMap::new(),
+            arrived: None,
+            bump: None,
+            camera: None,
         }
     }
 
@@ -254,6 +311,236 @@ impl Motion {
         self.now = now;
         self.cues.retain(|c, s| now < *s + c.duration());
         self.cues.insert(cue, now + delay);
+        if cue == Cue::Entry {
+            self.ring = Some(now + delay);
+        }
+    }
+
+    /// A model just appeared in the 3D viewer at `home`: it turns into
+    /// place. Nothing under Reduce motion.
+    pub fn camera_settle(&mut self, home: printdex_render::View, now: Instant) {
+        self.now = now;
+        if self.reduce {
+            return;
+        }
+        let mut from = home;
+        from.camera.azimuth -= SETTLE_TURN;
+        from.zoom *= 0.96;
+        self.camera = Some((from, now, SETTLE));
+    }
+
+    /// The camera jumps from `from` to a new view (Reset): it glides there
+    /// instead (jumps under Reduce motion).
+    pub fn camera_glide(&mut self, from: printdex_render::View, now: Instant) {
+        self.now = now;
+        if self.reduce {
+            return;
+        }
+        // From wherever a running glide had got to.
+        let from = match self.camera {
+            Some(_) => self.camera(from),
+            None => from,
+        };
+        self.camera = Some((from, now, RESET));
+    }
+
+    /// The pointer took the camera: stop gliding.
+    pub fn camera_stop(&mut self) {
+        self.camera = None;
+    }
+
+    /// The camera view to draw, on its way to `to`.
+    pub fn camera(&self, to: printdex_render::View) -> printdex_render::View {
+        let Some((from, start, duration)) = self.camera else {
+            return to;
+        };
+        if !running(start, duration, self.now) {
+            return to;
+        }
+        let t = progress(start, duration, self.now);
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        // The short way round.
+        let mut da = to.camera.azimuth - from.camera.azimuth;
+        let tau = std::f32::consts::TAU;
+        da = (da + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI;
+        let mut v = to;
+        v.camera.azimuth = from.camera.azimuth + da * t;
+        v.camera.elevation = lerp(from.camera.elevation, to.camera.elevation);
+        v.zoom = lerp(from.zoom, to.zoom);
+        v.pan = from.pan + (to.pan - from.pan) * t;
+        v
+    }
+
+    /// `id` joined the queue: its row slots in with the accent ring.
+    pub fn queue_arrived(&mut self, id: ModelId, now: Instant) {
+        self.now = now;
+        self.arrived = Some((id, now));
+    }
+
+    /// How far queue row `id`'s slot has opened, how far the row has faded
+    /// in (once the slot is open), and how strong its ring is.
+    pub fn arrival(&self, id: ModelId) -> (f32, f32, f32) {
+        match self.arrived {
+            Some((a, start)) if a == id => {
+                let (slot, fade) = if self.reduce {
+                    (1.0, progress(start, SLOT, self.now))
+                } else if self.now < start + SLOT {
+                    (progress(start, SLOT, self.now), 0.0)
+                } else {
+                    (1.0, progress(start + SLOT, QUICK, self.now))
+                };
+                let fade_from = start + RING_HOLD;
+                let ring = if self.now < fade_from {
+                    1.0
+                } else {
+                    1.0 - progress(fade_from, RING_FADE, self.now)
+                };
+                (slot, fade, ring)
+            }
+            _ => (1.0, 1.0, 0.0),
+        }
+    }
+
+    /// The queue count went up.
+    pub fn count_bumped(&mut self, now: Instant) {
+        self.now = now;
+        self.bump = Some(now);
+    }
+
+    /// The queue count's rise (px, up is negative) and accent flash
+    /// (`0..=1`). Under Reduce motion only the flash.
+    pub fn bump(&self) -> (f32, f32) {
+        match self.bump {
+            Some(start) if running(start, BUMP, self.now) => {
+                let t =
+                    self.now.saturating_duration_since(start).as_secs_f32() / BUMP.as_secs_f32();
+                let rise = if self.reduce {
+                    0.0
+                } else {
+                    -BUMP_RISE * (std::f32::consts::PI * ease_out(t)).sin()
+                };
+                (rise, 1.0 - ease_out(t))
+            }
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// The number known by `key` changes from `from`: it eases from what
+    /// is on screen (`from`, or wherever a running change has got to).
+    pub fn value_changed(&mut self, key: u64, from: f64, now: Instant) {
+        self.now = now;
+        if self.reduce {
+            return;
+        }
+        let shown = match self.values.get(&key) {
+            Some(&(was, start)) if running(start, VALUE, now) => {
+                // Mid-change: carry on from the drawn value, not the stored
+                // `from` (the caller only knows the old target).
+                let p = f64::from(progress(start, VALUE, now));
+                was + (from - was) * p
+            }
+            _ => from,
+        };
+        self.values.retain(|_, (_, s)| running(*s, VALUE, now));
+        self.values.insert(key, (shown, now));
+    }
+
+    /// The number known by `key` to draw now, on its way to `to`.
+    pub fn value(&self, key: u64, to: f64) -> f64 {
+        match self.values.get(&key) {
+            Some(&(from, start)) if running(start, VALUE, self.now) => {
+                from + (to - from) * f64::from(progress(start, VALUE, self.now))
+            }
+            _ => to,
+        }
+    }
+
+    /// A folder section was folded or unfolded.
+    pub fn section_toggled(&mut self, key: SectionKey, folded: bool, now: Instant) {
+        // Turning back mid-turn starts from where the chevron is.
+        let back = match &self.fold {
+            Some((k, f, start)) if *k == key && *f != folded && running(*start, QUICK, now) => {
+                let left =
+                    1.0 - now.saturating_duration_since(*start).as_secs_f32() / QUICK.as_secs_f32();
+                now.checked_sub(QUICK.mul_f32(left.clamp(0.0, 1.0)))
+                    .unwrap_or(now)
+            }
+            _ => now,
+        };
+        self.now = now;
+        self.fold = Some((key, folded, back));
+    }
+
+    /// How folded the chevron of section `key` looks, `0` (open, pointing
+    /// down) to `1` (folded, pointing right). It turns over [`QUICK`]
+    /// (snaps under Reduce motion).
+    pub fn chevron(&self, key: &SectionKey, folded: bool) -> f32 {
+        let end = if folded { 1.0 } else { 0.0 };
+        match &self.fold {
+            Some((k, f, start)) if k == key && *f == folded && !self.reduce => {
+                let p = progress(*start, QUICK, self.now);
+                if folded { p } else { 1.0 - p }
+            }
+            _ => end,
+        }
+    }
+
+    /// How far row `row` (counted from the section's first) of a section
+    /// just unfolded has come up, `0..=1`.
+    pub fn unfolded_row(&self, key: &SectionKey, row: usize) -> f32 {
+        match &self.fold {
+            Some((k, false, start)) if k == key => {
+                let delay = ROW_STAGGER
+                    .saturating_mul(u32::try_from(row).unwrap_or(u32::MAX))
+                    .min(ROW_STAGGER_CAP);
+                let start = *start + delay;
+                if self.now < start {
+                    0.0
+                } else {
+                    progress(start, SCREEN, self.now)
+                }
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// How far a new entry's slot has opened, `0..=1` (open at once under
+    /// Reduce motion: the entry still fades in).
+    pub fn slot(&self) -> f32 {
+        if self.reduce {
+            1.0
+        } else {
+            self.appear(Cue::Entry)
+        }
+    }
+
+    /// How far the newest entry has faded in, `0..=1`: once its slot is
+    /// open (at once, as a fade, under Reduce motion).
+    pub fn entry_fade(&self) -> f32 {
+        match self.ring {
+            Some(start) if self.reduce => progress(start, SLOT, self.now),
+            Some(start) => {
+                let after = start + SLOT;
+                if self.now < after {
+                    0.0
+                } else {
+                    progress(after, QUICK, self.now)
+                }
+            }
+            None => 1.0,
+        }
+    }
+
+    /// Strength of the accent ring on the newest entry, `0..=1`: on while
+    /// it lands and for [`RING_HOLD`], then fading out over [`RING_FADE`].
+    pub fn ring(&self) -> f32 {
+        let Some(start) = self.ring else { return 0.0 };
+        let fade_from = start + RING_HOLD;
+        if self.now < fade_from {
+            1.0
+        } else {
+            1.0 - progress(fade_from, RING_FADE, self.now)
+        }
     }
 
     /// How far `cue` has arrived, eased, `0..=1` (1 when it isn't moving).
@@ -540,6 +827,17 @@ impl Motion {
                 .as_ref()
                 .is_some_and(|(_, s)| running(*s, CHIP, now))
             || self.palette.is_some_and(|(_, s)| running(s, THEME, now))
+            || self.camera.is_some_and(|(_, s, d)| running(s, d, now))
+            || self
+                .arrived
+                .is_some_and(|(_, s)| now < s + RING_HOLD + RING_FADE)
+            || self.bump.is_some_and(|s| running(s, BUMP, now))
+            || self.values.values().any(|(_, s)| running(*s, VALUE, now))
+            || self
+                .fold
+                .as_ref()
+                .is_some_and(|(_, _, s)| running(*s, SCREEN + ROW_STAGGER_CAP, now))
+            || self.ring.is_some_and(|s| now < s + RING_HOLD + RING_FADE)
             || self
                 .last_print_in
                 .is_some_and(|s| now < s || running(s, self.print_duration(), now))
@@ -755,5 +1053,136 @@ mod tests {
         let dark = Palette::new(ColorTheme::default(), Mode::Dark, Surface::Solid);
         m.now = t0 + THEME;
         assert_eq!(m.palette(dark), dark);
+    }
+
+    #[test]
+    fn new_entry_slot_opens_and_ring_fades() {
+        let t0 = Instant::now();
+        let mut m = Motion::new(t0);
+        assert_eq!(m.ring(), 0.0, "no entry, no ring");
+        m.cue(Cue::Entry, t0);
+        m.now = t0 + ms(100);
+        let slot = m.slot();
+        assert!(slot > 0.0 && slot < 1.0, "{slot}");
+        assert_eq!(m.entry_fade(), 0.0, "shows once its slot is open");
+        m.now = t0 + SLOT + ms(60);
+        let f = m.entry_fade();
+        assert!(f > 0.0 && f < 1.0, "{f}");
+        assert_eq!(m.ring(), 1.0);
+        m.now = t0 + RING_HOLD + ms(100);
+        assert_eq!(m.slot(), 1.0);
+        let r = m.ring();
+        assert!(r > 0.0 && r < 1.0, "{r}");
+        assert!(m.animating(m.now));
+        m.now = t0 + RING_HOLD + RING_FADE;
+        assert!(m.ring() < 1e-4);
+        assert!(!m.animating(m.now));
+        // Reduce motion: the slot is open at once, the ring still fades.
+        m.reduce = true;
+        m.cue(Cue::Entry, m.now);
+        assert_eq!(m.slot(), 1.0);
+        assert_eq!(m.ring(), 1.0);
+    }
+
+    fn key(name: &str) -> SectionKey {
+        printdex_core::section_key(
+            &Scope::All,
+            printdex_core::LibraryId::new(),
+            &format!("{name}/model"),
+        )
+    }
+
+    #[test]
+    fn section_chevron_turns_and_rows_stagger_in() {
+        let t0 = Instant::now();
+        let mut m = Motion::new(t0);
+        let k = key("Gridfinity");
+        assert_eq!(m.chevron(&k, true), 1.0);
+        assert_eq!(m.chevron(&k, false), 0.0);
+        m.section_toggled(k.clone(), true, t0);
+        m.now = t0 + ms(40);
+        let c = m.chevron(&k, true);
+        assert!(c > 0.0 && c < 1.0, "{c}");
+        // Unfold: later rows wait their turn, capped.
+        m.section_toggled(k.clone(), false, t0 + QUICK);
+        m.now = t0 + QUICK + ms(10);
+        assert!(m.unfolded_row(&k, 0) > 0.0);
+        assert_eq!(m.unfolded_row(&k, 1), 0.0);
+        m.now = t0 + QUICK + ROW_STAGGER_CAP + ms(1);
+        assert!(m.unfolded_row(&k, 50) > 0.0, "capped");
+        m.now = t0 + QUICK + ROW_STAGGER_CAP + SCREEN;
+        assert_eq!(m.unfolded_row(&k, 50), 1.0);
+        assert_eq!(m.unfolded_row(&key("Other"), 0), 1.0);
+    }
+
+    #[test]
+    fn values_ease_to_their_new_number() {
+        let t0 = Instant::now();
+        let mut m = Motion::new(t0);
+        let k = value_key("spool", 7_u32);
+        assert_eq!(m.value(k, 400.0), 400.0);
+        m.value_changed(k, 1000.0, t0);
+        m.now = t0 + ms(100);
+        let v = m.value(k, 400.0);
+        assert!(v < 1000.0 && v > 400.0, "{v}");
+        // A second change mid-way carries on from what is drawn.
+        m.value_changed(k, 400.0, m.now);
+        let again = m.value(k, 100.0);
+        assert!((again - v).abs() < 1.0, "{again} vs {v}");
+        m.now += VALUE;
+        assert_eq!(m.value(k, 100.0), 100.0);
+        assert!(!m.animating(m.now));
+        m.reduce = true;
+        m.value_changed(k, 0.0, m.now);
+        assert_eq!(m.value(k, 50.0), 50.0, "jumps under Reduce motion");
+    }
+
+    #[test]
+    fn queue_arrival_and_count_bump() {
+        let t0 = Instant::now();
+        let (a, b) = (ModelId::new(), ModelId::new());
+        let mut m = Motion::new(t0);
+        m.queue_arrived(a, t0);
+        m.count_bumped(t0);
+        m.now = t0 + ms(100);
+        let (slot, fade, ring) = m.arrival(a);
+        assert!(slot > 0.0 && slot < 1.0 && fade == 0.0 && ring == 1.0);
+        m.now = t0 + SLOT + ms(60);
+        let (slot, fade, _) = m.arrival(a);
+        assert!(
+            slot == 1.0 && fade > 0.0 && fade < 1.0,
+            "fades in once open"
+        );
+        assert_eq!(m.arrival(b), (1.0, 1.0, 0.0));
+        m.now = t0 + ms(100);
+        let (rise, flash) = m.bump();
+        assert!(rise < 0.0 && flash > 0.0);
+        m.now = t0 + BUMP;
+        assert_eq!(m.bump(), (0.0, 0.0));
+        m.reduce = true;
+        m.count_bumped(m.now);
+        m.now += ms(100);
+        let (rise, flash) = m.bump();
+        assert_eq!(rise, 0.0, "no hop under Reduce motion");
+        assert!(flash > 0.0, "the light stays");
+    }
+
+    #[test]
+    fn camera_settles_into_home_and_stops_for_the_pointer() {
+        let t0 = Instant::now();
+        let mut m = Motion::new(t0);
+        let home = printdex_render::View::default();
+        m.camera_settle(home, t0);
+        m.now = t0 + ms(1);
+        assert!(m.camera(home).camera.azimuth < home.camera.azimuth);
+        m.now = t0 + ms(200);
+        let mid = m.camera(home);
+        assert!(mid.camera.azimuth < home.camera.azimuth && mid.zoom < home.zoom);
+        m.now = t0 + SETTLE;
+        assert_eq!(m.camera(home), home);
+        m.camera_settle(home, m.now);
+        m.camera_stop();
+        assert_eq!(m.camera(home), home);
+        assert!(!m.animating(m.now));
     }
 }

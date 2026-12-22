@@ -35,6 +35,7 @@ pub enum Kind {
     S3,
     WebDav,
     Sftp,
+    Ftps,
 }
 
 /// The target kinds this system offers: SFTP uses the system's ssh, which
@@ -44,14 +45,23 @@ pub fn target_kinds(windows: bool) -> Vec<Kind> {
     if !windows {
         kinds.push(Kind::Sftp);
     }
+    kinds.push(Kind::Ftps);
     kinds
 }
 
 /// Whether `t` needs a secret besides the passphrase (S3 secret key,
-/// WebDAV password).
+/// WebDAV or FTPS password).
 pub fn needs_secret(t: &Target) -> bool {
-    matches!(t, Target::S3 { .. } | Target::WebDav { .. })
+    matches!(
+        t,
+        Target::S3 { .. } | Target::WebDav { .. } | Target::Ftps { .. }
+    )
 }
+
+/// Default FTPS ports: explicit (`AUTH TLS`) and implicit TLS.
+pub const FTPS_PORT: &str = "21";
+pub const FTPS_IMPLICIT_PORT: &str = "990";
+const SFTP_PORT: &str = "22";
 
 /// A text field of the setup form or the secrets prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +81,10 @@ pub enum Field {
     Secret,
     Passphrase,
     Passphrase2,
+    /// FTPS TLS mode: "implicit" or "explicit" (a choice, not typed).
+    FtpsMode,
+    /// FTPS certificate the user trusts: its fingerprint, "" to forget it.
+    TrustedCert,
 }
 
 /// The result of "Test connection".
@@ -99,6 +113,13 @@ pub struct Form {
     pub port: String,
     pub sftp_path: String,
     pub key_file: String,
+    /// FTPS with TLS from the first byte (port 990) instead of `AUTH TLS`.
+    pub implicit: bool,
+    /// Fingerprint of an FTPS certificate the user chose to trust.
+    pub trusted_cert: Option<String>,
+    /// Fingerprint of the certificate the last test refused (offered to
+    /// trust).
+    pub untrusted: Option<String>,
     pub secret: String,
     pub encrypted: bool,
     pub passphrase: String,
@@ -138,10 +159,38 @@ impl Form {
         self.kind = Some(kind);
         self.encrypted = kind != Kind::Folder;
         self.probe = Probe::None;
+        // Keep a typed port, but swap the other protocol's default.
+        let port = self.port.trim();
+        match kind {
+            Kind::Ftps if port.is_empty() || port == SFTP_PORT => {
+                self.port = if self.implicit {
+                    FTPS_IMPLICIT_PORT
+                } else {
+                    FTPS_PORT
+                }
+                .into();
+            }
+            Kind::Sftp if port.is_empty() || port == FTPS_PORT || port == FTPS_IMPLICIT_PORT => {
+                self.port = SFTP_PORT.into();
+            }
+            _ => {}
+        }
     }
 
-    fn field(&mut self, field: Field) -> &mut String {
-        match field {
+    /// Remembers the fingerprint of a certificate a test refused, so the
+    /// form can offer to trust it.
+    pub fn note_error(&mut self, e: &CoreError) {
+        self.untrusted = match e {
+            CoreError::Backup(BackupError::UntrustedCertificate(fp))
+            | CoreError::Sync(printdex_core::SyncError::UntrustedCertificate(fp)) => {
+                Some(fp.clone())
+            }
+            _ => None,
+        };
+    }
+
+    fn field(&mut self, field: Field) -> Option<&mut String> {
+        Some(match field {
             Field::Path => &mut self.path,
             Field::Endpoint => &mut self.endpoint,
             Field::Bucket => &mut self.bucket,
@@ -157,11 +206,43 @@ impl Form {
             Field::Secret => &mut self.secret,
             Field::Passphrase => &mut self.passphrase,
             Field::Passphrase2 => &mut self.passphrase2,
-        }
+            // Not typed text: handled in `set`.
+            Field::FtpsMode | Field::TrustedCert => return None,
+        })
     }
 
     pub fn set(&mut self, field: Field, value: String) {
-        *self.field(field) = value;
+        match field {
+            Field::FtpsMode => {
+                self.implicit = value == "implicit";
+                let port = self.port.trim();
+                if port.is_empty() || port == FTPS_PORT || port == FTPS_IMPLICIT_PORT {
+                    self.port = if self.implicit {
+                        FTPS_IMPLICIT_PORT
+                    } else {
+                        FTPS_PORT
+                    }
+                    .into();
+                }
+                self.probe = Probe::None;
+                return;
+            }
+            Field::TrustedCert => {
+                self.trusted_cert = Some(value).filter(|v| !v.trim().is_empty());
+                self.untrusted = None;
+                self.probe = Probe::None;
+                return;
+            }
+            // A trusted certificate belongs to one server.
+            Field::Host | Field::Port => {
+                self.trusted_cert = None;
+                self.untrusted = None;
+            }
+            _ => {}
+        }
+        if let Some(slot) = self.field(field) {
+            *slot = value;
+        }
         if !matches!(field, Field::Passphrase | Field::Passphrase2) {
             self.probe = Probe::None;
         }
@@ -191,6 +272,14 @@ impl Form {
                 user: filled(&self.user)?,
                 path: filled(&self.sftp_path)?,
                 key_file: filled(&self.key_file).map(PathBuf::from),
+            },
+            Kind::Ftps => Target::Ftps {
+                host: filled(&self.host)?,
+                port: self.port.trim().parse().ok().filter(|p| *p > 0)?,
+                user: filled(&self.user)?,
+                path: self.sftp_path.trim().to_owned(),
+                implicit: self.implicit,
+                trusted_cert: self.trusted_cert.clone(),
             },
         })
     }
@@ -393,6 +482,7 @@ pub fn backup_error_text(e: &BackupError) -> String {
         BackupError::Full => t("backup-error-full"),
         BackupError::ReadOnly => t("backup-error-read-only"),
         BackupError::TargetInvalid => t("backup-error-invalid"),
+        BackupError::UntrustedCertificate(_) => t("backup-error-untrusted-cert"),
         BackupError::Unsupported => t("backup-error-unsupported"),
         BackupError::NotConfigured => t("backup-error-not-configured"),
         BackupError::SecretsNeeded => t("backup-error-secrets"),
@@ -707,6 +797,7 @@ impl App {
                     }
                     Err(e) => {
                         f.saving = false;
+                        f.note_error(&e);
                         f.probe = Probe::Failed(err_text(&e));
                         Task::none()
                     }
@@ -742,6 +833,7 @@ impl App {
             Bx::Saved(Err(e)) => {
                 if let Some(f) = &mut self.backup.form {
                     f.saving = false;
+                    f.note_error(&e);
                     f.probe = Probe::Failed(err_text(&e));
                 }
                 Task::none()
@@ -1037,6 +1129,76 @@ mod tests {
     fn sftp_hidden_on_windows() {
         assert!(!target_kinds(true).contains(&Kind::Sftp));
         assert!(target_kinds(false).contains(&Kind::Sftp));
-        assert_eq!(target_kinds(true).len(), 3);
+        // FTPS works everywhere.
+        assert!(target_kinds(true).contains(&Kind::Ftps));
+        assert!(target_kinds(false).contains(&Kind::Ftps));
+        assert_eq!(target_kinds(true).len(), 4);
+    }
+
+    #[test]
+    fn ftps_form_builds_its_target() {
+        let mut f = Form::new(&[]);
+        f.set_kind(Kind::Ftps);
+        assert_eq!(f.port, "21");
+        assert!(f.encrypted);
+        f.set(Field::Host, "nas.local".into());
+        f.set(Field::User, "max".into());
+        f.set(Field::FtpsMode, "implicit".into());
+        assert_eq!(f.port, "990");
+        assert_eq!(
+            f.target(),
+            Some(Target::Ftps {
+                host: "nas.local".into(),
+                port: 990,
+                user: "max".into(),
+                path: String::new(),
+                implicit: true,
+                trusted_cert: None,
+            })
+        );
+        // A password is needed before testing.
+        assert!(f.test_blocker().is_some());
+        f.set(Field::Secret, "pw".into());
+        assert!(f.test_blocker().is_none());
+        assert_eq!(f.secrets().secret.as_deref(), Some("pw"));
+        // A typed port survives the mode switch.
+        f.set(Field::Port, "2121".into());
+        f.set(Field::FtpsMode, "explicit".into());
+        assert_eq!(f.port, "2121");
+        // Switching to SFTP takes its default port only over FTPS defaults.
+        f.set(Field::Port, "21".into());
+        f.set_kind(Kind::Sftp);
+        assert_eq!(f.port, "22");
+    }
+
+    #[test]
+    fn ftps_trusts_a_refused_certificate_for_one_server() {
+        let mut f = Form::new(&[]);
+        f.set_kind(Kind::Ftps);
+        for (fld, v) in [
+            (Field::Host, "nas"),
+            (Field::User, "u"),
+            (Field::Secret, "p"),
+        ] {
+            f.set(fld, v.into());
+        }
+        f.note_error(&CoreError::Backup(BackupError::UntrustedCertificate(
+            "AA:BB".into(),
+        )));
+        assert_eq!(f.untrusted.as_deref(), Some("AA:BB"));
+        f.set(Field::TrustedCert, "AA:BB".into());
+        assert_eq!(f.untrusted, None);
+        assert!(matches!(
+            f.target(),
+            Some(Target::Ftps { trusted_cert: Some(fp), .. }) if fp == "AA:BB"
+        ));
+        // Another error clears the offer; another server forgets the trust.
+        f.note_error(&CoreError::Backup(BackupError::Credentials));
+        assert_eq!(f.untrusted, None);
+        f.set(Field::Host, "other".into());
+        assert_eq!(f.trusted_cert, None);
+        f.set(Field::TrustedCert, "AA:BB".into());
+        f.set(Field::TrustedCert, String::new());
+        assert_eq!(f.trusted_cert, None);
     }
 }

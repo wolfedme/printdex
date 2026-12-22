@@ -47,6 +47,7 @@ fn print(at: i64, spools: Vec<SpoolUse>) -> NewAttempt {
         parts: vec![],
         spools,
         queue_count: false,
+        sliced_from: None,
     }
 }
 
@@ -366,7 +367,7 @@ async fn prefill_matches_colour() {
     let t = e.save_filament(&teal).await.unwrap();
     let black = e.add_spools(f, 1).await.unwrap()[0].id;
     e.add_spools(t, 1).await.unwrap();
-    let rows = e.usage_prefill(m, &[]).await.unwrap();
+    let rows = e.usage_prefill(m, &[], None).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].grams, 84);
     assert_eq!(rows[0].spool, Some(black));
@@ -374,9 +375,32 @@ async fn prefill_matches_colour() {
     assert_eq!(rows[1].spool, None, "no white PLA in the drawer");
     // Only the printed parts count.
     assert!(
-        e.usage_prefill(m, &["other.stl".into()])
+        e.usage_prefill(m, &["other.stl".into()], None)
             .await
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn first_success_takes_single_spool_filament() {
+    let (_d, e, m) = fx().await;
+    let f = e.save_filament(&petg()).await.unwrap();
+    let s = e.add_spools(f, 1).await.unwrap()[0].id;
+    let a = e
+        .log_attempt(
+            m,
+            &print(
+                T0,
+                vec![SpoolUse {
+                    spool: s,
+                    grams: 12,
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(e.recipe_from_first_success(a).await.unwrap());
+    let r: Recipe = e.model_data(m).await.unwrap().unwrap().recipe.unwrap();
+    assert_eq!(r.filament, Some(f));
 }

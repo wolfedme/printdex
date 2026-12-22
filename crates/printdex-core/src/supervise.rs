@@ -42,6 +42,8 @@ pub enum TaskName {
     BackupScheduler,
     /// Syncs on changes and on a timer.
     Sync,
+    /// Captures slicer presets on changes and on a timer.
+    PresetWatch,
 }
 
 /// Wait before the restart after a task's 1st, 2nd, and any later panic.
@@ -114,10 +116,15 @@ where
 pin_project_lite::pin_project! {
     /// Resolves to `Err` with the panic payload when polling `inner`
     /// panics. It must not be polled again after that.
-    struct CatchUnwind<F> {
+    pub(crate) struct CatchUnwind<F> {
         #[pin]
         inner: F,
     }
+}
+
+/// `f`, resolving to `Err` with the panic payload when polling it panics.
+pub(crate) fn catch_unwind<F: Future>(f: F) -> CatchUnwind<F> {
+    CatchUnwind { inner: f }
 }
 
 impl<F: Future> Future for CatchUnwind<F> {

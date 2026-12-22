@@ -42,7 +42,7 @@ Printdex is in active development and has not had a release yet. You can build i
 
 **Keeping your data safe**
 
-- Backups of Printdex's data, and optionally the model files, to a folder, S3-compatible storage, WebDAV or SFTP (SFTP on Linux and macOS). Backups are deduplicated, compressed and can be encrypted with a passphrase. Restore a whole install or a single model.
+- Backups of Printdex's data, and optionally the model files, to a folder, S3-compatible storage, WebDAV, SFTP (Linux and macOS) or FTPS (FTP over TLS with a user name and password; self-signed certificates can be trusted by fingerprint). Backups are deduplicated, compressed and can be encrypted with a passphrase. Restore a whole install or a single model.
 - Two-way sync of tags, recipes, print log and the rest between computers, through a shared folder or any of the backup targets. Model files themselves are not synced.
 
 <p align="center">

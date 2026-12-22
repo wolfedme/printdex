@@ -9,6 +9,7 @@ use crate::filament::{
 };
 use crate::ids::{FilamentId, ModelId, SpoolEventId, SpoolId};
 use crate::model_data::Material;
+use crate::sliced_api::{SlicedChoice, chosen_plate};
 use crate::time::now_ms;
 use crate::walk::PrintableFormat;
 
@@ -278,11 +279,31 @@ impl Engine {
         .unwrap_or_default()
     }
 
+    /// What the chosen plate of a sliced file uses, one entry per filament
+    /// slot; empty when the file can't be read or says nothing.
+    async fn sliced_usage(&self, c: &SlicedChoice) -> Vec<printdex_mesh::FilamentUse> {
+        match self.read_sliced(c).await {
+            Ok(s) => chosen_plate(&s)
+                .map(|p| p.filaments.clone())
+                .unwrap_or_default(),
+            Err(e) => {
+                tracing::debug!(error = %e, "no sliced filament usage");
+                Vec::new()
+            }
+        }
+    }
+
     /// Spool rows to start Log a print with, for model `model` printing
     /// `parts` (file names; empty: the whole model): one row per filament
-    /// its sliced 3MFs use, with grams and a matching spool. Without a
-    /// sliced 3MF, one row for the recipe's filament when it has one.
-    pub async fn usage_prefill(&self, model: ModelId, parts: &[String]) -> Result<Vec<PrefillRow>> {
+    /// the chosen sliced file's plate uses (`from`), else its sliced 3MFs
+    /// use, with grams and a matching spool. Without either, one row for
+    /// the recipe's filament when it has one.
+    pub async fn usage_prefill(
+        &self,
+        model: ModelId,
+        parts: &[String],
+        from: Option<&SlicedChoice>,
+    ) -> Result<Vec<PrefillRow>> {
         let Some(detail) = self.db.model_detail(model).await? else {
             return Ok(Vec::new());
         };
@@ -299,7 +320,13 @@ impl Engine {
             .filter(|p| p.format == PrintableFormat::ThreeMf && part_chosen(&p.rel_path, parts))
             .map(|p| lib.path.join(&p.rel_path))
             .collect();
-        let uses = self.threemf_usage(files).await;
+        let mut uses = match from {
+            Some(c) => self.sliced_usage(c).await,
+            None => Vec::new(),
+        };
+        if uses.is_empty() {
+            uses = self.threemf_usage(files).await;
+        }
         let drawer = self.db.drawer().await?;
         let mut taken = Vec::new();
         let mut rows = Vec::new();

@@ -1,5 +1,5 @@
-//! Remote backup targets (S3, WebDAV, SFTP) as a rustic backend over
-//! OpenDAL.
+//! Remote backup targets as a rustic backend: S3, WebDAV and SFTP over
+//! OpenDAL, FTPS over Printdex's own client ([`super::ftps`]).
 //!
 //! `rustic_backend`'s own OpenDAL backend compiles two dozen storage
 //! services; this one is built with only the three Printdex offers. The
@@ -7,7 +7,7 @@
 //! `data/<2 hex>/<id>`), adapted from rustic_backend 0.8
 //! (`src/opendal.rs`, MIT OR Apache-2.0).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use opendal::blocking::Operator;
@@ -18,6 +18,8 @@ use rustic_core::{
     WriteBackend,
 };
 use tokio::runtime::Runtime;
+
+use super::ftps::Ftps;
 
 /// Retries per request before an error counts.
 const RETRIES: usize = 5;
@@ -50,11 +52,20 @@ pub struct Throttle(pub u32);
 
 #[derive(Clone, Debug)]
 pub struct RemoteBackend {
-    op: Operator,
+    inner: Inner,
     location: String,
 }
 
-fn backend_err(what: &'static str, err: opendal::Error) -> Box<RusticError> {
+#[derive(Clone, Debug)]
+enum Inner {
+    Dal(Operator),
+    Ftps(Arc<Ftps>),
+}
+
+fn backend_err(
+    what: &'static str,
+    err: impl std::error::Error + Send + Sync + 'static,
+) -> Box<RusticError> {
     RusticError::with_source(ErrorKind::Backend, what, err)
 }
 
@@ -87,17 +98,36 @@ impl RemoteBackend {
         let _guard = rt.enter();
         let op = Operator::new(op)
             .map_err(|e| backend_err("Setting up the backup target failed.", e))?;
-        Ok(Self { op, location })
+        Ok(Self {
+            inner: Inner::Dal(op),
+            location,
+        })
+    }
+
+    /// A backend on an FTPS server.
+    pub fn from_ftps(ftps: Arc<Ftps>) -> Self {
+        Self {
+            location: ftps.location(),
+            inner: Inner::Ftps(ftps),
+        }
     }
 
     /// Writes and removes `name` at the target's root.
     pub fn probe(&self, name: &str) -> RusticResult<()> {
-        self.op
-            .write(name, b"printdex".to_vec())
-            .map_err(|e| backend_err("Writing to the backup target failed.", e))?;
-        self.op
-            .delete(name)
-            .map_err(|e| backend_err("Deleting from the backup target failed.", e))
+        match &self.inner {
+            Inner::Dal(op) => {
+                op.write(name, b"printdex".to_vec())
+                    .map_err(|e| backend_err("Writing to the backup target failed.", e))?;
+                op.delete(name)
+                    .map_err(|e| backend_err("Deleting from the backup target failed.", e))
+            }
+            Inner::Ftps(f) => {
+                f.write(name, b"printdex")
+                    .map_err(|e| backend_err("Writing to the backup target failed.", e))?;
+                f.delete(name)
+                    .map_err(|e| backend_err("Deleting from the backup target failed.", e))
+            }
+        }
     }
 
     fn path(tpe: FileType, id: &Id) -> String {
@@ -110,12 +140,26 @@ impl RemoteBackend {
     }
 
     fn list_entries(&self, tpe: FileType) -> RusticResult<Vec<(Id, u64)>> {
+        let op = match &self.inner {
+            Inner::Dal(op) => op,
+            Inner::Ftps(f) => {
+                let files = f
+                    .list_files_recursive(tpe.dirname())
+                    .map_err(|e| backend_err("Listing the backup target failed.", e))?;
+                return Ok(files
+                    .into_iter()
+                    .filter_map(|(path, len)| {
+                        let name = path.rsplit('/').next()?;
+                        Some((Id::parse_some(name, tpe)?, len))
+                    })
+                    .collect());
+            }
+        };
         let opts = ListOptions {
             recursive: true,
             ..Default::default()
         };
-        let lister = self
-            .op
+        let lister = op
             .lister_options(&format!("{}/", tpe.dirname()), opts)
             .map_err(|e| backend_err("Listing the backup target failed.", e))?;
         let mut out = Vec::new();
@@ -154,7 +198,19 @@ impl ReadBackend for RemoteBackend {
 
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         if tpe == FileType::Config {
-            return match self.op.stat("config") {
+            let op = match &self.inner {
+                Inner::Dal(op) => op,
+                Inner::Ftps(f) => {
+                    return match f.size("config") {
+                        Ok(Some(n)) => {
+                            Ok(vec![(Id::default(), u32::try_from(n).unwrap_or(u32::MAX))])
+                        }
+                        Ok(None) => Ok(Vec::new()),
+                        Err(e) => Err(backend_err("Reading the backup target failed.", e)),
+                    };
+                }
+            };
+            return match op.stat("config") {
                 Ok(meta) => Ok(vec![(
                     Id::default(),
                     u32::try_from(meta.content_length()).unwrap_or(u32::MAX),
@@ -171,11 +227,18 @@ impl ReadBackend for RemoteBackend {
     }
 
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        Ok(self
-            .op
-            .read(&Self::path(tpe, id))
-            .map_err(|e| backend_err("Reading the backup target failed.", e))?
-            .to_bytes())
+        const WHAT: &str = "Reading the backup target failed.";
+        let path = Self::path(tpe, id);
+        match &self.inner {
+            Inner::Dal(op) => Ok(op.read(&path).map_err(|e| backend_err(WHAT, e))?.to_bytes()),
+            Inner::Ftps(f) => match f.read(&path).map_err(|e| backend_err(WHAT, e))? {
+                Some(b) => Ok(Bytes::from(b)),
+                None => Err(backend_err(
+                    WHAT,
+                    std::io::Error::new(std::io::ErrorKind::NotFound, path),
+                )),
+            },
+        }
     }
 
     fn read_partial(
@@ -186,12 +249,20 @@ impl ReadBackend for RemoteBackend {
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
+        let op = match &self.inner {
+            Inner::Dal(op) => op,
+            Inner::Ftps(f) => {
+                return f
+                    .read_range(&Self::path(tpe, id), u64::from(offset), u64::from(length))
+                    .map(Bytes::from)
+                    .map_err(|e| backend_err("Reading the backup target failed.", e));
+            }
+        };
         let opts = ReadOptions {
             range: (u64::from(offset)..u64::from(offset) + u64::from(length)).into(),
             ..Default::default()
         };
-        Ok(self
-            .op
+        Ok(op
             .read_options(&Self::path(tpe, id), opts)
             .map_err(|e| backend_err("Reading the backup target failed.", e))?
             .to_bytes())
@@ -204,7 +275,16 @@ impl ReadBackend for RemoteBackend {
 
 impl RemoteBackend {
     fn config_exists(&self) -> RusticResult<bool> {
-        match self.op.exists("config") {
+        let op = match &self.inner {
+            Inner::Dal(op) => op,
+            Inner::Ftps(f) => {
+                return f
+                    .size("config")
+                    .map(|s| s.is_some())
+                    .map_err(|e| backend_err("Reading the backup target failed.", e));
+            }
+        };
+        match op.exists("config") {
             Ok(e) => Ok(e),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(backend_err("Reading the backup target failed.", e)),
@@ -214,10 +294,10 @@ impl RemoteBackend {
 
 impl WriteBackend for RemoteBackend {
     fn create(&self) -> RusticResult<()> {
-        let mk = |p: String| {
-            self.op
-                .create_dir(&p)
-                .map_err(|e| backend_err("Creating the backup repository failed.", e))
+        const WHAT: &str = "Creating the backup repository failed.";
+        let mk = |p: String| match &self.inner {
+            Inner::Dal(op) => op.create_dir(&p).map_err(|e| backend_err(WHAT, e)),
+            Inner::Ftps(f) => f.create_dir(&p).map_err(|e| backend_err(WHAT, e)),
         };
         for tpe in ALL_FILE_TYPES {
             mk(format!("{}/", tpe.dirname()))?;
@@ -235,15 +315,30 @@ impl WriteBackend for RemoteBackend {
         _cacheable: bool,
         content: BytesList,
     ) -> RusticResult<()> {
-        self.op
-            .write(&Self::path(tpe, id), content.into_vec())
-            .map_err(|e| backend_err("Writing to the backup target failed.", e))?;
+        const WHAT: &str = "Writing to the backup target failed.";
+        match &self.inner {
+            Inner::Dal(op) => {
+                op.write(&Self::path(tpe, id), content.into_vec())
+                    .map_err(|e| backend_err(WHAT, e))?;
+            }
+            Inner::Ftps(f) => {
+                let bytes: Vec<u8> = content.into_vec().concat();
+                f.write(&Self::path(tpe, id), &bytes)
+                    .map_err(|e| backend_err(WHAT, e))?;
+            }
+        }
         Ok(())
     }
 
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
-        self.op
-            .delete(&Self::path(tpe, id))
-            .map_err(|e| backend_err("Deleting from the backup target failed.", e))
+        const WHAT: &str = "Deleting from the backup target failed.";
+        match &self.inner {
+            Inner::Dal(op) => op
+                .delete(&Self::path(tpe, id))
+                .map_err(|e| backend_err(WHAT, e)),
+            Inner::Ftps(f) => f
+                .delete(&Self::path(tpe, id))
+                .map_err(|e| backend_err(WHAT, e)),
+        }
     }
 }

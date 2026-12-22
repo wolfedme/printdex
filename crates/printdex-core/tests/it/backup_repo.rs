@@ -268,6 +268,7 @@ fn forget_keeps_other_hosts_and_tags() {
     run(&mut repo, "host-a", "printdex-models:x");
     // All from today: keeping one daily leaves one of host-a's data snapshots.
     let keep = printdex_core::backup::Keep {
+        recent_hours: 0,
         daily: 1,
         weekly: 0,
         monthly: 0,
@@ -357,6 +358,7 @@ fn prune_keeps_last_snapshot_with_models() {
     }
     // All from today: one daily alone would keep only the newest, empty one.
     let keep = printdex_core::backup::Keep {
+        recent_hours: 0,
         daily: 1,
         weekly: 0,
         monthly: 0,
@@ -379,4 +381,39 @@ fn prune_keeps_last_snapshot_with_models() {
         .unwrap();
     assert!(out.join("Hook/hook.stl").is_file());
     repo.check(100.0).unwrap();
+}
+
+/// #153 F5: a model deleted between two backups on the same day exists
+/// only in the earlier snapshot. Thinning keeps every snapshot from the
+/// last 24 hours, so that model stays restorable.
+#[test]
+fn thinning_keeps_same_day_snapshot_of_deleted_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, target, out) = (
+        tmp.path().join("src"),
+        tmp.path().join("repo"),
+        tmp.path().join("out"),
+    );
+    source(&src);
+    let mut repo =
+        Repo::open_or_init(&folder(&target), &secrets(""), &RepoOptions::default()).unwrap();
+    // The first snapshot of the day: thinning keeps the oldest one anyway
+    // while there are fewer days than daily slots, so the model lives in
+    // a snapshot between two others.
+    backup(&mut repo, &src).unwrap();
+    std::fs::create_dir_all(src.join("Gone")).unwrap();
+    std::fs::write(src.join("Gone/gone.stl"), b"solid gone\nendsolid gone\n").unwrap();
+    let earlier = backup(&mut repo, &src).unwrap();
+    std::fs::remove_dir_all(src.join("Gone")).unwrap();
+    backup(&mut repo, &src).unwrap();
+    let tag = "printdex-models:test";
+    assert_eq!(
+        repo.forget(printdex_core::backup::KEEP, "host-a", tag)
+            .unwrap(),
+        0
+    );
+    repo.prune().unwrap();
+    repo.restore(&earlier.id, "", &out, &CancellationToken::new(), None)
+        .unwrap();
+    assert!(out.join("Gone/gone.stl").is_file());
 }

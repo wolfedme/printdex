@@ -3,6 +3,7 @@ name = "Prusa Core One"
 maker = "Prusa Research"
 aliases = ["core one", "coreone", "core 1", "prusa core one l"]
 revision = 1
+volume = [250, 220, 270]
 source = "https://help.prusa3d.com/article/regular-printer-maintenance-core-one_829710"
 
 [[job]]

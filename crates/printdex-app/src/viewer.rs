@@ -63,6 +63,8 @@ pub enum Msg {
     CpuRendered(u64, image::Handle),
     /// Load every triangle.
     FullDetail,
+    /// Show the model turned (Model check "Show"); the file is untouched.
+    Turn(printdex_core::advice::Turn),
 }
 
 #[derive(Debug, Default)]
@@ -79,9 +81,48 @@ pub struct Viewer {
     pub picture: Option<image::Handle>,
     /// The material the model is drawn in.
     pub material: Material,
+    /// How the shown mesh is turned from the file's own orientation.
+    pub turn: printdex_core::advice::Turn,
     /// Request counter: results of older requests are ignored.
     request: u64,
     abort: Option<iced::task::Handle>,
+}
+
+/// Turns the shown mesh from `from` to `to` (both from the file's own
+/// orientation) and stands it on the bed; the file is never touched.
+/// Smooth normals are dropped (flat shading) while turned.
+fn turn_loaded(
+    l: &mut Loaded,
+    from: printdex_core::advice::Turn,
+    to: printdex_core::advice::Turn,
+    id: u64,
+) {
+    use printdex_core::advice::rotate;
+    // Undo `from` (three more quarter turns), then apply `to`.
+    let undo = printdex_core::advice::Turn {
+        axis: from.axis,
+        degrees: (360 - from.degrees % 360) % 360,
+    };
+    let mut mesh = (*l.mesh).clone();
+    for p in &mut mesh.positions {
+        *p = rotate(rotate(*p, undo), to);
+    }
+    if let Some(b) = mesh.bounds() {
+        let lift = -b.min[2];
+        for p in &mut mesh.positions {
+            p[2] += lift;
+        }
+    }
+    let (Some(sphere), Some(bounds)) = (Sphere::of(&mesh), mesh.bounds()) else {
+        return;
+    };
+    if from == printdex_core::advice::AS_IS || to != printdex_core::advice::AS_IS {
+        l.normals = None;
+    }
+    l.mesh = Arc::new(mesh);
+    l.sphere = sphere;
+    l.bounds = bounds;
+    l.id = id;
 }
 
 impl Viewer {
@@ -94,6 +135,7 @@ impl Viewer {
         self.part = Some(part);
         self.view = View::default();
         self.touched = false;
+        self.turn = printdex_core::advice::AS_IS;
         self.start(engine, Detail::Preview)
     }
 
@@ -158,6 +200,12 @@ impl Viewer {
                     },
                     Err(e) => Load::Failed(e),
                 };
+                // A new load (full detail) keeps the turn being shown.
+                if let Load::Ready(l) = &mut self.load
+                    && self.turn != printdex_core::advice::AS_IS
+                {
+                    turn_loaded(l, printdex_core::advice::AS_IS, self.turn, req);
+                }
                 if !self.touched {
                     self.view = self.home();
                 }
@@ -208,6 +256,20 @@ impl Viewer {
                     self.picture = Some(handle);
                 }
                 Task::none()
+            }
+            Msg::Turn(turn) => {
+                if turn == self.turn {
+                    return Task::none();
+                }
+                let from = self.turn;
+                self.turn = turn;
+                if let Load::Ready(l) = &mut self.load {
+                    self.request += 1;
+                    turn_loaded(l, from, turn, self.request);
+                }
+                self.touched = false;
+                self.view = self.home();
+                self.render_cpu()
             }
             Msg::FullDetail => match &self.load {
                 Load::Ready(l) if l.decimated && l.detail == Detail::Preview => {
@@ -283,10 +345,12 @@ mod tests {
     fn preview() -> Preview {
         let mesh = Mesh {
             positions: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 5.0]],
+            ..Mesh::default()
         };
         Preview {
             mesh,
             dims: [10.0, 10.0, 5.0],
+            fit: [10.0, 10.0, 5.0],
             triangles: 1,
             decimated: false,
             normals: None,
@@ -296,6 +360,37 @@ mod tests {
 
     fn part(n: u8) -> PartId {
         PartId(printdex_core::ids::Uuid::from_bytes([n; 16]))
+    }
+
+    #[test]
+    fn show_turn_changes_viewer_only() {
+        use printdex_core::advice::{AS_IS, Axis, Turn};
+        let mut v = Viewer::default();
+        let _ = v.open(None, part(1));
+        let req = v.request;
+        let _ = v.update(None, Msg::Loaded(req, Ok(preview())));
+        let Load::Ready(before) = &v.load else {
+            panic!("loaded")
+        };
+        let before_id = before.id;
+        let x90 = Turn {
+            axis: Axis::X,
+            degrees: 90,
+        };
+        // No engine: nothing can be written; only the shown mesh turns.
+        let _ = v.update(None, Msg::Turn(x90));
+        assert_eq!(v.turn, x90);
+        let Load::Ready(l) = &v.load else {
+            panic!("still loaded")
+        };
+        assert_ne!(l.id, before_id, "the GPU must upload the turned mesh");
+        assert!((l.bounds.max[2] - l.bounds.min[2] - 10.0).abs() < 1e-4);
+        assert!(l.bounds.min[2].abs() < 1e-4, "it stands on the bed");
+        let _ = v.update(None, Msg::Turn(AS_IS));
+        let Load::Ready(l) = &v.load else {
+            panic!("still loaded")
+        };
+        assert!((l.bounds.max[2] - l.bounds.min[2] - 5.0).abs() < 1e-4);
     }
 
     #[test]

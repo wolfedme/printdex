@@ -17,6 +17,7 @@ use crate::filament_ui::{
 use crate::format::{group, weight};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
+use crate::motion::Motion;
 use crate::theme::{self, Palette};
 
 const DISC: f32 = 76.0;
@@ -58,6 +59,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         _ => {}
     }
     let shown = ui.shown();
+    let nothing_shown = shown.is_empty();
     if ui.loaded && ui.drawer.is_empty() {
         if !matches!(ui.panel, Some(Panel::Filament(_))) {
             body = body.push(empty_drawer(p));
@@ -70,7 +72,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             body = body.push(no_match(p));
         }
         for (material, rows) in shown {
-            body = body.push(shelf(ui, p, material, &rows));
+            body = body.push(shelf(ui, &app.motion, p, material, &rows));
         }
         let used_up = ui.used_up_count();
         if used_up > 0 {
@@ -93,21 +95,31 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         }
     }
 
+    // A screen whose only content is an empty state centres it in the
+    // pane, like the library's empty states; anything else scrolls.
+    let lone = ui.loaded && ui.error.is_none() && ui.panel.is_none();
+    let content: Element<'_, Message> = if lone && ui.drawer.is_empty() {
+        widgets::centered_empty(empty_drawer(p))
+    } else if lone && nothing_shown && ui.low_count() == 0 && ui.used_up_count() == 0 {
+        widgets::centered_empty(no_match(p))
+    } else {
+        scrollable(
+            container(body)
+                .max_width(CONTENT_MAX + 2.0 * theme::S7)
+                .padding(theme::S7),
+        )
+        .height(Length::Fill)
+        .style(move |_, s| p.scrollbar(s))
+        .into()
+    };
+
     column![
         toolbar(ui, p),
         widgets::hairline(p),
-        container(
-            scrollable(
-                container(body)
-                    .max_width(CONTENT_MAX + 2.0 * theme::S8)
-                    .padding([theme::S7, theme::S8]),
-            )
+        container(content)
+            .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_, s| p.scrollbar(s)),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| p.ground()),
+            .style(move |_| p.ground()),
     ]
     .into()
 }
@@ -167,7 +179,7 @@ fn toolbar<'a>(ui: &'a FilamentUi, p: Palette) -> Element<'a, Message> {
         .on_press(fx(Fx::NewFilament))
         .into()
     };
-    container(
+    super::widgets::page_bar(
         row![
             text(t("filament-title"))
                 .size(theme::SIZE_TITLE)
@@ -178,12 +190,9 @@ fn toolbar<'a>(ui: &'a FilamentUi, p: Palette) -> Element<'a, Message> {
             Space::new().width(Length::Fill),
             new_button,
         ]
-        .spacing(theme::S6)
-        .align_y(Alignment::Center),
+        .spacing(theme::S6),
+        p,
     )
-    .padding([theme::S5, theme::S8])
-    .style(move |_| p.bar())
-    .into()
 }
 
 fn material_chip<'a>(
@@ -290,6 +299,7 @@ type Rows<'a> = [(&'a FilamentView, Vec<&'a SpoolView>)];
 /// selected spool's detail bar and panel.
 fn shelf<'a>(
     ui: &'a FilamentUi,
+    m: &Motion,
     p: Palette,
     material: String,
     rows: &Rows<'a>,
@@ -312,7 +322,7 @@ fn shelf<'a>(
             if on {
                 selected = Some((*f, *s));
             }
-            spools = spools.push(spool_item(p, f, s, on));
+            spools = spools.push(spool_item(p, m, f, s, on));
         }
     }
     let ramp = printdex_core::preview_ramp(Material::parse(&material));
@@ -339,7 +349,7 @@ fn shelf<'a>(
     ]
     .spacing(theme::S5);
     if let Some((f, s)) = selected {
-        col = col.push(detail_bar(p, f, s));
+        col = col.push(detail_bar(p, m, f, s));
         if let Some(panel) = spool_panel(ui, p, s) {
             col = col.push(panel);
         }
@@ -353,12 +363,16 @@ fn shelf<'a>(
 
 fn spool_item<'a>(
     p: Palette,
+    m: &Motion,
     f: &'a FilamentView,
     s: &'a SpoolView,
     on: bool,
 ) -> Element<'a, Message> {
     let used_up = s.spool.used_up_at.is_some();
-    let frac = fraction(s);
+    // After a weigh-in or a logged print, the spool winds down to its new
+    // weight and the grams count along.
+    let grams = shown_grams(m, s);
+    let frac = fraction_of(s, grams);
     let grams_color = if used_up {
         p.n.ink_3
     } else if f.low {
@@ -377,7 +391,7 @@ fn spool_item<'a>(
     let grams_text = if empty {
         t("filament-empty-q")
     } else {
-        format!("{} g", group(u64::from(s.remaining_g)))
+        format!("{} g", group(grams))
     };
     let mut grams_line = row![].spacing(theme::S1).align_y(Alignment::Center);
     if f.low && !used_up {
@@ -506,13 +520,32 @@ fn filament_rgb(f: &FilamentView) -> [u8; 3] {
 }
 
 /// How full a spool is, 0 to 1, for drawing.
-fn fraction(s: &SpoolView) -> f32 {
+/// How full spool `s` looks with `grams` left on it.
+fn fraction_of(s: &SpoolView, grams: u64) -> f32 {
     if s.spool.net_g == 0 || s.spool.used_up_at.is_some() {
         return 0.0;
     }
     #[expect(clippy::cast_precision_loss, reason = "a fraction for drawing")]
-    let r = s.remaining_g as f32 / s.spool.net_g as f32;
+    let r = grams as f32 / s.spool.net_g as f32;
     r.clamp(0.0, 1.0)
+}
+
+/// The grams spool `s` shows now: its weight, or on the way to it.
+fn shown_grams(m: &Motion, s: &SpoolView) -> u64 {
+    let to = f64::from(s.remaining_g);
+    let v = m.value(spool_key(s.spool.id), to).round().max(0.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "between two u32 weights"
+    )]
+    let g = v as u64;
+    g
+}
+
+/// The key the spool's grams ease under.
+fn spool_key(id: printdex_core::SpoolId) -> u64 {
+    crate::motion::value_key("spool", id)
 }
 
 fn swatch<'a>(p: Palette, f: &FilamentView, size: f32) -> Element<'a, Message> {
@@ -648,7 +681,12 @@ fn ago_days(at: i64) -> String {
 }
 
 /// The selected spool: what it is, how much is left, and what to do.
-fn detail_bar<'a>(p: Palette, f: &'a FilamentView, s: &'a SpoolView) -> Element<'a, Message> {
+fn detail_bar<'a>(
+    p: Palette,
+    m: &Motion,
+    f: &'a FilamentView,
+    s: &'a SpoolView,
+) -> Element<'a, Message> {
     let sp = &s.spool;
     let id = sp.id;
     let mut facts: Vec<String> = Vec::new();
@@ -755,7 +793,7 @@ fn detail_bar<'a>(p: Palette, f: &'a FilamentView, s: &'a SpoolView) -> Element<
     container(
         column![
             row![
-                disc(p, f, fraction(s), 20.0),
+                disc(p, f, fraction_of(s, shown_grams(m, s)), 20.0),
                 text(format!(
                     "{} {}",
                     format_spool_number(sp.number),
@@ -1463,37 +1501,18 @@ fn filament_form<'a>(p: Palette, form: &'a FilamentForm) -> Element<'a, Message>
 }
 
 fn empty_drawer<'a>(p: Palette) -> Element<'a, Message> {
-    container(
-        column![
-            icons::icon(Icon::Spool, 40.0, p.n.ink_3),
-            text(t("filament-empty-title"))
-                .size(theme::SIZE_SECTION)
-                .font(theme::FONT_BOLD)
-                .color(p.n.ink),
-            text(t("filament-empty-body"))
-                .size(theme::SIZE_BODY)
-                .color(p.n.ink_2)
-                .align_x(Alignment::Center),
-            button(
-                row![
-                    icons::icon(Icon::Plus, theme::ICON, p.t.on_primary),
-                    text(t("filament-new")).size(theme::SIZE_BODY),
-                ]
-                .spacing(theme::S3)
-                .align_y(Alignment::Center),
-            )
-            .padding([7.0, theme::S5])
-            .style(move |_, s| p.button_primary(s))
-            .on_press(fx(Fx::NewFilament)),
-        ]
-        .spacing(theme::S5)
-        .align_x(Alignment::Center)
-        .max_width(420),
+    super::empty::page(
+        p,
+        Icon::Spool,
+        t("filament-empty-title"),
+        t("filament-empty-body"),
+        Some(super::empty::action(
+            p,
+            Icon::Plus,
+            t("filament-new"),
+            fx(Fx::NewFilament),
+        )),
     )
-    .width(Length::Fill)
-    .center_x(Length::Fill)
-    .padding([theme::S9 * 2.0, 0.0])
-    .into()
 }
 
 fn no_match<'a>(p: Palette) -> Element<'a, Message> {
@@ -1616,7 +1635,7 @@ pub(super) fn spool_rows<'a>(
             None => t("form-spool-pick"),
         };
         let dot: Element<'a, Message> = match r.spool.and_then(|id| app.filament.spool(id)) {
-            Some((f, s)) => disc(p, f, fraction(s), 18.0),
+            Some((f, s)) => disc(p, f, fraction_of(s, u64::from(s.remaining_g)), 18.0),
             None => match r.wanted {
                 Some((_, Some([cr, cg, cb]))) => container(Space::new().width(18).height(18))
                     .style(move |_| container::Style {

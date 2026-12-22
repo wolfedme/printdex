@@ -1,7 +1,9 @@
 //! Views: turn [`App`] state into widgets. No logic beyond layout.
 
+pub mod ai;
 mod anim;
 mod backup;
+mod drawer;
 mod dropdown;
 mod empty;
 mod filament;
@@ -11,12 +13,14 @@ mod grid;
 mod list;
 mod model;
 mod organize;
+mod presets;
 mod preview;
 mod printers;
 mod prints;
 mod queue;
 mod queue_popover;
 mod restore;
+mod section_heading;
 pub mod settings;
 mod sidebar;
 mod statusbar;
@@ -25,11 +29,12 @@ mod titlebar;
 mod toolbar;
 mod viewer;
 mod whats_new;
-mod widgets;
+pub(crate) mod widgets;
 
 pub use anim::Indicator;
 pub(crate) use model::part_groups;
 pub use organize::notes_editor_id;
+pub use widgets::date;
 
 use focus::button;
 use iced::widget::{Space, column, container, row, stack, text};
@@ -59,13 +64,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
         Boot::Failed { dir, reason } => centered(p, boot_failed(p, dir, *reason)),
         Boot::Ready => shell(app, p),
     };
-    if !app.settings.own_title_bar {
-        return body;
-    }
-    let framed = column![titlebar::view(app, p), body];
-    match titlebar::resize_edges(app) {
-        Some(edges) => stack![framed, edges].into(),
-        None => framed.into(),
+    let framed: Element<'_, Message> = if app.settings.own_title_bar {
+        let framed = column![titlebar::view(app, p), body];
+        match titlebar::resize_edges(app) {
+            Some(edges) => stack![framed, edges].into(),
+            None => framed.into(),
+        }
+    } else {
+        body
+    };
+    // A card dragged toward the queue drawer follows the pointer, in
+    // window coordinates.
+    match drawer::ghost(app, p) {
+        Some(ghost) => stack![framed, ghost].into(),
+        None => framed,
     }
 }
 
@@ -75,6 +87,7 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         Screen::Settings => settings::view(app, p),
         Screen::Filament => filament::view(app, p),
         Screen::Printers => printers::view(app, p),
+        Screen::Presets => presets::view(app, p),
         Screen::Queue => queue::view(app, p),
         Screen::Library => library(app, p),
     };
@@ -124,9 +137,9 @@ fn library(app: &App, p: Palette) -> Element<'_, Message> {
     let filtered = !app.search.query.text.trim().is_empty() || !app.chips.is_empty();
     content = content.push(if no_library {
         empty::no_library(app, p)
-    } else if app.search.loaded && app.search.hits.is_empty() && filtered {
+    } else if app.search.loaded && app.search.is_empty() && filtered {
         empty::no_results(p, &app.search.query.text, !app.chips.is_empty())
-    } else if app.search.loaded && app.search.hits.is_empty() && app.scans.is_empty() {
+    } else if app.search.loaded && app.search.is_empty() && app.scans.is_empty() {
         empty::empty_scope(p, &app.search.query.scope)
     } else if app.settings.view == ViewMode::List {
         list::view(app, p)
@@ -154,13 +167,33 @@ fn library(app: &App, p: Palette) -> Element<'_, Message> {
             ))
             .push(hairline(p));
     }
-    let mut col = column![
-        top,
-        container(content)
-            .height(Length::Fill)
-            .style(move |_| p.ground()),
-        hairline(p),
-    ];
+    let content = container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| p.ground());
+    let middle: Element<'_, Message> = if app.drawer_shown() && !no_library {
+        row![
+            content,
+            container(Space::new().width(1).height(Length::Fill)).style(move |_| p.hairline()),
+            // The drawer slides in from the window edge while the grid
+            // makes room at once (DESIGN.md "Bars and banners").
+            anim::shift(
+                anim::veil(
+                    drawer::view(app, p),
+                    p.t.ground,
+                    1.0 - app.motion.appear(Cue::Drawer),
+                ),
+                iced::Vector::new(
+                    app.motion.travel(Cue::Drawer, crate::motion::PANEL_SLIDE),
+                    0.0
+                ),
+            ),
+        ]
+        .into()
+    } else {
+        content.into()
+    };
+    let mut col = column![top, middle, hairline(p)];
     if let Some(bar) = files::selection_bar(app, p) {
         col = col
             .push(anim::veil(

@@ -57,9 +57,34 @@ enum Command {
     /// The print queue: what to print next.
     #[command(subcommand)]
     Queue(QueueCommand),
+    /// Slicer preset history (Bambu Studio, OrcaSlicer).
+    #[command(subcommand)]
+    Presets(PresetsCommand),
     /// Synthetic libraries and benchmarks.
     #[command(subcommand)]
     Bench(BenchCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum PresetsCommand {
+    /// List config folders and presets: id, slicer, account, kind, name,
+    /// versions, deleted.
+    List,
+    /// Capture every preset now (one pass).
+    Capture,
+    /// Put a preset back into its slicer: its newest version, or --version.
+    Restore {
+        /// The preset's id.
+        preset: String,
+        /// A version id from `printdex presets versions`.
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// List a preset's versions, oldest first, with what changed.
+    Versions {
+        /// The preset's id.
+        preset: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -89,6 +114,18 @@ enum QueueCommand {
     },
 }
 
+/// Parses a build volume like `256x256x256` (mm).
+fn parse_volume(s: &str) -> Result<printdex_core::Volume, String> {
+    let sides: Vec<u16> = s
+        .split('x')
+        .map(|p| p.trim().parse().map_err(|_| format!("not a size: {p}")))
+        .collect::<Result<_, _>>()?;
+    match sides[..] {
+        [x, y, z] => Ok(printdex_core::Volume([x, y, z])),
+        _ => Err("expected XxYxZ".to_owned()),
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum BenchCommand {
     /// Generate a synthetic model library.
@@ -113,6 +150,11 @@ enum BenchCommand {
         /// Seconds to measure idle CPU with the monitor running (0 skips).
         #[arg(long, default_value_t = 0)]
         idle_secs: u64,
+        /// Also time searches with a "Fits on" filter for this build volume
+        /// (mm, like 256x256x256), after giving every part a synthetic fit
+        /// size.
+        #[arg(long, value_name = "XxYxZ", value_parser = parse_volume)]
+        fits: Option<printdex_core::Volume>,
         /// Also write the report as JSON to this file.
         #[arg(long, value_name = "FILE")]
         report: Option<PathBuf>,
@@ -172,6 +214,92 @@ fn init_diagnostics(
         printdex_core::diagnostics::CrashSource::Cli,
     );
     guard
+}
+
+fn parse_id(s: &str) -> anyhow::Result<printdex_core::ids::Uuid> {
+    printdex_core::ids::Uuid::parse_str(s.trim()).map_err(|_| anyhow::anyhow!("not an id: {s}"))
+}
+
+async fn presets(engine: &Engine, cmd: PresetsCommand) -> anyhow::Result<()> {
+    use printdex_core::ids::{PresetId, PresetVersionId};
+    use printdex_core::presets_api::RestoreTarget;
+    match cmd {
+        PresetsCommand::List => {
+            for r in engine.preset_roots().await? {
+                let state = if r.gone { "  (gone)" } else { "" };
+                println!(
+                    "# {}  {}  {} presets{state}",
+                    r.slicer.display(),
+                    r.path.display(),
+                    r.presets
+                );
+            }
+            let filter = printdex_core::db::presets::PresetFilter::default();
+            for p in engine.presets(&filter).await? {
+                let deleted = if p.deleted_at.is_some() {
+                    "\tdeleted"
+                } else {
+                    ""
+                };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{} versions{deleted}",
+                    p.id,
+                    p.slicer.display(),
+                    p.account,
+                    p.kind.dir(),
+                    p.name,
+                    p.versions
+                );
+            }
+        }
+        PresetsCommand::Capture => {
+            let s = engine.capture_presets().await?;
+            println!(
+                "new versions: {}, deleted: {}, folders gone: {}",
+                s.new_versions, s.deleted, s.roots_gone
+            );
+        }
+        PresetsCommand::Restore { preset, version } => {
+            let out = match version {
+                Some(v) => {
+                    engine
+                        .restore_preset_version(
+                            PresetVersionId(parse_id(&v)?),
+                            RestoreTarget::Original,
+                        )
+                        .await?
+                }
+                None => {
+                    engine
+                        .restore_deleted(
+                            vec![PresetId(parse_id(&preset)?)],
+                            RestoreTarget::Original,
+                        )
+                        .await?
+                }
+            };
+            for path in out.written {
+                println!("restored {}", path.display());
+            }
+        }
+        PresetsCommand::Versions { preset } => {
+            for v in engine.preset_history(PresetId(parse_id(&preset)?)).await? {
+                println!(
+                    "{}\t{}\t{:?}\t{} changes",
+                    v.id, v.seen_at, v.source, v.total_changes
+                );
+                for c in v.changes {
+                    println!(
+                        "\t{}: {} -> {}",
+                        c.key,
+                        c.old.as_deref().unwrap_or("(none)"),
+                        c.new.as_deref().unwrap_or("(none)")
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
@@ -244,6 +372,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             engine.queue_add(id, &opts).await?;
         }
+        Command::Presets(cmd) => presets(&engine, cmd).await?,
         Command::Bench(_) => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
@@ -257,6 +386,7 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
             println!("model_folders: {}", r.model_dirs);
             println!("parts: {}", r.parts);
             println!("assets: {}", r.assets);
+            println!("sliced: {}", r.sliced);
             println!("bytes: {}", r.bytes);
             println!("words: {}", r.words.len());
             Ok(ExitCode::SUCCESS)
@@ -267,6 +397,7 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
             seed,
             chaos_latency_ms,
             idle_secs,
+            fits,
             report,
         } => {
             let opts = bench::run::BenchOptions {
@@ -274,6 +405,7 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
                 seed,
                 chaos_latency: std::time::Duration::from_millis(chaos_latency_ms),
                 idle: std::time::Duration::from_secs(idle_secs),
+                fits,
             };
             let r = bench::run::run(&dir, &opts).await?;
             println!("models: {}", r.models);
@@ -289,6 +421,18 @@ async fn run_bench(cmd: BenchCommand) -> anyhow::Result<ExitCode> {
             println!("search_broad_p95_us: {}", r.search_broad_p95_us);
             println!("search_specific_p95_us: {}", r.search_specific_p95_us);
             println!("chip_ms: {}", r.chip_ms);
+            println!("grouped_ms: {}", r.grouped_ms);
+            if let Some(f) = &r.fits {
+                println!("fits_kept: {}", f.kept);
+                println!(
+                    "fits_flat_ms: {} (without filter {})",
+                    f.flat_fits_ms, f.flat_ms
+                );
+                println!(
+                    "fits_grouped_ms: {} (without filter {})",
+                    f.grouped_fits_ms, f.grouped_ms
+                );
+            }
             if idle_secs > 0 {
                 println!("settle_ms: {}", r.settle_ms);
                 println!("idle_cpu_pct: {:.2}", r.idle_cpu_pct);

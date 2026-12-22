@@ -13,8 +13,8 @@ use crate::error::{CoreError, Result};
 use crate::events::EngineEvent;
 use crate::ids::{AttemptId, CollectionId, LibraryId, ModelId, PhotoId};
 use crate::model_data::{
-    Attempt, CollectionInfo, Material, ModelData, NewAttempt, PhotoRef, Recipe, RecipeNote,
-    TagCount,
+    Attempt, AttemptResult, CollectionInfo, Material, ModelData, NewAttempt, PhotoRef, Recipe,
+    RecipeNote, TagCount,
 };
 
 /// Most models a bulk edit writes in one transaction.
@@ -366,6 +366,40 @@ impl Engine {
         .await
     }
 
+    /// Makes a successful attempt the model's recipe when the recipe has
+    /// no settings yet ("Save as recipe" ticked in Log a print). Notes,
+    /// required fields and part settings already there stay. When the
+    /// recipe names no filament and the print used exactly one spool, that
+    /// spool's filament becomes the recipe's. Returns whether it saved:
+    /// a failed print or a recipe with settings changes nothing.
+    pub async fn recipe_from_first_success(&self, id: AttemptId) -> Result<bool> {
+        self.user_write(async {
+            let (model, attempt) = self.db.attempt(id).await?;
+            if attempt.result != AttemptResult::Success {
+                return Ok(false);
+            }
+            let mut recipe = self
+                .db
+                .model_data(model)
+                .await?
+                .and_then(|d| d.recipe)
+                .unwrap_or_default();
+            if !recipe.settings.is_empty() {
+                return Ok(false);
+            }
+            recipe.settings = attempt.settings;
+            recipe.from_attempt = Some(id);
+            if recipe.filament.is_none()
+                && let [one] = attempt.spools.as_slice()
+            {
+                recipe.filament = Some(self.db.spool(one.spool).await?.filament);
+            }
+            self.set_recipe(model, Some(&recipe)).await?;
+            Ok(true)
+        })
+        .await
+    }
+
     /// Adds `text` as a recipe note, scoped to the attempt's material ("Add
     /// as note" on a failed print).
     pub async fn note_from_attempt(&self, id: AttemptId, text: &str) -> Result<()> {
@@ -417,6 +451,50 @@ impl Engine {
             }
         })
         .await
+    }
+
+    /// Removes display copies no photo row claims, in the background, once
+    /// they are older than [`ORPHAN_GRACE`] (#208). Runs at open: the rows
+    /// are read here, and the files are looked at on the blocking pool,
+    /// which holds nothing of the engine.
+    ///
+    /// [`ORPHAN_GRACE`]: crate::photos::ORPHAN_GRACE
+    pub(crate) async fn sweep_display_copies(&self) {
+        let stored = match self.db.photo_files().await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not sweep unused photo display copies");
+                return;
+            }
+        };
+        let dir = self.db.photo_dir().join(crate::photos::DISPLAY_DIR);
+        drop(tokio::task::spawn_blocking(move || {
+            let removed =
+                crate::photos::sweep_display_copies(&dir, &stored, crate::photos::ORPHAN_GRACE);
+            if removed > 0 {
+                tracing::info!(removed, "removed unused photo display copies");
+            }
+        }));
+    }
+
+    /// [`Engine::sweep_display_copies`] now, with `grace`; returns how many
+    /// copies went (tests).
+    #[doc(hidden)]
+    pub async fn sweep_display_copies_now(&self, grace: std::time::Duration) -> Result<usize> {
+        let stored = self.db.photo_files().await?;
+        let dir = self.db.photo_dir().join(crate::photos::DISPLAY_DIR);
+        let removed = tokio::task::spawn_blocking(move || {
+            crate::photos::sweep_display_copies(&dir, &stored, grace)
+        })
+        .await
+        .map_err(|e| CoreError::Io {
+            path: PathBuf::new(),
+            source: std::io::Error::other(e.to_string()),
+        })?;
+        if removed > 0 {
+            tracing::info!(removed, "removed unused photo display copies");
+        }
+        Ok(removed)
     }
 
     /// The file the app should show for the photo at `path`: the photo
@@ -521,6 +599,8 @@ impl Engine {
         {
             tracing::warn!("sidecar writes still pending at close; the next scan catches up");
         }
+        // No more measuring into a closed database.
+        self.thumbnails().set_measuring(false);
         self.db.close().await;
         // Hand the data folder over: the next open may come before every
         // clone of this engine is dropped.

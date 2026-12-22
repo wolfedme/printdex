@@ -65,6 +65,15 @@ scan-skip-unreadable = Printdex could not read it
 toolbar-search = Search models
 toolbar-rescan = Rescan
 
+section-loose = In { $name }
+section-count = { $count ->
+    [one] 1 model
+   *[other] { $n } models
+}
+section-fold = Fold
+section-unfold = Unfold
+toolbar-group-by-folder = Group by folder
+
 pane-parts = { $count ->
     [one] 1 part
    *[other] { $n } parts
@@ -74,16 +83,17 @@ status-models = { $count ->
     [one] 1 model
    *[other] { $n } models
 }
-status-models-capped = Showing { $shown } of { $total } models
 status-libraries = { $count ->
     [one] 1 library
    *[other] { $n } libraries
 }
+status-measuring = Measuring sizes · { $n } left
 status-key-search = Search
 status-key-move = Move
 status-key-clear = Clear
 status-key-open-model = Open
 status-key-back = Back to library
+status-key-back-queue = Back to queue
 status-key-part = Part
 status-key-open-file = Open file
 
@@ -97,13 +107,23 @@ model-parts-summary = { $count ->
     [one] 1 file
    *[other] { $n } files
 } · { $size }
+model-parts-count = { $count ->
+    [one] 1 part
+   *[other] { $n } parts
+}
 model-other-files = Other files
+model-files = Files
+model-sliced-files = Sliced
+model-sliced-gcode = G-code
+model-sliced-3mf = Sliced 3MF
+model-sliced-open = Open in slicer
 model-details = Details
 model-detail-library = Library
 model-detail-folder = Folder
 model-detail-parts = Parts
 model-detail-size = Total size
 model-detail-added = Added
+model-detail-added-on = Added { $date }
 model-detail-kind = Kind
 model-kind-folder = Folder of files
 model-kind-file = Single file
@@ -114,7 +134,6 @@ model-where-it-was = Show where it was
 model-forget = Forget…
 model-forget-confirm = Forget { $name }? Its tags, notes, recipe and print log are deleted. No files are touched.
 model-forget-yes = Forget model
-model-back = Back to library
 
 date-short = { $day } { $month } { $year }
 month-1 = Jan
@@ -188,6 +207,9 @@ sidebar-filament = Filament
 sidebar-filament-tip = Your spools and how much is left
 sidebar-printers = Printers
 sidebar-printers-tip = Your printers and their maintenance
+sidebar-presets = Presets
+sidebar-presets-tip = Slicer presets and their history
+sidebar-presets-attention = Presets were deleted or left behind
 sidebar-printers-due = { $n ->
     [one] 1 maintenance job due
    *[other] { $n } maintenance jobs due
@@ -244,6 +266,8 @@ settings-apps-reset = Use default
 apps-choose = Choose an app
 settings-cache-limit = Preview cache size
 settings-cache-limit-body = Thumbnails are kept on this computer. When the cache is full, the ones you haven’t seen for longest go first.
+settings-measure = Measure model sizes
+settings-measure-body = While Printdex is idle, it works out how big each model is, so it can tell you what fits your printers. Turn this off to stop.
 settings-cache = Preview cache
 settings-cache-usage = { $used } of { $limit } used
 settings-cache-measuring = Measuring…
@@ -371,6 +395,9 @@ recipe-whole-model = Whole model
 recipe-parts-caption = Pick a part to give it settings that differ from the rest.
 recipe-part-caption = Only what differs for { $part }. Empty fields use the whole model's value.
 recipe-part-clear = Same as whole model
+recipe-suggest-from = from { $file }
+recipe-suggest-body = Read from the newest sliced file. Keep it as the recipe, or write your own.
+recipe-suggest-use = Use as recipe
 log-title = Print log
 log-count = { $count ->
     [one] { $n } attempt
@@ -381,6 +408,7 @@ log-a-print = Log a print
 log-edit-title = Edit attempt
 log-empty = Nothing printed yet. Log a print to remember what worked and what didn’t.
 log-attempt = Attempt { $n }
+log-from-queue = Printed from the queue
 log-show-earlier = { $count ->
     [one] Show { $n } earlier attempt
    *[other] Show { $n } earlier attempts
@@ -460,7 +488,7 @@ files-read-only = This library is read-only
 files-clear = Clear selection
 files-selected = { $count ->
     [one] 1 model selected
-   *[other] { $count } models selected
+   *[other] { $n } models selected
 }
 files-set-material = Set material
 files-clear-material = No material
@@ -504,6 +532,10 @@ files-trashed-finder = { $count ->
     [one] Moved { $name } to the trash. Restore it from the Trash in Finder.
    *[other] Moved { $count } models to the trash. Restore them from the Trash in Finder.
 }
+files-moved-partial = Moved { $done } of { $count } models before it stopped. The rest stayed where they were.
+files-renamed-partial = Renamed { $done } of { $count } models before it stopped. The rest kept their names.
+files-trashed-partial = Moved { $done } of { $count } models to the trash before it stopped. The rest stayed where they were.
+files-trashed-partial-finder = Moved { $done } of { $count } models to the trash before it stopped. Restore them from the Trash in Finder.
 files-undone = Undone
 files-undo = Undo
 files-error-name = That name can't be used. Avoid / \ : * ? " < > | and names starting with a dot.
@@ -572,7 +604,7 @@ backup-body = Keep a copy of your library somewhere safe. Printdex backs up its 
 backup-loading = Loading…
 backup-dismiss = Dismiss
 backup-empty-title = No backup yet
-backup-empty-body = Pick a folder on another drive, an S3 bucket, a WebDAV server or an SFTP server. Snapshots are deduplicated and compressed, so later backups only send what changed.
+backup-empty-body = Pick a folder on another drive, an S3 bucket, a WebDAV, SFTP or FTPS server. Snapshots are deduplicated and compressed, so later backups only send what changed.
 backup-set-up = Set up backup
 backup-where = Where backups go
 backup-where-body = A folder can be a USB drive or a mounted network share.
@@ -580,6 +612,16 @@ backup-kind-folder = Folder
 backup-kind-s3 = S3
 backup-kind-webdav = WebDAV
 backup-kind-sftp = SFTP
+backup-kind-ftps = FTPS
+backup-ftps-tls = Encryption
+backup-ftps-explicit = Explicit TLS
+backup-ftps-implicit = Implicit TLS
+backup-ftps-tls-hint = Most servers use explicit TLS on port 21. Implicit TLS usually runs on port 990.
+backup-ftps-folder-hint = Your home folder when empty
+backup-ftps-untrusted = This computer doesn’t trust the server’s certificate. That’s normal for a self-signed certificate on your own server. Trust it only if this fingerprint matches the one your server shows:
+backup-ftps-trust = Trust this certificate
+backup-ftps-trusted = Trusted certificate
+backup-ftps-forget = Forget
 backup-field-folder = Folder
 backup-field-endpoint = Endpoint
 backup-field-bucket = Bucket
@@ -689,6 +731,7 @@ backup-error-unreachable = The target can’t be reached. Check the address and 
 backup-error-full = The target is full.
 backup-error-read-only = Printdex can’t write to the target.
 backup-error-invalid = Those target settings can’t be used.
+backup-error-untrusted-cert = This computer doesn’t trust the server’s certificate.
 backup-error-unsupported = This kind of target isn’t available on this system.
 backup-error-not-configured = No backup target is set up.
 backup-error-secrets = Enter the backup passphrase first.
@@ -713,10 +756,16 @@ restore-snapshot-size = { $files ->
     [one] one file
    *[other] { $files } files
 } · { $size }
-restore-replaces = This replaces Printdex’s data on this computer. The current data is kept aside until the next backup.
+restore-replaces = This replaces Printdex’s data on this computer. The current data is kept aside for 30 days.
 restore-other-warning = This backup came from another computer.
 restore-go = Restore
 restore-restoring = Restoring…
+restore-replaced-title = Data replaced by a restore
+restore-replaced-body = The restore on { $date } replaced your previous Printdex data ({ $size }). It is kept until { $until } in case the restored data is missing something, then removed automatically.
+restore-replaced-looks-right = Restored data looks right, remove it now
+restore-replaced-confirm = Remove the replaced data? This can’t be undone.
+restore-replaced-remove = Remove
+restore-replaced-keep = Keep it
 restore-done-title = Restored
 restore-done-body = Printdex restarts to finish. Afterwards it asks where each library lives now.
 restore-restart = Restart Printdex
@@ -749,6 +798,7 @@ restore-model-pick = Restore a copy into…
 ## Sync
 
 settings-sync = Sync
+settings-presets = Presets
 sync-body = Keep tags, collections, notes, recipes and the print log the same on all your computers. Model files are never copied: share them with your NAS, Syncthing or Dropbox.
 sync-loading = Loading…
 sync-on = Sync
@@ -759,14 +809,14 @@ sync-device-save = Save
 sync-spaces = Spaces
 sync-spaces-body = A space is the folder where your computers leave their changes for each other.
 sync-empty-title = Not syncing yet
-sync-empty-body = Put a space inside a library that every computer opens from your NAS, or in another place (a shared folder, S3, WebDAV or SFTP) when each computer has its own copy of the files.
+sync-empty-body = Put a space inside a library that every computer opens from your NAS, or in another place (a shared folder, S3, WebDAV, SFTP or FTPS) when each computer has its own copy of the files.
 sync-add = Add space
 sync-now = Sync now
 sync-syncing = Syncing…
 sync-kind-library = Inside a library
 sync-kind-target = Another place
 sync-kind-library-body = Every computer opens this library from the same NAS share. The space sits in its .printdex folder.
-sync-kind-target-body = Each computer has its own copy of the files. The space can be a shared folder, an S3 bucket, a WebDAV server or an SFTP server.
+sync-kind-target-body = Each computer has its own copy of the files. The space can be a shared folder, an S3 bucket, or a WebDAV, SFTP or FTPS server.
 sync-where = Where the space goes
 sync-library = Library
 sync-library-first = Library to sync first
@@ -876,6 +926,7 @@ task-library-watch = Watching { $library } for changes
 task-library-unknown = a removed library
 task-backup = Scheduled backups
 task-sync = Sync
+task-presets = Slicer preset history
 
 ## Filament drawer
 
@@ -996,6 +1047,25 @@ form-spool-short = Needs { $need } g, about { $left } g left.
 form-error-spool-grams = Type the grams used, like 84.
 form-recipe-filament = Printed with
 form-recipe-filament-none = No filament picked
+form-sliced-file = Sliced file
+form-sliced-plate = Plate
+form-sliced-choose = Choose file…
+form-sliced-none = None (use recipe)
+recipe-fill-from = Fill from sliced file
+recipe-fill-none = None
+recipe-fill-caption = Fills only the empty fields below. Nothing you typed is replaced.
+form-sliced-pick-title = Choose a sliced file
+form-sliced-filter = Sliced files
+form-sliced-from = from { $slicer }
+form-sliced-stale = sliced { $date }
+form-sliced-nothing = Nothing to fill in from this file
+form-sliced-unreadable = This file can’t be read right now.
+form-sliced-for = sliced for { $printer }
+form-from-slicer = from slicer
+form-recipe-says = recipe says { $value }
+form-recipe-says-field = { $field }: recipe says { $value }
+form-settings-folded-slicer = Settings from the sliced file
+form-prefilled-slicer = Filled in from the sliced file. Change what you did differently.
 filament-empty-q = empty?
 filament-weigh-sum-scale = { $g } g on scale − { $tare } g spool = { $left } g left
 filament-weigh-sum-left = { $was } g → { $left } g
@@ -1034,6 +1104,7 @@ queue-already = { $count ->
 }
 queue-added-and-already = { $added } · { $already }
 queue-saved = Queue entry saved
+queue-not-undone = Not undone: the entry changed since
 queue-removed = Removed from queue
 queue-removed-name = Removed { $name } from the queue
 queue-add-many = { $count ->
@@ -1060,12 +1131,14 @@ queue-place-next = Next up
 queue-place-end = At the end
 queue-place-after = After…
 queue-pop-after-tip = Choose the model it follows
+queue-pop-after-none = Nothing else is in the queue to put it after.
 queue-pop-parts = Parts
 queue-pop-note = Note
 queue-pop-note-placeholder = Optional
 queue-pop-loading = Reading the queue…
 files-favourite = Favourite
 files-unfavourite = Unfavourite
+files-key-tip = Key: { $key }
 status-key-queue = Queue
 status-key-favourite = Favourite
 
@@ -1081,6 +1154,8 @@ queue-pane-whole = Whole model
 queue-pane-note = Note
 queue-pane-edit = Edit
 log-queue-line = Takes one off the queue ({ $left } of { $wanted } left)
+log-recipe-tick = Save as recipe
+log-recipe-tick-caption = This model has no recipe yet. These settings become it.
 log-queue-only-success = Only a successful print counts.
 
 ## Print queue: the page
@@ -1117,6 +1192,7 @@ queue-col-left = Left
 queue-col-time = Time
 queue-time-unknown = –
 queue-no-material = No material set
+queue-group-show-all = Show all { $n }
 queue-parts = { $count ->
     [one] 1 part
    *[other] { $n } parts
@@ -1131,6 +1207,8 @@ queue-week = { $count ->
 queue-show-done = Show done
 queue-hide-done = Hide done
 queue-done-on = Done { $date }
+queue-done-today = Done today
+queue-done-yesterday = Done yesterday
 queue-again = Queue again
 queue-stock = { $count ->
     [one] 1 spool in the drawer
@@ -1144,6 +1222,21 @@ queue-time-under = Under { $time }
 queue-loading = Reading the queue…
 queue-empty-title = Nothing in the queue yet
 queue-empty-body = Press Q on a model, or its Queue button, to plan what to print next.
+drawer-button = Queue · { $n }
+drawer-button-show = Show the print queue beside the library
+drawer-button-hide = Hide the print queue
+drawer-close = Close the queue
+drawer-empty-body = Drag a card here, or press Q on a model.
+drawer-drop-here = Drop it here to queue it.
+drawer-hint = Drop a card here to queue it. Open the full page for notes and parts.
+drawer-remove = Remove from queue
+drawer-open-page = Open full page
+drawer-log-first = Log #1
+drawer-log-tip = Log a print of { $name }
+drawer-drag-many = { $count ->
+    [one] { $n } model
+   *[other] { $n } models
+}
 status-key-reorder = Reorder
 status-key-remove = Remove
 
@@ -1242,6 +1335,7 @@ printers-model-jobs = { $n ->
 } from { $source }
 printers-model-suggested = Printdex's suggestions
 printers-model-none-hint = Starts with no jobs. Add your own.
+printers-model-no-match = No known printer by that name
 printers-last-maintained = Last maintained
 printers-last-today = Today
 printers-last-unknown = Don't know
@@ -1284,3 +1378,194 @@ printers-error-interval = Give at least one of print hours, days or filament.
 printers-error-link = Links start with http:// or https://.
 printers-error-date = Type a date like 2026-12-05.
 printers-error-hours = Type the hours, like 1086.
+
+## Presets page (slicer preset history)
+
+presets-title = Presets
+presets-all-slicers = All slicers
+presets-kind-machine = Printer
+presets-kind-filament = Filament
+presets-kind-process = Process
+presets-deleted = Deleted
+presets-deleted-n = Deleted { $n }
+presets-search = Search presets
+presets-account-default = Not signed in
+presets-account-bambu = Bambu Cloud account
+presets-account-orca = OrcaCloud account
+presets-col-name = Name
+presets-col-based-on = Based on
+presets-col-changed = Changed
+presets-col-versions = Versions
+presets-deleted-tag = deleted
+presets-today = today
+presets-today-at = Today { $time }
+presets-yesterday-at = Yesterday { $time }
+presets-date-at = { $date }, { $time }
+presets-based-on = based on { $name }
+presets-deleted-at = Deleted { $when }. Its history is kept.
+presets-restore-version = Restore this version
+presets-reveal = Reveal in folder
+presets-restoring = Restoring…
+presets-close-slicer = Close { $slicer } to restore
+presets-tag-current = current
+presets-tag-restored = restored
+presets-tag-first = first seen
+presets-settings-n = { $n ->
+    [one] 1 setting
+   *[other] { $n } settings
+}
+presets-no-changes = no changes
+presets-more-changes = { $n ->
+    [one] and 1 more change
+   *[other] and { $n } more changes
+}
+presets-restore-all = Restore all { $n }
+presets-dismiss = Dismiss
+presets-review = Review
+presets-restored = { $n ->
+    [one] Restored 1 preset. Start the slicer to see it.
+   *[other] Restored { $n } presets. Start the slicer to see them.
+}
+presets-alert-deleted = { $n ->
+    [one] 1 { $slicer } preset was deleted
+   *[other] { $n } { $slicer } presets were deleted
+}
+presets-alert-deleted-body = { $when }, { $account } · probably a cloud sync
+presets-alert-left = { $n ->
+    [one] 1 preset stayed behind in { $account }
+   *[other] { $n } presets stayed behind in { $account }
+}
+presets-alert-left-body = { $slicer } now uses { $account }. Restore copies them there.
+presets-alert-gone = { $slicer }'s config folder is gone
+presets-alert-gone-body = since { $when }. Its history is kept.
+presets-empty-title = No slicer presets yet
+presets-empty-body = Printdex keeps a history of your own Bambu Studio and OrcaSlicer presets, so a cloud sync or a new computer can't lose them. None were found in the usual folders. Add the slicer's config folder in Settings.
+presets-empty-action = Open Settings › Presets
+presets-no-match-title = No presets match
+presets-no-match-body = Try another filter or search.
+presets-error-folder-gone = The slicer folder { $path } is gone. Reinstall the slicer or plug its drive back in, then restore.
+presets-error-not-found = That preset version is no longer in the history.
+presets-error-invalid = Printdex can't restore this preset: its { $what } isn't safe to write.
+presets-add-folder-title = Choose a slicer config folder
+
+settings-presets-title = Slicer presets
+settings-presets-keep = Keep preset history
+settings-presets-keep-body = Saves a version of your own Bambu Studio and OrcaSlicer presets each time they change. Data backups carry the history.
+settings-presets-folders = Config folders
+settings-presets-folders-body = Found by themselves, or added here. Turn one off to stop watching it.
+settings-presets-add = Add folder…
+settings-presets-which = Which slicer is { $path } for?
+settings-presets-none = No slicer config folder found yet.
+settings-presets-gone = Folder gone
+settings-presets-count = { $n ->
+    [one] 1 preset
+   *[other] { $n } presets
+}
+settings-presets-choose = This history came from another computer. Pick the folder it belongs to here:
+settings-presets-usage = History uses { $size }
+settings-presets-keys-note = Printer presets can hold printer access codes and API keys. They go into data backups like everything else, so turn on backup encryption if your backups leave this computer.
+
+printers-volume = Build volume
+printers-volume-x = X
+printers-volume-y = Y
+printers-volume-z = Z
+printers-volume-mm = mm
+printers-volume-from-preset = from preset
+
+# Fits my printer
+filter-fits-on = Fits on
+filter-fits-chip = Fits { $name }
+header-unmeasured = · { $count ->
+    [one] 1 not measured yet
+   *[other] { $n } not measured yet
+}
+card-too-big = Too big
+card-too-big-tip = Larger than every printer (largest side { $mm } mm)
+card-partly-fits = Partly fits
+model-fit-all = Fits all your printers
+model-fit-fits-lead = Fits { $names }
+model-fit-fits = fits { $names }
+model-fit-partly-lead = Partly fits { $names }
+model-fit-partly = partly fits { $names }
+model-fit-too-big-lead = Too big for { $names }
+model-fit-too-big = too big for { $names }
+model-fit-sep = { " · " }
+model-part-too-big = Too big for { $names }
+
+## Settings › AI (AI print advice)
+settings-ai = AI
+settings-ai-body = Get suggested print settings from an AI model. Off until you pick one. Printdex sends measurements and text, never your model files.
+ai-provider = Where the AI runs
+ai-provider-body = A local model stays on this computer. Claude runs at Anthropic and needs an API key.
+ai-off = Off
+ai-local = On this computer
+ai-claude = Claude
+ai-url = Ollama address
+ai-local-help = Install Ollama from ollama.com, pull a model, and make sure it is running.
+ai-model = Model
+ai-model-vision = { $model } · reads pictures
+ai-models-loading = Looking for models…
+ai-models-none = Ollama has no models yet. Pull one, for example with “ollama pull gemma3”.
+ai-models-retry = Look again
+ai-key = API key
+ai-key-save = Save key
+ai-key-saved = API key saved
+ai-key-forget = Forget key
+ai-key-where = Saved in your system keychain, never in a file.
+ai-claude-sends = Measurements, settings, notes and pictures (if on) are sent to Anthropic when you press a Suggest or Explain button.
+ai-test = Test
+ai-testing = Testing…
+ai-test-ok = Works with { $model }
+ai-pictures = Send pictures of the model
+ai-pictures-body = Adds four rendered views when the model can read pictures. The files themselves never leave this computer.
+ai-sent = What gets sent
+ai-sent-none = Nothing sent yet. After your first suggestion, the exact request shows here.
+ai-sent-show = Show the last request
+ai-sent-hide = Hide
+ai-error-off = AI is off. Pick a model in Settings › AI.
+ai-error-no-key = No API key yet. Add one in Settings › AI.
+ai-error-unreachable = Can't reach { $at }. Is it running?
+ai-error-key = The API key was turned down. Check it in Settings › AI.
+ai-error-model = The model “{ $model }” wasn't found.
+ai-error-rate = Too many requests right now. Try again in a minute.
+ai-error-refused = The AI declined to answer this one.
+ai-error-bad-answer = The AI's answer didn't make sense. Try again.
+ai-error-cancelled = Stopped.
+ai-error-timeout = The AI took too long to answer.
+ai-error-other = Something went wrong: { $error }
+ai-suggest-title = Suggest settings
+ai-suggest-body = Ask an AI for starting settings. It sees this model's measurements, your printers and past prints, and fills only what the recipe leaves empty.
+ai-suggest = Suggest settings
+ai-suggest-setup = Set up AI in Settings
+ai-asking = Asking { $model }…
+ai-cancel = Cancel
+ai-retry = Try again
+ai-dismiss = Dismiss
+ai-use = Use suggestions
+ai-suggested-by = Suggested by { $model }
+ai-field-kept = Already in the recipe, kept as it is.
+ai-supports-where = Supports where
+ai-not-measured = Couldn’t measure { $parts }, so this rests on the rest of the model.
+ai-ask-after = What should I change?
+ai-try-next = Try these next
+ai-saved-to-recipe = Saved to the recipe. Log a print starts from it.
+## Model check
+check-title = Model check
+check-body = Measures this model for overhangs, bed contact, tall and narrow parts, and whether it fits your printers. Nothing leaves this computer.
+check-run = Check model
+check-running = Measuring…
+check-clean = Nothing to watch out for: it prints as it lies.
+check-supports = About { $pct } % overhangs as it lies; supports needed.
+check-contact = Little of it touches the bed; a brim helps it stay put.
+check-tall = Tall and narrow (about { $ratio }× its footprint); it may wobble.
+check-turn = Turn { $turn }: overhangs drop to about { $pct } %.
+check-turn-name = { $deg }° around { $axis }
+check-too-big-scale = Too big for { $printers }; scale to { $pct } % or split it.
+check-too-big-split = Too big for { $printers }; split it.
+check-not-measured = Couldn't be measured.
+check-show = Show
+check-showing = Showing
+check-as-is = As is
+check-explain = Explain
+check-again = Check again
+check-explain-body = Ask an AI to explain the findings in plain words.
