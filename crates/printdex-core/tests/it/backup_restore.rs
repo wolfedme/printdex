@@ -154,6 +154,7 @@ fn attempt() -> NewAttempt {
         parts: vec![],
         spools: vec![],
         queue_count: false,
+        sliced_from: None,
     }
 }
 
@@ -228,7 +229,7 @@ async fn full_restore_round_trip() {
 async fn restored_install_gets_new_id_with_predecessor() {
     let fx = Fx::new().await;
     fx.backup().await;
-    let (data, engine) = fx.restore_fresh().await;
+    let (_data, engine) = fx.restore_fresh().await;
     assert_ne!(engine.install_id(), fx.engine.install_id());
     let preds = engine.install_predecessors().await.unwrap();
     assert!(
@@ -241,13 +242,59 @@ async fn restored_install_gets_new_id_with_predecessor() {
     assert_eq!(cfg.targets[0].target, fx.target);
     assert!(engine.target_secrets_known(&cfg.targets[0]));
     engine.backup_now(BackupScope::Data).await.unwrap();
-    // A successful backup clears the data the restore replaced.
-    assert!(
-        !fs::read_dir(&data)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("pre-restore-"))
+}
+
+fn pre_restore_dirs(data: &Path) -> Vec<PathBuf> {
+    fs::read_dir(data)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("pre-restore-"))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// #153 F6: a backup made after a restore holds the restored state, not
+/// the replaced one, so the replaced data must outlive that backup. It is
+/// kept 30 days, then removed when Printdex next starts.
+#[tokio::test]
+async fn replaced_data_outlives_the_next_backup_for_30_days() {
+    let fx = Fx::new().await;
+    fx.backup().await;
+    let (data, engine) = fx.restore_fresh().await;
+    engine.backup_now(BackupScope::Data).await.unwrap();
+    let aside = pre_restore_dirs(&data);
+    assert_eq!(aside.len(), 1, "replaced data removed by the next backup");
+    let info = engine.replaced_data().await.unwrap().unwrap();
+    assert!(info.bytes > 0);
+    assert_eq!(
+        info.removed_at_ms - info.replaced_at_ms,
+        printdex_core::backup::PRE_RESTORE_KEEP_DAYS * 24 * 3600 * 1000
     );
+    // Still there on the next start while it is younger than 30 days.
+    engine.close().await;
+    let engine = open(&data, &fx.store).await;
+    assert_eq!(pre_restore_dirs(&data).len(), 1);
+    // 31 days old: the next start removes it.
+    engine.close().await;
+    let old_ms = info.replaced_at_ms - 31 * 24 * 3600 * 1000;
+    fs::rename(&aside[0], data.join(format!("pre-restore-{old_ms}"))).unwrap();
+    let engine = open(&data, &fx.store).await;
+    assert!(pre_restore_dirs(&data).is_empty());
+    assert_eq!(engine.replaced_data().await.unwrap(), None);
+}
+
+/// #153 F6: once the restore looks right, the user can drop the replaced
+/// data sooner.
+#[tokio::test]
+async fn replaced_data_can_be_dropped_sooner() {
+    let fx = Fx::new().await;
+    fx.backup().await;
+    let (data, engine) = fx.restore_fresh().await;
+    assert!(engine.replaced_data().await.unwrap().is_some());
+    assert!(engine.discard_replaced_data().await.unwrap());
+    assert!(pre_restore_dirs(&data).is_empty());
+    assert_eq!(engine.replaced_data().await.unwrap(), None);
+    assert!(!engine.discard_replaced_data().await.unwrap());
 }
 
 #[tokio::test]
@@ -449,6 +496,47 @@ async fn model_restore_trashes_changed_files_only() {
     assert!(other.join("Bin/b.stl").is_file());
 }
 
+/// A restored sidecar over the size cap is not read into the model's
+/// data, as a scan wouldn't (#208).
+#[tokio::test]
+async fn model_restore_skips_an_oversized_sidecar() {
+    let fx = Fx::new().await;
+    let hook = Fx::model(&fx.engine, "hook").await;
+    let side = fx.root().join(".hook.stl.printdex.toml");
+    // A sidecar of normal size is imported on restore.
+    write(
+        &fx.root(),
+        ".hook.stl.printdex.toml",
+        "schema = 1\nnotes = \"small\"\n",
+    );
+    fx.backup().await;
+    let snaps = fx.engine.model_snapshots(hook).await.unwrap();
+    fx.engine
+        .restore_model(hook, &snaps[0].id, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    let data = fx.engine.model_data(hook).await.unwrap().unwrap();
+    assert_eq!(data.notes, "small");
+    // The import's own sidecar write lands first, not over the next file.
+    fx.engine.flush_sidecars().await;
+    let huge = "x".repeat(2 * 1024 * 1024);
+    write(
+        &fx.root(),
+        ".hook.stl.printdex.toml",
+        &format!("schema = 1\nnotes = \"{huge}\"\n"),
+    );
+    fx.backup().await;
+    let snaps = fx.engine.model_snapshots(hook).await.unwrap();
+    assert!(!snaps.is_empty());
+    fx.engine
+        .restore_model(hook, &snaps[0].id, ModelRestoreDest::Original)
+        .await
+        .unwrap();
+    assert!(side.exists());
+    let data = fx.engine.model_data(hook).await.unwrap().unwrap();
+    assert!(data.notes == "small", "an oversized sidecar was imported");
+}
+
 /// Restoring a model's changed file fails while the restored copy is
 /// written (another drive, disk full): the user's file is still there,
 /// untouched and not in the trash, and no temporary file is left.
@@ -641,15 +729,49 @@ async fn restore_overwrites_nfc_file_for_nfd_snapshot_file() {
         .unwrap();
     let f = diff.iter().find(|d| d.rel.contains("ller")).unwrap();
     assert_eq!(f.change, FileChange::Changed, "same file, other spelling");
+    // The system trash is stood in for, so what went there can be checked.
+    let trash = fx.dir.path().join(".test-trash");
+    let trashed = {
+        use printdex_core::fsx::faults::{self, Action, Op};
+        let trash = trash.clone();
+        faults::arm(
+            &fx.root(),
+            Op::Trash,
+            0,
+            Action::Instead(Box::new(move |p| {
+                fs::create_dir_all(&trash)?;
+                let name = p.file_name().unwrap_or_default().to_owned();
+                fs::rename(p, trash.join(name))
+            })),
+        )
+    };
     fx.engine
         .restore_model(model, &snap.id, ModelRestoreDest::Original)
         .await
         .unwrap();
+    assert_eq!(trashed.fired(), 1, "the changed file went to the trash");
     let names = spellings(&fx.root().join("Bin"), nfc);
     assert_eq!(names.len(), 1, "no second spelling is created: {names:?}");
     assert_eq!(
         fs::read_to_string(fx.root().join("Bin").join(&names[0])).unwrap(),
         "solid old\nendsolid old\n"
+    );
+    // The trash holds the live file with the new contents, and only it.
+    // (Under either spelling: APFS keeps a name as first created.)
+    let in_trash: Vec<_> = fs::read_dir(&trash)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(in_trash.len(), 1, "{in_trash:?}");
+    let name = in_trash[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(name == nfc || name == nfd, "{name:?}");
+    assert_eq!(
+        fs::read_to_string(&in_trash[0]).unwrap(),
+        "solid new\nendsolid new\n"
     );
 }
 
@@ -787,4 +909,39 @@ mod swap {
         check_done(&data, &new_id).await;
         check_done(&data, &new_id).await;
     }
+}
+
+/// Slicer preset history travels in the data snapshot and comes back
+/// with a full restore, merged with what the new data folder had.
+#[tokio::test]
+async fn data_backup_carries_preset_history() {
+    use printdex_core::db::presets::PresetFilter;
+    let fx = Fx::new().await;
+    let home = fx.dir.path().join("home");
+    let env = printdex_core::presets::PresetEnv {
+        home: Some(home.clone()),
+        appdata: None,
+        os: printdex_core::presets::Os::Linux,
+        running: Some(Default::default()),
+    };
+    write(
+        &home.join(".config/BambuStudio/user/default/filament"),
+        "My PLA.json",
+        r#"{"name":"My PLA","version":"1"}"#,
+    );
+    fx.engine.set_preset_env(env.clone());
+    fx.engine.capture_presets().await.unwrap();
+    fx.backup().await;
+    let blobs = fs::read_dir(fx.dir.path().join("data/presets/blobs"))
+        .unwrap()
+        .count();
+    assert_eq!(blobs, 1);
+
+    let (data, engine) = fx.restore_fresh().await;
+    assert_eq!(fs::read_dir(data.join("presets/blobs")).unwrap().count(), 1);
+    let rows = engine.presets(&PresetFilter::default()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let history = engine.preset_history(rows[0].id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].total_changes, 2, "the stored version reads back");
 }

@@ -55,6 +55,9 @@ pub enum FileKind {
     Printable(PrintableFormat),
     /// A Printdex sidecar (`.printdex.toml` or `.<file>.printdex.toml`).
     Sidecar,
+    /// A slicer's output (`.gcode`, `.gcode.3mf`): never a part, never
+    /// thumbnailed, never a model. Grouping attaches it to a model.
+    Sliced,
     Other,
 }
 
@@ -116,6 +119,24 @@ pub struct WalkOutput {
     pub skipped: Vec<SkippedPath>,
     /// Folders listed (the walk's starting folders included).
     pub dirs: u64,
+    /// Leftover temporary files of [`crate::fsx::durable_write`] (hidden, so
+    /// not in `files`) in the folders listed, relative to the root. The scan
+    /// sweeps stale ones from them without listing folders again (#154).
+    pub temps: Vec<String>,
+    /// Folders the walk didn't list (hidden and NAS/OS junk folders, and
+    /// everything below them), counted only with
+    /// [`WalkOptions::count_unlisted`]. A recursive watch takes one watch
+    /// for each of these too (#222).
+    pub unlisted_dirs: u64,
+}
+
+/// What a walk does besides listing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WalkOptions {
+    /// Count the folders the walk skips ([`WalkOutput::unlisted_dirs`]),
+    /// for a library that will be watched: it lists every hidden and junk
+    /// folder's subtree once more.
+    pub count_unlisted: bool,
 }
 
 /// Folders that NAS systems, operating systems and archivers create and that
@@ -181,6 +202,9 @@ pub fn classify(file_name: &str) -> FileKind {
     if stem.is_empty() {
         return FileKind::Other;
     }
+    if printdex_mesh::sliced_kind(file_name).is_some() {
+        return FileKind::Sliced;
+    }
     if ext.eq_ignore_ascii_case("stl") {
         FileKind::Printable(PrintableFormat::Stl)
     } else if ext.eq_ignore_ascii_case("3mf") {
@@ -215,9 +239,21 @@ pub fn walk_from(
     kind: LibraryKind,
     cancel: &CancellationToken,
 ) -> Result<WalkOutput> {
+    walk_from_with(fs, root, subtrees, kind, WalkOptions::default(), cancel)
+}
+
+/// [`walk_from`] with `opts`.
+pub fn walk_from_with(
+    fs: &dyn Fs,
+    root: &Path,
+    subtrees: &[String],
+    kind: LibraryKind,
+    opts: WalkOptions,
+    cancel: &CancellationToken,
+) -> Result<WalkOutput> {
     match walk_pool(kind) {
-        Some(pool) => pool.install(|| walk_on_pool(fs, root, subtrees, cancel)),
-        None => walk_on_pool(fs, root, subtrees, cancel),
+        Some(pool) => pool.install(|| walk_on_pool(fs, root, subtrees, opts, cancel)),
+        None => walk_on_pool(fs, root, subtrees, opts, cancel),
     }
 }
 
@@ -256,6 +292,7 @@ fn walk_on_pool(
     fs: &dyn Fs,
     root: &Path,
     subtrees: &[String],
+    opts: WalkOptions,
     cancel: &CancellationToken,
 ) -> Result<WalkOutput> {
     if cancel.is_cancelled() {
@@ -272,7 +309,7 @@ fn walk_on_pool(
             root.join(rel)
         };
         if rel.is_empty() {
-            visit(fs, &dir, rel, &output, cancel);
+            visit(fs, &dir, rel, opts, &output, cancel);
             return;
         }
         // Every folder on the way must be one a full walk would enter.
@@ -286,7 +323,7 @@ fn walk_on_pool(
             Err(_) => {}
             Ok(meta) if meta.is_dir => {
                 if Rules::keep_dir(name) {
-                    visit(fs, &dir, rel, &output, cancel);
+                    visit(fs, &dir, rel, opts, &output, cancel);
                 }
             }
             // A single file (a watcher reports files too).
@@ -311,12 +348,20 @@ fn walk_on_pool(
         .sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     output.files.dedup_by(|a, b| a.rel_path == b.rel_path);
     output.skipped.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    output.temps.sort_unstable();
     Ok(output)
 }
 
 /// Lists `dir` (at `rel` inside the library), then its subfolders in
 /// parallel. Symlinks are never followed, so loops cannot happen.
-fn visit(fs: &dyn Fs, dir: &Path, rel: &str, out: &Mutex<WalkOutput>, cancel: &CancellationToken) {
+fn visit(
+    fs: &dyn Fs,
+    dir: &Path,
+    rel: &str,
+    opts: WalkOptions,
+    out: &Mutex<WalkOutput>,
+    cancel: &CancellationToken,
+) {
     if cancel.is_cancelled() {
         return;
     }
@@ -341,6 +386,8 @@ fn visit(fs: &dyn Fs, dir: &Path, rel: &str, out: &Mutex<WalkOutput>, cancel: &C
     };
     let mut dirs = Vec::new();
     let mut files = Vec::new();
+    let mut temps = Vec::new();
+    let mut unlisted = Vec::new();
     for e in &entries {
         let Some(name) = e.name.to_str() else {
             lock(out).skipped.push(SkippedPath {
@@ -351,11 +398,16 @@ fn visit(fs: &dyn Fs, dir: &Path, rel: &str, out: &Mutex<WalkOutput>, cancel: &C
         };
         match e.kind {
             EntryKind::Dir if Rules::keep_dir(name) => dirs.push((dir.join(name), join(name))),
+            EntryKind::Dir if opts.count_unlisted => unlisted.push(dir.join(name)),
             EntryKind::File if Rules::keep_file(name) => {
                 files.push((dir.join(name), join(name), classify(name), e.meta));
             }
+            EntryKind::File if crate::fsx::is_temp_name(name) => temps.push(join(name)),
             _ => {}
         }
+    }
+    if !temps.is_empty() {
+        lock(out).temps.append(&mut temps);
     }
     files.par_iter().for_each(|(path, rel_path, kind, listed)| {
         if cancel.is_cancelled() {
@@ -377,8 +429,33 @@ fn visit(fs: &dyn Fs, dir: &Path, rel: &str, out: &Mutex<WalkOutput>, cancel: &C
             }
         }
     });
+    unlisted.par_iter().for_each(|path| {
+        let n = count_dirs(fs, path, cancel);
+        lock(out).unlisted_dirs += n;
+    });
     dirs.par_iter()
-        .for_each(|(path, rel)| visit(fs, path, rel, out, cancel));
+        .for_each(|(path, rel)| visit(fs, path, rel, opts, out, cancel));
+}
+
+/// `dir` and every folder below it, symlinks not followed (as the
+/// monitor's watcher sees them). A folder that can't be listed counts
+/// alone.
+fn count_dirs(fs: &dyn Fs, dir: &Path, cancel: &CancellationToken) -> u64 {
+    if cancel.is_cancelled() {
+        return 1;
+    }
+    let Ok(entries) = fs.read_dir(dir) else {
+        return 1;
+    };
+    let subdirs: Vec<PathBuf> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Dir)
+        .map(|e| dir.join(&e.name))
+        .collect();
+    1 + subdirs
+        .par_iter()
+        .map(|d| count_dirs(fs, d, cancel))
+        .sum::<u64>()
 }
 
 fn lock(m: &Mutex<WalkOutput>) -> std::sync::MutexGuard<'_, WalkOutput> {
@@ -418,6 +495,23 @@ mod tests {
     }
 
     #[test]
+    fn classifies_sliced_files() {
+        assert_eq!(classify("Benchy.gcode.3mf"), FileKind::Sliced);
+        assert_eq!(classify("Benchy.GCODE.3MF"), FileKind::Sliced);
+        assert_eq!(classify("a.GCODE"), FileKind::Sliced);
+        assert_eq!(classify("a.gcode"), FileKind::Sliced);
+        assert_eq!(
+            classify("a.3mf"),
+            FileKind::Printable(PrintableFormat::ThreeMf)
+        );
+        assert_eq!(
+            classify("a.gcode.stl"),
+            FileKind::Printable(PrintableFormat::Stl)
+        );
+        assert_eq!(classify(".gcode"), FileKind::Other);
+    }
+
+    #[test]
     fn walks_nested_files_with_forward_slashes() {
         let d = tempfile::tempdir().unwrap();
         touch(d.path(), "a/b/c.stl", b"12345");
@@ -447,6 +541,56 @@ mod tests {
             ["m/.hook.stl.printdex.toml", "m/.printdex.toml"]
         );
         assert!(out.files.iter().all(|f| f.kind == FileKind::Sidecar));
+    }
+
+    #[test]
+    fn counts_unlisted_folders_only_when_asked() {
+        let d = tempfile::tempdir().unwrap();
+        touch(d.path(), "m/a.stl", b"x");
+        touch(d.path(), "m/@eaDir/a.stl/SYNOPHOTO_THUMB_S.jpg", b"x");
+        touch(d.path(), ".git/objects/ab/x", b"x");
+        fs::create_dir_all(d.path().join(".git/refs")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.path().join("m"), d.path().join("link")).unwrap();
+        let out = walk(d.path());
+        assert_eq!((out.dirs, out.unlisted_dirs), (2, 0), "the root and m");
+        let out = walk_from_with(
+            &RealFs,
+            d.path(),
+            &[String::new()],
+            LibraryKind::Local,
+            WalkOptions {
+                count_unlisted: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        // @eaDir, @eaDir/a.stl, .git, .git/objects, .git/objects/ab,
+        // .git/refs; the symlink is not followed.
+        assert_eq!((out.dirs, out.unlisted_dirs), (2, 6));
+        assert_eq!(paths(&out), ["m/a.stl"]);
+    }
+
+    #[test]
+    fn reports_temp_files_apart_from_files() {
+        const U: &str = "0190aaaabbbbccccddddeeeeffff0000";
+        let d = tempfile::tempdir().unwrap();
+        touch(d.path(), "m/a.stl", b"x");
+        touch(d.path(), &format!("m/.printdex.toml.tmp-{U}"), b"x");
+        touch(d.path(), &format!(".printdex-{}.tmp", &U[..16]), b"x");
+        // A hidden folder isn't listed, so neither is its temp file.
+        touch(d.path(), &format!(".hidden/.x.tmp-{U}"), b"x");
+        // Not a temp name.
+        touch(d.path(), "m/.printdex.toml.tmp", b"x");
+        let out = walk(d.path());
+        assert_eq!(paths(&out), ["m/a.stl"]);
+        assert_eq!(
+            out.temps,
+            [
+                format!(".printdex-{}.tmp", &U[..16]),
+                format!("m/.printdex.toml.tmp-{U}")
+            ]
+        );
     }
 
     #[test]

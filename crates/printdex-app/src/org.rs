@@ -64,6 +64,8 @@ pub enum CollectionEdit {
 #[derive(Debug, Default)]
 pub struct OrgState {
     pub lists: Lists,
+    /// The lists have been read once (later changes may animate).
+    pub lists_loaded: bool,
     /// The open model's data.
     pub data: Option<(ModelId, ModelData)>,
     /// Its notes, parsed for display.
@@ -254,6 +256,11 @@ impl App {
         let engine = self.engine.as_ref();
         match msg {
             Org::Lists(Ok(lists)) => {
+                // Something joined the queue: its count bumps.
+                if self.org.lists_loaded && lists.queue > self.org.lists.queue {
+                    self.motion.count_bumped(std::time::Instant::now());
+                }
+                self.org.lists_loaded = true;
                 self.org.lists = lists;
                 // A deleted collection or vanished tag falls back to all models.
                 let gone = match &self.search.query.scope {

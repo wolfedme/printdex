@@ -1,4 +1,4 @@
-//! Empty states: no library yet, no search results.
+//! Empty states: no library yet, no search results, empty pages.
 
 use super::focus::button;
 use iced::widget::{column, container, row, text};
@@ -10,7 +10,7 @@ use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Palette};
 
-const BODY_WIDTH: f32 = 360.0;
+const BODY_WIDTH: f32 = 400.0;
 
 pub fn no_library<'a>(app: &App, p: Palette) -> Element<'a, Message> {
     let add = button(
@@ -20,7 +20,7 @@ pub fn no_library<'a>(app: &App, p: Palette) -> Element<'a, Message> {
                 .size(theme::SIZE_BODY)
                 .font(theme::FONT_STRONG),
         ]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center),
     )
     .height(theme::CONTROL_HEIGHT)
@@ -169,6 +169,55 @@ fn recovery<'a>(p: Palette, query: bool, chips: bool) -> Element<'a, Message> {
         );
     }
     r.into()
+}
+
+/// The empty state of a page that scrolls (Filament, Printers): the same
+/// icon, title, body and main action as the library's, set near the top
+/// because a scrolling page has no height to centre in.
+pub fn page<'a>(
+    p: Palette,
+    icon: Icon,
+    title: String,
+    body: String,
+    action: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut col = column![
+        icons::icon(icon, theme::S9, p.n.ink_3),
+        text(title)
+            .size(theme::SIZE_SECTION)
+            .font(theme::FONT_BOLD)
+            .color(p.n.ink),
+        text(body)
+            .size(theme::SIZE_BODY)
+            .color(p.n.ink_2)
+            .width(BODY_WIDTH)
+            .align_x(Alignment::Center),
+    ];
+    if let Some(a) = action {
+        col = col.push(a);
+    }
+    container(col.spacing(theme::S5).align_x(Alignment::Center))
+        .width(Length::Fill)
+        .center_x(Length::Fill)
+        .padding([theme::S9, 0.0])
+        .into()
+}
+
+/// The main action of an empty state: a primary button with its icon.
+pub fn action<'a>(p: Palette, icon: Icon, label: String, msg: Message) -> Element<'a, Message> {
+    button(
+        row![
+            icons::icon(icon, theme::ICON, p.t.on_primary),
+            text(label).size(theme::SIZE_BODY),
+        ]
+        .spacing(theme::ICON_GAP)
+        .align_y(Alignment::Center),
+    )
+    .height(theme::CONTROL_HEIGHT)
+    .padding([8.0, theme::S5])
+    .style(move |_, status| p.button_primary(status))
+    .on_press(msg)
+    .into()
 }
 
 fn centered<'a>(content: iced::widget::Column<'a, Message>) -> Element<'a, Message> {

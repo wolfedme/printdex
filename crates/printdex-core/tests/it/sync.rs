@@ -28,8 +28,8 @@ const FILES: &[&str] = &[
 ];
 
 /// One install: its own data folder and a library.
-struct Install {
-    engine: Engine,
+pub(crate) struct Install {
+    pub(crate) engine: Engine,
     lib: Library,
 }
 
@@ -50,7 +50,7 @@ impl Install {
         Install { engine, lib }
     }
 
-    async fn model(&self, name: &str) -> ModelId {
+    pub(crate) async fn model(&self, name: &str) -> ModelId {
         self.engine
             .search(name, 10)
             .await
@@ -66,14 +66,14 @@ impl Install {
         self.engine.model_data(id).await.unwrap().unwrap().notes
     }
 
-    async fn sync(&self) {
+    pub(crate) async fn sync(&self) {
         let reports = self.engine.sync_now().await.unwrap();
         for s in self.engine.sync_status().await.unwrap() {
             assert_eq!(s.last_error, None, "space {} failed: {reports:?}", s.id);
         }
     }
 
-    async fn rescan(&self) {
+    pub(crate) async fn rescan(&self) {
         self.engine
             .rescan(self.lib.id, CancellationToken::new())
             .await
@@ -83,14 +83,14 @@ impl Install {
 
 /// Two installs with their own copies of the files, syncing through a
 /// folder target.
-struct OwnCopies {
-    dir: tempfile::TempDir,
-    a: Install,
-    b: Install,
+pub(crate) struct OwnCopies {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) a: Install,
+    pub(crate) b: Install,
 }
 
 impl OwnCopies {
-    async fn new(passphrase: &str) -> OwnCopies {
+    pub(crate) async fn new(passphrase: &str) -> OwnCopies {
         OwnCopies::staggered(passphrase, [None, None]).await
     }
 
@@ -156,7 +156,7 @@ impl OwnCopies {
         self.dir.path().join("space")
     }
 
-    async fn round(&self) {
+    pub(crate) async fn round(&self) {
         self.a.sync().await;
         self.b.sync().await;
         self.a.sync().await;
@@ -173,6 +173,7 @@ fn attempt(notes: &str) -> NewAttempt {
         parts: vec![],
         spools: vec![],
         queue_count: false,
+        sliced_from: None,
     }
 }
 
@@ -438,6 +439,63 @@ async fn bad_batch_keeps_cursor() {
     fs::write(&newest, &good).unwrap();
     fx.a.sync().await;
     assert_eq!(fx.a.notes("dragon").await, "B's notes");
+}
+
+/// A batch carrying a value no install would write (notes past the
+/// database's limit) still applies, bounded, instead of failing the
+/// model (#208).
+#[tokio::test]
+async fn oversized_synced_notes_are_clipped_not_refused() {
+    use printdex_core::sync::log;
+    let fx = OwnCopies::new("").await;
+    let db = fx.b.model("dragon").await;
+    fx.b.engine.set_notes(db, "short").await.unwrap();
+    fx.b.engine.log_attempt(db, &attempt("ok")).await.unwrap();
+    fx.b.sync().await;
+    let mut batches: Vec<PathBuf> = walk(&fx.space_dir())
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "chg"))
+        .filter(|p| {
+            p.to_string_lossy()
+                .contains(&fx.b.engine.install_id().to_string())
+        })
+        .collect();
+    batches.sort();
+    let newest = batches.last().unwrap().clone();
+    let mut batch = log::decode(&fs::read(&newest).unwrap(), None).unwrap();
+    let huge = "n".repeat(3 * 1024 * 1024);
+    let mut hit = 0;
+    for r in &mut batch.records {
+        match &r.key {
+            printdex_core::sync::Key::Model {
+                field: log::ModelField::Notes,
+                ..
+            } => {
+                r.value = serde_json::json!(huge);
+                hit += 1;
+            }
+            printdex_core::sync::Key::Attempt {
+                field: log::AttemptField::DurationMin,
+                ..
+            } => {
+                r.value = serde_json::json!(u32::MAX);
+                hit += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(hit, 2, "the batch holds the notes and the duration");
+    fs::write(&newest, log::encode(&batch, None).unwrap()).unwrap();
+    fx.a.sync().await;
+    let notes = fx.a.notes("dragon").await;
+    assert_eq!(notes.len(), printdex_core::model_data::TEXT_MAX_BYTES);
+    let da = fx.a.model("dragon").await;
+    let d = fx.a.engine.model_data(da).await.unwrap().unwrap();
+    assert_eq!(d.attempts.len(), 1, "the print still arrives");
+    assert_eq!(d.attempts[0].duration_min, None);
+    // Nothing to publish back: the clipped value is what A stored.
+    let queued = fx.a.engine.sync_queued().await.unwrap();
+    assert_eq!(queued, 0);
 }
 
 #[tokio::test]
@@ -1285,4 +1343,90 @@ async fn printers_and_done_records_sync() {
     assert!(fx.a.engine.maintenance().await.unwrap().printers.is_empty());
     fx.round().await;
     assert!(fx.b.engine.maintenance().await.unwrap().printers.is_empty());
+}
+
+/// An older Printdex publishes printer rows without a `build` key: the
+/// volume here stays.
+#[tokio::test]
+async fn old_peer_row_without_build_keeps_volume() {
+    use printdex_core::LastMaintained;
+    use printdex_core::sync::log;
+    let fx = OwnCopies::new("").await;
+    let p =
+        fx.a.engine
+            .add_printer("MK4", Some("prusa-mk4"), LastMaintained::Today)
+            .await
+            .unwrap();
+    fx.round().await;
+    let volume = |e: &Engine| {
+        let e = e.clone();
+        async move {
+            let m = e.maintenance().await.unwrap();
+            (
+                m.printers[0].printer.build_volume,
+                m.printers[0].printer.notes.clone(),
+            )
+        }
+    };
+    let want = Some(printdex_core::Volume([250, 210, 220]));
+    assert_eq!(volume(&fx.b.engine).await, (want, String::new()));
+    // A edits the notes; its newest batch loses the `build` key.
+    let mut printer = fx.a.engine.maintenance().await.unwrap().printers[0]
+        .printer
+        .clone();
+    printer.notes = "from A".into();
+    fx.a.engine.update_printer(&printer).await.unwrap();
+    fx.a.sync().await;
+    let mut batches: Vec<PathBuf> = walk(&fx.space_dir())
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "chg"))
+        .filter(|p| {
+            p.to_string_lossy()
+                .contains(&fx.a.engine.install_id().to_string())
+        })
+        .collect();
+    batches.sort();
+    let newest = batches.last().unwrap().clone();
+    let mut batch = log::decode(&fs::read(&newest).unwrap(), None).unwrap();
+    let mut hit = 0;
+    for r in &mut batch.records {
+        if matches!(
+            &r.key,
+            printdex_core::sync::Key::Device { kind: log::DeviceKind::Printer, id } if id.to_string() == p.0.to_string()
+        ) {
+            r.value.as_object_mut().unwrap().remove("build");
+            hit += 1;
+        }
+    }
+    assert_eq!(hit, 1, "the batch holds the printer row");
+    fs::write(&newest, log::encode(&batch, None).unwrap()).unwrap();
+    // Printer rows B has published so far.
+    let printer_rows_from_b = || {
+        let mut n = 0;
+        for path in walk(&fx.space_dir()).into_iter().filter(|p| {
+            p.extension().is_some_and(|e| e == "chg")
+                && p.to_string_lossy()
+                    .contains(&fx.b.engine.install_id().to_string())
+        }) {
+            let batch = log::decode(&fs::read(&path).unwrap(), None).unwrap();
+            n += batch
+                .records
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        &r.key,
+                        printdex_core::sync::Key::Device { kind: log::DeviceKind::Printer, id } if id.to_string() == p.0.to_string()
+                    )
+                })
+                .count();
+        }
+        n
+    };
+    let before = printer_rows_from_b();
+    fx.b.sync().await;
+    assert_eq!(volume(&fx.b.engine).await, (want, "from A".into()));
+    // B doesn't answer the older row with its own, again every cycle.
+    fx.b.sync().await;
+    fx.b.sync().await;
+    assert_eq!(printer_rows_from_b(), before, "no printer row pushed back");
 }

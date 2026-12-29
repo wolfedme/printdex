@@ -162,6 +162,8 @@ impl Engine {
             Err(e) => return Err(self.job_failed(kind, None, e).await),
         };
         let mut slot = self.backup.job.lock().await;
+        // Measuring waits while the job reads (or writes) files.
+        let _measuring = self.thumbnails().pause_measuring();
         let run = self.db.begin_backup_run(row_kind, library).await?;
         let _ = self.events.send(EngineEvent::BackupStarted { kind });
         let cancel = CancellationToken::new();
@@ -311,16 +313,15 @@ impl Engine {
         };
         // Safe because the staging folder holds only copies Printdex made for this backup.
         let _ = std::fs::remove_dir_all(&staging);
-        if out.is_ok() {
-            // A new backup exists, so the data a restore replaced can go.
-            super::restore::remove_pre_restore(&self.data_dir);
-        }
         out
     }
 
     /// Fills `staging` with the data snapshot's files.
     async fn stage_data(&self, staging: &Path) -> Result<()> {
-        self.db.copy_into(&staging.join("printdex.db")).await?;
+        let staged_db = staging.join("printdex.db");
+        self.db.copy_into(&staged_db).await?;
+        // The sliced-settings cache is local only: not backed up.
+        data::clear_local_caches(&staged_db).await?;
         let photos = self.db.photo_dir().to_path_buf();
         let extras = self
             .backup
@@ -329,7 +330,8 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let staging = staging.to_path_buf();
-        tokio::task::spawn_blocking(move || data::stage_files(&staging, &photos, &extras))
+        let blobs = self.data_dir.join(data::PRESET_BLOBS);
+        tokio::task::spawn_blocking(move || data::stage_files(&staging, &photos, &blobs, &extras))
             .await
             .map_err(|e| BackupError::Repository(e.to_string()))?
     }

@@ -5,9 +5,13 @@ use sqlx::{Row, SqliteConnection};
 
 use crate::db::Db;
 use crate::error::{CoreError, Result};
+use crate::fit::Volume;
 use crate::ids::{AttemptId, DoneId, JobId, PrinterId, ReadingId};
-use crate::maintenance::{Done, Intervals, Job, PrintUse, Printer, Reading, name_key};
+use crate::maintenance::{Done, Intervals, Job, PrintUse, Printer, Reading, name_key, presets};
 use crate::time::now_ms;
+
+/// `meta` key set once the preset volumes were filled in at open.
+const PRESET_VOLUMES_FILLED: &str = "preset_volumes_filled";
 
 fn opt_u32(v: Option<i64>) -> Option<u32> {
     v.and_then(|v| u32::try_from(v).ok())
@@ -22,8 +26,23 @@ fn printer_from(row: &sqlx::sqlite::SqliteRow) -> Result<Printer> {
         added_at: row.try_get("added_at")?,
         preset_revision: opt_u32(row.try_get("preset_revision")?),
         archived: row.try_get("archived")?,
+        build_volume: build_volume_from(row)?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+fn build_volume_from(row: &sqlx::sqlite::SqliteRow) -> Result<Option<Volume>> {
+    let side = |k: &str| -> Result<Option<u16>> {
+        Ok(row
+            .try_get::<Option<i64>, _>(k)?
+            .and_then(|v| u16::try_from(v).ok()))
+    };
+    Ok(
+        match (side("build_x")?, side("build_y")?, side("build_z")?) {
+            (Some(x), Some(y), Some(z)) => Some(Volume([x, y, z])),
+            _ => None,
+        },
+    )
 }
 
 fn job_from(row: &sqlx::sqlite::SqliteRow) -> Result<Job> {
@@ -105,7 +124,8 @@ impl Db {
     pub async fn maintenance_data(&self) -> Result<MaintenanceData> {
         let mut conn = self.reader().acquire().await?;
         let printers = sqlx::query(
-            "SELECT id, name, model, notes, added_at, preset_revision, archived, updated_at
+            "SELECT id, name, model, notes, added_at, preset_revision, archived, updated_at,
+                    build_x, build_y, build_z
              FROM printers ORDER BY name COLLATE NOCASE",
         )
         .fetch_all(&mut *conn)
@@ -203,7 +223,8 @@ impl Db {
 
     pub async fn printer(&self, id: PrinterId) -> Result<Printer> {
         let row = sqlx::query(
-            "SELECT id, name, model, notes, added_at, preset_revision, archived, updated_at
+            "SELECT id, name, model, notes, added_at, preset_revision, archived, updated_at,
+                    build_x, build_y, build_z
              FROM printers WHERE id = ?",
         )
         .bind(id)
@@ -245,12 +266,13 @@ impl Db {
         let mut tx = self.writer().begin().await?;
         sqlx::query(
             "INSERT INTO printers (id, name, model, notes, added_at, preset_revision, archived,
-               created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               build_x, build_y, build_z, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, model = excluded.model,
                notes = excluded.notes, added_at = excluded.added_at,
                preset_revision = excluded.preset_revision, archived = excluded.archived,
-               updated_at = excluded.updated_at",
+               build_x = excluded.build_x, build_y = excluded.build_y,
+               build_z = excluded.build_z, updated_at = excluded.updated_at",
         )
         .bind(p.id)
         .bind(p.name.trim())
@@ -259,6 +281,9 @@ impl Db {
         .bind(p.added_at)
         .bind(p.preset_revision.map(i64::from))
         .bind(p.archived)
+        .bind(p.build_volume.map(|v| i64::from(v.0[0])))
+        .bind(p.build_volume.map(|v| i64::from(v.0[1])))
+        .bind(p.build_volume.map(|v| i64::from(v.0[2])))
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
@@ -268,6 +293,52 @@ impl Db {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Once per database: gives printers that have a preset but no build
+    /// volume the preset's volume (printers from before build volumes;
+    /// later ones get it when added or when their model changes). A
+    /// volume cleared afterwards stays cleared. Returns how many were
+    /// filled.
+    pub async fn fill_preset_volumes(&self) -> Result<u64> {
+        let mut tx = self.writer().begin().await?;
+        let done: Option<String> = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+            .bind(PRESET_VOLUMES_FILLED)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if done.is_some() {
+            return Ok(0);
+        }
+        let rows: Vec<(PrinterId, String)> = sqlx::query_as(
+            "SELECT id, model FROM printers WHERE model IS NOT NULL AND build_x IS NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let now = now_ms();
+        let mut filled = 0;
+        for (id, model) in rows {
+            let Some(v) = presets::get(&model).and_then(|p| p.volume) else {
+                continue;
+            };
+            let done = sqlx::query(
+                "UPDATE printers SET build_x = ?, build_y = ?, build_z = ?, updated_at = ?
+                 WHERE id = ? AND build_x IS NULL",
+            )
+            .bind(i64::from(v[0]))
+            .bind(i64::from(v[1]))
+            .bind(i64::from(v[2]))
+            .bind(now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            filled += done.rows_affected();
+        }
+        sqlx::query("INSERT INTO meta (key, value) VALUES (?, '1')")
+            .bind(PRESET_VOLUMES_FILLED)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(filled)
     }
 
     pub async fn delete_printer(&self, id: PrinterId) -> Result<()> {

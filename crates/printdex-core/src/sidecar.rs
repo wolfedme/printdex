@@ -33,7 +33,8 @@ use crate::ids::{AttemptId, ModelId, Uuid};
 use crate::model_data::{
     Attempt, AttemptResult, BED_TEMP, CUSTOM_KEY_MAX_BYTES, CUSTOM_MAX_ENTRIES, DURATION_MIN,
     INFILL_PCT, LAYER_MM, ModelData, NOZZLE_MM, NOZZLE_TEMP, PartOverride, PrintSettings,
-    RECIPE_MAX_NOTES, Range, Recipe, RecipeNote, SETTING_TEXT_MAX_BYTES, TEXT_MAX_BYTES, WALLS,
+    RECIPE_MAX_NOTES, Range, Recipe, RecipeNote, SETTING_TEXT_MAX_BYTES, SlicedRef, TEXT_MAX_BYTES,
+    WALLS,
 };
 use crate::supervise::{RESTART_BACKOFF, TaskName, spawn_supervised};
 use crate::time::{now_ms, system_time_to_ns};
@@ -58,7 +59,7 @@ const FUTURE_SLACK_MS: i64 = 24 * 60 * 60 * 1000;
 /// How far past "now" an attempt's print time may be before the attempt
 /// is dropped: a peer's clock can run ahead, and its prints are kept
 /// rather than lost.
-const ATTEMPT_FUTURE_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+pub(crate) const ATTEMPT_FUTURE_MS: i64 = 365 * 24 * 60 * 60 * 1000;
 
 /// Wait after the last change to a model before its sidecar is written.
 pub const DEBOUNCE: Duration = Duration::from_secs(1);
@@ -126,6 +127,9 @@ pub struct SidecarAttempt {
     pub parts: Vec<String>,
     #[serde(default)]
     pub settings: PrintSettings,
+    /// The sliced file the settings were filled from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sliced_from: Option<SlicedRef>,
 }
 
 impl SidecarFile {
@@ -164,6 +168,7 @@ impl SidecarFile {
                     notes: a.notes.clone(),
                     parts: a.parts.clone(),
                     settings: a.settings.clone(),
+                    sliced_from: a.sliced_from.clone(),
                 })
                 .collect(),
         }
@@ -231,7 +236,7 @@ fn clean_names(names: Vec<String>) -> Vec<String> {
 
 /// Cuts `text` to `chars` characters and `bytes` bytes, at a character
 /// boundary.
-fn clip_to(text: &mut String, chars: usize, bytes: usize) {
+pub(crate) fn clip_to(text: &mut String, chars: usize, bytes: usize) {
     let end = text
         .char_indices()
         .nth(chars)
@@ -246,7 +251,7 @@ fn clip_to(text: &mut String, chars: usize, bytes: usize) {
 
 /// Free text: the sidecar limit, and the database's byte limit, so one long
 /// note can't fail the whole import.
-fn clip(text: &mut String) {
+pub(crate) fn clip(text: &mut String) {
     clip_to(text, MAX_TEXT_CHARS, TEXT_MAX_BYTES);
 }
 
@@ -256,7 +261,7 @@ fn in_range(range: Range, v: f64) -> bool {
 
 /// Drops values the database would refuse (non-finite, zero, negative or
 /// out of range numbers), so the rest of the record still imports.
-fn clean_settings(s: &mut PrintSettings) {
+pub(crate) fn clean_settings(s: &mut PrintSettings) {
     s.nozzle_mm = s.nozzle_mm.filter(|v| in_range(NOZZLE_MM, f64::from(*v)));
     s.layer_mm = s.layer_mm.filter(|v| in_range(LAYER_MM, f64::from(*v)));
     s.infill_pct = s.infill_pct.filter(|v| in_range(INFILL_PCT, f64::from(*v)));
@@ -355,6 +360,12 @@ pub(crate) fn sanitize_at(mut file: SidecarFile, model_key: &str, now: i64) -> S
             .filter(|d| in_range(DURATION_MIN, f64::from(*d)));
         clip(&mut a.notes);
         clean_settings(&mut a.settings);
+        if let Some(r) = &mut a.sliced_from {
+            clip_to(&mut r.file, usize::MAX, SETTING_TEXT_MAX_BYTES);
+            if let Some(sl) = &mut r.slicer {
+                clip_to(sl, usize::MAX, SETTING_TEXT_MAX_BYTES);
+            }
+        }
         attempts.push(a);
     }
     keep_newest_attempts(&mut attempts);
@@ -566,7 +577,7 @@ fn bytes_too_big(text: &str) -> bool {
 }
 
 /// Reads a sidecar, refusing files over [`MAX_BYTES`]. Blocking.
-fn read_capped(path: &Path) -> std::io::Result<(String, i64)> {
+pub(crate) fn read_capped(path: &Path) -> std::io::Result<(String, i64)> {
     use std::io::Read;
     let f = crate::fsx::open_regular(path)?;
     let meta = f.metadata()?;
@@ -718,6 +729,8 @@ pub async fn import(
             updated_at: a.updated_at,
             // Import never counts the queue down.
             queue_count: false,
+            sliced_from: a.sliced_from.clone(),
+            from_queue: false,
         };
         db.import_attempt(id, &attempt).await?;
     }
@@ -1022,6 +1035,7 @@ mod tests {
             notes: String::new(),
             parts: vec![],
             settings: PrintSettings::default(),
+            sliced_from: None,
         }
     }
 
@@ -1213,6 +1227,7 @@ mod tests {
                     nozzle_mm: Some(0.4),
                     ..PrintSettings::default()
                 },
+                sliced_from: None,
             }],
         }
     }

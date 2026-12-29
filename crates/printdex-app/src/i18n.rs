@@ -64,8 +64,10 @@ impl Arg {
 
     /// A count for plural selection; display it through a separate `$n`.
     pub fn count(n: u64) -> Arg {
-        // Plural rules only need the magnitude; precision loss above 2^53 is fine.
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "plural rules only need the magnitude; precision loss above 2^53 is fine"
+        )]
         Arg::Num(n as f64)
     }
 }

@@ -88,6 +88,23 @@ id_type!(
     ReadingId
 );
 
+id_type!(
+    /// A slicer config folder whose user presets are captured.
+    PresetRootId
+);
+id_type!(
+    /// One slicer user preset (a file in a slicer's config folder).
+    PresetId
+);
+id_type!(
+    /// One captured version of a slicer preset.
+    PresetVersionId
+);
+id_type!(
+    /// Something about slicer presets the user should look at.
+    PresetAlertId
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

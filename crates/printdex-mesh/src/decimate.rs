@@ -331,6 +331,7 @@ mod tests {
         assert_eq!(d.positions.len() % 3, 0);
         let m = Mesh {
             positions: vec![[f32::NAN; 3]; 30],
+            ..Mesh::default()
         };
         assert_eq!(decimate(m, 2).triangles(), 0);
     }

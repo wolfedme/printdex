@@ -138,6 +138,8 @@ pub enum AttemptField {
     Notes,
     Parts,
     Deleted,
+    /// The sliced file the settings came from (`SlicedRef`, or null).
+    SlicedFrom,
 }
 
 /// Fields of a model's print queue entry (one per model).

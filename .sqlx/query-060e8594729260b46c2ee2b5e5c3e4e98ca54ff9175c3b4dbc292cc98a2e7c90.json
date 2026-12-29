@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO sliced_cache (library_id, rel_path, size, mtime_ns, read_at, settings)\n             VALUES (?1, ?2, ?3, ?4, ?5, ?6)\n             ON CONFLICT (library_id, rel_path) DO UPDATE SET size = ?3, mtime_ns = ?4,\n               read_at = ?5, settings = ?6",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "060e8594729260b46c2ee2b5e5c3e4e98ca54ff9175c3b4dbc292cc98a2e7c90"
+}

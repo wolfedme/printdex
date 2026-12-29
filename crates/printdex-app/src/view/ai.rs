@@ -1,0 +1,737 @@
+//! Settings › AI (AI print advice spec, goal 4) and the strings for advice
+//! errors.
+
+use iced::widget::{Space, column, container, row, scrollable, text};
+use iced::{Alignment, Element, Length};
+use printdex_core::advice::{AdviceError, AiConfig, Moment};
+use printdex_core::{ModelData, ModelId};
+
+use super::backup::input;
+use super::focus::{button, toggler};
+use super::settings::{heading, setting, small_button};
+use super::widgets::{self, segmented};
+use crate::advice_ui::{AdviceState, SuggestView, model_label, suggest_view};
+use crate::ai_ui::{Ax, Kind};
+use crate::app::{App, Message};
+use crate::i18n::{Arg, t, t_args};
+use crate::icons::{self, Icon};
+use crate::theme::{self, Palette};
+
+fn ax(m: Ax) -> Message {
+    Message::Ai(m)
+}
+
+/// The words for an advice error.
+pub fn error_text(e: &AdviceError) -> String {
+    match e {
+        AdviceError::Off => t("ai-error-off"),
+        AdviceError::NoKey => t("ai-error-no-key"),
+        AdviceError::Unreachable(at) => {
+            t_args("ai-error-unreachable", &[("at", Arg::str(at.clone()))])
+        }
+        AdviceError::KeyRejected => t("ai-error-key"),
+        AdviceError::ModelNotFound(m) => {
+            t_args("ai-error-model", &[("model", Arg::str(m.clone()))])
+        }
+        AdviceError::RateLimited => t("ai-error-rate"),
+        AdviceError::Refused => t("ai-error-refused"),
+        AdviceError::BadAnswer => t("ai-error-bad-answer"),
+        AdviceError::Cancelled => t("ai-error-cancelled"),
+        AdviceError::TimedOut => t("ai-error-timeout"),
+        AdviceError::Other(s) => t_args("ai-error-other", &[("error", Arg::str(s.clone()))]),
+    }
+}
+
+/// Settings › AI.
+pub fn settings(app: &App, p: Palette) -> Element<'_, Message> {
+    let ai = &app.ai;
+    let kind = Kind::of(&ai.file.config);
+    let provider = segmented(
+        p,
+        &[
+            (Kind::Off, None, Some(t("ai-off"))),
+            (Kind::Local, None, Some(t("ai-local"))),
+            (Kind::Claude, None, Some(t("ai-claude"))),
+        ],
+        kind,
+        |k| ax(Ax::Provider(k)),
+    );
+    let mut col = column![
+        heading(p, t("settings-ai"), t("settings-ai-body")),
+        setting(p, t("ai-provider"), t("ai-provider-body"), provider),
+    ]
+    .spacing(theme::S5);
+
+    match &ai.file.config {
+        AiConfig::Off => {}
+        AiConfig::Local { url, model } => {
+            col = col.push(input(
+                p,
+                t("ai-url"),
+                printdex_core::advice::provider::OLLAMA_URL,
+                url,
+                |u| ax(Ax::Url(u)),
+                false,
+            ));
+            let models: Element<'_, Message> = match &ai.models {
+                None => text(t("ai-models-loading"))
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.n.ink_2)
+                    .into(),
+                Some(Err(e)) => column![
+                    text(e.clone())
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.status.fail),
+                    text(t("ai-local-help"))
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_2),
+                    row![small_button(p, t("ai-models-retry"), ax(Ax::LoadModels))],
+                ]
+                .spacing(theme::S2)
+                .into(),
+                Some(Ok(list)) if list.is_empty() => text(t("ai-models-none"))
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.n.ink_2)
+                    .into(),
+                Some(Ok(list)) => {
+                    let mut c = column![].spacing(theme::S1);
+                    for (name, vision) in list {
+                        let picked = name == model;
+                        let label = if *vision {
+                            t_args("ai-model-vision", &[("model", Arg::str(name.clone()))])
+                        } else {
+                            name.clone()
+                        };
+                        c = c.push(
+                            button(text(label).size(theme::SIZE_BODY))
+                                .width(Length::Fill)
+                                .padding([6.0, theme::S4])
+                                .style(move |_, status| {
+                                    p.rail_item_wash(if picked { 1.0 } else { 0.0 }, status)
+                                })
+                                .on_press(ax(Ax::LocalModel(name.clone()))),
+                        );
+                    }
+                    c.into()
+                }
+            };
+            col = col.push(
+                column![
+                    text(t("ai-model"))
+                        .size(theme::SIZE_BODY)
+                        .font(theme::FONT_STRONG)
+                        .color(p.n.ink),
+                    models
+                ]
+                .spacing(theme::S2),
+            );
+        }
+        AiConfig::Claude { model } => {
+            let key: Element<'_, Message> = if ai.has_key {
+                row![
+                    text(t("ai-key-saved"))
+                        .size(theme::SIZE_BODY)
+                        .color(p.n.ink_2)
+                        .width(Length::Fill),
+                    small_button(p, t("ai-key-forget"), ax(Ax::ForgetKey)),
+                ]
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                row![
+                    container(input(
+                        p,
+                        t("ai-key"),
+                        "sk-ant-…",
+                        &ai.key_draft,
+                        |k| ax(Ax::Key(k)),
+                        true
+                    ))
+                    .width(Length::Fill),
+                    small_button(p, t("ai-key-save"), ax(Ax::SaveKey)),
+                ]
+                .spacing(theme::S3)
+                .align_y(Alignment::Center)
+                .into()
+            };
+            col = col
+                .push(key)
+                .push(
+                    text(t("ai-key-where"))
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_2),
+                )
+                .push(input(
+                    p,
+                    t("ai-model"),
+                    printdex_core::advice::provider::CLAUDE_MODEL,
+                    model,
+                    |m| ax(Ax::ClaudeModel(m)),
+                    false,
+                ))
+                .push(
+                    text(t("ai-claude-sends"))
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_2),
+                );
+        }
+    }
+
+    if kind != Kind::Off {
+        let test_line: Element<'_, Message> = match (&ai.test, ai.testing) {
+            (_, true) => text(t("ai-testing"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_2)
+                .into(),
+            (Some(Ok(label)), _) => {
+                text(t_args("ai-test-ok", &[("model", Arg::str(label.clone()))]))
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.status.ok)
+                    .into()
+            }
+            (Some(Err(e)), _) => text(e.clone())
+                .size(theme::SIZE_CAPTION)
+                .color(p.status.fail)
+                .into(),
+            (None, false) => Space::new().into(),
+        };
+        col = col.push(
+            row![small_button(p, t("ai-test"), ax(Ax::Test)), test_line]
+                .spacing(theme::S4)
+                .align_y(Alignment::Center),
+        );
+        let pictures = toggler(ai.file.pictures)
+            .size(20)
+            .style(move |_, status| p.toggler(status))
+            .on_toggle(|on| ax(Ax::Pictures(on)));
+        col = col.push(widgets::hairline(p)).push(setting(
+            p,
+            t("ai-pictures"),
+            t("ai-pictures-body"),
+            pictures.into(),
+        ));
+        let sent: Element<'_, Message> = match (&ai.last_sent, ai.show_sent) {
+            (None, _) => text(t("ai-sent-none"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_2)
+                .into(),
+            (Some(_), false) => {
+                row![small_button(p, t("ai-sent-show"), ax(Ax::ShowSent(true)))].into()
+            }
+            (Some(s), true) => column![
+                row![small_button(p, t("ai-sent-hide"), ax(Ax::ShowSent(false)))],
+                container(
+                    scrollable(
+                        text(s.clone())
+                            .size(theme::SIZE_CAPTION)
+                            .font(theme::FONT_DATA)
+                            .color(p.n.ink_2)
+                    )
+                    .height(240)
+                )
+                .padding(theme::S4)
+                .width(Length::Fill)
+                .style(move |_| p.pane(false, false)),
+            ]
+            .spacing(theme::S3)
+            .into(),
+        };
+        col = col.push(
+            column![
+                text(t("ai-sent"))
+                    .size(theme::SIZE_BODY)
+                    .font(theme::FONT_STRONG)
+                    .color(p.n.ink),
+                sent
+            ]
+            .spacing(theme::S2),
+        );
+    }
+    col.into()
+}
+
+/// "Suggest settings" under the recipe card while a recipe setting is
+/// empty (AI print advice spec, moment 1); `None` when it has nothing to
+/// show.
+pub fn suggest_panel<'a>(
+    app: &'a App,
+    p: Palette,
+    id: ModelId,
+    data: &'a ModelData,
+) -> Option<Element<'a, Message>> {
+    let key = Moment::StartingSettings;
+    let cfg = &app.ai.file.config;
+    let state = app.ai.advice.get(&(id, key));
+    let view = suggest_view(cfg, data.recipe.as_ref(), state);
+    let head = super::prints::section_head(p, Icon::Tip, t("ai-suggest-title"), None);
+    let caption = |s: String| text(s).size(theme::SIZE_CAPTION).color(p.n.ink_2);
+    let body: Element<'a, Message> = match (view, state) {
+        (SuggestView::Hidden, _) => return None,
+        (SuggestView::SetUp, _) => column![
+            caption(t("ai-suggest-body")),
+            row![widgets::icon_button(
+                p,
+                Icon::Settings,
+                t("ai-suggest-setup"),
+                Palette::button_secondary,
+                Some(ax(Ax::OpenSettings)),
+            )],
+        ]
+        .spacing(theme::S4)
+        .into(),
+        (SuggestView::Ready, _) => column![
+            caption(t("ai-suggest-body")),
+            row![widgets::icon_button(
+                p,
+                Icon::Tip,
+                t("ai-suggest"),
+                Palette::button_secondary,
+                Some(ax(Ax::Suggest(id))),
+            )],
+        ]
+        .spacing(theme::S4)
+        .into(),
+        (SuggestView::Asking, _) => row![
+            caption(t_args(
+                "ai-asking",
+                &[("model", Arg::str(model_label(cfg)))]
+            ))
+            .width(Length::Fill),
+            small_button(p, t("ai-cancel"), ax(Ax::Cancel(id, key))),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center)
+        .into(),
+        (SuggestView::Failed, Some(AdviceState::Failed(e))) => column![
+            text(error_text(e))
+                .size(theme::SIZE_CAPTION)
+                .color(p.status.fail),
+            row![
+                small_button(p, t("ai-retry"), ax(Ax::Suggest(id))),
+                small_button(p, t("ai-dismiss"), ax(Ax::Dismiss(id, key))),
+            ]
+            .spacing(theme::S3),
+        ]
+        .spacing(theme::S3)
+        .into(),
+        (SuggestView::Answered, Some(AdviceState::Answered { advice, ticked })) => {
+            answer_view(p, id, key, data, advice, ticked)
+        }
+        _ => return None,
+    };
+    Some(super::prints::pane(
+        p,
+        column![head, body].spacing(theme::S5),
+    ))
+}
+
+/// The Model check panel (AI print advice spec, moment 3): local
+/// findings per part on request, "Show" for a suggested turn (viewer
+/// only), and Explain when AI is set up.
+pub fn model_check_panel<'a>(app: &'a App, p: Palette, id: ModelId) -> Element<'a, Message> {
+    use crate::ai_ui::CheckState;
+    let head = super::prints::section_head(p, Icon::Tip, t("check-title"), None);
+    let caption = |s: String| text(s).size(theme::SIZE_CAPTION).color(p.n.ink_2);
+    let body: Element<'a, Message> = match app.ai.checks.get(&id) {
+        None => column![
+            caption(t("check-body")),
+            row![widgets::icon_button(
+                p,
+                Icon::Tip,
+                t("check-run"),
+                Palette::button_secondary,
+                Some(ax(Ax::Check(id))),
+            )],
+        ]
+        .spacing(theme::S4)
+        .into(),
+        Some(CheckState::Running) => caption(t("check-running")).into(),
+        Some(CheckState::Failed(e)) => column![
+            text(e.clone())
+                .size(theme::SIZE_CAPTION)
+                .color(p.status.fail),
+            row![small_button(p, t("ai-retry"), ax(Ax::Check(id)))],
+        ]
+        .spacing(theme::S3)
+        .into(),
+        Some(CheckState::Done(findings)) => check_body(app, p, id, findings),
+    };
+    super::prints::pane(p, column![head, body].spacing(theme::S5))
+}
+
+/// The findings, the AI's explanation when asked, and Explain.
+fn check_body<'a>(
+    app: &'a App,
+    p: Palette,
+    id: ModelId,
+    findings: &'a [printdex_core::advice::Finding],
+) -> Element<'a, Message> {
+    let key = Moment::ModelCheck;
+    let cfg = &app.ai.file.config;
+    let state = app.ai.advice.get(&(id, key));
+    let answer = match state {
+        Some(AdviceState::Answered { advice, .. }) => Some(advice),
+        _ => None,
+    };
+    let mut col = column![].spacing(theme::S4);
+    if let Some(a) = answer
+        && !a.answer.summary.trim().is_empty()
+    {
+        col = col.push(
+            text(a.answer.summary.clone())
+                .size(theme::SIZE_BODY)
+                .color(p.n.ink),
+        );
+    }
+    let rows = crate::advice_ui::check_rows(findings, answer.map(|a| &a.answer));
+    if rows.is_empty() {
+        col = col.push(
+            text(t("check-clean"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.status.ok),
+        );
+    }
+    // "Show" only for the part the 3D view shows, and only when its file
+    // name is unique (findings are named by file name).
+    let shown_part = match &app.model {
+        Some(crate::app::ModelView::Loaded { detail, .. }) => {
+            let parts: Vec<_> = detail
+                .parts
+                .iter()
+                .map(|x| (x.id, x.rel_path.as_str()))
+                .collect();
+            crate::advice_ui::shown_part_name(&parts, app.viewer.part)
+        }
+        _ => None,
+    };
+    let several = {
+        let mut parts: Vec<&str> = rows.iter().map(|r| r.part.as_str()).collect();
+        parts.dedup();
+        parts.len() > 1
+    };
+    let mut last_part: Option<&str> = None;
+    for r in &rows {
+        if several && last_part != Some(r.part.as_str()) {
+            col = col.push(
+                text(r.part.clone())
+                    .size(theme::SIZE_DATA)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink_3),
+            );
+        }
+        last_part = Some(r.part.as_str());
+        let mut line = row![
+            text(r.text.clone())
+                .size(theme::SIZE_BODY)
+                .color(p.n.ink)
+                .width(Length::Fill)
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center);
+        if let Some(turn) = r.turn
+            && shown_part.as_deref() == Some(r.part.as_str())
+        {
+            let (label, to) = if app.viewer.turn == turn {
+                (t("check-as-is"), printdex_core::advice::AS_IS)
+            } else {
+                (t("check-show"), turn)
+            };
+            line = line.push(small_button(
+                p,
+                label,
+                Message::Viewer(crate::viewer::Msg::Turn(to)),
+            ));
+        }
+        col = col.push(line);
+        for a in &r.advice {
+            col = col.push(
+                row![
+                    icons::icon(Icon::Tip, theme::ICON, p.n.ink_3),
+                    text(a.clone()).size(theme::SIZE_CAPTION).color(p.n.ink_2),
+                ]
+                .spacing(theme::S2),
+            );
+        }
+    }
+    // Advice for parts without a local finding.
+    if let Some(a) = answer {
+        for (part, advice) in &a.answer.findings {
+            if !rows
+                .iter()
+                .any(|r| r.part == printdex_core::advice::context::last_component(part))
+            {
+                col = col.push(
+                    row![
+                        icons::icon(Icon::Tip, theme::ICON, p.n.ink_3),
+                        text(format!("{part}: {advice}"))
+                            .size(theme::SIZE_CAPTION)
+                            .color(p.n.ink_2),
+                    ]
+                    .spacing(theme::S2),
+                );
+            }
+        }
+    }
+    let again = small_button(p, t("check-again"), ax(Ax::Check(id)));
+    if !crate::advice_ui::explain_shown(cfg) {
+        return col.push(row![again]).into();
+    }
+    let explain: Element<'a, Message> = match state {
+        None => row![
+            widgets::icon_button(
+                p,
+                Icon::Tip,
+                t("check-explain"),
+                Palette::button_secondary,
+                Some(ax(Ax::Explain(id))),
+            ),
+            again,
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center)
+        .into(),
+        Some(AdviceState::Asking { .. }) => row![
+            text(t_args(
+                "ai-asking",
+                &[("model", Arg::str(model_label(cfg)))]
+            ))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_2)
+            .width(Length::Fill),
+            small_button(p, t("ai-cancel"), ax(Ax::Cancel(id, key))),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center)
+        .into(),
+        Some(AdviceState::Failed(e)) => column![
+            text(error_text(e))
+                .size(theme::SIZE_CAPTION)
+                .color(p.status.fail),
+            row![
+                small_button(p, t("ai-retry"), ax(Ax::Explain(id))),
+                small_button(p, t("ai-dismiss"), ax(Ax::Dismiss(id, key))),
+            ]
+            .spacing(theme::S3),
+        ]
+        .spacing(theme::S3)
+        .into(),
+        Some(AdviceState::Answered { advice, .. }) => row![
+            text(t_args(
+                "ai-suggested-by",
+                &[("model", Arg::str(advice.label.clone()))]
+            ))
+            .size(theme::SIZE_DATA)
+            .color(p.n.ink_3)
+            .width(Length::Fill),
+            small_button(p, t("ai-dismiss"), ax(Ax::Dismiss(id, key))),
+        ]
+        .align_y(Alignment::Center)
+        .into(),
+    };
+    col.push(explain).into()
+}
+
+/// "What should I change?" under a failed or partial attempt (AI print
+/// advice spec, moment 2): busy line, error, or the answer with "Try
+/// these next"; `None` before it is asked.
+pub fn after_failure_panel<'a>(
+    app: &'a App,
+    p: Palette,
+    id: ModelId,
+    data: &'a ModelData,
+    aid: printdex_core::AttemptId,
+) -> Option<Element<'a, Message>> {
+    let key = Moment::AfterFailure(aid);
+    let cfg = &app.ai.file.config;
+    let caption = |s: String| text(s).size(theme::SIZE_CAPTION).color(p.n.ink_2);
+    let body: Element<'a, Message> = match app.ai.advice.get(&(id, key))? {
+        AdviceState::Asking { .. } => row![
+            caption(t_args(
+                "ai-asking",
+                &[("model", Arg::str(model_label(cfg)))]
+            ))
+            .width(Length::Fill),
+            small_button(p, t("ai-cancel"), ax(Ax::Cancel(id, key))),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center)
+        .into(),
+        AdviceState::Failed(e) => column![
+            text(error_text(e))
+                .size(theme::SIZE_CAPTION)
+                .color(p.status.fail),
+            row![
+                small_button(p, t("ai-retry"), ax(Ax::AskAfter(id, aid))),
+                small_button(p, t("ai-dismiss"), ax(Ax::Dismiss(id, key))),
+            ]
+            .spacing(theme::S3),
+        ]
+        .spacing(theme::S3)
+        .into(),
+        AdviceState::Answered { advice, ticked } => answer_view(p, id, key, data, advice, ticked),
+    };
+    Some(
+        container(body)
+            .padding(theme::S4)
+            .width(Length::Fill)
+            .style(move |_| p.pane(false, false))
+            .into(),
+    )
+}
+
+/// The "What should I change?" button for an attempt row, when it fits:
+/// a failed or partial print, AI set up, and nothing asked yet.
+pub fn after_failure_button<'a>(
+    app: &'a App,
+    p: Palette,
+    id: ModelId,
+    a: &'a printdex_core::Attempt,
+) -> Option<Element<'a, Message>> {
+    let show = crate::advice_ui::can_ask_after(a.result)
+        && !matches!(app.ai.file.config, AiConfig::Off)
+        && !app
+            .ai
+            .advice
+            .contains_key(&(id, Moment::AfterFailure(a.id)));
+    show.then(|| small_button(p, t("ai-ask-after"), ax(Ax::AskAfter(id, a.id))))
+}
+
+/// An answer: summary, tickable fields with reasons, notes, who suggested
+/// it, and "Use suggestions" (or "Try these next" after a failure).
+fn answer_view<'a>(
+    p: Palette,
+    id: ModelId,
+    key: Moment,
+    data: &'a ModelData,
+    advice: &'a printdex_core::Advice,
+    ticked: &'a [bool],
+) -> Element<'a, Message> {
+    let a = &advice.answer;
+    // Suggest fills empty fields (one set meanwhile is kept); "Try these
+    // next" replaces them.
+    let after = match key {
+        Moment::AfterFailure(aid) => Some(aid),
+        _ => None,
+    };
+    let current = data
+        .recipe
+        .as_ref()
+        .map(|r| &r.settings)
+        .filter(|_| after.is_none());
+    let mut col = column![].spacing(theme::S4);
+    if !a.summary.trim().is_empty() {
+        col = col.push(
+            text(a.summary.clone())
+                .size(theme::SIZE_BODY)
+                .color(p.n.ink),
+        );
+    }
+    if !advice.unmeasured.is_empty() {
+        col = col.push(
+            text(t_args(
+                "ai-not-measured",
+                &[("parts", Arg::str(advice.unmeasured.join(", ")))],
+            ))
+            .size(theme::SIZE_CAPTION)
+            .color(p.status.partial),
+        );
+    }
+    let mut fields = column![].spacing(theme::S3);
+    for (i, f) in a.fields.iter().enumerate() {
+        let (label, value) =
+            field_text(&f.settings).unwrap_or_else(|| (f.field.to_owned(), String::new()));
+        // A field the recipe has meanwhile is kept as it is.
+        let taken = current.is_some_and(|s| crate::advice_ui::is_set(s, f.field));
+        let on = ticked.get(i).copied().unwrap_or(false) && !taken;
+        let mut check = iced::widget::checkbox(on)
+            .label(format!("{label}: {value}"))
+            .size(theme::ICON)
+            .text_size(theme::SIZE_BODY)
+            .spacing(theme::S3)
+            .style(move |_, s| p.checkbox(s));
+        if !taken {
+            check = check.on_toggle(move |v| ax(Ax::Tick(id, key, i, v)));
+        }
+        let mut line = column![super::focus::wrap(check, 4.0)].spacing(theme::S1);
+        let reason = if taken {
+            t("ai-field-kept")
+        } else {
+            f.reason.clone()
+        };
+        if !reason.trim().is_empty() {
+            line = line.push(
+                container(text(reason).size(theme::SIZE_CAPTION).color(p.n.ink_2))
+                    .padding(iced::Padding::ZERO.left(theme::ICON + theme::S3)),
+            );
+        }
+        fields = fields.push(line);
+    }
+    if !a.fields.is_empty() {
+        col = col.push(fields);
+    }
+    let known = |n: &str| {
+        data.recipe
+            .as_ref()
+            .is_some_and(|r| r.notes.iter().any(|x| x.text == n.trim()))
+    };
+    for n in a.notes.iter().filter(|n| !known(n)) {
+        col = col.push(
+            row![
+                icons::icon(Icon::Notes, theme::ICON, p.n.ink_3),
+                text(n.clone()).size(theme::SIZE_CAPTION).color(p.n.ink_2),
+            ]
+            .spacing(theme::S2),
+        );
+    }
+    col = col.push(
+        text(t_args(
+            "ai-suggested-by",
+            &[("model", Arg::str(advice.label.clone()))],
+        ))
+        .size(theme::SIZE_DATA)
+        .color(p.n.ink_3),
+    );
+    let (usable, label, msg) = match after {
+        Some(aid) => (
+            crate::advice_ui::try_these_next(data.recipe.as_ref(), a, ticked).is_some(),
+            t("ai-try-next"),
+            ax(Ax::TryNext(id, aid)),
+        ),
+        None => (
+            crate::advice_ui::use_suggestions(data.recipe.as_ref(), a, ticked).is_some(),
+            t("ai-use"),
+            ax(Ax::UseSuggestions(id)),
+        ),
+    };
+    let use_button = button(
+        row![
+            icons::icon(Icon::Check, theme::ICON, p.t.on_primary),
+            text(label).size(theme::SIZE_BODY),
+        ]
+        .spacing(theme::ICON_GAP)
+        .align_y(Alignment::Center),
+    )
+    .height(theme::CONTROL_HEIGHT)
+    .padding([8.0, theme::S5])
+    .style(move |_, status| p.button_primary(status))
+    .on_press_maybe(usable.then_some(msg));
+    col.push(
+        row![
+            use_button,
+            small_button(p, t("ai-dismiss"), ax(Ax::Dismiss(id, key)))
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center),
+    )
+    .into()
+}
+
+/// The label and value of the one field `s` sets.
+fn field_text(s: &printdex_core::PrintSettings) -> Option<(String, String)> {
+    if let Some((label, value, _)) = super::prints::recipe_rows(s).into_iter().next() {
+        return Some((label, value));
+    }
+    s.supports_where
+        .clone()
+        .map(|w| (t("ai-supports-where"), w))
+}

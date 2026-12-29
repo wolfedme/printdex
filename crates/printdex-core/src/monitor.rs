@@ -76,6 +76,9 @@ pub struct MonitorConfig {
     /// library starts (as a walk overflowing the kernel queue would).
     #[doc(hidden)]
     pub fake_overflow_on_scan: bool,
+    /// Tests: the system's watch limit, in place of [`max_watches`].
+    #[doc(hidden)]
+    pub max_watches: Option<u64>,
 }
 
 impl Default for MonitorConfig {
@@ -92,6 +95,7 @@ impl Default for MonitorConfig {
             fake_overflow: false,
             fake_lost_after: None,
             fake_overflow_on_scan: false,
+            max_watches: None,
         }
     }
 }
@@ -162,14 +166,17 @@ struct WorkerKey {
     path: PathBuf,
     kind: LibraryKind,
     mode: ChangeMode,
+    /// The share of the watch limit it was given (see [`watch_modes`]).
+    watch: WatchMode,
 }
 
 impl WorkerKey {
-    fn of(lib: &Library) -> WorkerKey {
+    fn of(lib: &Library, watch: WatchMode) -> WorkerKey {
         WorkerKey {
             path: lib.path.clone(),
             kind: lib.kind,
             mode: lib.change_mode,
+            watch,
         }
     }
 }
@@ -190,7 +197,7 @@ async fn supervise(
     let run = cancel.child_token();
     let _stop_workers = run.clone().drop_guard();
     let mut workers: HashMap<LibraryId, Worker> = HashMap::new();
-    let start = |workers: &mut HashMap<LibraryId, Worker>, lib: Library| {
+    let start = |workers: &mut HashMap<LibraryId, Worker>, lib: Library, watch: WatchMode| {
         if let Some(old) = workers.remove(&lib.id) {
             old.cancel.cancel();
         }
@@ -198,7 +205,7 @@ async fn supervise(
         workers.insert(
             lib.id,
             Worker {
-                key: WorkerKey::of(&lib),
+                key: WorkerKey::of(&lib, watch),
                 cancel: token.clone(),
             },
         );
@@ -206,8 +213,37 @@ async fn supervise(
         spawn_supervised(
             TaskName::LibraryWatcher(lib.id),
             engine.events.clone(),
-            move || run_library(engine.clone(), lib.clone(), config.clone(), token.clone()),
+            move || {
+                run_library(
+                    engine.clone(),
+                    lib.clone(),
+                    watch,
+                    config.clone(),
+                    token.clone(),
+                )
+            },
         );
+    };
+    // Lines the workers up with `libs`: stops those of removed libraries
+    // and (re)starts every one whose settings or share of the watch limit
+    // changed. The share of one library depends on the others, so any
+    // library event can move another library between watch and timer.
+    let line_up = |workers: &mut HashMap<LibraryId, Worker>, libs: Vec<Library>| {
+        workers.retain(|id, w| {
+            let keep = libs.iter().any(|l| l.id == *id);
+            if !keep {
+                w.cancel.cancel();
+            }
+            keep
+        });
+        let limit = config.max_watches.or_else(max_watches);
+        let modes = watch_modes(&libs, limit);
+        for lib in libs {
+            let watch = modes.get(&lib.id).copied().unwrap_or(WatchMode::Watch);
+            if workers.get(&lib.id).map(|w| &w.key) != Some(&WorkerKey::of(&lib, watch)) {
+                start(workers, lib, watch);
+            }
+        }
     };
 
     let mut libs = engine.libraries().await.unwrap_or_default();
@@ -223,9 +259,7 @@ async fn supervise(
             }
         }
     }
-    for lib in libs {
-        start(&mut workers, lib);
-    }
+    line_up(&mut workers, libs);
 
     loop {
         crate::fsx::faults::checkpoint_at(TaskName::Monitor, "supervise");
@@ -234,34 +268,17 @@ async fn supervise(
             e = events.recv() => e,
         };
         match event {
-            Ok(EngineEvent::LibraryAdded(lib)) => start(&mut workers, lib),
-            Ok(EngineEvent::LibraryRemoved(id)) => {
-                if let Some(w) = workers.remove(&id) {
-                    w.cancel.cancel();
-                }
-            }
-            Ok(EngineEvent::LibraryChanged(lib)) => {
-                if workers.get(&lib.id).map(|w| &w.key) != Some(&WorkerKey::of(&lib)) {
-                    start(&mut workers, lib);
-                }
-            }
+            Ok(
+                EngineEvent::LibraryAdded(_)
+                | EngineEvent::LibraryRemoved(_)
+                | EngineEvent::LibraryChanged(_),
+            )
+            // Missed events: line the workers up with the database.
+            | Err(broadcast::error::RecvError::Lagged(_)) => match engine.libraries().await {
+                Ok(libs) => line_up(&mut workers, libs),
+                Err(e) => tracing::warn!(error = %e, "could not list libraries for the monitor"),
+            },
             Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                // Missed events: line the workers up with the database.
-                let libs = engine.libraries().await.unwrap_or_default();
-                workers.retain(|id, w| {
-                    let keep = libs.iter().any(|l| l.id == *id);
-                    if !keep {
-                        w.cancel.cancel();
-                    }
-                    keep
-                });
-                for lib in libs {
-                    if workers.get(&lib.id).map(|w| &w.key) != Some(&WorkerKey::of(&lib)) {
-                        start(&mut workers, lib);
-                    }
-                }
-            }
             Err(broadcast::error::RecvError::Closed) => break,
         }
     }
@@ -328,14 +345,42 @@ pub fn max_watches() -> Option<u64> {
     })
 }
 
-/// How the monitor treats `lib` when its change mode resolves to watching:
-/// [`watch_mode`] over the folders its last full scan walked. (Unknown
-/// before the first full scan: watched.)
-pub fn library_watch_mode(lib: &Library) -> WatchMode {
-    match lib.folder_count {
-        Some(dirs) => watch_mode(dirs, max_watches()),
-        None => WatchMode::Watch,
+/// How the monitor treats `lib` when its change mode resolves to watching,
+/// with `libs` (all libraries, `lib` among them) sharing the system's
+/// watch limit: see [`watch_modes`].
+pub fn library_watch_mode(lib: &Library, libs: &[Library]) -> WatchMode {
+    let mut modes = watch_modes(libs, max_watches());
+    modes.remove(&lib.id).unwrap_or_else(|| {
+        // Not in the list: as if it were the only library.
+        watch_mode(lib.folder_count.unwrap_or(0), max_watches())
+    })
+}
+
+/// [`watch_mode`] for every library of `libs` whose change mode resolves
+/// to watching, with the watch limit shared between them: the libraries
+/// take their folders (as their last full scan counted them; unknown before
+/// the first full scan, counted as none) from the limit oldest first, and
+/// one that would push the total over 80 % of it is checked on a timer
+/// instead, leaving its share to the libraries after it (#222). Libraries
+/// that aren't watched are left out.
+pub fn watch_modes(libs: &[Library], max_watches: Option<u64>) -> HashMap<LibraryId, WatchMode> {
+    let mut watched: Vec<&Library> = libs
+        .iter()
+        .filter(|l| l.change_mode.resolve(l.kind) == ChangeMode::Watch)
+        .collect();
+    // Ids are UUID v7: oldest first.
+    watched.sort_by_key(|l| l.id);
+    let mut used = 0u64;
+    let mut out = HashMap::with_capacity(watched.len());
+    for lib in watched {
+        let dirs = lib.folder_count.unwrap_or(0);
+        let mode = watch_mode(used.saturating_add(dirs), max_watches);
+        if mode == WatchMode::Watch {
+            used = used.saturating_add(dirs);
+        }
+        out.insert(lib.id, mode);
     }
+    out
 }
 
 /// What the watcher thread tells the library worker.
@@ -382,7 +427,13 @@ fn start_watcher(
         }
     };
     let overflow = || Ok(notify::Event::default().set_flag(notify::event::Flag::Rescan));
-    let mut watcher = notify::recommended_watcher(handle.clone())?;
+    // Symlinks are not followed, as in the scan's walk: changes behind one
+    // are never scanned, and following them would take watches the
+    // library's folder count doesn't hold (#222).
+    let mut watcher = notify::RecommendedWatcher::new(
+        handle.clone(),
+        notify::Config::default().with_follow_symlinks(false),
+    )?;
     if config.fake_overflow {
         handle(overflow());
     }
@@ -669,6 +720,7 @@ async fn tick(timer: &mut Option<tokio::time::Interval>) {
 async fn run_library(
     engine: Engine,
     lib: Library,
+    watch: WatchMode,
     config: MonitorConfig,
     cancel: CancellationToken,
 ) {
@@ -678,7 +730,7 @@ async fn run_library(
     let mut _watcher = None;
     let mut pending = Pending::default();
     if mode == ChangeMode::Watch
-        && let reason @ WatchMode::TooManyFolders { .. } = library_watch_mode(&lib)
+        && let reason @ WatchMode::TooManyFolders { .. } = watch
     {
         tracing::info!(library = %lib.display_name, %reason,
             "not watching library; checking it every {} minutes instead", ChangeMode::SHARE_MINUTES);

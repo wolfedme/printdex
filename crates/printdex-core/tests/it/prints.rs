@@ -38,6 +38,7 @@ fn attempt(result: AttemptResult) -> NewAttempt {
         parts: vec![],
         spools: vec![],
         queue_count: false,
+        sliced_from: None,
     }
 }
 
@@ -156,6 +157,68 @@ async fn set_material_on_a_model_without_recipe() {
     assert_eq!(r.settings.material, Some(Material::Pla));
     // Clearing the only setting removes the recipe.
     engine.set_material(&[m], None).await.unwrap();
+    assert!(
+        engine
+            .model_data(m)
+            .await
+            .unwrap()
+            .unwrap()
+            .recipe
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn first_success_fills_empty_recipe_keeps_notes() {
+    let (_d, engine, m) = fx().await;
+    let notes = printdex_core::Recipe {
+        notes: vec![printdex_core::RecipeNote {
+            material: None,
+            text: "Brim helps".into(),
+        }],
+        ..printdex_core::Recipe::default()
+    };
+    engine.set_recipe(m, Some(&notes)).await.unwrap();
+    let a = engine
+        .log_attempt(m, &attempt(AttemptResult::Success))
+        .await
+        .unwrap();
+    assert!(engine.recipe_from_first_success(a).await.unwrap());
+    let r = engine.model_data(m).await.unwrap().unwrap().recipe.unwrap();
+    assert_eq!(r.settings.bed_temp, Some(85));
+    assert_eq!(r.from_attempt, Some(a));
+    assert_eq!(r.notes.len(), 1);
+}
+
+#[tokio::test]
+async fn first_success_leaves_existing_recipe() {
+    let (_d, engine, m) = fx().await;
+    let mine = printdex_core::Recipe {
+        settings: PrintSettings {
+            bed_temp: Some(60),
+            ..PrintSettings::default()
+        },
+        ..printdex_core::Recipe::default()
+    };
+    engine.set_recipe(m, Some(&mine)).await.unwrap();
+    let a = engine
+        .log_attempt(m, &attempt(AttemptResult::Success))
+        .await
+        .unwrap();
+    assert!(!engine.recipe_from_first_success(a).await.unwrap());
+    let r = engine.model_data(m).await.unwrap().unwrap().recipe.unwrap();
+    assert_eq!(r.settings.bed_temp, Some(60));
+    assert_eq!(r.from_attempt, None);
+}
+
+#[tokio::test]
+async fn first_success_ignores_failed() {
+    let (_d, engine, m) = fx().await;
+    let a = engine
+        .log_attempt(m, &attempt(AttemptResult::Failed))
+        .await
+        .unwrap();
+    assert!(!engine.recipe_from_first_success(a).await.unwrap());
     assert!(
         engine
             .model_data(m)

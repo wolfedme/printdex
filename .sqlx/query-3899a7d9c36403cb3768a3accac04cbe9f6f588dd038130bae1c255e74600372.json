@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT facts FROM advice_facts WHERE size = ? AND fp_hash = ? AND version = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "facts",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "advice_facts",
+            "name": "facts"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3899a7d9c36403cb3768a3accac04cbe9f6f588dd038130bae1c255e74600372"
+}

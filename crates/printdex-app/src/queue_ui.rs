@@ -9,7 +9,7 @@ use std::sync::Arc;
 use iced::Task;
 use printdex_core::{
     AttemptResult, CoreError, Material, MaterialStock, ModelHit, ModelId, Place, PrintableFormat,
-    QueueBatch, QueueItem, QueueOptions, QueueSnapshot, Queued,
+    QueueBatch, QueueItem, QueueMark, QueueOptions, QueueSnapshot, Queued,
 };
 
 use crate::app::{App, Message, ModelView, Screen};
@@ -34,13 +34,11 @@ pub struct QueueUi {
     pub page: Option<PageEntry>,
     /// The queue page.
     pub board: Board,
-}
-
-impl QueueUi {
-    /// The results a quick add's toast waited for failed: no toast.
-    pub fn forget_pending(&mut self) {
-        self.pending = None;
-    }
+    /// Edits of a popover closed by a click outside it: opening that
+    /// model's popover again picks them up (Cancel and Esc discard).
+    draft: Option<(ModelId, QueueOptions)>,
+    /// The side drawer on the library (#224).
+    pub drawer: crate::drawer::Drawer,
 }
 
 /// The open model's place in the queue, as last read.
@@ -88,6 +86,8 @@ pub struct QueuePopover {
     pub parts: Option<Vec<String>>,
     /// The "After…" list is open.
     pub after_open: bool,
+    /// "After…" was picked with nothing else queued: a line says so.
+    pub after_none: bool,
     /// Prints already counted off the entry (How many is the total).
     pub printed: u32,
 }
@@ -103,6 +103,7 @@ impl QueuePopover {
             queued: None,
             parts: None,
             after_open: false,
+            after_none: false,
             printed: 0,
         }
     }
@@ -148,6 +149,7 @@ impl QueuePopover {
             PopMsg::Place(place) => {
                 self.opts.place = place;
                 self.after_open = false;
+                self.after_none = false;
             }
             PopMsg::AfterList(open) => {
                 // Picking "After…" starts at the end: after the last one.
@@ -157,11 +159,13 @@ impl QueuePopover {
                 {
                     self.opts.place = Place::After(*last);
                 }
-                self.after_open = open && !self.after_choices().is_empty();
+                let none = self.queued.as_ref().is_some_and(Vec::is_empty);
+                self.after_open = open && !none;
+                self.after_none = open && none;
             }
             PopMsg::Part(name, on) => self.set_part(&name, on),
             PopMsg::Note(note) => self.opts.note = note,
-            PopMsg::Save | PopMsg::Remove | PopMsg::Close => {}
+            PopMsg::Save | PopMsg::Remove | PopMsg::Close | PopMsg::Dismiss => {}
         }
     }
 
@@ -224,6 +228,31 @@ impl QueuePopover {
         self.queued = Some(others);
     }
 
+    /// Whether the options differ from what the popover opened with.
+    pub fn changed(&self) -> bool {
+        match (&self.before, self.existing) {
+            (Some(before), true) => self.opts != *before,
+            // Not read yet: nothing the user changed can be told apart.
+            (None, true) => false,
+            (_, false) => self.opts != QueueOptions::default(),
+        }
+    }
+
+    /// Takes up `draft`, edits left by a click outside: a place "After" a
+    /// model no longer queued falls back to the end, and parts no longer
+    /// there are dropped.
+    pub fn resume(&mut self, mut draft: QueueOptions) {
+        if let Place::After(m) = draft.place
+            && !self.after_choices().iter().any(|(id, _)| *id == m)
+        {
+            draft.place = Place::End;
+        }
+        if let Some(all) = &self.parts {
+            draft.parts.retain(|p| all.contains(p));
+        }
+        self.opts = draft;
+    }
+
     /// Whether Save can go: an existing entry needs its place read first,
     /// or saving would move it.
     pub fn ready(&self) -> bool {
@@ -235,7 +264,8 @@ impl QueuePopover {
         match (&self.before, self.existing) {
             (Some(before), true) => (
                 Step::Update(self.model, self.opts.clone()),
-                QueueUndo::Edited(self.model, before.clone()),
+                // How Save leaves the entry comes with the engine's answer.
+                QueueUndo::Edited(self.model, before.clone(), None),
             ),
             _ => (
                 Step::Add(self.model, self.opts.clone()),
@@ -245,17 +275,20 @@ impl QueuePopover {
     }
 }
 
-/// How to take back a queue change.
+/// How to take back a queue change. Edits and restores carry how the
+/// change left the entry: when something changed it since (a print
+/// counted, an edit, a sync), Undo leaves it alone instead of throwing
+/// that away.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueueUndo {
     /// A model that wasn't queued was added: take it off.
     Added(ModelId),
     /// An entry was edited: put these options (and its place) back.
-    Edited(ModelId, QueueOptions),
+    Edited(ModelId, QueueOptions, Option<QueueMark>),
     /// An entry was removed, or a done one reopened or an active one
     /// changed by an add: put it back exactly as it was, counted prints
     /// and done included.
-    Restore(QueueSnapshot),
+    Restore(QueueSnapshot, Option<QueueMark>),
     /// A bulk add: take off what it queued, put reopened ones back.
     Batch(QueueBatch),
 }
@@ -265,8 +298,8 @@ impl QueueUndo {
     pub fn step(&self) -> Step {
         match self {
             QueueUndo::Added(m) => Step::Remove(*m),
-            QueueUndo::Edited(m, opts) => Step::Update(*m, opts.clone()),
-            QueueUndo::Restore(s) => Step::Restore(s.clone()),
+            QueueUndo::Edited(m, opts, mark) => Step::UpdateIf(*m, opts.clone(), *mark),
+            QueueUndo::Restore(s, mark) => Step::RestoreIf(s.clone(), *mark),
             QueueUndo::Batch(b) => Step::TakeBack(b.clone()),
         }
     }
@@ -279,9 +312,11 @@ pub enum Step {
     /// One at the end, unless it is already queued (Q, the card button).
     Quick(ModelId),
     Update(ModelId, QueueOptions),
+    /// Undo of an edit, unless the entry changed since.
+    UpdateIf(ModelId, QueueOptions, Option<QueueMark>),
     Remove(ModelId),
-    /// Puts an entry back as it was.
-    Restore(QueueSnapshot),
+    /// Puts an entry back as it was, unless it changed since.
+    RestoreIf(QueueSnapshot, Option<QueueMark>),
     Move(ModelId, Place),
     Skip(ModelId),
     /// Undoes a bulk add.
@@ -292,10 +327,14 @@ pub enum Step {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StepOut {
     Nothing,
-    /// What queueing did.
-    Queued(Queued),
+    /// What queueing did, and how it left the entry.
+    Queued(Queued, Option<QueueMark>),
+    /// How an edit left the entry.
+    Updated(Option<QueueMark>),
     /// The entry a remove took off, if there was one.
     Removed(Option<QueueSnapshot>),
+    /// Whether an undo went through (not when the entry changed since).
+    Undone(bool),
 }
 
 /// What to say once a write is done; the undo comes from what the engine
@@ -309,15 +348,19 @@ pub enum After {
     /// Removed: the toast's Undo puts it back.
     /// The model's name, for the toast (empty: unknown).
     Removed(String),
+    /// An undo: says so only when it couldn't.
+    Undo,
     Quiet,
 }
 
 impl After {
     pub fn done(self, out: StepOut) -> Done {
         match (self, out) {
-            (After::Queued(id), StepOut::Queued(q)) => match q {
+            (After::Queued(id), StepOut::Queued(q, mark)) => match q {
                 Queued::New => Done::Quick(id, QueueUndo::Added(id)),
-                Queued::Reopened(s) | Queued::Updated(s) => Done::Quick(id, QueueUndo::Restore(s)),
+                Queued::Reopened(s) | Queued::Updated(s) => {
+                    Done::Quick(id, QueueUndo::Restore(s, mark))
+                }
                 Queued::Already => Done::Already(id),
             },
             (After::Removed(name), StepOut::Removed(Some(s))) => {
@@ -326,9 +369,14 @@ impl After {
                 } else {
                     t_args("queue-removed-name", &[("name", Arg::str(name))])
                 };
-                Done::Changed(text, QueueUndo::Restore(s))
+                // Gone after the remove: Undo needs it still gone.
+                Done::Changed(text, QueueUndo::Restore(s, None))
+            }
+            (After::Changed(text, QueueUndo::Edited(m, opts, _)), StepOut::Updated(mark)) => {
+                Done::Changed(text, QueueUndo::Edited(m, opts, mark))
             }
             (After::Changed(text, undo), _) => Done::Changed(text, undo),
+            (After::Undo, StepOut::Undone(false)) => Done::NotUndone,
             _ => Done::Quiet,
         }
     }
@@ -359,7 +407,10 @@ pub enum PopMsg {
     Note(String),
     Save,
     Remove,
+    /// Cancel or Esc: the edits go.
     Close,
+    /// A click outside: the edits wait for the popover to open again.
+    Dismiss,
 }
 
 /// A finished queue write.
@@ -375,6 +426,8 @@ pub enum Done {
     Many { batch: QueueBatch, asked: u32 },
     /// An undo or a favourite: nothing to say.
     Quiet,
+    /// An undo found the entry changed since and left it alone.
+    NotUndone,
 }
 
 #[derive(Clone, Debug)]
@@ -405,6 +458,8 @@ pub enum Qu {
     HideToast(u64),
     /// The queue page.
     Page(PageMsg),
+    /// The side drawer on the library.
+    Drawer(crate::drawer::DrawerMsg),
 }
 
 impl From<Qu> for Message {
@@ -463,7 +518,7 @@ pub fn many_text(added: u32, asked: u32) -> String {
 impl App {
     /// Whether `id` is starred, as far as the screen knows.
     fn is_favourite(&self, id: ModelId) -> bool {
-        if let Some(h) = self.search.hits.iter().find(|h| h.id == id) {
+        if let Some(h) = self.search.card_of(id) {
             return h.favourite;
         }
         match &self.org.data {
@@ -476,13 +531,21 @@ impl App {
     /// results (a picked model not among them counts as unstarred).
     pub fn picked_all_favourite(&self) -> bool {
         let picked = &self.files.picked;
-        let starred = self
-            .search
-            .hits
+        // Cards not read yet count as unstarred.
+        let starred = picked
             .iter()
-            .filter(|h| h.favourite && picked.contains(&h.id))
+            .filter(|&&id| self.search.card_of(id).is_some_and(|h| h.favourite))
             .count();
         !picked.is_empty() && starred == picked.len()
+    }
+
+    /// Where Back (and Esc) goes from the model page: the queue page for
+    /// a model opened or logged from there, else the library.
+    pub fn back_screen(&self) -> Screen {
+        self.prints
+            .return_to
+            .or(self.prints.back_to)
+            .unwrap_or(Screen::Library)
     }
 
     /// The open model's entry, once read; `None` when it isn't queued.
@@ -513,16 +576,13 @@ impl App {
         {
             return page.item.as_ref().map(|i| i.place);
         }
-        self.search
-            .hits
-            .iter()
-            .find(|h| h.id == id)
-            .and_then(|h| h.queue_place)
+        self.search.card_of(id).and_then(|h| h.queue_place)
     }
 
     /// Shows the star at once; the engine's change confirms it.
     fn show_favourite(&mut self, ids: &[ModelId], on: bool) {
-        for h in self.search.hits.iter_mut().filter(|h| ids.contains(&h.id)) {
+        let set: std::collections::HashSet<&ModelId> = ids.iter().collect();
+        for h in self.search.cards_mut().filter(|h| set.contains(&h.id)) {
             h.favourite = on;
         }
         if let Some((m, d)) = &mut self.org.data
@@ -611,6 +671,15 @@ impl App {
         self.added_toast(id, undo)
     }
 
+    /// The results a quick add's toast waited for failed: "Added to queue",
+    /// still with its Undo.
+    pub(crate) fn queue_toast_without_place(&mut self) -> Task<Message> {
+        match self.queue.pending.take() {
+            Some((_, undo)) => self.queue_toast(t("queue-added-plain"), Some(undo)),
+            None => Task::none(),
+        }
+    }
+
     /// "Added to queue · #6" with Undo.
     fn added_toast(&mut self, id: ModelId, undo: QueueUndo) -> Task<Message> {
         let text = match self.queue_place(id) {
@@ -671,7 +740,7 @@ impl App {
         Task::batch([queue, parts])
     }
 
-    fn run_step(&self, step: Step, after: After) -> Task<Message> {
+    pub(crate) fn run_step(&self, step: Step, after: After) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
@@ -679,11 +748,26 @@ impl App {
             async move {
                 let nothing = |()| StepOut::Nothing;
                 match step {
-                    Step::Add(m, opts) => engine.queue_add(m, &opts).await.map(StepOut::Queued),
-                    Step::Quick(m) => engine.queue_add_if_absent(m).await.map(StepOut::Queued),
-                    Step::Update(m, opts) => engine.queue_update(m, &opts).await.map(nothing),
+                    Step::Add(m, opts) => match engine.queue_add(m, &opts).await {
+                        Ok(q) => engine.queue_mark(m).await.map(|k| StepOut::Queued(q, k)),
+                        Err(e) => Err(e),
+                    },
+                    Step::Quick(m) => match engine.queue_add_if_absent(m).await {
+                        Ok(q) => engine.queue_mark(m).await.map(|k| StepOut::Queued(q, k)),
+                        Err(e) => Err(e),
+                    },
+                    Step::Update(m, opts) => match engine.queue_update(m, &opts).await {
+                        Ok(()) => engine.queue_mark(m).await.map(StepOut::Updated),
+                        Err(e) => Err(e),
+                    },
+                    Step::UpdateIf(m, opts, mark) => engine
+                        .queue_update_if(m, &opts, mark)
+                        .await
+                        .map(StepOut::Undone),
                     Step::Remove(m) => engine.queue_remove(m).await.map(StepOut::Removed),
-                    Step::Restore(s) => engine.queue_restore(&s).await.map(nothing),
+                    Step::RestoreIf(s, mark) => {
+                        engine.queue_restore_if(&s, mark).await.map(StepOut::Undone)
+                    }
                     Step::Move(m, place) => engine.queue_move(m, place).await.map(nothing),
                     Step::Skip(m) => engine.queue_skip(m).await.map(nothing),
                     Step::TakeBack(b) => engine.queue_take_back(&b).await.map(nothing),
@@ -728,9 +812,9 @@ impl App {
             },
             Qu::Quick(id) => {
                 if self.queue.popover.as_ref().is_some_and(|p| p.model == id) {
-                    // The button that opened it closes it.
-                    self.queue.popover = None;
-                    return Task::none();
+                    // The button that opened it closes it, like a click
+                    // outside: its edits wait.
+                    return self.on_popover(PopMsg::Dismiss);
                 }
                 if self.queue_place(id).is_some() {
                     return self.open_popover(id);
@@ -745,6 +829,9 @@ impl App {
                     && p.model == id
                 {
                     p.loaded(&items);
+                    if let Some((_, draft)) = self.queue.draft.take_if(|(m, _)| *m == id) {
+                        p.resume(draft);
+                    }
                 }
                 Task::none()
             }
@@ -824,7 +911,7 @@ impl App {
                 let Some(undo) = self.queue.toast.take().and_then(|t| t.undo) else {
                     return Task::none();
                 };
-                self.run_step(undo.step(), After::Quiet)
+                self.run_step(undo.step(), After::Undo)
             }
             Qu::HideToast(seq) => {
                 if self.queue.toast.as_ref().is_some_and(|t| t.seq == seq) {
@@ -852,6 +939,7 @@ impl App {
                     self.queue_toast(text, undo)
                 }
                 Done::Quiet => Task::none(),
+                Done::NotUndone => self.queue_toast(t("queue-not-undone"), None),
             },
             Qu::Done(Err(e)) => {
                 self.show_error(&e);
@@ -863,6 +951,7 @@ impl App {
             }
             Qu::Pop(msg) => self.on_popover(msg),
             Qu::Page(msg) => self.on_board(msg),
+            Qu::Drawer(msg) => self.on_drawer(msg),
         }
     }
 
@@ -876,12 +965,21 @@ impl App {
             | PopMsg::AfterList(_)
             | PopMsg::Part(..)
             | PopMsg::Note(_) => p.pick(msg),
-            PopMsg::Close => self.queue.popover = None,
+            PopMsg::Close => {
+                self.queue.popover = None;
+                self.queue.draft = None;
+            }
+            PopMsg::Dismiss => {
+                // Kept only when something changed, and only for this model.
+                self.queue.draft = p.changed().then(|| (p.model, p.opts.clone()));
+                self.queue.popover = None;
+            }
             PopMsg::Save => {
                 if !p.ready() {
                     return Task::none();
                 }
                 let (step, undo) = p.save_plan();
+                self.queue.draft = None;
                 let after = match undo {
                     // A new entry's toast says where it went; its undo is
                     // what the engine says was there.
@@ -897,6 +995,7 @@ impl App {
                 }
                 let id = p.model;
                 self.queue.popover = None;
+                self.queue.draft = None;
                 let name = self.name_of(id);
                 return self.run_step(Step::Remove(id), After::Removed(name));
             }
@@ -997,6 +1096,9 @@ pub struct Board {
     pub scroll: (f32, f32),
     /// Up next's files for Open in slicer, once read.
     pub up_next_files: Option<(ModelId, EntryFiles)>,
+    /// By material groups showing every entry ("Show all"), by material
+    /// (`None` is "No material set").
+    pub expanded: std::collections::HashSet<Option<Material>>,
 }
 
 /// The files Open in slicer opens: one per part, and the first one's
@@ -1035,7 +1137,21 @@ pub fn entry_files(
     Some(EntryFiles { paths, format })
 }
 
+/// Entries a By material group shows until "Show all": the panes aren't
+/// virtualized, so a queue of thousands stays quick to draw.
+pub const GROUP_SHOWN: usize = 24;
+
 impl Board {
+    /// The item indexes `g` shows: the first [`GROUP_SHOWN`], or all once
+    /// expanded.
+    pub fn shown_in<'g>(&self, g: &'g MatGroup) -> &'g [usize] {
+        if self.expanded.contains(&g.material) {
+            &g.items
+        } else {
+            g.items.get(..GROUP_SHOWN).unwrap_or(&g.items)
+        }
+    }
+
     /// The active entries' models, next up first.
     pub fn order(&self) -> Vec<ModelId> {
         self.items.iter().map(|i| i.entry.model).collect()
@@ -1328,6 +1444,21 @@ pub fn left_text(item: &QueueItem) -> String {
     )
 }
 
+/// When a done entry was done: "Done today", "Done yesterday", else
+/// "Done 4 Dec 2026" (`now` is the time it is shown at).
+pub fn done_text(at: i64, now: i64) -> String {
+    let day = |ms: i64| ms.div_euclid(86_400_000);
+    // The same calendar day as the dates the app shows.
+    match day(now) - day(at) {
+        0 => t("queue-done-today"),
+        1 => t("queue-done-yesterday"),
+        _ => t_args(
+            "queue-done-on",
+            &[("date", Arg::str(crate::view::date(at)))],
+        ),
+    }
+}
+
 /// "Under 2 h", or "Any".
 pub fn time_label(cap: Option<u32>) -> String {
     match cap {
@@ -1407,6 +1538,10 @@ pub enum PageMsg {
     /// The window saw a mouse button during drag `token`.
     DragPointer(u64, DragPointer),
     Scrolled(f32, f32),
+    /// The table's height, as soon as it is laid out.
+    Viewport(f32),
+    /// "Show all" on a By material group.
+    ShowGroup(Option<Material>),
 }
 
 impl From<PageMsg> for Message {
@@ -1467,7 +1602,17 @@ impl App {
                 let first = (rows.start > 0).then(|| b.items.first()).flatten();
                 (first, b.items.get(rows).unwrap_or_default())
             }
-            QueueSort::ByMaterial => (None, &b.items),
+            QueueSort::ByMaterial => {
+                // Only the panes the groups show.
+                let done: &[QueueItem] = if b.show_done { &b.done } else { &[] };
+                return material_groups(&b.items)
+                    .iter()
+                    .flat_map(|g| b.shown_in(g).to_vec())
+                    .filter_map(|i| b.items.get(i))
+                    .chain(done)
+                    .map(|i| printdex_core::ThumbTarget::Model(i.entry.model))
+                    .collect();
+            }
         };
         let done: &[QueueItem] = if b.show_done { &b.done } else { &[] };
         up_next
@@ -1710,15 +1855,32 @@ impl App {
                 }
             }
             PageMsg::Scrolled(offset, height) => b.scroll = (offset, height),
+            PageMsg::Viewport(height) => b.scroll.1 = height,
+            PageMsg::ShowGroup(m) => {
+                b.expanded.insert(m);
+            }
         }
         Task::none()
     }
 
     fn board_loaded(&mut self, r: Result<PageData, Arc<CoreError>>) -> Task<Message> {
         let b = &mut self.queue.board;
+        let was_loaded = b.loaded;
         b.loaded = true;
         match r {
             Ok(data) => {
+                // One model newly on the queue (dropped on the drawer,
+                // added from a card) slots in; a whole new list just shows.
+                if was_loaded && b.items.len() + 1 == data.items.len() {
+                    let new = data
+                        .items
+                        .iter()
+                        .find(|n| !b.items.iter().any(|o| o.entry.model == n.entry.model));
+                    if let Some(n) = new {
+                        self.motion
+                            .queue_arrived(n.entry.model, std::time::Instant::now());
+                    }
+                }
                 b.items = data.items;
                 b.stock = data.stock;
                 b.done = data.done;
@@ -1892,9 +2054,9 @@ mod tests {
             Some(Message::Queue(Qu::ToggleFavourite(m))) if m == id
         ));
         let _ = a.update(Qu::Key(QKey::Favourite).into());
-        assert!(a.search.hits[0].favourite, "the star shows at once");
+        assert!(a.search.cards()[0].favourite, "the star shows at once");
         let _ = a.update(Qu::Key(QKey::Favourite).into());
-        assert!(!a.search.hits[0].favourite);
+        assert!(!a.search.cards()[0].favourite);
         // On the model page (no form) it stars the open model.
         let mut a = app();
         let id = model_open(&mut a);
@@ -2002,8 +2164,20 @@ mod tests {
                 }
             )
         );
-        assert_eq!(undo, QueueUndo::Edited(sid, before.clone()));
-        assert_eq!(undo.step(), Step::Update(sid, before.clone()));
+        assert_eq!(undo, QueueUndo::Edited(sid, before.clone(), None));
+        assert_eq!(undo.step(), Step::UpdateIf(sid, before.clone(), None));
+        // The engine's answer says how Save left the entry; Undo checks it.
+        let mark = Some(QueueMark {
+            updated_at: 7,
+            done: false,
+            counted: 0,
+        });
+        let Done::Changed(_, marked) =
+            After::Changed(t("queue-saved"), undo.clone()).done(StepOut::Updated(mark))
+        else {
+            panic!("a toast");
+        };
+        assert_eq!(marked.step(), Step::UpdateIf(sid, before.clone(), mark));
         // Saved: the toast offers that undo.
         let _ = a.update(Qu::Pop(PopMsg::Save).into());
         assert!(a.queue.popover.is_none());
@@ -2041,7 +2215,7 @@ mod tests {
             panic!("a toast");
         };
         assert_eq!(text, "Removed Hook from the queue");
-        assert_eq!(undo.step(), Step::Restore(s.clone()));
+        assert_eq!(undo.step(), Step::RestoreIf(s.clone(), None));
         // Nothing was there: nothing to say.
         assert!(matches!(
             After::Removed(String::new()).done(StepOut::Removed(None)),
@@ -2049,19 +2223,24 @@ mod tests {
         ));
         // Queued: new is taken off, a reopened done entry goes back to done.
         assert!(matches!(
-            After::Queued(id).done(StepOut::Queued(Queued::New)),
+            After::Queued(id).done(StepOut::Queued(Queued::New, None)),
             Done::Quick(m, QueueUndo::Added(n)) if m == id && n == id
         ));
         let done = snapshot(&i, 1, Some(5));
+        let mark = Some(QueueMark {
+            updated_at: 9,
+            done: false,
+            counted: 0,
+        });
         let Done::Quick(_, undo) =
-            After::Queued(id).done(StepOut::Queued(Queued::Reopened(done.clone())))
+            After::Queued(id).done(StepOut::Queued(Queued::Reopened(done.clone()), mark))
         else {
             panic!("queued");
         };
-        assert_eq!(undo.step(), Step::Restore(done));
+        assert_eq!(undo.step(), Step::RestoreIf(done, mark));
         // Already queued: nothing changed, nothing to undo.
         assert!(matches!(
-            After::Queued(id).done(StepOut::Queued(Queued::Already)),
+            After::Queued(id).done(StepOut::Queued(Queued::Already, None)),
             Done::Already(m) if m == id
         ));
     }
@@ -2102,7 +2281,7 @@ mod tests {
         let done = After::Removed(String::new()).done(StepOut::Removed(Some(s.clone())));
         let _ = a.update(Qu::Done(Ok(done)).into());
         let toast = a.visible_queue_toast().expect("toast").clone();
-        assert_eq!(toast.undo, Some(QueueUndo::Restore(s.clone())));
+        assert_eq!(toast.undo, Some(QueueUndo::Restore(s.clone(), None)));
         assert_eq!(s.entry.wanted, 4);
         assert_eq!(s.counted.len(), 2, "Undo keeps the prints done");
         let _ = a.update(Qu::Undo.into());
@@ -2219,11 +2398,11 @@ mod tests {
         let _ = a.update(PageMsg::Requeue(id).into());
         // The engine reopened it and said how it was.
         let s = snapshot(&d, 1, Some(1_000));
-        let done = After::Queued(id).done(StepOut::Queued(Queued::Reopened(s.clone())));
+        let done = After::Queued(id).done(StepOut::Queued(Queued::Reopened(s.clone()), None));
         let _ = a.update(Qu::Done(Ok(done)).into());
         deliver(&mut a, vec![]);
         let toast = a.visible_queue_toast().expect("toast").clone();
-        assert_eq!(toast.undo, Some(QueueUndo::Restore(s)));
+        assert_eq!(toast.undo, Some(QueueUndo::Restore(s, None)));
     }
 
     #[test]
@@ -2395,10 +2574,10 @@ mod tests {
         let id = h.id;
         deliver(&mut a, vec![h]);
         let _ = a.update(Qu::ToggleFavourite(id).into());
-        assert!(a.search.hits[0].favourite);
+        assert!(a.search.cards()[0].favourite);
         let e = Arc::new(CoreError::TextTooLong);
         let _ = a.update(Qu::FavouriteFailed(vec![id], Some(false), e).into());
-        assert!(!a.search.hits[0].favourite, "the star goes back");
+        assert!(!a.search.cards()[0].favourite, "the star goes back");
     }
 
     #[test]
@@ -2414,13 +2593,16 @@ mod tests {
         let _ = a.update(Message::Select(ids[0]));
         let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
         let _ = a.update(Qu::FavouritePicked.into());
-        assert!(a.search.hits.iter().all(|h| h.favourite), "shown at once");
+        assert!(
+            a.search.cards().iter().all(|h| h.favourite),
+            "shown at once"
+        );
         let e = Arc::new(CoreError::TextTooLong);
         let _ = a.update(Qu::FavouriteFailed(ids, None, e).into());
         // Not forced off: the results are read again and say what's true.
-        assert!(a.search.hits[0].favourite, "not guessed");
+        assert!(a.search.cards()[0].favourite, "not guessed");
         deliver(&mut a, vec![starred, plain]);
-        let stars: Vec<bool> = a.search.hits.iter().map(|h| h.favourite).collect();
+        let stars: Vec<bool> = a.search.cards().iter().map(|h| h.favourite).collect();
         assert_eq!(stars, [true, false]);
     }
 
@@ -2439,7 +2621,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_search_drops_the_waiting_toast() {
+    fn failed_search_still_offers_undo() {
         let mut a = app();
         let h = hit("a");
         let id = h.id;
@@ -2448,8 +2630,28 @@ mod tests {
         let ticket = a.search.refresh();
         let e = Arc::new(CoreError::TextTooLong);
         let _ = a.update(Message::Results(ticket, Err(e)));
+        // The add happened: its toast shows, without the place.
+        let toast = a.visible_queue_toast().expect("toast shows").clone();
+        assert_eq!(toast.text, "Added to queue");
+        assert_eq!(toast.undo, Some(QueueUndo::Added(id)));
+        // Later results don't show it twice.
+        let seq = toast.seq;
         deliver(&mut a, vec![h]);
-        assert!(a.visible_queue_toast().is_none());
+        assert_eq!(a.visible_queue_toast().map(|t| t.seq), Some(seq));
+    }
+
+    #[test]
+    fn failed_library_list_keeps_the_waiting_toast() {
+        let mut a = app();
+        let h = queued("a", 3);
+        let id = h.id;
+        let _ = a.update(Qu::Done(Ok(Done::Quick(id, QueueUndo::Added(id)))).into());
+        let e = Arc::new(CoreError::TextTooLong);
+        let _ = a.update(Message::Libraries(Err(e)));
+        assert!(a.queue.toast.is_none(), "still waiting for the place");
+        deliver(&mut a, vec![h]);
+        let toast = a.visible_queue_toast().expect("toast shows");
+        assert_eq!(toast.text, "Added to queue · #3");
     }
 
     #[test]
@@ -2741,6 +2943,8 @@ mod tests {
             dims: None,
             triangles: None,
             material: None,
+            fit: None,
+            too_big_for: vec![],
         });
         let root = std::path::Path::new("/srv/lib");
         let whole = entry_files(&d, root, &[]).expect("files");
@@ -2776,5 +2980,196 @@ mod tests {
         assert!(a.up_next_files(second).is_none(), "only Up next's");
         a.queue.board.items[0].offline = true;
         assert!(a.up_next_files(id).is_none(), "offline: Open is off");
+    }
+
+    // ---- Polish follow-ups (#234) ----
+
+    #[test]
+    fn shift_f_stars_every_picked_model() {
+        // Shift is still held from picking: Shift+F is F.
+        assert!(matches!(
+            key("f", Modifiers::SHIFT),
+            Some(Message::Queue(Qu::Key(QKey::Favourite)))
+        ));
+        let mut a = app();
+        let hits: Vec<_> = ["a", "b", "c"].into_iter().map(hit).collect();
+        let ids: Vec<ModelId> = hits.iter().map(|h| h.id).collect();
+        deliver(&mut a, hits);
+        a.files.picked.extend(ids[..2].iter().copied());
+        assert!(matches!(
+            a.route_key(QKey::Favourite),
+            Some(Message::Queue(Qu::FavouritePicked))
+        ));
+        let _ = a.update(Qu::Key(QKey::Favourite).into());
+        let starred: Vec<bool> = a.search.cards().iter().map(|h| h.favourite).collect();
+        assert_eq!(starred, [true, true, false]);
+    }
+
+    #[test]
+    fn page_toast_waits_for_the_model_pages_read() {
+        let mut a = app();
+        let id = model_open(&mut a);
+        let _ = a.update(Qu::Done(Ok(Done::Quick(id, QueueUndo::Added(id)))).into());
+        // Results arriving first don't say it: the page's read does.
+        deliver(&mut a, vec![]);
+        assert!(a.queue.toast.is_none());
+        let h = printdex_core::ModelHit {
+            id,
+            ..queued("open", 4)
+        };
+        let _ = a.update(Qu::PageLoaded(id, Ok(vec![item(&h, 1, 4)])).into());
+        let toast = a.visible_queue_toast().expect("toast").clone();
+        assert_eq!(toast.text, "Added to queue · #4");
+        assert_eq!(toast.undo, Some(QueueUndo::Added(id)));
+    }
+
+    #[test]
+    fn esc_closes_after_list_then_popover_then_form() {
+        let mut a = app();
+        let id = model_open(&mut a);
+        let _ = a.update(Message::Prints(Pr::OpenLog));
+        assert!(a.prints.form.is_some());
+        let _ = a.update(Qu::Options(id).into());
+        let other = queued("other", 1);
+        let _ = a.update(Qu::Loaded(id, Ok(vec![item(&other, 1, 1)])).into());
+        let _ = a.update(Qu::Pop(PopMsg::AfterList(true)).into());
+        assert!(a.queue.popover.as_ref().unwrap().after_open);
+        let _ = a.update(Message::Escape);
+        let p = a.queue.popover.as_ref().expect("popover stays");
+        assert!(!p.after_open, "the list closes first");
+        let _ = a.update(Message::Escape);
+        assert!(a.queue.popover.is_none(), "then the popover");
+        assert!(a.prints.form.is_some(), "the form stays");
+        let _ = a.update(Message::Escape);
+        assert!(a.prints.form.is_none(), "then the form");
+        assert_eq!(a.screen, Screen::Model(id));
+    }
+
+    #[test]
+    fn click_outside_keeps_edits_for_next_open() {
+        let mut a = app();
+        let h = hit("a");
+        let other = queued("other", 1);
+        let id = h.id;
+        deliver(&mut a, vec![h, other.clone()]);
+        let _ = a.update(Qu::Options(id).into());
+        let _ = a.update(Qu::Loaded(id, Ok(vec![item(&other, 1, 1)])).into());
+        let _ = a.update(Qu::Pop(PopMsg::Amount(3)).into());
+        let _ = a.update(Qu::Pop(PopMsg::Note("brim".into())).into());
+        let _ = a.update(Qu::Pop(PopMsg::Place(Place::After(other.id))).into());
+        // A click outside closes it; the edits wait.
+        let _ = a.update(Qu::Pop(PopMsg::Dismiss).into());
+        assert!(a.queue.popover.is_none());
+        let _ = a.update(Qu::Options(id).into());
+        let _ = a.update(Qu::Loaded(id, Ok(vec![item(&other, 1, 1)])).into());
+        let p = a.queue.popover.as_ref().unwrap();
+        assert_eq!(p.opts.wanted, 3);
+        assert_eq!(p.opts.note, "brim");
+        assert_eq!(p.opts.place, Place::After(other.id));
+        // Cancel drops them.
+        let _ = a.update(Qu::Pop(PopMsg::Close).into());
+        let _ = a.update(Qu::Options(id).into());
+        let _ = a.update(Qu::Loaded(id, Ok(vec![])).into());
+        assert_eq!(
+            a.queue.popover.as_ref().unwrap().opts,
+            QueueOptions::default()
+        );
+        // Unchanged, nothing is kept; a place after a model no longer
+        // queued falls back to the end.
+        let mut p = QueuePopover::new(id, false, Anchor::Card);
+        p.loaded(&[]);
+        p.resume(QueueOptions {
+            place: Place::After(other.id),
+            ..QueueOptions::default()
+        });
+        assert_eq!(p.opts.place, Place::End);
+        assert!(!p.changed());
+    }
+
+    #[test]
+    fn after_with_nothing_else_queued_says_so() {
+        let h = hit("a");
+        let mut p = QueuePopover::new(h.id, false, Anchor::Card);
+        p.loaded(&[]);
+        p.pick(PopMsg::AfterList(true));
+        assert!(!p.after_open);
+        assert!(p.after_none);
+        assert_eq!(p.opts.place, Place::End, "the place doesn't change");
+        p.pick(PopMsg::Place(Place::Next));
+        assert!(!p.after_none);
+    }
+
+    #[test]
+    fn done_reads_today_and_yesterday() {
+        let day = 86_400_000;
+        let now = 20_000 * day + 15 * 3_600_000;
+        assert_eq!(done_text(now - 3_600_000, now), "Done today");
+        assert_eq!(done_text(now - day, now), "Done yesterday");
+        assert!(done_text(now - 5 * day, now).starts_with("Done "));
+        assert_ne!(done_text(now - 5 * day, now), "Done today");
+    }
+
+    #[test]
+    fn keyboard_scrolls_once_the_table_is_laid_out() {
+        let mut a = app();
+        let items: Vec<QueueItem> = (0..30)
+            .map(|i| page_item(&format!("m{i}"), i + 1, 1, None))
+            .collect();
+        open_page(&mut a, items);
+        // The table reports its height when it shows, before any scroll.
+        let _ = a.update(PageMsg::Viewport(3.0 * PAGE_ROW_HEIGHT).into());
+        let _ = a.update(Message::Nav(Move::End));
+        assert!(a.update(Message::Nav(Move::End)).units() > 0);
+    }
+
+    #[test]
+    fn model_opened_from_the_queue_goes_back_to_it() {
+        let mut a = app();
+        let items = vec![page_item("a", 1, 1, None)];
+        let id = items[0].entry.model;
+        open_page(&mut a, items);
+        let _ = a.update(PageMsg::Open(id).into());
+        assert_eq!(a.back_screen(), Screen::Queue);
+        let _ = a.update(Message::Escape);
+        assert_eq!(a.screen, Screen::Queue);
+        // From the library it is the library.
+        let h = hit("b");
+        deliver(&mut a, vec![h.clone()]);
+        let _ = a.update(Message::OpenModel(h.id));
+        assert_eq!(a.back_screen(), Screen::Library);
+    }
+
+    #[test]
+    fn by_material_groups_show_a_page_until_show_all() {
+        let mut a = app();
+        let items: Vec<QueueItem> = (0..3000)
+            .map(|i| page_item(&format!("m{i}"), i + 1, 1, None))
+            .collect();
+        open_page(&mut a, items);
+        let _ = a.update(PageMsg::Sort(QueueSort::ByMaterial).into());
+        // One group, "No material set": only its first page is drawn.
+        assert_eq!(a.queue_thumbnails().len(), GROUP_SHOWN);
+        let started = std::time::Instant::now();
+        let _ = crate::view::view(&a);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let _ = a.update(PageMsg::ShowGroup(None).into());
+        assert_eq!(a.queue_thumbnails().len(), 3000);
+    }
+
+    #[test]
+    fn not_undone_says_so_without_undo() {
+        let mut a = app();
+        assert!(matches!(
+            After::Undo.done(StepOut::Undone(false)),
+            Done::NotUndone
+        ));
+        assert!(matches!(
+            After::Undo.done(StepOut::Undone(true)),
+            Done::Quiet
+        ));
+        let _ = a.update(Qu::Done(Ok(Done::NotUndone)).into());
+        let toast = a.visible_queue_toast().expect("toast");
+        assert_eq!(toast.text, "Not undone: the entry changed since");
+        assert_eq!(toast.undo, None);
     }
 }

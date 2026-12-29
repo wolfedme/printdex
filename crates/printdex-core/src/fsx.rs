@@ -779,18 +779,43 @@ pub fn sweep_temp_files(dir: &Path, older_than: Duration) {
         if !name.to_str().is_some_and(is_temp_name) {
             continue;
         }
-        // `DirEntry::metadata` doesn't follow symlinks.
-        let Ok(meta) = e.metadata() else { continue };
-        if !meta.is_file() || meta.modified().map_or(true, |m| m > cutoff) {
-            continue;
+        sweep_one(&e.path(), cutoff);
+    }
+}
+
+/// [`sweep_temp_files`] for temporary files already listed (by a library
+/// walk), so their folders aren't listed again: each of `paths` whose name
+/// [`is_temp_name`] matches is removed when it is a regular file older than
+/// `older_than`.
+pub fn sweep_listed_temp_files(paths: &[PathBuf], older_than: Duration) {
+    let Some(cutoff) = SystemTime::now().checked_sub(older_than) else {
+        return;
+    };
+    for path in paths {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_temp_name)
+        {
+            sweep_one(path, cutoff);
         }
-        let path = e.path();
-        if faults::check(Op::Remove, &path).is_err() {
-            continue;
-        }
-        if let Err(err) = fs::remove_file(&path) {
-            tracing::debug!(path = %path.display(), %err, "could not sweep temporary file");
-        }
+    }
+}
+
+/// Removes `path` if it is a regular file last modified before `cutoff`.
+fn sweep_one(path: &Path, cutoff: SystemTime) {
+    // Symlinks are not followed.
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_file() || meta.modified().map_or(true, |m| m > cutoff) {
+        return;
+    }
+    if faults::check(Op::Remove, path).is_err() {
+        return;
+    }
+    if let Err(err) = fs::remove_file(path) {
+        tracing::debug!(path = %path.display(), %err, "could not sweep temporary file");
     }
 }
 

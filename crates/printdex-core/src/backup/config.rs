@@ -78,12 +78,16 @@ pub(crate) fn kind(t: &Target) -> &'static str {
         Target::S3 { .. } => "s3",
         Target::WebDav { .. } => "web-dav",
         Target::Sftp { .. } => "sftp",
+        Target::Ftps { .. } => "ftps",
     }
 }
 
 /// Whether the target needs a secret besides the passphrase.
 pub(crate) fn needs_secret(t: &Target) -> bool {
-    matches!(t, Target::S3 { .. } | Target::WebDav { .. })
+    matches!(
+        t,
+        Target::S3 { .. } | Target::WebDav { .. } | Target::Ftps { .. }
+    )
 }
 
 impl Engine {

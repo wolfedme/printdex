@@ -695,6 +695,9 @@ fn target_location(target: &Target) -> String {
         Target::Sftp {
             host, user, path, ..
         } => format!("{user}@{host}:{path}"),
+        Target::Ftps {
+            host, user, path, ..
+        } => format!("ftps://{user}@{host}/{}", path.trim_start_matches('/')),
     }
 }
 
@@ -709,7 +712,7 @@ fn space_name(target: &Target) -> String {
             .nth(1)
             .and_then(|rest| rest.split(['/', ':']).next())
             .map(str::to_owned),
-        Target::Sftp { host, .. } => Some(host.clone()),
+        Target::Sftp { host, .. } | Target::Ftps { host, .. } => Some(host.clone()),
     };
     named
         .filter(|n| !n.trim().is_empty())

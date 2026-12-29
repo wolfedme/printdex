@@ -17,7 +17,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     // The scope is highlighted only while the library is on screen.
     let on_library = !matches!(
         app.screen,
-        Screen::Settings | Screen::Filament | Screen::Printers | Screen::Queue
+        Screen::Settings | Screen::Filament | Screen::Printers | Screen::Presets | Screen::Queue
     );
     let scope = &app.search.query.scope;
     let active = |s: &Scope| {
@@ -93,7 +93,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             icons::icon(Icon::FolderPlus, theme::ICON, p.n.on_rail_2),
             text(t("sidebar-add-library")).size(theme::SIZE_BODY),
         ]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
@@ -286,12 +286,9 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                         theme::FONT_BODY
                     })
                     .width(Length::Fill),
-                text(group(app.org.lists.queue))
-                    .size(theme::SIZE_CAPTION)
-                    .font(theme::FONT_MEDIUM)
-                    .color(p.n.on_rail_2),
+                queue_count(app, p, p.n.on_rail_2),
             ]
-            .spacing(7)
+            .spacing(theme::ICON_GAP)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
@@ -322,7 +319,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .size(theme::SIZE_BODY)
             .width(Length::Fill),
     ]
-    .spacing(7)
+    .spacing(theme::ICON_GAP)
     .align_y(Alignment::Center);
     if low > 0 {
         filament_row = filament_row.push(
@@ -378,7 +375,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .size(theme::SIZE_BODY)
             .width(Length::Fill),
     ]
-    .spacing(7)
+    .spacing(theme::ICON_GAP)
     .align_y(Alignment::Center);
     if due > 0 {
         printers_row = printers_row.push(
@@ -418,6 +415,58 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         },
     );
 
+    let on_presets = app.screen == Screen::Presets;
+    let attention = app.presets.attention();
+    let mut presets_row = row![
+        icons::icon(
+            Icon::Presets,
+            theme::ICON,
+            if on_presets {
+                p.t.accent_ink
+            } else {
+                p.n.on_rail_2
+            }
+        ),
+        text(t("sidebar-presets"))
+            .size(theme::SIZE_BODY)
+            .width(Length::Fill),
+    ]
+    .spacing(theme::ICON_GAP)
+    .align_y(Alignment::Center);
+    if attention {
+        // A dot while presets wait to be restored or dismissed.
+        presets_row = presets_row.push(
+            container(iced::widget::Space::new().width(8).height(8)).style(move |_| {
+                container::Style {
+                    background: Some(p.status.fail.into()),
+                    border: iced::Border {
+                        radius: theme::RADIUS_CHIP.into(),
+                        ..iced::Border::default()
+                    },
+                    ..container::Style::default()
+                }
+            }),
+        );
+    }
+    let presets = super::widgets::with_tip(
+        p,
+        button(presets_row)
+            .width(Length::Fill)
+            .height(theme::RAIL_ITEM_HEIGHT)
+            .padding([5, 8])
+            .style(move |_, status| p.rail_item(on_presets, status))
+            .on_press(if on_presets {
+                Message::Back
+            } else {
+                Message::OpenPresets
+            }),
+        if attention {
+            t("sidebar-presets-attention")
+        } else {
+            t("sidebar-presets-tip")
+        },
+    );
+
     let on_settings = app.screen == Screen::Settings;
     let settings = button(
         row![
@@ -438,7 +487,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                 .font(theme::FONT_DATA)
                 .color(p.n.on_rail_2),
         ]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
@@ -452,7 +501,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     });
 
     container(
-        column![groups, foot, queue, filament, printers, settings]
+        column![groups, foot, queue, filament, printers, presets, settings]
             .spacing(theme::S4)
             .height(Length::Fill),
     )
@@ -484,14 +533,27 @@ fn open_folders(app: &App, lib: LibraryId, selected: &str) -> Vec<(String, u64)>
         .filter(|f| f.library_id == lib && open(&parent(&f.path)))
         .map(|f| (f.path.clone(), f.count))
         .collect();
-    // Segment by segment, so "Minis/Dragons" follows "Minis", not
-    // "Minis-old".
-    out.sort_by(|a, b| {
-        a.0.split('/')
-            .map(str::to_lowercase)
-            .cmp(b.0.split('/').map(str::to_lowercase))
-    });
+    out.sort_by(|a, b| tree_order(&a.0, &b.0));
     out
+}
+
+/// Folder tree order: segment by segment, so "Minis/Dragons" follows
+/// "Minis", not "Minis-old"; each segment in the natural order the
+/// overview's sections use ("Set 2" before "Set 10").
+fn tree_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut a = a.split('/');
+    let mut b = b.split('/');
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => match printdex_core::natural_cmp(x, y) {
+                std::cmp::Ordering::Equal => {}
+                o => return o,
+            },
+        }
+    }
 }
 
 /// A group heading, with an optional "+" action.
@@ -561,7 +623,7 @@ fn item<'a>(
         icons::icon(icon, theme::ICON, icon_color),
         container(label).width(Length::Fill).clip(true),
     ]
-    .spacing(7)
+    .spacing(theme::ICON_GAP)
     .align_y(Alignment::Center);
     if let Some(count) = count {
         r = r.push(
@@ -595,13 +657,19 @@ fn scan_block<'a>(app: &App, p: Palette, id: LibraryId, scan: &ScanState) -> Ele
             ],
         )
     };
-    // Progress is a ratio for display only.
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a progress ratio for display only"
+    )]
     let ratio = if scan.total == 0 {
         0.0
     } else {
-        scan.done as f32 / scan.total as f32
+        scan.done as f64 / scan.total as f64
     };
+    #[expect(clippy::cast_possible_truncation, reason = "a ratio for display")]
+    let ratio = app
+        .motion
+        .value(crate::motion::value_key("scan", id), ratio) as f32;
     container(
         column![
             text(t_args("sidebar-scanning", &[("library", Arg::str(name))]))
@@ -625,4 +693,30 @@ fn scan_block<'a>(app: &App, p: Palette, id: LibraryId, scan: &ScanState) -> Ele
     .width(Length::Fill)
     .style(move |_| p.scan_badge())
     .into()
+}
+
+/// The queue count: when something joins the queue it hops up and lights
+/// in the accent for a moment (only the light under Reduce motion).
+pub(super) fn queue_count<'a>(app: &App, p: Palette, ink: iced::Color) -> Element<'a, Message> {
+    let (rise, flash) = app.motion.bump();
+    let label = text(group(app.org.lists.queue))
+        .size(theme::SIZE_CAPTION)
+        .font(theme::FONT_MEDIUM)
+        .color(crate::theme::lerp(ink, p.t.accent_ink, flash));
+    super::anim::shift(label, iced::Vector::new(0.0, rise))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tree_order;
+
+    #[test]
+    fn tree_order_is_natural_per_segment() {
+        let mut v = vec!["Set 10", "Minis-old", "Set 2", "Minis/Dragons", "Minis"];
+        v.sort_by(|a, b| tree_order(a, b));
+        assert_eq!(
+            v,
+            ["Minis", "Minis/Dragons", "Minis-old", "Set 2", "Set 10"]
+        );
+    }
 }

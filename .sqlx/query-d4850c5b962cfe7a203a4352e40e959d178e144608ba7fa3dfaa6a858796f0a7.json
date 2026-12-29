@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) as \"n!: i64\"\n               FROM parts p\n               WHERE p.missing_since IS NULL AND (p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash)\n                 AND p.measure_failed_fp IS NOT p.fp_hash\n                 AND hex(p.library_id) NOT IN (SELECT value FROM json_each(?1))",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d4850c5b962cfe7a203a4352e40e959d178e144608ba7fa3dfaa6a858796f0a7"
+}

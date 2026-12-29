@@ -276,6 +276,7 @@ mod tests {
     fn degenerate_faces_get_zero() {
         let m = Mesh {
             positions: vec![[0.0; 3], [0.0; 3], [1.0, 0.0, 0.0]],
+            ..Mesh::default()
         };
         assert_eq!(corner_normals(&m), vec![[0; 4]; 3]);
     }
@@ -294,6 +295,7 @@ mod tests {
         // A mesh built by hand can end with a partial triangle.
         let mut m = Mesh {
             positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            ..Mesh::default()
         };
         m.positions.extend([[5.0, 5.0, 5.0], [0.0, 0.0, 0.0]]);
         let n = corner_normals(&m);
@@ -303,6 +305,7 @@ mod tests {
         for short in 1..3 {
             let m = Mesh {
                 positions: vec![[1.0; 3]; short],
+                ..Mesh::default()
             };
             assert_eq!(corner_normals(&m), vec![[0; 4]; short]);
         }

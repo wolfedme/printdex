@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT size, mtime_ns, settings FROM sliced_cache WHERE library_id = ? AND rel_path = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "size",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "sliced_cache",
+            "name": "size"
+          }
+        }
+      },
+      {
+        "name": "mtime_ns",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "sliced_cache",
+            "name": "mtime_ns"
+          }
+        }
+      },
+      {
+        "name": "settings",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sliced_cache",
+            "name": "settings"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a405d69bddad4a0709a30d88c597d09faa8367a1d739f9c0703c3ce8069048ed"
+}

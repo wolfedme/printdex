@@ -1,0 +1,69 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT library_id as \"library_id!: LibraryId\", rel_path, size, mtime_ns,\n                      1 as \"asset!: bool\"\n               FROM assets WHERE model_id = ?1 AND kind = 'sliced' AND missing_since IS NULL\n               UNION ALL\n               SELECT library_id as \"library_id!: LibraryId\", rel_path, size, mtime_ns,\n                      0 as \"asset!: bool\"\n               FROM parts WHERE model_id = ?1 AND format = '3mf' AND missing_since IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "library_id!: LibraryId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "assets",
+            "name": "library_id"
+          }
+        }
+      },
+      {
+        "name": "rel_path",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "assets",
+            "name": "rel_path"
+          }
+        }
+      },
+      {
+        "name": "size",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "assets",
+            "name": "size"
+          }
+        }
+      },
+      {
+        "name": "mtime_ns",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "assets",
+            "name": "mtime_ns"
+          }
+        }
+      },
+      {
+        "name": "asset!: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "43c6bcee574b763bd0205df8082223f1de34feed081ea6fb6534688619b2db73"
+}

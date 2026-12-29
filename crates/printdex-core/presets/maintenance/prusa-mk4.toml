@@ -3,6 +3,7 @@ name = "Prusa MK4 / MK4S"
 maker = "Prusa Research"
 aliases = ["mk4", "mk4s", "mk3.9", "mk3.9s", "original prusa mk4", "prusa mk4s", "prusa mk3.9"]
 revision = 1
+volume = [250, 210, 220]
 source = "https://help.prusa3d.com/article/regular-printer-maintenance-mk4-s-mk3-9-s_419000"
 
 [[job]]

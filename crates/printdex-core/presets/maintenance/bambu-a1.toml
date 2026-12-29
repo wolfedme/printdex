@@ -3,6 +3,7 @@ name = "Bambu Lab A1"
 maker = "Bambu Lab"
 aliases = ["a1", "bambu a1", "bambulab a1"]
 revision = 1
+volume = [256, 256, 256]
 source = "https://wiki.bambulab.com/en/a1/maintenance/basic-maintenance"
 
 [[job]]

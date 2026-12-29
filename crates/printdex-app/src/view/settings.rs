@@ -59,6 +59,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             t("settings-appearance"),
         ),
         (SettingsSection::Apps, Icon::App, t("settings-apps")),
+        (SettingsSection::Ai, Icon::Tip, t("settings-ai")),
         (
             SettingsSection::Storage,
             Icon::Layers,
@@ -66,6 +67,11 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         ),
         (SettingsSection::Backup, Icon::Backup, t("settings-backup")),
         (SettingsSection::Sync, Icon::Sync, t("settings-sync")),
+        (
+            SettingsSection::Presets,
+            Icon::Presets,
+            t("settings-presets"),
+        ),
         (SettingsSection::About, Icon::FileText, t("settings-about")),
     ] {
         let active = app.settings_section == section;
@@ -83,7 +89,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                         theme::FONT_BODY
                     }),
                 ]
-                .spacing(7)
+                .spacing(theme::ICON_GAP)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
@@ -106,9 +112,11 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         SettingsSection::Libraries => libraries(app, p),
         SettingsSection::Appearance => appearance(app, p),
         SettingsSection::Apps => apps(app, p),
+        SettingsSection::Ai => super::ai::settings(app, p),
         SettingsSection::Storage => storage(app, p),
         SettingsSection::Backup => super::backup::view(app, p),
         SettingsSection::Sync => super::sync::view(app, p),
+        SettingsSection::Presets => presets(app, p),
         SettingsSection::About => about(app, p),
     };
 
@@ -272,8 +280,9 @@ pub fn mode_choices() -> Vec<ModeChoice> {
 
 /// What Printdex does for `lib` right now ("Network share, checked every
 /// 15 minutes").
-pub fn change_summary(lib: &Library) -> String {
-    summary_for(lib, printdex_core::monitor::library_watch_mode(lib))
+/// `libs` are all libraries: they share the system's watch limit.
+pub fn change_summary(lib: &Library, libs: &[Library]) -> String {
+    summary_for(lib, printdex_core::monitor::library_watch_mode(lib, libs))
 }
 
 /// [`change_summary`] when the monitor's preflight for `lib` says `watch`.
@@ -333,7 +342,7 @@ fn change_detection(app: &App, p: Palette) -> Element<'_, Message> {
         col = col.push(setting(
             p,
             lib.display_name.clone(),
-            change_summary(lib),
+            change_summary(lib, &app.libraries),
             control.into(),
         ));
     }
@@ -936,6 +945,15 @@ fn storage(app: &App, p: Palette) -> Element<'_, Message> {
             .size(theme::SIZE_CAPTION)
             .color(p.n.ink_3)
     });
+    let measure = toggler(s.measure_in_background)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(move |measure_in_background| {
+            Message::SettingsChanged(Settings {
+                measure_in_background,
+                ..s
+            })
+        });
     column![
         text(t("settings-storage"))
             .size(theme::SIZE_TITLE)
@@ -949,6 +967,12 @@ fn storage(app: &App, p: Palette) -> Element<'_, Message> {
         t("settings-cache-limit-body"),
         limits,
     ))
+    .push(setting(
+        p,
+        t("settings-measure"),
+        t("settings-measure-body"),
+        measure.into(),
+    ))
     .push(setting(p, t("settings-cache"), usage, clear.into()))
     .push(
         text(folder)
@@ -957,6 +981,182 @@ fn storage(app: &App, p: Palette) -> Element<'_, Message> {
             .color(p.n.ink_3),
     )
     .spacing(theme::S6)
+    .into()
+}
+
+/// Settings › Presets: the switch, the config folders Printdex watches,
+/// and how much room the history takes.
+fn presets(app: &App, p: Palette) -> Element<'_, Message> {
+    use crate::presets_ui::Pm;
+    use printdex_core::presets::Slicer;
+    let s = app.settings;
+    let ui = &app.presets;
+    let on = toggler(s.presets_enabled)
+        .size(20)
+        .style(move |_, status| p.toggler(status))
+        .on_toggle(move |presets_enabled| {
+            Message::SettingsChanged(Settings {
+                presets_enabled,
+                ..s
+            })
+        });
+    let mut col = column![
+        text(t("settings-presets-title"))
+            .size(theme::SIZE_TITLE)
+            .font(theme::FONT_BOLD)
+            .color(p.n.ink),
+    ]
+    .spacing(theme::S6);
+    if let Some(e) = &ui.settings_error {
+        col = col.push(
+            container(text(e.clone()).size(theme::SIZE_BODY))
+                .padding([theme::S3, theme::S5])
+                .width(Length::Fill)
+                .style(move |_| p.error_line()),
+        );
+    }
+    col = col.push(setting(
+        p,
+        t("settings-presets-keep"),
+        t("settings-presets-keep-body"),
+        on.into(),
+    ));
+
+    let mut folders = column![
+        row![
+            column![
+                text(t("settings-presets-folders"))
+                    .size(theme::SIZE_BODY)
+                    .font(theme::FONT_STRONG)
+                    .color(p.n.ink),
+                text(t("settings-presets-folders-body"))
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.n.ink_2),
+            ]
+            .spacing(theme::S1)
+            .width(Length::Fill),
+            icon_button(
+                p,
+                Icon::FolderPlus,
+                t("settings-presets-add"),
+                Palette::button_secondary,
+                Some(Message::Presets(Pm::AddFolder)),
+            ),
+        ]
+        .spacing(theme::S6)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(theme::S4);
+    if let Some(path) = &ui.pending_folder {
+        let mut pick = row![
+            text(t_args(
+                "settings-presets-which",
+                &[("path", Arg::str(path.display().to_string()))],
+            ))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink)
+            .width(Length::Fill),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center);
+        for sl in [Slicer::BambuStudio, Slicer::OrcaSlicer] {
+            pick = pick.push(
+                button(text(sl.display()).size(theme::SIZE_CAPTION))
+                    .padding([3.0, theme::S4])
+                    .style(move |_, st| p.button_secondary(st))
+                    .on_press(Message::Presets(Pm::FolderSlicer(sl))),
+            );
+        }
+        folders = folders.push(pick);
+    }
+    if ui.settings_roots.is_empty() {
+        folders = folders.push(
+            text(t("settings-presets-none"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        );
+    }
+    for r in &ui.settings_roots {
+        let status = if r.gone {
+            text(t("settings-presets-gone"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.status.offline)
+        } else {
+            text(t_args(
+                "settings-presets-count",
+                &[("n", Arg::count(r.presets as u64))],
+            ))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_2)
+        };
+        let id = r.id;
+        let mut entry = column![
+            row![
+                column![
+                    text(r.slicer.display())
+                        .size(theme::SIZE_BODY)
+                        .font(theme::FONT_MEDIUM)
+                        .color(p.n.ink),
+                    text(r.path.display().to_string())
+                        .size(theme::SIZE_DATA)
+                        .font(theme::FONT_DATA)
+                        .color(p.n.ink_3),
+                ]
+                .spacing(theme::S1)
+                .width(Length::Fill),
+                status,
+                toggler(r.enabled)
+                    .size(18)
+                    .style(move |_, st| p.toggler(st))
+                    .on_toggle(move |on| Message::Presets(Pm::RootEnabled(id, on))),
+            ]
+            .spacing(theme::S5)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(theme::S3);
+        if !r.choices.is_empty() {
+            entry = entry.push(
+                text(t("settings-presets-choose"))
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.n.ink),
+            );
+            for c in &r.choices {
+                let path = c.clone();
+                entry = entry.push(
+                    button(
+                        text(c.display().to_string())
+                            .size(theme::SIZE_DATA)
+                            .font(theme::FONT_DATA),
+                    )
+                    .padding([3.0, theme::S4])
+                    .style(move |_, st| p.button_secondary(st))
+                    .on_press(Message::Presets(Pm::Choose(id, path))),
+                );
+            }
+        }
+        folders = folders.push(
+            container(entry)
+                .padding([theme::S4, theme::S5])
+                .width(Length::Fill)
+                .style(move |_| p.pane(false, false)),
+        );
+    }
+    col = col.push(folders).push(widgets::hairline(p));
+    let used = match ui.history_bytes {
+        Some(b) => t_args("settings-presets-usage", &[("size", Arg::str(size(b)))]),
+        None => t("settings-cache-measuring"),
+    };
+    col = col.push(text(used).size(theme::SIZE_BODY).color(p.n.ink));
+    col.push(
+        row![
+            icons::icon(Icon::Lock, theme::ICON_DENSE, p.n.ink_3),
+            text(t("settings-presets-keys-note"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_2)
+                .width(Length::Fill),
+        ]
+        .spacing(theme::S3),
+    )
     .into()
 }
 

@@ -41,9 +41,9 @@ async fn retention_is_per_host_and_tag() {
         a.backup_now(BackupScope::Data).await.unwrap();
         b.backup_now(BackupScope::Data).await.unwrap();
     }
-    // Same day: each install keeps its newest snapshot plus its oldest
-    // (restic keeps the oldest while fewer than 7 days exist), and neither
-    // thins the other's.
+    // All within 24 hours: each install keeps all three of its own (#153),
+    // and neither thins the other's. Thinning past the window per host and
+    // tag is covered in backup_repo::forget_keeps_other_hosts_and_tags.
     let repo = Repo::open(&target, &TargetSecrets::default(), &RepoOptions::default()).unwrap();
     for e in [&a, &b] {
         let n = repo
@@ -53,7 +53,7 @@ async fn retention_is_per_host_and_tag() {
             })
             .unwrap()
             .len();
-        assert_eq!(n, 2);
+        assert_eq!(n, 3);
     }
 }
 

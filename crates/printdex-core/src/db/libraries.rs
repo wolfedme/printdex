@@ -100,7 +100,10 @@ pub struct Library {
     pub last_full_scan_at: Option<i64>,
     /// The last full scan found the folder not writable.
     pub read_only: bool,
-    /// Folders the last full scan walked (none before the first one).
+    /// Folders a watch of the library takes, as the last full scan counted
+    /// them (none before the first one). For a library that resolves to
+    /// watching this includes the hidden and junk folders the walk skips;
+    /// otherwise only the folders walked.
     pub folder_count: Option<u64>,
 }
 

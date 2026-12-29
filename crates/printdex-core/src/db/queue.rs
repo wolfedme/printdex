@@ -10,7 +10,7 @@ use crate::db::sync::mark_sync_dirty_in;
 use crate::error::Result;
 use crate::ids::{AttemptId, ModelId};
 use crate::queue::{
-    Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued, position_for,
+    Place, QueueBatch, QueueEntry, QueueMark, QueueOptions, QueueSnapshot, Queued, position_for,
 };
 
 /// Fewest and most prints an entry can want.
@@ -254,6 +254,10 @@ pub(crate) async fn set_counted(
         sqlx::query!("DELETE FROM queue_counted WHERE attempt_id = ?", attempt)
             .execute(&mut *conn)
             .await?;
+        // Nor did it come off the queue any more.
+        sqlx::query!("DELETE FROM queue_printed WHERE attempt_id = ?", attempt)
+            .execute(&mut *conn)
+            .await?;
         reopen(conn, model, now).await?;
     }
     Ok(())
@@ -345,6 +349,24 @@ async fn update(
 
 /// `model`'s entry, done or not, and the attempts counted on it.
 /// Puts `s` back as it was (see `Db::queue_restore`).
+/// How `model`'s entry stands now; `None` when it has none.
+async fn mark_in(conn: &mut SqliteConnection, model: ModelId) -> Result<Option<QueueMark>> {
+    let row = sqlx::query!(
+        r#"SELECT updated_at as "updated_at!: i64", done_at as "done_at: i64",
+                  (SELECT count(*) FROM queue_counted c WHERE c.model_id = q.model_id)
+                    as "counted!: i64"
+           FROM queue_entries q WHERE model_id = ?"#,
+        model
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|r| QueueMark {
+        updated_at: r.updated_at,
+        done: r.done_at.is_some(),
+        counted: u32::try_from(r.counted).unwrap_or(u32::MAX),
+    }))
+}
+
 async fn restore(conn: &mut SqliteConnection, s: &QueueSnapshot, now: i64) -> Result<()> {
     let model = s.entry.model;
     let wanted = i64::from(clamp_wanted(s.entry.wanted));
@@ -490,6 +512,49 @@ impl Db {
         restore(&mut tx, s, now).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// How `model`'s entry stands now (`None`: not queued, done or not).
+    pub async fn queue_mark(&self, model: ModelId) -> Result<Option<QueueMark>> {
+        let mut conn = self.reader().acquire().await?;
+        mark_in(&mut conn, model).await
+    }
+
+    /// [`Db::queue_restore`], only while the entry still stands as
+    /// `expect` (what the change being undone left). Returns whether it
+    /// put the entry back.
+    pub async fn queue_restore_if(
+        &self,
+        s: &QueueSnapshot,
+        expect: Option<QueueMark>,
+    ) -> Result<bool> {
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        if mark_in(&mut tx, s.entry.model).await? != expect {
+            return Ok(false);
+        }
+        restore(&mut tx, s, now).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// [`Db::queue_update`], only while the entry still stands as `expect`.
+    /// Returns whether it changed the entry.
+    pub async fn queue_update_if(
+        &self,
+        model: ModelId,
+        opts: &QueueOptions,
+        expect: Option<QueueMark>,
+    ) -> Result<bool> {
+        let now = crate::time::now_ms();
+        let mut tx = self.begin_write().await?;
+        if mark_in(&mut tx, model).await? != expect {
+            return Ok(false);
+        }
+        update(&mut tx, model, opts, now).await?;
+        mark_sync_dirty_in(&mut tx, &[model]).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Undoes a bulk add in one go: takes the newly queued models off and
@@ -685,12 +750,12 @@ impl Db {
         Ok(out)
     }
 
-    /// Prints counted off queue entries that were printed at or after
-    /// `since` (unix ms).
+    /// Prints that came off the queue and were printed at or after `since`
+    /// (unix ms), whether their entry is still there or not.
     pub async fn queue_printed_since(&self, since: i64) -> Result<u64> {
         let n = sqlx::query_scalar!(
-            r#"SELECT count(*) as "n!: i64" FROM queue_counted c
-               JOIN attempts a ON a.id = c.attempt_id
+            r#"SELECT count(*) as "n!: i64" FROM queue_printed q
+               JOIN attempts a ON a.id = q.attempt_id
                WHERE a.printed_at >= ?"#,
             since
         )

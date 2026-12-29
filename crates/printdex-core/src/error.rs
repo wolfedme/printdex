@@ -80,10 +80,25 @@ pub enum CoreError {
     HasLinks(PathBuf),
     #[error("the destination folder is offline or unreadable")]
     TargetOffline,
+    /// With the library whose folder has no trash, when known.
     #[error("the system trash cannot be used here")]
-    TrashUnavailable,
+    TrashUnavailable(Option<crate::LibraryId>),
     #[error("this action can no longer be undone")]
     UndoUnavailable,
+    /// A slicer keeps presets in memory and writes them back, so a restore
+    /// waits until it is closed.
+    #[error("Close {} to restore", .0.display())]
+    SlicerRunning(crate::presets::Slicer),
+    #[error("slicer preset not found")]
+    PresetNotFound,
+    /// A preset restore was asked for something it can't do (the text
+    /// says what, for the log).
+    #[error("can't restore this preset: {0}")]
+    PresetInvalid(&'static str),
+    /// The preset's config folder is gone (uninstalled, unplugged):
+    /// restoring would make a stray copy of it.
+    #[error("the slicer folder {} is gone", .0.display())]
+    PresetFolderGone(std::path::PathBuf),
     /// The database was last used by a newer Printdex (it has migrations
     /// this build doesn't know). Nothing was changed.
     #[error("the database at {} is from a newer Printdex", .0.display())]
@@ -135,6 +150,9 @@ pub enum SyncError {
     Credentials,
     #[error("the sync space cannot be reached: {0}")]
     Unreachable(String),
+    /// The server's TLS certificate isn't trusted (SHA-256 fingerprint).
+    #[error("the sync space's certificate is not trusted (SHA-256 {0})")]
+    UntrustedCertificate(String),
     #[error("the sync space is full")]
     Full,
     #[error("sync space not found")]
@@ -165,6 +183,10 @@ pub enum BackupError {
     ReadOnly,
     #[error("the target settings are not valid")]
     TargetInvalid,
+    /// The server's TLS certificate isn't trusted by the system (and isn't
+    /// the one the user trusted). Carries its SHA-256 fingerprint.
+    #[error("the server's certificate is not trusted (SHA-256 {0})")]
+    UntrustedCertificate(String),
     #[error("this kind of target is not available on this system")]
     Unsupported,
     #[error("no backup target is set up")]

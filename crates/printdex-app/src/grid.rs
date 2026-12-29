@@ -56,46 +56,22 @@ impl GridMetrics {
     pub fn stride(&self) -> f32 {
         self.row_height + ROW_GAP
     }
-
-    pub fn rows(&self, items: usize) -> usize {
-        rows_for_items(items, self.columns)
-    }
-
-    /// Rows to build for a viewport at `offset` that is `height` tall.
-    pub fn visible_rows(&self, offset: f32, height: f32, items: usize) -> Range<usize> {
-        visible_range(offset, height, self.stride(), self.rows(items))
-    }
-
-    /// Scroll offset that brings `row` fully into view, if it is not.
-    pub fn scroll_target(&self, row: usize, offset: f32, height: f32) -> Option<f32> {
-        scroll_target(row, offset, height, self.stride(), self.row_height)
-    }
 }
 
 /// How many panes fit side by side; at least one.
 pub fn columns_for_width(width: f32) -> usize {
     let n = ((width + COLUMN_GAP) / (MIN_PANE_WIDTH + COLUMN_GAP)).floor();
     if n.is_finite() && n >= 1.0 {
-        // Truncation is intended: n is a small positive whole number.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "n is a small positive whole number"
+        )]
         let n = n as usize;
         n
     } else {
         1
     }
-}
-
-pub fn rows_for_items(items: usize, columns: usize) -> usize {
-    items.div_ceil(columns.max(1))
-}
-
-/// The items in the rows `rows` of a grid of `columns` columns holding
-/// `items` items, clamped so it is always a valid (possibly empty) range:
-/// a viewport left over from a longer list can point past the end.
-pub fn item_range(rows: Range<usize>, columns: usize, items: usize) -> Range<usize> {
-    let start = rows.start.saturating_mul(columns).min(items);
-    let end = rows.end.saturating_mul(columns).min(items).max(start);
-    start..end
 }
 
 /// Row range covering `[offset, offset + height)` plus [`OVERSCAN`] rows on
@@ -106,7 +82,11 @@ pub fn visible_range(offset: f32, height: f32, stride: f32, rows: usize) -> Rang
     }
     let offset = offset.max(0.0);
     let to_row = |y: f32| -> usize {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "y and stride are positive; float-to-int `as` saturates"
+        )]
         let r = (y / stride) as usize;
         r
     };
@@ -160,14 +140,6 @@ mod tests {
     }
 
     #[test]
-    fn rows_for_items_rounds_up() {
-        assert_eq!(rows_for_items(0, 5), 0);
-        assert_eq!(rows_for_items(11, 5), 3);
-        assert_eq!(rows_for_items(10, 5), 2);
-        assert_eq!(rows_for_items(3, 0), 3);
-    }
-
-    #[test]
     fn visible_range_at_top() {
         // stride 100, viewport 250 → rows 0,1,2 visible, +1 overscan below.
         assert_eq!(visible_range(0.0, 250.0, 100.0, 50), 0..4);
@@ -194,34 +166,10 @@ mod tests {
     }
 
     #[test]
-    fn visible_range_builds_few_rows_for_huge_lists() {
-        let m = GridMetrics::for_width(1008.0);
-        let r = m.visible_rows(100_000.0, 800.0, 5_000);
-        assert!(r.len() <= 8, "{r:?}");
-    }
-
-    #[test]
     fn scroll_target_keeps_row_visible() {
         // stride 100, row height 84, viewport 250 at offset 200.
         assert_eq!(scroll_target(3, 200.0, 250.0, 100.0, 84.0), None);
         assert_eq!(scroll_target(1, 200.0, 250.0, 100.0, 84.0), Some(100.0));
         assert_eq!(scroll_target(5, 200.0, 250.0, 100.0, 84.0), Some(334.0));
-    }
-
-    #[test]
-    fn item_range_never_leaves_the_list() {
-        assert_eq!(item_range(0..2, 5, 11), 0..10);
-        assert_eq!(item_range(2..3, 5, 11), 10..11);
-        // A viewport left over from a longer list points past the end.
-        assert_eq!(item_range(3..4, 5, 11), 11..11);
-        assert_eq!(item_range(40..50, 5, 0), 0..0);
-        assert_eq!(item_range(usize::MAX - 1..usize::MAX, 5, 3), 3..3);
-        assert_eq!(item_range(0..1, 0, 3), 0..0);
-        // The range from a stale viewport indexes a shorter list safely.
-        let hits = [1, 2, 3];
-        let none: &[i32] = hits
-            .get(item_range(7..9, 5, hits.len()))
-            .unwrap_or_default();
-        assert!(none.is_empty());
     }
 }

@@ -13,7 +13,7 @@ use crate::filament_api::{part_chosen, round_grams};
 use crate::ids::{LibraryId, ModelId};
 use crate::model_data::Material;
 use crate::queue::{
-    Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued, covers, left,
+    Place, QueueBatch, QueueEntry, QueueMark, QueueOptions, QueueSnapshot, Queued, covers, left,
 };
 
 /// A queue entry with what the queue page shows about it.
@@ -108,6 +108,47 @@ impl Engine {
             self.db.queue_restore(s).await?;
             self.queue_changed();
             Ok(())
+        })
+        .await
+    }
+
+    /// How `model`'s entry stands now, for a guarded Undo
+    /// ([`Engine::queue_restore_if`], [`Engine::queue_update_if`]).
+    pub async fn queue_mark(&self, model: ModelId) -> Result<Option<QueueMark>> {
+        self.db.queue_mark(model).await
+    }
+
+    /// Undo of a remove or reopen that leaves alone an entry changed since
+    /// (`expect` is how the change left it). Returns whether it undid.
+    pub async fn queue_restore_if(
+        &self,
+        s: &QueueSnapshot,
+        expect: Option<QueueMark>,
+    ) -> Result<bool> {
+        self.user_write(async {
+            let done = self.db.queue_restore_if(s, expect).await?;
+            if done {
+                self.queue_changed();
+            }
+            Ok(done)
+        })
+        .await
+    }
+
+    /// Undo of an edit that leaves alone an entry changed since. Returns
+    /// whether it undid.
+    pub async fn queue_update_if(
+        &self,
+        model: ModelId,
+        opts: &QueueOptions,
+        expect: Option<QueueMark>,
+    ) -> Result<bool> {
+        self.user_write(async {
+            let done = self.db.queue_update_if(model, opts, expect).await?;
+            if done {
+                self.queue_changed();
+            }
+            Ok(done)
         })
         .await
     }

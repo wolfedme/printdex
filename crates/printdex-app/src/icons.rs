@@ -78,6 +78,7 @@ icon_files! {
     Star => "star.svg",
     StarFilled => "star-filled.svg",
     ListPlus => "list-plus.svg",
+    Presets => "sliders-horizontal.svg",
     Grip => "grip-vertical.svg",
     Clock => "clock.svg",
     ArrowUp => "arrow-up.svg",

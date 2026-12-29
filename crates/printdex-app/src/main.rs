@@ -12,10 +12,13 @@
     )
 )]
 
+mod advice_ui;
+mod ai_ui;
 mod app;
 mod apps;
 mod backup_ui;
 mod chrome;
+mod drawer;
 mod filament_ui;
 mod files;
 mod filters;
@@ -28,12 +31,14 @@ mod log_form;
 mod motion;
 mod nav;
 mod org;
+mod presets_ui;
 mod printers_ui;
 mod prints;
 mod queue_ui;
 mod report;
 mod restore_ui;
 mod search;
+mod sections;
 mod settings;
 mod sync_ui;
 mod theme;

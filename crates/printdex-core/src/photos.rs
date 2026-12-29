@@ -247,18 +247,7 @@ pub fn display_copy(display_dir: &Path, src: &Path) -> Result<PathBuf> {
 /// logged.
 pub fn delete_files(paths: &[std::path::PathBuf]) {
     for p in paths {
-        // A stored photo is `<photo_dir>/<attempt>/<file>`; its display
-        // copy, if any, is in `<photo_dir>/display/`.
-        if let (Ok(meta), Some(photo_dir)) =
-            (std::fs::metadata(p), p.parent().and_then(Path::parent))
-        {
-            let stem = display_stem(p, &meta);
-            for ext in DISPLAY_EXTS {
-                // Safe because the name is this photo's own display-copy hash.
-                let _ =
-                    std::fs::remove_file(photo_dir.join(DISPLAY_DIR).join(format!("{stem}.{ext}")));
-            }
-        }
+        drop_display_copies(p);
         // Safe because callers pass only photos whose rows a delete (here or synced) already removed.
         if let Err(e) = std::fs::remove_file(p)
             && e.kind() != std::io::ErrorKind::NotFound
@@ -271,9 +260,218 @@ pub fn delete_files(paths: &[std::path::PathBuf]) {
     }
 }
 
+/// Where photos a sync deleted wait, beside `photos/` in the data folder.
+pub const DELETED_DIR: &str = "photos-deleted";
+
+/// How long photos a sync deleted are kept before they go for good.
+pub const KEEP_DELETED: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+/// Moves stored photo files that another computer deleted (through sync)
+/// to `photos-deleted/`, named `<ms>-<attempt>-<file>`, for
+/// [`KEEP_DELETED`]: a deletion made by mistake elsewhere can still be
+/// undone by hand (#154). A photo that can't be moved stays where it is.
+/// Blocking; errors are logged.
+pub fn set_aside_files(paths: &[std::path::PathBuf]) {
+    let now = crate::time::now_ms();
+    for p in paths {
+        let (Some(attempt_dir), Some(name)) = (p.parent(), p.file_name()) else {
+            continue;
+        };
+        let Some(data_dir) = attempt_dir.parent().and_then(Path::parent) else {
+            continue;
+        };
+        if !p.exists() {
+            continue;
+        }
+        drop_display_copies(p);
+        let attempt = attempt_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let dir = data_dir.join(DELETED_DIR);
+        let to = dir.join(format!("{now}-{attempt}-{}", name.to_string_lossy()));
+        let moved =
+            std::fs::create_dir_all(&dir).and_then(|()| crate::fsx::rename_no_replace(p, &to));
+        if let Err(e) = moved {
+            tracing::warn!(path = %p.display(), error = %e, "cannot set a photo deleted by sync aside; left in place");
+            continue;
+        }
+        let _ = std::fs::remove_dir(attempt_dir);
+    }
+}
+
+/// Removes photos a sync deleted more than [`KEEP_DELETED`] ago (by the
+/// time in their name; a name without one is left). Blocking.
+pub fn prune_deleted(data_dir: &Path, now_ms: i64) {
+    let Ok(rd) = std::fs::read_dir(data_dir.join(DELETED_DIR)) else {
+        return;
+    };
+    let keep_ms = i64::try_from(KEEP_DELETED.as_millis()).unwrap_or(i64::MAX);
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(ms) = name.split('-').next().and_then(|m| m.parse::<i64>().ok()) else {
+            continue;
+        };
+        if now_ms.saturating_sub(ms) > keep_ms
+            // Safe because these photos were deleted on another computer over 30 days ago and kept only as a grace copy.
+            && let Err(err) = std::fs::remove_file(e.path())
+        {
+            tracing::warn!(path = %e.path().display(), error = %err, "cannot remove an old deleted photo");
+        }
+    }
+}
+
+/// How long a display copy no stored photo claims is kept: a photo just
+/// picked in a form that isn't saved yet has its copy for that long.
+pub const ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Whether `name` is a display copy's own name: a 16-digit hex stem and a
+/// display extension.
+fn is_display_name(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(stem, ext)| {
+        stem.len() == 16
+            && stem.bytes().all(|b| b.is_ascii_hexdigit())
+            && DISPLAY_EXTS.contains(&ext)
+    })
+}
+
+/// Removes display copies in `display_dir` that belong to none of the
+/// `stored` photos (the database's rows) and are older than `grace`: copies
+/// of form picks never saved, of photos rewritten or deleted, and of photos
+/// from before the data folder moved (the copy's name hashes the path).
+/// Files not named like a display copy are left. Returns how many went.
+/// Blocking; stats every stored photo.
+pub fn sweep_display_copies(
+    display_dir: &Path,
+    stored: &[PathBuf],
+    grace: std::time::Duration,
+) -> usize {
+    let Ok(rd) = std::fs::read_dir(display_dir) else {
+        return 0;
+    };
+    let keep: std::collections::HashSet<String> = stored
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok().map(|m| display_stem(p, &m)))
+        .collect();
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !is_display_name(&name) {
+            continue;
+        }
+        let stem = name.split('.').next().unwrap_or_default();
+        if keep.contains(stem) {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
+        let young = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_none_or(|age| age < grace);
+        if !meta.is_file() || young {
+            continue;
+        }
+        // Safe because this is a display copy (rebuilt from its photo when
+        // needed) that no stored photo uses.
+        match std::fs::remove_file(e.path()) {
+            Ok(()) => removed += 1,
+            Err(err) => {
+                tracing::warn!(path = %e.path().display(), error = %err, "cannot remove an unused display copy");
+            }
+        }
+    }
+    removed
+}
+
+/// Removes the display copies of the stored photo at `p`, which are
+/// rebuilt from it when needed.
+fn drop_display_copies(p: &Path) {
+    // A stored photo is `<photo_dir>/<attempt>/<file>`; its display
+    // copy, if any, is in `<photo_dir>/display/`.
+    if let (Ok(meta), Some(photo_dir)) = (std::fs::metadata(p), p.parent().and_then(Path::parent)) {
+        let stem = display_stem(p, &meta);
+        for ext in DISPLAY_EXTS {
+            // Safe because the name is this photo's own display-copy hash.
+            let _ = std::fs::remove_file(photo_dir.join(DISPLAY_DIR).join(format!("{stem}.{ext}")));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Photos a sync deleted wait 30 days in `photos-deleted/`, then go.
+    #[test]
+    fn sweep_keeps_claimed_and_young_copies_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let stored = dir.path().join("a1").join("p.jpg");
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, b"photo").unwrap();
+        let display = dir.path().join(DISPLAY_DIR);
+        std::fs::create_dir_all(&display).unwrap();
+        let mine = display_stem(&stored, &std::fs::metadata(&stored).unwrap());
+        let kept = display.join(format!("{mine}.jpg"));
+        let orphan = display.join("0123456789abcdef.png");
+        let foreign = display.join("notes.txt");
+        for f in [&kept, &orphan, &foreign] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        // Young: an unsaved pick's copy stays within the grace.
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(
+            sweep_display_copies(&display, std::slice::from_ref(&stored), hour),
+            0
+        );
+        assert!(orphan.exists());
+        assert_eq!(
+            sweep_display_copies(&display, &[stored], std::time::Duration::ZERO),
+            1
+        );
+        assert!(kept.exists(), "the stored photo's copy stays");
+        assert!(!orphan.exists());
+        assert!(foreign.exists(), "only display-copy names are touched");
+        // A missing folder is nothing to do.
+        assert_eq!(
+            sweep_display_copies(&dir.path().join("nope"), &[], std::time::Duration::ZERO),
+            0
+        );
+    }
+
+    #[test]
+    fn synced_deletes_are_kept_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let attempt = data.join("photos").join("att1");
+        std::fs::create_dir_all(&attempt).unwrap();
+        let photo = attempt.join("a.jpg");
+        std::fs::write(&photo, b"jpeg").unwrap();
+        set_aside_files(std::slice::from_ref(&photo));
+        assert!(!photo.exists() && !attempt.exists());
+        let kept: Vec<_> = std::fs::read_dir(data.join(DELETED_DIR))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].ends_with("-att1-a.jpg"), "{kept:?}");
+        let now = crate::time::now_ms();
+        prune_deleted(data, now);
+        assert_eq!(
+            std::fs::read_dir(data.join(DELETED_DIR)).unwrap().count(),
+            1
+        );
+        let month = i64::try_from(KEEP_DELETED.as_millis()).unwrap();
+        prune_deleted(data, now + month + 1000);
+        assert_eq!(
+            std::fs::read_dir(data.join(DELETED_DIR)).unwrap().count(),
+            0
+        );
+        // A photo already gone is skipped quietly.
+        set_aside_files(&[attempt.join("gone.jpg")]);
+    }
 
     fn png() -> Vec<u8> {
         let mut out = std::io::Cursor::new(Vec::new());

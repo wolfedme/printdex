@@ -87,6 +87,7 @@ fn attempt(result: AttemptResult) -> NewAttempt {
         parts: vec![],
         spools: vec![],
         queue_count: false,
+        sliced_from: None,
     }
 }
 

@@ -74,6 +74,11 @@ pub enum EngineEvent {
     PrintersChanged,
     /// The print queue or a favourite changed.
     QueueChanged,
+    /// Slicer preset history changed (new versions, deletions, folders).
+    PresetsChanged,
+    /// Something happened to slicer presets the user should look at
+    /// (sent once, when the alert opens).
+    PresetAlert(crate::db::presets::AlertRow),
     /// A missing model was forgotten.
     ModelForgotten(ModelId),
     /// A file action (rename, move, trash) finished or was undone.
@@ -88,6 +93,14 @@ pub enum EngineEvent {
     LibraryOnline(LibraryId),
     /// The monitor could not reach a library's folder.
     LibraryOffline(LibraryId),
+    /// Background measuring stored fit sizes: `models` have a part
+    /// measured since the last such event, `left` parts are still waiting
+    /// (offline libraries left out). Sent at most every 2 s while
+    /// measuring, and when a pass finds nothing more.
+    Measured {
+        models: Vec<ModelId>,
+        left: u64,
+    },
     /// No thumbnail for `target`.
     ThumbnailFailed {
         target: ThumbTarget,

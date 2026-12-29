@@ -3,6 +3,7 @@ name = "Bambu Lab A1 mini"
 maker = "Bambu Lab"
 aliases = ["a1 mini", "a1mini", "a1m", "bambu a1 mini"]
 revision = 1
+volume = [180, 180, 180]
 source = "https://wiki.bambulab.com/en/a1-mini/maintenance/period-maintenance"
 
 [[job]]

@@ -15,6 +15,8 @@
     )
 )]
 
+pub mod advice;
+mod advice_api;
 pub mod backup;
 pub mod cpu;
 pub mod db;
@@ -27,6 +29,7 @@ pub mod filament;
 mod filament_api;
 pub mod file_ops;
 pub mod fingerprint;
+pub mod fit;
 pub mod fs;
 pub mod fsx;
 pub mod grouping;
@@ -38,10 +41,14 @@ pub mod model_data;
 pub mod monitor;
 pub mod paths;
 pub mod photos;
+pub mod presets;
+pub mod presets_api;
 pub mod queue;
 mod queue_api;
 pub mod scan;
+pub mod sections;
 pub mod sidecar;
+mod sliced_api;
 mod supervise;
 pub mod sync;
 pub mod thumbs;
@@ -50,10 +57,11 @@ mod user_data;
 pub mod volume;
 pub mod walk;
 
+pub use advice_api::Advice;
 pub use db::{
-    AssetInfo, ChangeMode, FolderCount, Library, LibraryKind, ModelDetail, ModelHit, PartInfo,
-    RecipeFacts, Scope, SearchFilter, SkippedFile, Smart, SmartCounts, SortOrder, Stats,
-    format_number, preview_ramp,
+    AssetInfo, ChangeMode, FolderCount, Grouping, Library, LibraryKind, ModelDetail, ModelHit,
+    ModelRef, PartInfo, RecipeFacts, Scope, SearchFilter, SearchRefs, Section, SkippedFile, Smart,
+    SmartCounts, SortOrder, Stats, format_number, preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
 pub use error::{BackupError, CoreError, Result, SyncError};
@@ -62,7 +70,8 @@ pub use filament::{
     EventKind, Filament, FilamentView, Spool, SpoolEvent, SpoolUse, SpoolView, StockRule,
 };
 pub use filament_api::PrefillRow;
-pub use file_ops::{OpKind, OpState, OpSummary};
+pub use file_ops::{CAN_RESTORE, OpKind, OpState, OpSummary};
+pub use fit::{FitState, Volume, model_state, part_fits, summary};
 pub use grouping::ModelKind;
 pub use ids::{
     AssetId, AttemptId, CollectionId, DoneId, FilamentId, JobId, LibraryId, ModelId, PartId,
@@ -74,16 +83,20 @@ pub use maintenance_api::{
 };
 pub use model_data::{
     Adhesion, Attempt, AttemptResult, CollectionInfo, LastPrint, Material, ModelData, NewAttempt,
-    PartOverride, PhotoRef, PrintSettings, Recipe, RecipeNote, Supports, TagCount,
+    PartOverride, PhotoRef, PrintSettings, Recipe, RecipeNote, SlicedRef, Supports, TagCount,
 };
 pub use monitor::{Monitor, MonitorConfig, WatchMode};
-pub use queue::{DONE_KEEP_MS, Place, QueueBatch, QueueEntry, QueueOptions, QueueSnapshot, Queued};
+pub use queue::{
+    DONE_KEEP_MS, Place, QueueBatch, QueueEntry, QueueMark, QueueOptions, QueueSnapshot, Queued,
+};
 pub use queue_api::{MaterialStock, QueueItem, QueueLine};
 pub use scan::ScanSummary;
+pub use sections::{SectionKey, natural_cmp, scope_root, section_key};
+pub use sliced_api::{SlicedChoice, SlicedSource, SourcePath};
 pub use supervise::TaskName;
 pub use thumbs::{
-    DEFAULT_CACHE_LIMIT, Detail, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure, ThumbKind,
-    ThumbTarget, ThumbnailService,
+    DEFAULT_CACHE_LIMIT, Detail, MeasurePause, Preview, THUMB_HEIGHT, THUMB_WIDTH, ThumbFailure,
+    ThumbKind, ThumbTarget, ThumbnailService,
 };
 pub use walk::{PrintableFormat, SkipReason};
 

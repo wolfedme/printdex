@@ -1,9 +1,10 @@
 //! Backup and restore (milestone 5): snapshots of Printdex's own data and,
 //! per library, of model files, in a restic-format repository on a folder,
-//! S3, WebDAV or SFTP target.
+//! S3, WebDAV, SFTP or FTPS target.
 
 pub mod config;
 mod data;
+pub mod ftps;
 pub(crate) mod remote;
 pub mod repo;
 pub mod restore;
@@ -19,7 +20,10 @@ pub use repo::{
     BackupJob, Globs, KEEP, Keep, ProgressFn, Repo, RepoOptions, SnapshotFilter, SnapshotInfo,
     Target, TargetSecrets,
 };
-pub use restore::{FileChange, FileDiff, ModelRestoreDest, RELINK, RestoredData, SIDECARS_FROM_DB};
+pub use restore::{
+    FileChange, FileDiff, ModelRestoreDest, PRE_RESTORE_KEEP_DAYS, RELINK, ReplacedData,
+    RestoredData, SIDECARS_FROM_DB,
+};
 pub use run::{BackupScope, DATA_TAG, RunSummary, models_tag};
 pub use scheduler::{BackupScheduler, SchedulerConfig};
 

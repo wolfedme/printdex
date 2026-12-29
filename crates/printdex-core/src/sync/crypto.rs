@@ -166,6 +166,38 @@ mod tests {
         assert_eq!(open(&b, &seal(&a, b"x").unwrap()).unwrap(), b"x");
     }
 
+    /// The reachable failures of the key and seal helpers (#165). `seal`
+    /// itself only fails past XChaCha20's 256 GiB message limit, which no
+    /// sync file reaches.
+    #[test]
+    fn key_and_seal_error_paths() {
+        let k = derive("secret", &fast()).unwrap();
+        assert_eq!(open(&k, &[0; NONCE_LEN + 15]), Err(SyncError::Truncated));
+        let mut sealed = seal(&k, b"hello").unwrap();
+        if let Some(last) = sealed.last_mut() {
+            *last ^= 1;
+        }
+        assert_eq!(
+            open(&k, &sealed),
+            Err(SyncError::WrongPassphrase),
+            "tampered"
+        );
+        assert_eq!(verify(&k, "not hex"), Err(SyncError::Corrupt));
+        assert_eq!(verify(&k, "00"), Err(SyncError::WrongPassphrase));
+        let check = check_value(&k).unwrap();
+        assert_eq!(check.len(), 2 * (NONCE_LEN + CHECK_PLAIN.len() + 16));
+        let bad_salt = KdfParams {
+            salt: "xyz".into(),
+            ..fast()
+        };
+        assert!(matches!(derive("pw", &bad_salt), Err(SyncError::Corrupt)));
+        let bad_cost = KdfParams {
+            log_n: 99,
+            ..fast()
+        };
+        assert!(matches!(derive("pw", &bad_cost), Err(SyncError::Corrupt)));
+    }
+
     #[test]
     fn hex_roundtrip() {
         assert_eq!(hex(&[0, 15, 255]), "000fff");

@@ -36,8 +36,10 @@ pub fn size(bytes: u64) -> String {
     if bytes < 1000 {
         return format!("{bytes} B");
     }
-    // Display only: precision loss above 2^53 bytes does not matter.
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "display only: precision loss above 2^53 bytes does not matter"
+    )]
     let mut v = bytes as f64;
     let mut unit = 0;
     while v >= 999.95 && unit < UNITS.len() - 1 {
@@ -81,8 +83,11 @@ pub fn civil_date(unix_ms: i64) -> (i64, u32, u32) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    // Both are small and positive by construction.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "month and day are small and positive by construction"
+    )]
     (year, month as u32, day as u32)
 }
 

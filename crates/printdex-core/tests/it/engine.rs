@@ -424,7 +424,7 @@ async fn skipped_files_are_recorded() {
     let summary = scanned.unwrap();
     let mut want = vec![("Locked", SkipReason::Unreadable)];
     if non_utf8 {
-        want.insert(0, ("Bad\u{fffd}.stl", SkipReason::NonUtf8));
+        want.insert(0, ("Bad\\xFF.stl", SkipReason::NonUtf8));
     }
     let n = want.len() as u64;
     assert_eq!(summary.skipped, n);
@@ -461,6 +461,26 @@ async fn skips_are_replaced_on_rescan() {
 // APFS refuses names that aren't UTF-8 (os error 92), as in walk.rs.
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn non_utf8_names_differing_in_bad_bytes_stay_apart() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fx::new().await;
+    let root = f.lib(&["Dragon/a.stl"]);
+    // Both would read "Bad\u{fffd}.stl" if converted lossily (#198).
+    for name in [&b"Bad\xff.stl"[..], b"Bad\xfe.stl", b"Bad\xfe\xff.stl"] {
+        fs::write(root.join(OsStr::from_bytes(name)), b"x").unwrap();
+    }
+    let lib = f.engine.add_library(&root, None).await.unwrap();
+    let summary = f.engine.rescan(lib.id, go()).await.unwrap();
+    let (total, list) = f.engine.skipped_files(lib.id, 50).await.unwrap();
+    let got: Vec<&str> = list.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(got, ["Bad\\xFE.stl", "Bad\\xFE\\xFF.stl", "Bad\\xFF.stl"]);
+    assert_eq!((summary.skipped, total), (3, 3));
+}
+
+// APFS refuses names that aren't UTF-8 (os error 92), as in walk.rs.
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn subtree_scan_replaces_only_its_own_skips() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -480,7 +500,7 @@ async fn subtree_scan_replaces_only_its_own_skips() {
         .unwrap();
     let (total, list) = f.engine.skipped_files(lib.id, 50).await.unwrap();
     assert_eq!(total, 1);
-    assert_eq!(list[0].path, "B/y\u{fffd}.stl");
+    assert_eq!(list[0].path, "B/y\\xFF.stl");
 }
 
 async fn read_only(engine: &Engine, id: printdex_core::LibraryId) -> bool {

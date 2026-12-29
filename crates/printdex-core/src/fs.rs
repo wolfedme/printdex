@@ -121,6 +121,8 @@ pub struct ChaosFs {
     in_flight: AtomicU64,
     peak_in_flight: AtomicU64,
     unmounted: Mutex<Vec<PathBuf>>,
+    /// Every path [`Fs::open`] was called with, in order.
+    opened: Mutex<Vec<PathBuf>>,
 }
 
 impl ChaosFs {
@@ -175,6 +177,14 @@ impl ChaosFs {
         self.calls.load(Ordering::Relaxed)
     }
 
+    /// Every path opened so far, in order (failed opens included).
+    pub fn opened(&self) -> Vec<PathBuf> {
+        self.opened
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// The most calls that were waiting out their latency at once.
     pub fn peak_in_flight(&self) -> u64 {
         self.peak_in_flight.load(Ordering::Relaxed)
@@ -222,6 +232,10 @@ impl Fs for ChaosFs {
     }
 
     fn open(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
+        self.opened
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(path.to_path_buf());
         self.check(path)?;
         RealFs.open(path)
     }

@@ -77,10 +77,18 @@ pub struct Settings {
     pub sort: SortOrder,
     /// The print queue page's In order / By material switch.
     pub queue_sort: QueueSort,
+    /// The print queue drawer shows beside the library.
+    pub queue_drawer: bool,
     pub translucency: Translucency,
     /// Draw Printdex's own title bar instead of the system one.
     pub own_title_bar: bool,
     pub reduce_motion: bool,
+    /// Show the overview in folder sections.
+    pub group_by_folder: bool,
+    /// Keep a history of slicer presets.
+    pub presets_enabled: bool,
+    /// Measure every model's parts in the background while idle, for "Fits my printer".
+    pub measure_in_background: bool,
     /// Thumbnail cache size limit, one of [`CACHE_LIMITS_MB`].
     pub cache_mb: u32,
     /// Check for updates automatically: `None` until the user answered.
@@ -99,9 +107,13 @@ impl Default for Settings {
             view: ViewMode::default(),
             sort: SortOrder::default(),
             queue_sort: QueueSort::default(),
+            queue_drawer: false,
             translucency: Translucency::default(),
             own_title_bar: OWN_TITLE_BAR_DEFAULT,
             reduce_motion: false,
+            group_by_folder: true,
+            presets_enabled: true,
+            measure_in_background: true,
             cache_mb: DEFAULT_CACHE_MB,
             update_checks: None,
             update_prereleases: false,
@@ -288,6 +300,21 @@ impl Settings {
         if let Some(v) = table.get("reduce-motion").and_then(toml::Value::as_bool) {
             s.reduce_motion = v;
         }
+        if let Some(v) = table.get("queue-drawer").and_then(toml::Value::as_bool) {
+            s.queue_drawer = v;
+        }
+        if let Some(v) = table.get("group-by-folder").and_then(toml::Value::as_bool) {
+            s.group_by_folder = v;
+        }
+        if let Some(v) = table.get("presets-enabled").and_then(toml::Value::as_bool) {
+            s.presets_enabled = v;
+        }
+        if let Some(v) = table
+            .get("measure-in-background")
+            .and_then(toml::Value::as_bool)
+        {
+            s.measure_in_background = v;
+        }
         if let Some(v) = table
             .get("cache-limit-mb")
             .and_then(toml::Value::as_integer)
@@ -313,12 +340,19 @@ impl Settings {
         t.insert("view".into(), view_key(self.view).into());
         t.insert("sort".into(), sort_key(self.sort).into());
         t.insert("queue-sort".into(), self.queue_sort.key().into());
+        t.insert("queue-drawer".into(), self.queue_drawer.into());
         t.insert(
             "translucency".into(),
             translucency_key(self.translucency).into(),
         );
         t.insert("own-title-bar".into(), self.own_title_bar.into());
         t.insert("reduce-motion".into(), self.reduce_motion.into());
+        t.insert("group-by-folder".into(), self.group_by_folder.into());
+        t.insert("presets-enabled".into(), self.presets_enabled.into());
+        t.insert(
+            "measure-in-background".into(),
+            self.measure_in_background.into(),
+        );
         t.insert("cache-limit-mb".into(), i64::from(self.cache_mb).into());
         if let Some(v) = self.update_checks {
             t.insert("update-checks".into(), v.into());
@@ -444,9 +478,13 @@ mod tests {
             view: ViewMode::List,
             sort: SortOrder::RecentlyAdded,
             queue_sort: QueueSort::ByMaterial,
+            queue_drawer: true,
             translucency: Translucency::Off,
             own_title_bar: !OWN_TITLE_BAR_DEFAULT,
             reduce_motion: true,
+            group_by_folder: false,
+            presets_enabled: false,
+            measure_in_background: false,
             cache_mb: 5000,
             update_checks: Some(true),
             update_prereleases: true,
@@ -460,6 +498,42 @@ mod tests {
         assert_eq!(Settings::load(dir.path()), Settings::default());
         assert_eq!(Settings::default().color_theme, ColorTheme::Graphite);
         assert_eq!(Settings::default().mode, ThemeMode::System);
+    }
+
+    #[test]
+    fn group_by_folder_defaults_on_and_round_trips() {
+        assert!(Settings::default().group_by_folder);
+        let off = Settings {
+            group_by_folder: false,
+            ..Settings::default()
+        };
+        assert!(off.to_toml().contains("group-by-folder = false"));
+        assert_eq!(Settings::parse(&off.to_toml()), off);
+        assert!(Settings::parse("").group_by_folder);
+    }
+
+    #[test]
+    fn preset_history_defaults_on_and_round_trips() {
+        assert!(Settings::default().presets_enabled);
+        let off = Settings {
+            presets_enabled: false,
+            ..Settings::default()
+        };
+        assert!(off.to_toml().contains("presets-enabled = false"));
+        assert_eq!(Settings::parse(&off.to_toml()), off);
+        assert!(Settings::parse("").presets_enabled);
+    }
+
+    #[test]
+    fn measure_in_background_defaults_on_and_round_trips() {
+        assert!(Settings::default().measure_in_background);
+        let off = Settings {
+            measure_in_background: false,
+            ..Settings::default()
+        };
+        assert!(off.to_toml().contains("measure-in-background = false"));
+        assert_eq!(Settings::parse(&off.to_toml()), off);
+        assert!(Settings::parse("").measure_in_background);
     }
 
     #[test]

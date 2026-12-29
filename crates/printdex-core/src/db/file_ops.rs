@@ -42,6 +42,9 @@ pub enum OpState {
     Done,
     Undone,
     Failed,
+    /// Stopped partway: some models went and stayed, the rest didn't. The
+    /// steps hold only the models that went; undo puts those back.
+    Partial,
 }
 
 impl OpState {
@@ -51,6 +54,7 @@ impl OpState {
             OpState::Done => "done",
             OpState::Undone => "undone",
             OpState::Failed => "failed",
+            OpState::Partial => "partial",
         }
     }
 
@@ -59,6 +63,7 @@ impl OpState {
             "planned" => OpState::Planned,
             "done" => OpState::Done,
             "undone" => OpState::Undone,
+            "partial" => OpState::Partial,
             _ => OpState::Failed,
         }
     }
@@ -114,6 +119,9 @@ pub struct OpRow {
     pub kind: OpKind,
     pub state: OpState,
     pub at: i64,
+    /// How many models the action was asked to change (`steps.len()` for
+    /// journal rows from before this was recorded).
+    pub planned: usize,
     pub steps: Vec<Step>,
 }
 
@@ -122,10 +130,11 @@ impl Db {
     pub async fn insert_op(&self, kind: OpKind, steps: &[Step]) -> Result<i64> {
         let mut tx = self.begin_write().await?;
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO file_ops (kind, state, at) VALUES (?, 'planned', ?) RETURNING id",
+            "INSERT INTO file_ops (kind, state, at, planned) VALUES (?, 'planned', ?, ?) RETURNING id",
         )
         .bind(kind.as_str())
         .bind(now_ms())
+        .bind(super::index_to_db(steps.len()))
         .fetch_one(&mut *tx)
         .await?;
         for (seq, s) in steps.iter().enumerate() {
@@ -172,11 +181,12 @@ impl Db {
         Ok(())
     }
 
-    /// After a failed action: keeps only steps `seqs` of op `id` (the
-    /// models that could not be put back and stayed at their new place)
-    /// and sets its state: `Done`, so undo can put those back once their
-    /// folder is reachable again, or `Planned` while one of them is apart
-    /// from its sidecar, for `Engine::reconcile_ops` to settle first.
+    /// After an action stopped partway: keeps only steps `seqs` of op `id`
+    /// (the models that went and stayed at their new place) and sets its
+    /// state: `Partial`, so undo can put those back once their folder is
+    /// reachable again, or `Planned` while one of them is apart from its
+    /// sidecar, for `Engine::reconcile_ops` to settle first. Its planned
+    /// count stays, so it still reads as partial.
     pub async fn keep_stuck_steps(&self, id: i64, seqs: &[usize], state: OpState) -> Result<()> {
         let mut tx = self.begin_write().await?;
         let all: Vec<i64> = sqlx::query_scalar("SELECT seq FROM file_op_steps WHERE op_id = ?")
@@ -230,12 +240,17 @@ impl Db {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let id: i64 = r.try_get("id")?;
+            let steps = self.op_steps(id).await?;
+            let planned: Option<i64> = r.try_get("planned")?;
             out.push(OpRow {
                 id,
                 kind: OpKind::from_db(r.try_get("kind")?),
                 state: OpState::from_db(r.try_get("state")?),
                 at: r.try_get("at")?,
-                steps: self.op_steps(id).await?,
+                planned: planned
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map_or(steps.len(), |n| n.max(steps.len())),
+                steps,
             });
         }
         Ok(out)
@@ -244,7 +259,7 @@ impl Db {
     /// The newest file action, whatever its state.
     pub async fn last_op(&self) -> Result<Option<OpRow>> {
         Ok(self
-            .ops_where("SELECT id, kind, state, at FROM file_ops ORDER BY id DESC LIMIT 1")
+            .ops_where("SELECT id, kind, state, at, planned FROM file_ops ORDER BY id DESC LIMIT 1")
             .await?
             .pop())
     }
@@ -252,24 +267,30 @@ impl Db {
     /// File actions a crash interrupted.
     pub async fn planned_ops(&self) -> Result<Vec<OpRow>> {
         self.ops_where(
-            "SELECT id, kind, state, at FROM file_ops WHERE state = 'planned' ORDER BY id",
+            "SELECT id, kind, state, at, planned FROM file_ops WHERE state = 'planned' ORDER BY id",
         )
         .await
     }
 
     /// Whether a model row (present or missing) of `lib` sits at `rel`, inside
-    /// it, or around it: moving there would mix two models.
+    /// it, or around it: moving there would mix two models. A 3MF project
+    /// file may sit inside a folder model, and a folder model around
+    /// project files (they stay models of their own).
     pub async fn path_taken(&self, lib: LibraryId, rel: &str, except: ModelId) -> Result<bool> {
+        let project = rel.to_ascii_lowercase().ends_with(".3mf");
         let n: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM models
              WHERE library_id = ?1 AND id != ?2
                AND (rel_path = ?3
-                    OR substr(rel_path, 1, length(?3) + 1) = ?3 || '/'
-                    OR substr(?3, 1, length(rel_path) + 1) = rel_path || '/')",
+                    OR (substr(rel_path, 1, length(?3) + 1) = ?3 || '/'
+                        AND NOT (kind = 'file' AND lower(rel_path) LIKE '%.3mf'))
+                    OR (substr(?3, 1, length(rel_path) + 1) = rel_path || '/'
+                        AND NOT (?4 AND kind = 'folder')))",
         )
         .bind(lib)
         .bind(except)
         .bind(rel)
+        .bind(project)
         .fetch_one(self.reader())
         .await?;
         Ok(n > 0)
@@ -288,6 +309,34 @@ impl Db {
     ) -> Result<()> {
         let now = now_ms();
         let mut tx = self.begin_write().await?;
+        // Project files inside a folder model are models of their own that
+        // move with the folder.
+        let nested: Vec<ModelId> = sqlx::query_scalar(
+            "SELECT n.id FROM models m JOIN models n
+               ON n.library_id = m.library_id AND n.id != m.id
+              AND substr(n.rel_path, 1, length(?2) + 1) = ?2 || '/'
+             WHERE m.id = ?1 AND m.kind = 'folder' AND m.rel_path = ?2",
+        )
+        .bind(id)
+        .bind(from_rel)
+        .fetch_all(&mut *tx)
+        .await?;
+        for &n in &nested {
+            sqlx::query(
+                "UPDATE models SET
+                   number = CASE WHEN library_id = ?1 THEN number ELSE NULL END,
+                   library_id = ?1, rel_path = ?2 || substr(rel_path, length(?3) + 1),
+                   updated_at = ?4
+                 WHERE id = ?5",
+            )
+            .bind(to_lib)
+            .bind(to_rel)
+            .bind(from_rel)
+            .bind(now)
+            .bind(n)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query(
             "UPDATE models SET
                number = CASE WHEN library_id = ?1 THEN number ELSE NULL END,
@@ -301,23 +350,25 @@ impl Db {
         .bind(id)
         .execute(&mut *tx)
         .await?;
-        for sql in [
-            "UPDATE parts SET
+        for model in std::iter::once(id).chain(nested) {
+            for sql in [
+                "UPDATE parts SET
                library_id = ?1, rel_path = ?2 || substr(rel_path, length(?3) + 1), updated_at = ?4,
                path_material = NULL
              WHERE model_id = ?5 AND (rel_path = ?3 OR substr(rel_path, 1, length(?3) + 1) = ?3 || '/')",
-            "UPDATE assets SET
+                "UPDATE assets SET
                library_id = ?1, rel_path = ?2 || substr(rel_path, length(?3) + 1), updated_at = ?4
              WHERE model_id = ?5 AND (rel_path = ?3 OR substr(rel_path, 1, length(?3) + 1) = ?3 || '/')",
-        ] {
-            sqlx::query(sql)
-            .bind(to_lib)
-            .bind(to_rel)
-            .bind(from_rel)
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+            ] {
+                sqlx::query(sql)
+                    .bind(to_lib)
+                    .bind(to_rel)
+                    .bind(from_rel)
+                    .bind(now)
+                    .bind(model)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         // A single file's other formats (`a.3mf` with `a.stl` beside it)
         // follow its new name and folder, keeping their own extension.

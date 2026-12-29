@@ -155,6 +155,7 @@ async fn filter_chips_use_model_columns() {
         formats,
         multi_part,
         materials: vec![],
+        fits_on: vec![],
     };
     assert_eq!(
         f.names(&only(vec![PrintableFormat::ThreeMf], None)).await,

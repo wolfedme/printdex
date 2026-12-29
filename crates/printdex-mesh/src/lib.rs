@@ -26,12 +26,17 @@ mod clustered;
 mod decimate;
 mod normals;
 mod obj;
+mod sliced;
 mod stl;
 mod threemf;
 
 pub use clustered::{CLUSTER_BYTES_PER_TRIANGLE, Reduced, load_stl_reduced};
 pub use decimate::{PREVIEW_TRIANGLES, decimate};
 pub use normals::{CREASE_DEGREES, PackedNormal, corner_normals, pack, unpack};
+pub use sliced::{
+    AdhesionRead, PlateInfo, SlicedKind, SlicedSettings, Slicer, SupportsRead, has_slice_info,
+    read_sliced_3mf, read_sliced_gcode, sliced_kind,
+};
 pub use threemf::{
     FilamentUse, filament as threemf_filament, filament_usage as threemf_filament_usage,
     print_seconds as threemf_print_seconds, thumbnail as threemf_thumbnail,
@@ -54,6 +59,9 @@ pub enum Format {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mesh {
     pub positions: Vec<[f32; 3]>,
+    /// Index into `positions` where each 3MF build item starts. Empty means
+    /// the mesh is one object (STL, OBJ, reduced STL).
+    pub object_starts: Vec<usize>,
 }
 
 /// Axis-aligned bounding box.
@@ -83,6 +91,62 @@ impl Bounds {
     }
 }
 
+/// Bounding box of the finite points; `None` when there are none.
+fn bounds_of(positions: &[[f32; 3]]) -> Option<Bounds> {
+    let finite = |p: &&[f32; 3]| p.iter().all(|v| v.is_finite());
+    let mut points = positions.iter().filter(finite);
+    let first = *points.next()?;
+    let mut b = Bounds {
+        min: first,
+        max: first,
+    };
+    for p in points {
+        for ((lo, hi), v) in b.min.iter_mut().zip(&mut b.max).zip(p) {
+            *lo = lo.min(*v);
+            *hi = hi.max(*v);
+        }
+    }
+    Some(b)
+}
+
+/// `size` ordered largest first, so it compares against a build volume
+/// whatever way the part is turned.
+pub fn sorted_size(size: [f32; 3]) -> [f32; 3] {
+    let mut s = size;
+    s.sort_by(|a, b| b.total_cmp(a));
+    s
+}
+
+/// The size a printer's build volume must hold for every object of `mesh`:
+/// each object's bounding-box size sorted largest first, then the largest
+/// value per position across objects. Objects are the 3MF build items, so
+/// plates laid far apart don't add up. `None` when there are no finite
+/// positions.
+pub fn fit_size(mesh: &Mesh) -> Option<[f32; 3]> {
+    let mut ends: Vec<usize> = mesh
+        .object_starts
+        .iter()
+        .copied()
+        .filter(|&s| s > 0 && s < mesh.positions.len())
+        .collect();
+    ends.sort_unstable();
+    ends.dedup();
+    ends.push(mesh.positions.len());
+    let mut start = 0;
+    let mut out: Option<[f32; 3]> = None;
+    for end in ends {
+        let slice = mesh.positions.get(start..end).unwrap_or_default();
+        start = end;
+        let Some(b) = bounds_of(slice) else { continue };
+        let size = sorted_size(b.size());
+        out = Some(match out {
+            Some(o) => [o[0].max(size[0]), o[1].max(size[1]), o[2].max(size[2])],
+            None => size,
+        });
+    }
+    out
+}
+
 impl Mesh {
     /// Number of triangles.
     pub fn triangles(&self) -> usize {
@@ -93,20 +157,7 @@ impl Mesh {
     /// (The loaders never produce a non-finite one, but `positions` is
     /// public.)
     pub fn bounds(&self) -> Option<Bounds> {
-        let finite = |p: &&[f32; 3]| p.iter().all(|v| v.is_finite());
-        let mut points = self.positions.iter().filter(finite);
-        let first = *points.next()?;
-        let mut b = Bounds {
-            min: first,
-            max: first,
-        };
-        for p in points {
-            for ((lo, hi), v) in b.min.iter_mut().zip(&mut b.max).zip(p) {
-                *lo = lo.min(*v);
-                *hi = hi.max(*v);
-            }
-        }
-        Some(b)
+        bounds_of(&self.positions)
     }
 
     /// Adds a triangle unless one of its coordinates is NaN or infinite.
@@ -291,12 +342,14 @@ mod tests {
                 [2.0, -1.0, 3.0],
                 [0.0, 0.0, f32::NEG_INFINITY],
             ],
+            ..Mesh::default()
         };
         let b = m.bounds().unwrap();
         assert_eq!(b.min, [0.0, -1.0, 0.0]);
         assert_eq!(b.max, [2.0, 0.0, 3.0]);
         let none = Mesh {
             positions: vec![[f32::NAN; 3], [f32::INFINITY; 3]],
+            ..Mesh::default()
         };
         assert_eq!(none.bounds(), None);
     }
@@ -329,5 +382,24 @@ mod tests {
         m.push_triangle([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0], [0.0, 1.0, 0.0]);
         m.push_triangle([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
         assert_eq!(m.triangles(), 1);
+    }
+
+    #[test]
+    fn fit_size_of_cube_is_its_sorted_size() {
+        let mut m = Mesh::default();
+        // A 10 x 30 x 20 box, corners only: bounds are all that count.
+        m.push_triangle([0.0, 0.0, 0.0], [10.0, 30.0, 0.0], [0.0, 0.0, 20.0]);
+        assert_eq!(fit_size(&m), Some([30.0, 20.0, 10.0]));
+        assert_eq!(sorted_size([10.0, 30.0, 20.0]), [30.0, 20.0, 10.0]);
+    }
+
+    #[test]
+    fn fit_size_none_for_empty_mesh() {
+        assert_eq!(fit_size(&Mesh::default()), None);
+        let nan = Mesh {
+            positions: vec![[f32::NAN; 3]; 3],
+            ..Mesh::default()
+        };
+        assert_eq!(fit_size(&nan), None);
     }
 }

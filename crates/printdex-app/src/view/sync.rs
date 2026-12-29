@@ -60,7 +60,7 @@ pub fn status<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message>> {
                 .color(color)
                 .wrapping(text::Wrapping::None),
         ]
-        .spacing(7)
+        .spacing(theme::ICON_GAP)
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)

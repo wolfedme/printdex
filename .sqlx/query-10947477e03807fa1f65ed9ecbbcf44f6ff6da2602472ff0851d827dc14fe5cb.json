@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT p.id as \"id!: PartId\"\n               FROM parts p JOIN libraries l ON l.id = p.library_id\n               WHERE p.missing_since IS NULL AND (p.fit_a IS NULL OR p.measured_fp IS NOT p.fp_hash)\n                 AND p.measure_failed_fp IS NOT p.fp_hash\n                 AND (l.kind = 'local') = ?1\n                 AND hex(p.library_id) NOT IN (SELECT value FROM json_each(?2))\n                 AND (?3 IS NULL OR p.id < ?3)\n               ORDER BY p.id DESC\n               LIMIT ?4",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: PartId",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "parts",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "10947477e03807fa1f65ed9ecbbcf44f6ff6da2602472ff0851d827dc14fe5cb"
+}

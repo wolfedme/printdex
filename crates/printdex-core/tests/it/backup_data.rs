@@ -25,14 +25,20 @@ impl Fx {
     /// An engine with one scanned library, a folder target (encrypted with
     /// SECRET_PASS) and a settings file.
     async fn new() -> Fx {
+        Fx::new_in("data").await
+    }
+
+    /// Like [`Fx::new`], with the data folder named `data_name`.
+    async fn new_in(data_name: &str) -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let lib = dir.path().join("lib/Bin");
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(lib.join("bin.stl"), b"solid bin\nendsolid bin\n").unwrap();
-        let engine = Engine::open_with_cache(&dir.path().join("data"), &dir.path().join("cache"))
-            .await
-            .unwrap()
-            .with_secret_store(Arc::new(Store::with_backend(None)));
+        let engine =
+            Engine::open_with_cache(&dir.path().join(data_name), &dir.path().join("cache"))
+                .await
+                .unwrap()
+                .with_secret_store(Arc::new(Store::with_backend(None)));
         let l = engine
             .add_library(&dir.path().join("lib"), None)
             .await
@@ -146,6 +152,7 @@ fn attempt() -> NewAttempt {
         parts: vec![],
         spools: vec![],
         queue_count: false,
+        sliced_from: None,
     }
 }
 
@@ -372,4 +379,69 @@ async fn repository_size_after_first_backup() {
     assert_eq!(fx.engine.backup_size().await.unwrap(), None);
     fx.engine.backup_now(BackupScope::Data).await.unwrap();
     assert!(fx.engine.backup_size().await.unwrap().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn data_snapshot_leaves_out_sliced_cache() {
+    use sqlx::Connection;
+    let fx = Fx::new().await;
+    let live = fx.dir.path().join("data/printdex.db");
+    let url = format!("sqlite://{}", live.display());
+    let mut c = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO sliced_cache (library_id, rel_path, size, mtime_ns, read_at, settings)
+         SELECT id, 'a.gcode.3mf', 1, 1, 1, '{}' FROM libraries",
+    )
+    .execute(&mut c)
+    .await
+    .unwrap();
+    let count = |db: String| async move {
+        let mut c = sqlx::SqliteConnection::connect(&db).await.unwrap();
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sliced_cache")
+            .fetch_one(&mut c)
+            .await
+            .unwrap()
+    };
+    assert_eq!(count(url.clone()).await, 1);
+
+    fx.engine.backup_now(BackupScope::Data).await.unwrap();
+    let out = fx.restore_latest();
+    assert_eq!(
+        count(format!("sqlite://{}", out.join("printdex.db").display())).await,
+        0,
+        "the backed-up copy has no cache rows"
+    );
+    assert_eq!(count(url).await, 1, "the live cache keeps its rows");
+}
+
+#[tokio::test]
+async fn data_snapshot_works_with_awkward_data_dir_name() {
+    use sqlx::Connection;
+    use sqlx::sqlite::SqliteConnectOptions;
+    let fx = Fx::new_in("data dir #1 %").await;
+    let live = fx.dir.path().join("data dir #1 %/printdex.db");
+    let mut c = sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&live))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO sliced_cache (library_id, rel_path, size, mtime_ns, read_at, settings)
+         SELECT id, 'a.gcode.3mf', 1, 1, 1, '{}' FROM libraries",
+    )
+    .execute(&mut c)
+    .await
+    .unwrap();
+    c.close().await.unwrap();
+
+    fx.engine.backup_now(BackupScope::Data).await.unwrap();
+    let out = fx.restore_latest();
+    let mut c = sqlx::SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(out.join("printdex.db")),
+    )
+    .await
+    .unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sliced_cache")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
 }

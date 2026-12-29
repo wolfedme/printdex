@@ -23,6 +23,7 @@ use rustic_core::{
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use super::ftps::{Ftps, FtpsConfig, FtpsError};
 use super::remote::{RemoteBackend, Throttle, layered_operator};
 use crate::error::{BackupError, CoreError, Result};
 use crate::paths::path_key;
@@ -103,6 +104,24 @@ pub enum Target {
         /// Private key; the ssh agent and config are used when absent.
         key_file: Option<PathBuf>,
     },
+    /// FTP over TLS with a user name and password (all systems). Plain,
+    /// unencrypted FTP is not offered.
+    Ftps {
+        host: String,
+        port: u16,
+        user: String,
+        /// Folder on the server ("" for the login folder).
+        #[serde(default)]
+        path: String,
+        /// TLS from the first byte (implicit FTPS, usually port 990)
+        /// instead of `AUTH TLS` (explicit, usually port 21).
+        #[serde(default)]
+        implicit: bool,
+        /// SHA-256 fingerprint of a certificate the user trusted although
+        /// the system doesn't (self-signed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trusted_cert: Option<String>,
+    },
 }
 
 impl Target {
@@ -113,7 +132,7 @@ impl Target {
     }
 }
 
-/// The secrets a target needs: the S3 secret key or WebDAV password, and
+/// The secrets a target needs: the S3 secret key or WebDAV/FTPS password, and
 /// the repository passphrase ("" when encryption is off).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct TargetSecrets {
@@ -231,13 +250,19 @@ impl SnapshotFilter {
 /// How many snapshots to keep per host and tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Keep {
+    /// Every snapshot younger than this many hours is kept, however many
+    /// were taken that day: a model deleted between two backups on the
+    /// same day exists only in the earlier one (#153).
+    pub recent_hours: u32,
     pub daily: u32,
     pub weekly: u32,
     pub monthly: u32,
 }
 
-/// The spec's retention: 7 daily, 4 weekly, 12 monthly.
+/// The spec's retention: everything from the last 24 hours, then 7 daily,
+/// 4 weekly, 12 monthly.
 pub const KEEP: Keep = Keep {
+    recent_hours: 24,
     daily: 7,
     weekly: 4,
     monthly: 12,
@@ -440,8 +465,54 @@ fn remote_backend(
     secrets: &TargetSecrets,
     opts: &RepoOptions,
 ) -> Result<RemoteBackend> {
+    if let Some(ftps) = ftps_client(target, secrets, opts.throttle)? {
+        return Ok(RemoteBackend::from_ftps(ftps));
+    }
     let (op, location) = operator(target, secrets, opts.throttle.map(Throttle))?;
     RemoteBackend::from_operator(op, location).map_err(classify)
+}
+
+/// The FTPS client for an FTPS target (shared by backup and sync);
+/// `None` for other kinds.
+pub(crate) fn ftps_client(
+    target: &Target,
+    secrets: &TargetSecrets,
+    throttle: Option<u32>,
+) -> Result<Option<std::sync::Arc<Ftps>>> {
+    let Target::Ftps {
+        host,
+        port,
+        user,
+        path,
+        implicit,
+        trusted_cert,
+    } = target
+    else {
+        return Ok(None);
+    };
+    let cfg = FtpsConfig {
+        host: host.clone(),
+        port: *port,
+        user: user.clone(),
+        password: secrets.secret.clone().unwrap_or_default(),
+        root: path.clone(),
+        implicit: *implicit,
+        trusted_cert: trusted_cert.clone(),
+    };
+    let client = Ftps::new(cfg, throttle).map_err(ftps_error)?;
+    Ok(Some(std::sync::Arc::new(client)))
+}
+
+/// The backup error for an FTPS failure.
+pub(crate) fn ftps_error(e: FtpsError) -> crate::CoreError {
+    match e {
+        FtpsError::Untrusted(fp) => BackupError::UntrustedCertificate(fp),
+        FtpsError::Credentials => BackupError::Credentials,
+        FtpsError::Unreachable(m) => BackupError::Unreachable(m),
+        FtpsError::Full => BackupError::Full,
+        FtpsError::Refused(m) | FtpsError::Other(m) => BackupError::Repository(m),
+    }
+    .into()
 }
 
 /// The async OpenDAL operator for a remote target and its display
@@ -514,6 +585,8 @@ pub(crate) fn operator(
         }
         #[cfg(not(unix))]
         Target::Sftp { .. } => return Err(BackupError::Unsupported.into()),
+        // Not an OpenDAL service: see `ftps_client`.
+        Target::Ftps { .. } => return Err(BackupError::TargetInvalid.into()),
     };
     Ok(out)
 }
@@ -840,6 +913,13 @@ impl Repo {
             .keep_monthly(i32::try_from(keep.monthly).unwrap_or(i32::MAX));
         let now = rustic_core::jiff::Zoned::now();
         let mut decided = opts.apply(snaps, &now).map_err(classify)?;
+        let recent = i64::from(keep.recent_hours) * 3600;
+        let now_s = now.timestamp().as_second();
+        for d in &mut decided {
+            if now_s - d.snapshot.time.timestamp().as_second() < recent {
+                d.keep = true;
+            }
+        }
         // An unmounted share can look like an empty folder and back up as
         // an empty snapshot, again and again: the newest snapshot that
         // holds files is kept whatever the policy says.
@@ -946,6 +1026,9 @@ pub(crate) fn classify(e: Box<RusticError>) -> CoreError {
     while let Some(err) = src {
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
             return classify_io(io);
+        }
+        if let Some(f) = err.downcast_ref::<FtpsError>() {
+            return ftps_error(f.clone());
         }
         if let Some(dal) = err.downcast_ref::<opendal::Error>() {
             use opendal::ErrorKind as K;

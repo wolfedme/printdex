@@ -2,8 +2,9 @@
 
 use crate::db::Db;
 use crate::error::Result;
+use crate::fit::FitState;
 use crate::grouping::ModelKind;
-use crate::ids::{AssetId, LibraryId, ModelId, PartId};
+use crate::ids::{AssetId, LibraryId, ModelId, PartId, PrinterId};
 use crate::model_data::Material;
 use crate::walk::PrintableFormat;
 
@@ -21,14 +22,24 @@ pub struct PartInfo {
     pub triangles: Option<u64>,
     /// The material the file's own (3MF slicer) settings name.
     pub material: Option<Material>,
+    /// The fit size (sorted, largest first), once measured.
+    pub fit: Option<[f32; 3]>,
+    /// Names of the printers this part doesn't fit; filled by
+    /// [`crate::Engine::model`].
+    pub too_big_for: Vec<String>,
 }
 
-/// A non-printable file of a model (image, PDF, readme…).
+/// A non-printable file of a model (image, PDF, readme…, or a sliced
+/// file).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetInfo {
     pub id: AssetId,
     pub rel_path: String,
     pub size: u64,
+    /// A sliced file (`.gcode`, `.gcode.3mf`) attached to the model.
+    pub sliced: bool,
+    /// When the file was last changed, in unix milliseconds.
+    pub mtime_ms: i64,
 }
 
 /// A model with its present files.
@@ -48,6 +59,9 @@ pub struct ModelDetail {
     pub missing_since: Option<i64>,
     pub parts: Vec<PartInfo>,
     pub assets: Vec<AssetInfo>,
+    /// How it fits each printer that counts (not archived, with a build
+    /// volume), by name; filled by [`crate::Engine::model`].
+    pub fit: Vec<(PrinterId, String, FitState)>,
 }
 
 /// A stored dimension in millimetres at display precision.
@@ -101,7 +115,10 @@ impl Db {
                       CASE WHEN measured_fp IS fp_hash THEN dim_y END as "dim_y?: f64",
                       CASE WHEN measured_fp IS fp_hash THEN dim_z END as "dim_z?: f64",
                       CASE WHEN measured_fp IS fp_hash THEN triangles END as "triangles?: i64",
-                      file_material
+                      file_material,
+                      CASE WHEN measured_fp IS fp_hash THEN fit_a END as "fit_a?: f64",
+                      CASE WHEN measured_fp IS fp_hash THEN fit_b END as "fit_b?: f64",
+                      CASE WHEN measured_fp IS fp_hash THEN fit_c END as "fit_c?: f64"
                FROM parts
                WHERE model_id = ? AND (missing_since IS NULL OR ?) ORDER BY rel_path"#,
             id,
@@ -121,10 +138,15 @@ impl Db {
             },
             triangles: r.triangles.and_then(|t| u64::try_from(t).ok()),
             material: r.file_material.as_deref().and_then(Material::parse),
+            fit: match (r.fit_a, r.fit_b, r.fit_c) {
+                (Some(a), Some(b), Some(c)) => Some([to_f32(a), to_f32(b), to_f32(c)]),
+                _ => None,
+            },
+            too_big_for: Vec::new(),
         })
         .collect();
         let assets = sqlx::query!(
-            r#"SELECT id as "id!: AssetId", rel_path, size FROM assets
+            r#"SELECT id as "id!: AssetId", rel_path, size, kind, mtime_ns FROM assets
                WHERE model_id = ? AND (missing_since IS NULL OR ?) ORDER BY rel_path"#,
             id,
             gone
@@ -136,6 +158,8 @@ impl Db {
             id: r.id,
             rel_path: r.rel_path,
             size: size(r.size),
+            sliced: r.kind == "sliced",
+            mtime_ms: r.mtime_ns / 1_000_000,
         })
         .collect();
         Ok(Some(ModelDetail {
@@ -149,6 +173,7 @@ impl Db {
             missing_since: m.missing_since,
             parts,
             assets,
+            fit: Vec::new(),
         }))
     }
 }

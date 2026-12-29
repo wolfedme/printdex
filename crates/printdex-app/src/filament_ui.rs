@@ -471,6 +471,21 @@ impl App {
             Fx::Load => return self.load_filament(),
             Fx::Loaded(r) => match r {
                 Ok(d) => {
+                    // Spools whose weight changed wind to it on screen.
+                    if ui.loaded {
+                        let now = std::time::Instant::now();
+                        for s in d.iter().flat_map(|f| f.spools.iter()) {
+                            if let Some((_, was)) = ui.spool(s.spool.id)
+                                && was.remaining_g != s.remaining_g
+                            {
+                                self.motion.value_changed(
+                                    crate::motion::value_key("spool", s.spool.id),
+                                    f64::from(was.remaining_g),
+                                    now,
+                                );
+                            }
+                        }
+                    }
                     ui.drawer = d;
                     ui.loaded = true;
                     if ui.selected.is_some_and(|s| ui.spool(s).is_none()) {
