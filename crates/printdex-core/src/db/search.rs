@@ -1810,6 +1810,13 @@ mod tests {
         assert_eq!(f.db.count_models(&Scope::All, "", &multi).await.unwrap(), 1);
     }
 
+    /// Time limit for the 20k-part trigger tests below. They catch a trigger
+    /// that reads the whole model again for every changed part, which takes
+    /// minutes (about 50 s at best on a fast machine). O(1) per part takes
+    /// 1-2 s, but 11 s was seen on a busy Windows CI runner, so the limit
+    /// sits well clear of both.
+    const NOT_QUADRATIC: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// The triggers keeping `models.fit_max_*` (migration 0025) follow a
     /// 20k-part model changed one statement at a time (going missing,
     /// coming back, sizes going stale and fresh, parts deleted): the
@@ -1855,7 +1862,7 @@ mod tests {
         assert_eq!(max_a().await, Some(19_000.0));
         assert_eq!(f.db.fit_columns_drift().await, 0);
         let took = started.elapsed();
-        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        assert!(took < NOT_QUADRATIC, "{took:?}");
     }
 
     /// The triggers keeping `models.part_count` and `models.formats` cost
@@ -1896,9 +1903,7 @@ mod tests {
         set("UPDATE parts SET missing_since = NULL WHERE model_id = ?").await;
         assert_eq!(cols().await, (20_000, 1 | 4));
         let took = started.elapsed();
-        // Recounting the model per row took ~50 s here; O(1) is well
-        // under a second even unoptimised.
-        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        assert!(took < NOT_QUADRATIC, "{took:?}");
 
         // Part by part: the last obj leaving clears its bit, a format
         // change moves a part between bits, a delete counts down.
