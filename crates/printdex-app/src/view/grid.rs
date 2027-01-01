@@ -7,7 +7,7 @@ use printdex_core::{ModelHit, ModelId, ThumbTarget, format_number};
 use crate::app::{App, GRID_PAD_X, GRID_PAD_Y, GridViewport, Message, grid_id};
 use crate::format::{group, parent_path};
 use crate::grid::{
-    CHIP_LINE, COLUMN_GAP, GridMetrics, NAME_LINES, PANE_PADDING, ROW_GAP, STATUS_LINE,
+    CHIP_LINE, COLUMN_GAP, GridMetrics, NAME_BLOCK, NAME_LINE, PANE_PADDING, ROW_GAP, STATUS_LINE,
 };
 use crate::i18n::{Arg, t_args};
 use crate::icons::{self, Icon};
@@ -15,6 +15,7 @@ use crate::sections::LayoutRow;
 use crate::theme::{self, Palette};
 
 use super::preview::{Look, preview};
+use super::widgets::{ellipsize, text_width};
 
 pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     let m = app.metrics();
@@ -115,11 +116,19 @@ fn well<'a>(
     ]
     .width(Length::Fill)
     .height(m.well_height);
-    well = well.push(if picked {
+    let shown = super::queue_popover::actions_shown(app, hit.id);
+    // Top left: the checkbox, while hovered, under the cursor, or while
+    // anything is picked. It shares its middle line with the buttons.
+    let check = if app.files.picked.is_empty() {
+        shown
+    } else {
+        1.0
+    };
+    well = well.push(if check > 0.0 {
         container(
-            container(icons::icon(Icon::Check, theme::ICON_CHIP, p.t.on_primary))
-                .padding(3)
-                .style(move |_| p.check_badge()),
+            super::widgets::pick_box(p.faded(check), hit.id, picked)
+                .width(theme::CONTROL_SMALL)
+                .height(theme::CONTROL_SMALL),
         )
         .padding(theme::S3)
     } else {
@@ -160,7 +169,6 @@ fn well<'a>(
     // Top right: a favourite's star at rest; the star and Queue buttons
     // fade in over it while hovered or under the cursor. The card keeps
     // its size either way.
-    let shown = super::queue_popover::actions_shown(app, hit.id);
     let top_right = |e: Element<'a, Message>| {
         container(e)
             .padding(theme::S3)
@@ -168,10 +176,14 @@ fn well<'a>(
             .align_x(Alignment::End)
     };
     well = well.push(if hit.favourite {
-        top_right(super::queue_popover::rest_star(
-            p.faded((1.0 - shown).max(0.0)),
-            theme::ICON,
-        ))
+        top_right(
+            container(super::queue_popover::rest_star(
+                p.faded((1.0 - shown).max(0.0)),
+                theme::ICON,
+            ))
+            .center(theme::CONTROL_SMALL)
+            .into(),
+        )
     } else {
         top_right(Space::new().into())
     });
@@ -204,68 +216,97 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
     };
     let well = well(app, p, m, hit, picked);
 
-    // Name and meta read as one group under the well: the meta follows
-    // the name whether it takes one line or two, and the slack a short
-    // name leaves goes to the bottom of the pane, not between them.
+    // The name on top, the last print under it, and a bottom line that
+    // sits at the same height on every card: chips or folder on the left,
+    // the number on the right. The number stays off the name's line, where
+    // long names ran into it.
+    let inner = m.pane_width - 2.0 * PANE_PADDING;
     let folder = parent_path(&hit.rel_path);
-    let name = container(
-        row![
-            text(hit.name.clone())
-                .size(theme::SIZE_BODY)
-                .font(theme::FONT_STRONG)
-                .line_height(1.3)
-                .width(Length::Fill),
-            text(hit.number.map(format_number).unwrap_or_default())
-                .size(theme::SIZE_DATA)
-                .font(theme::FONT_DATA)
-                .color(p.n.ink_3)
-                .line_height(1.6)
-                .wrapping(text::Wrapping::None),
+    let named = |name: String| {
+        text(name)
+            .size(theme::SIZE_BODY)
+            .font(theme::FONT_STRONG)
+            .line_height(text::LineHeight::Absolute(NAME_LINE.into()))
+            .width(Length::Fill)
+    };
+    let head: Element<'a, Message> = if let Some(last) = &hit.last_print {
+        // One line over the last print: a longer name is cut, and shows
+        // whole in its tip.
+        let short = ellipsize(&hit.name, theme::SIZE_BODY, theme::FONT_STRONG, inner);
+        let cut = short != hit.name;
+        let line = named(short).wrapping(text::Wrapping::None);
+        let line: Element<'a, Message> = if cut {
+            super::widgets::with_tip(p, line, hit.name.clone())
+        } else {
+            line.into()
+        };
+        column![
+            line,
+            container(super::prints::status_line(p, Some(last)))
+                .height(STATUS_LINE)
+                .align_y(Alignment::Center)
+                .clip(true),
         ]
-        .spacing(theme::S3),
-    )
-    .max_height(NAME_LINES)
-    .clip(true);
-    let meta = column![
-        container(
-            super::prints::card_chips(p, hit, !app.search.query.filter.fits_on.is_empty())
-                .unwrap_or_else(|| {
-                    // A folder is a word, not measured data: Figtree, not mono.
-                    // Models at the library root have no folder to show.
-                    if folder.is_empty() {
-                        return Space::new().into();
-                    }
-                    // The folder opens in the library: the press goes to it, not
-                    // the card.
-                    mouse_area(
-                        row![
-                            icons::icon(Icon::Folder, theme::ICON_CHIP, p.n.ink_3),
-                            text(folder.to_owned())
-                                .size(theme::SIZE_CAPTION)
-                                .color(p.n.ink_3)
-                                .wrapping(text::Wrapping::None),
-                        ]
-                        .spacing(theme::S2)
-                        .align_y(Alignment::Center),
-                    )
-                    .on_press(Message::SelectScope(printdex_core::Scope::Folder(
-                        hit.library_id,
-                        folder.to_owned(),
-                    )))
-                    .interaction(iced::mouse::Interaction::Pointer)
-                    .into()
-                })
-        )
-        .height(CHIP_LINE)
-        .align_y(Alignment::Center)
-        .clip(true),
-        container(super::prints::status_line(p, hit.last_print.as_ref()))
-            .height(STATUS_LINE)
-            .align_y(Alignment::Center)
-            .clip(true),
+        .spacing(theme::S2)
+        .into()
+    } else {
+        // Names without spaces break inside the word when they must.
+        container(named(hit.name.clone()).wrapping(text::Wrapping::WordOrGlyph))
+            .max_height(2.0 * NAME_LINE)
+            .clip(true)
+            .into()
+    };
+    let number = hit.number.map(format_number).unwrap_or_default();
+    let number_w = text_width(&number, theme::SIZE_DATA, theme::FONT_DATA);
+    let meta = super::prints::card_chips(p, hit, !app.search.query.filter.fits_on.is_empty())
+        .unwrap_or_else(|| {
+            // A folder is a word, not measured data: Figtree, not mono.
+            // Models at the library root have no folder to show.
+            if folder.is_empty() {
+                return Space::new().into();
+            }
+            let room = inner - number_w - theme::S3 - theme::ICON_CHIP - theme::S2;
+            // The folder opens in the library: the press goes to it, not
+            // the card.
+            mouse_area(
+                row![
+                    icons::icon(Icon::Folder, theme::ICON_CHIP, p.n.ink_3),
+                    text(ellipsize(
+                        folder,
+                        theme::SIZE_CAPTION,
+                        theme::FONT_BODY,
+                        room
+                    ))
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.n.ink_3)
+                    .wrapping(text::Wrapping::None),
+                ]
+                .spacing(theme::S2)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::SelectScope(printdex_core::Scope::Folder(
+                hit.library_id,
+                folder.to_owned(),
+            )))
+            .interaction(iced::mouse::Interaction::Pointer)
+            .into()
+        });
+    let foot = row![
+        container(meta).width(Length::Fill).clip(true),
+        text(number)
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_3)
+            .wrapping(text::Wrapping::None),
     ]
-    .spacing(theme::S2);
-    let body = column![well, column![name, meta].spacing(theme::S2)].spacing(theme::S4);
+    .spacing(theme::S3)
+    .height(CHIP_LINE)
+    .align_y(Alignment::Center);
+    let body = column![
+        well,
+        column![container(head).height(NAME_BLOCK), foot].spacing(theme::S2)
+    ]
+    .spacing(theme::S4);
 
     let id = hit.id;
     let card = container(body)
@@ -279,11 +320,11 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
         ..iced::Padding::ZERO
     });
 
-    // One mouse area handles both: a button inside would take the press,
-    // and the double click would never arrive.
+    // Buttons inside take their own presses; any other click opens the
+    // model when it is let go, so a press can still become a drag.
     mouse_area(card)
         .on_press(Message::Select(id))
-        .on_double_click(Message::OpenModel(id))
+        .on_release(Message::Released(id))
         .interaction(iced::mouse::Interaction::Pointer)
         .on_enter(Message::Hover(Some(id)))
         .on_exit(Message::Hover(None))
@@ -324,7 +365,7 @@ fn placeholder<'a>(app: &'a App, p: Palette, m: &GridMetrics, id: ModelId) -> El
         .style(move |_| p.pane_look(wash, ring, hovered));
     mouse_area(card)
         .on_press(Message::Select(id))
-        .on_double_click(Message::OpenModel(id))
+        .on_release(Message::Released(id))
         .interaction(iced::mouse::Interaction::Pointer)
         .on_enter(Message::Hover(Some(id)))
         .on_exit(Message::Hover(None))

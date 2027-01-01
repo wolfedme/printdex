@@ -497,7 +497,7 @@ impl Seen {
             form: app.prints.form.is_some(),
             fresh: app.prints.fresh,
             filter_bar: app.filter_menu,
-            selection_bar: app.files.picked.len() >= 2,
+            selection_bar: !app.files.picked.is_empty(),
             error: app.error.is_some(),
             nav: on_library.then(|| app.search.query.scope.clone()),
             tags: app.org.data.as_ref().map(|(id, d)| (*id, d.tags.clone())),
@@ -679,7 +679,10 @@ pub enum Message {
     Scrolled(GridViewport),
     WindowResized(Size),
     Window(crate::chrome::Wx),
+    /// The button went down on a card or list row.
     Select(ModelId),
+    /// The button was let go over a card or list row.
+    Released(ModelId),
     Hover(Option<ModelId>),
     Nav(Move),
     FocusSearch,
@@ -924,7 +927,7 @@ impl App {
         }
     }
 
-    fn set_selected(&mut self, id: Option<ModelId>) {
+    pub(crate) fn set_selected(&mut self, id: Option<ModelId>) {
         self.motion
             .selection_changed(self.selected, id, std::time::Instant::now());
         self.selected = id;
@@ -1514,13 +1517,23 @@ impl App {
             Message::Window(wx) => self.on_window(wx),
             Message::Select(id) => {
                 self.motion.pressed(id, std::time::Instant::now());
-                self.click_select(id);
+                self.card_press(id);
                 self.set_selected(Some(id));
                 // With the drawer open, the press may become a drag.
                 self.card_pressed(id);
                 Task::none()
             }
+            Message::Released(id) => {
+                if self.files.press.take() == Some(id) {
+                    return self.update(Message::OpenModel(id));
+                }
+                Task::none()
+            }
             Message::Hover(id) => {
+                // Off the card with the button down: not a click any more.
+                if self.files.press != id {
+                    self.files.press = None;
+                }
                 self.motion
                     .hover_changed(self.hovered, id, std::time::Instant::now());
                 self.hovered = id;
@@ -3595,17 +3608,63 @@ pub(crate) mod tests {
     fn ctrl_click_toggles_selection() {
         let mut a = app();
         let ids = four(&mut a);
-        let _ = a.update(Message::Select(ids[0]));
-        assert!(a.files.picked.is_empty(), "a plain click picks one");
+        // The card under the cursor is not picked along.
+        let _ = a.update(Message::Select(ids[1]));
+        assert!(a.files.picked.is_empty(), "a plain click picks nothing");
         with_mods(&mut a, keyboard::Modifiers::COMMAND);
+        let _ = a.update(Message::Select(ids[0]));
         let _ = a.update(Message::Select(ids[2]));
         assert_eq!(picked(&a), [ids[0], ids[2]]);
         let _ = a.update(Message::Select(ids[0]));
         assert_eq!(picked(&a), [ids[2]]);
-        with_mods(&mut a, keyboard::Modifiers::empty());
+        // Letting go after a Ctrl-click opens nothing.
+        let _ = a.update(Message::Released(ids[0]));
+        assert_eq!(a.screen, Screen::Library);
+    }
+
+    #[test]
+    fn one_click_opens_a_card_and_keeps_the_selection() {
+        let mut a = app();
+        let ids = four(&mut a);
+        let _ = a.update(Message::Files(crate::files::Fx::Toggle(ids[0])));
         let _ = a.update(Message::Select(ids[3]));
-        assert!(a.files.picked.is_empty());
+        assert_eq!(a.screen, Screen::Library, "opens when let go");
+        let _ = a.update(Message::Released(ids[3]));
+        assert_eq!(a.screen, Screen::Model(ids[3]));
         assert_eq!(a.action_targets(), [ids[3]]);
+        assert_eq!(picked(&a), [ids[0]]);
+    }
+
+    #[test]
+    fn a_press_that_leaves_the_card_opens_nothing() {
+        let mut a = app();
+        let ids = four(&mut a);
+        let _ = a.update(Message::Hover(Some(ids[0])));
+        let _ = a.update(Message::Select(ids[0]));
+        let _ = a.update(Message::Hover(None));
+        let _ = a.update(Message::Hover(Some(ids[0])));
+        let _ = a.update(Message::Released(ids[0]));
+        assert_eq!(a.screen, Screen::Library);
+        // Let go without a press of its own (the folder link took it).
+        let _ = a.update(Message::Released(ids[1]));
+        assert_eq!(a.screen, Screen::Library);
+    }
+
+    #[test]
+    fn the_checkbox_toggles_and_shift_extends() {
+        let mut a = app();
+        let ids = four(&mut a);
+        let toggle = |a: &mut App, i: usize| {
+            let _ = a.update(Message::Files(crate::files::Fx::Toggle(ids[i])));
+        };
+        toggle(&mut a, 1);
+        assert_eq!(picked(&a), [ids[1]]);
+        with_mods(&mut a, keyboard::Modifiers::SHIFT);
+        toggle(&mut a, 3);
+        assert_eq!(picked(&a), &ids[1..=3]);
+        with_mods(&mut a, keyboard::Modifiers::empty());
+        toggle(&mut a, 2);
+        assert_eq!(picked(&a), [ids[1], ids[3]]);
     }
 
     #[test]

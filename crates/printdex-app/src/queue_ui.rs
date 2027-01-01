@@ -607,7 +607,7 @@ impl App {
         if key == QKey::Favourite && self.prints.form.is_some() {
             return Some(Message::Prints(Pr::Outcome(AttemptResult::Failed)));
         }
-        let several = self.screen == Screen::Library && self.files.picked.len() >= 2;
+        let several = self.screen == Screen::Library && !self.files.picked.is_empty();
         match key {
             QKey::Favourite if several => Some(Qu::FavouritePicked.into()),
             QKey::Favourite => self

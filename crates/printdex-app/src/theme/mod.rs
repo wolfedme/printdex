@@ -762,14 +762,19 @@ impl Palette {
         }
     }
 
-    /// Check mark on a picked model: Ink on Signal in a primary circle.
-    pub fn check_badge(&self) -> container::Style {
+    /// The checkbox on a card: filled with the primary once picked.
+    pub fn pick_box(&self, picked: bool) -> container::Style {
+        let (bg, edge) = if picked {
+            (self.t.primary, self.t.primary)
+        } else {
+            (self.t.surface, self.n.ink_3)
+        };
         container::Style {
-            background: Some(self.t.primary.into()),
-            text_color: Some(self.t.on_primary),
+            background: Some(bg.into()),
             border: Border {
-                radius: RADIUS_CHIP.into(),
-                ..Border::default()
+                color: edge,
+                width: 1.0,
+                radius: 6.0.into(),
             },
             ..container::Style::default()
         }
