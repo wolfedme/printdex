@@ -2,6 +2,12 @@
 
 All notable changes to Printdex. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.3.2 (2027-01-01)
+
+### Fixes
+
+- **deps:** Update zbus to 5.19.3 (RUSTSEC-2026-0752) (#320)
+
 ## 0.3.1 (2027-01-01)
 
 ### Fixes
