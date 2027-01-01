@@ -11,6 +11,7 @@ pub mod restore;
 pub(crate) mod run;
 pub mod scheduler;
 pub mod secrets;
+mod transfer;
 
 pub use crate::db::backup::RunRow as BackupRun;
 pub use config::{

@@ -628,6 +628,8 @@ pub enum Message {
     Updates(crate::updates::Ux),
     WhatsNew(crate::whats_new::Wx),
     Backup(crate::backup_ui::Bx),
+    /// Adding or changing a backup target's passphrase.
+    Passphrase(crate::passphrase::Px),
     Sync(crate::sync_ui::Sx),
     Ai(crate::ai_ui::Ax),
     Filament(crate::filament_ui::Fx),
@@ -1216,6 +1218,7 @@ impl App {
             Message::Updates(u) => self.on_updates(u),
             Message::WhatsNew(w) => self.on_whats_new(w),
             Message::Backup(b) => self.on_backup(b),
+            Message::Passphrase(m) => self.on_passphrase(m),
             Message::Sync(m) => self.on_sync(m),
             Message::Ai(m) => self.on_ai(m),
             Message::Filament(m) => self.on_filament(m),
@@ -1308,7 +1311,7 @@ impl App {
                     self.scans.retain(|id, _| running.contains(id));
                 }
                 self.changes.everything = true;
-                self.arm_changes()
+                Task::batch([self.arm_changes(), self.backup_events_lost()])
             }
             Message::ChangesSettled => self.refresh_changes(),
             Message::QuerySort(sort) => {
