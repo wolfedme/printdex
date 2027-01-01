@@ -158,7 +158,7 @@ fn toolbar<'a>(ui: &'a PrintersUi, p: Palette) -> Element<'a, Message> {
                 &[("n", Arg::count(due as u64))],
             ))
             .size(theme::SIZE_BODY)
-            .color(p.status.fail),
+            .color(p.status.partial),
         );
     }
     r = r.push(Space::new().width(Length::Fill));
@@ -374,33 +374,38 @@ fn pane<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Element<'a,
 
 fn state_pill<'a>(p: Palette, s: State) -> Element<'a, Message> {
     let (bg, fg) = match s {
-        State::Due => (p.status.fail_soft, p.status.fail),
-        State::Soon => (p.status.partial_soft, p.status.partial),
+        State::Due => (p.status.partial_soft, p.status.partial),
+        State::Soon => (p.n.rule_soft, p.n.ink_2),
         State::Ok => (p.status.ok_soft, p.status.ok),
         State::WhenNeeded => (p.n.rule_soft, p.n.ink_2),
     };
-    container(
-        text(state_text(s))
-            .size(theme::SIZE_DATA)
-            .font(theme::FONT_STRONG)
-            .color(fg),
-    )
-    .padding([1.0, theme::S4])
-    .style(move |_| container::Style {
-        background: Some(bg.into()),
-        border: iced::Border {
-            radius: theme::RADIUS_CHIP.into(),
-            ..iced::Border::default()
-        },
-        ..container::Style::default()
-    })
-    .into()
+    let word = text(state_text(s))
+        .size(theme::SIZE_DATA)
+        .font(theme::FONT_STRONG)
+        .color(fg);
+    let mut r = row![].spacing(theme::S2).align_y(Alignment::Center);
+    if s == State::Due {
+        r = r.push(icons::icon(Icon::Alert, theme::ICON_CHIP, fg));
+    }
+    container(r.push(word))
+        .padding([1.0, theme::S4])
+        .style(move |_| container::Style {
+            background: Some(bg.into()),
+            border: iced::Border {
+                radius: theme::RADIUS_CHIP.into(),
+                ..iced::Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
+/// Due is a nudge, not a failure, so it is never red; Soon stays neutral
+/// so that Due stands out.
 fn state_color(p: Palette, s: State) -> Color {
     match s {
-        State::Due => p.status.fail,
-        State::Soon => p.status.partial,
+        State::Due => p.status.partial,
+        State::Soon => p.n.ink_2,
         State::Ok => p.status.ok,
         State::WhenNeeded => p.n.ink_3,
     }
@@ -661,7 +666,7 @@ fn rail<'a>(p: Palette, pv: &PrinterView) -> Element<'a, Message> {
                 r#"<rect x="{x0}" y="{}" width="{}" height="3" rx="1.5" fill="{}" fill-opacity="0.55"/>"#,
                 line_y - 1.5,
                 (now_x - x0).max(0.0),
-                hex(p.status.fail)
+                hex(p.status.partial)
             );
         }
         svg_s += &format!(
@@ -818,16 +823,24 @@ fn jobs<'a>(m: &Motion, p: Palette, pv: &'a PrinterView, table: bool) -> Element
             continue;
         }
         let dot = state_color(p, state);
-        let mut group = column![
-            row![
-                container(Space::new().width(8).height(8)).style(move |_| container::Style {
+        // Due carries the warning triangle, the rest a plain dot.
+        let mark: Element<'a, Message> = if state == State::Due {
+            icons::icon(Icon::Alert, theme::ICON_DENSE, dot).into()
+        } else {
+            container(Space::new().width(8).height(8))
+                .style(move |_| container::Style {
                     background: Some(dot.into()),
                     border: iced::Border {
                         radius: theme::RADIUS_CHIP.into(),
                         ..iced::Border::default()
                     },
                     ..container::Style::default()
-                }),
+                })
+                .into()
+        };
+        let mut group = column![
+            row![
+                mark,
                 heading(p, state_text(state)),
                 text(jobs.len().to_string())
                     .size(theme::SIZE_CAPTION)
