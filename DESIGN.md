@@ -411,7 +411,7 @@ Layout rules (refined 2026-11-20):
 
 ## Elevation & Depth
 
-Flat by translucency. Depth comes from stacked glass fills over one blur and a bright 1px edge (`edge`: white at 0.9 in light, 0.1 in dark), never from drop shadows. The only shadows are a soft contact ellipse under preview models (`contact-shadow`) and a 1px shadow under the switch thumb.
+Flat by translucency. Depth comes from stacked glass fills over one blur and a bright 1px edge (`edge`: white at 0.9 in light, 0.1 in dark), never from drop shadows. The only shadows are a soft contact shadow under preview models (`contact-shadow`) and one under what floats over the page: tooltips (2px), menus (6px), dialogs and toasts (8px). In the dark, where a shadow hardly shows, floating surfaces are also a step lighter than panes (5% ink).
 
 **Blur by platform.** iced has a transparent-window setting but no blur, and an in-app shader blur would break the no-GPU requirement. Blur comes only from the OS compositor behind the transparent window:
 - **Windows:** Mica/Acrylic, extending under the native title bar.
@@ -439,6 +439,9 @@ Soft, consistent corners: 14px on panes (model panes, viewer, recipe card, log f
 - **Secondary:** pane glass fill, `rule` border, `ink` text; hover `rule-soft`.
 - **Pressed:** Signal Wash fill, Signal Ink text, accent border (the header "Log a print" while its panel is open).
 - **Ghost:** no border or fill, `ink-2` text.
+- **Toggle:** a secondary button that stays down (Queue drawer, folder sections, an entry of the filter menu): Signal Wash, Signal Ink and a half-strength accent edge, so it stays as solid as its neighbours.
+- **Pick lists** look like the other menu buttons: pane fill, `rule` border and a 14px chevron, never the toolkit's triangle.
+- **Scrollbars:** 6px, 2px clear of the edge; `rule` at rest, a third ink when hovered.
 
 ### Focus
 App-drawn: a 2px accent ring outside a 1px gap in the `ground` colour, on exactly one element at a time. Tab and Shift+Tab move it through inputs, buttons, segments, chips and switches (iced can only focus text inputs, so `view/focus.rs` wraps the rest); Enter or Space presses the focused control. Focus only comes from the keyboard: a click never shows the ring, and a click or Escape drops it. Disabled controls are skipped.
@@ -446,6 +449,15 @@ App-drawn: a 2px accent ring outside a 1px gap in the `ground` colour, on exactl
 ### Chips
 - **Recipe chips:** full-round, `rule-soft` fill, 11px; mono only for measurements.
 - **Filter chips:** 10px corners, 24px, pane fill with `rule` border, grey key then value and a remove icon.
+
+### Build plate (signature)
+The 3D view stands the model on a build plate: a line every 10 mm (1 mm under 16 mm models, 100 mm over 360 mm ones), every fifth stronger, in the material's side tone, fading out around the model, with a soft contact shadow under its footprint. It is a real scale, anchored to the model's centre. Seen from below or edge-on it is not there. The GPU and the CPU picture draw the same plate (`printdex-render/src/bed.rs`).
+
+### Empty states
+A dimetric drawing in the PLA, PETG and TPU ramps of what will be there (shelf, queue, spools, printer, layers), a title, one sentence and one action. What is missing is a dashed slate outline. Drawn by `crates/printdex-app/tools/gen_empty.py`. Empty smart filters keep their icon, because some of them are good news.
+
+### Keys
+Key names sit in a 5px-cornered cap with a hairline (`Palette::key_cap`), in status bars, menus and the shortcuts sheet, which "?" opens from any screen. Every screen ends in a status bar with at least the way back.
 
 ### Model pane (signature)
 Pane glass, bright 1px edge, 14px corners, 8px padding. Inside: an opaque preview in the material ramp on a well tinted by the same material (Material trays), a parts count when there is more than one file, the name (600, two lines max) with the catalogue number "№ 0412" in `ink-3` mono, recipe chips, and the last print as icon, word and date. Selected (one model): Signal Wash fill plus a 2px accent ring. While several models are picked, the two split: picked panes take the Signal Wash and a check mark in a `primary` circle at the top left of the well, and the 2px ring alone marks the keyboard cursor, so "these are picked" never reads as "the cursor is here". List rows split the same way. Part tiles in the model view mark the part on show with a 2px `ink-2` edge, not the accent. A preview still rendering shows a small "Rendering preview" label and never blocks the grid. The catalogue number is per library and never reused (Max confirmed 2026-11-17); search finds it as `412`, `0412` or `№ 412`.
@@ -457,7 +469,7 @@ Pane glass, bright 1px edge, 14px corners, 8px padding. Inside: an opaque previe
 - **Outcome picker:** three-way segmented Success / Partial / Failed; the chosen one takes its status wash, colour and border, never the accent. A new log starts with none chosen (S, P or F picks one, shown as a mono hint by the label); saving without one outlines the picker in `fail` and says what's missing.
 
 ### Navigation (sidebar)
-Groups: Libraries, Collections, Smart filters, Tags, with counts in tabular figures; scan progress and Settings at the foot. Rows 28px; hover `rail-hi`; active row Signal Wash with its icon in Signal Ink. Offline libraries show in `on-rail-2` with "Offline since …".
+Groups: Libraries, Collections, Smart filters, Tags, with counts in tabular figures; scan progress and the pages (Print queue, Filament, Printers, Presets, Settings) pinned at the foot under a hairline. Their badges are amber: something to do, not something that failed. Rows 28px; hover `rail-hi`; active row Signal Wash with its icon in Signal Ink. Offline libraries show in `on-rail-2` with "Offline since …".
 
 ### Segmented control
 10px outer corners on pane glass with a `rule` border; the pressed segment takes Signal Wash and Signal Ink.
@@ -468,7 +480,13 @@ Recipe: a 14px pane with a 3-column grid of label (11px) over mono value, then n
 Per-part settings: the recipe card lists each part that differs as a mono file name plus what differs; clicking it opens the editor on that part. The editor's "Settings for" chips switch between Whole model and each part (a pencil marks parts with their own settings). On a part, empty fields show the whole model's value as placeholder, "Not set" reads "As model", and required flags and notes are hidden because they belong to the whole recipe.
 
 ### Badges and switches
-Library status badges: printed green on its wash, scanning in Signal Ink on Signal Wash, offline slate on `rule-soft`. Switch: 34 × 20px, `primary` when on.
+Library status badges: printed green on its wash, scanning in Signal Ink on Signal Wash, offline slate on `rule-soft`. Switch: 34 × 20px, `primary` when on, half ink when off, so off reads as a switch too.
+
+### Settings groups
+Settings that belong together share one pane, a hairline between rows: title and one sentence left, control right (`settings::setting_group`). Colour themes are shown as small Printdex windows in their own colours.
+
+### Queue and filament
+A queue entry with 2 to 10 copies shows a dot per copy, printed ones filled green. Up next says when a print started now would be done. Filament shelves sit side by side, as many to a line as fit; the picked spool's details open under its line, so the spools beside it never move. A spool's flange shows its cut-outs as the filament runs down.
 
 ### Icons
 Lucide (ISC), 16px with a 1.75 stroke; 14px in dense rows, 12px at a 2 stroke inside chips.

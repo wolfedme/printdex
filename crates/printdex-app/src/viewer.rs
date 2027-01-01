@@ -11,7 +11,7 @@ use iced::widget::image;
 use iced::{Size, Task};
 use printdex_core::{Detail, Engine, PartId, Preview, ThumbFailure};
 use printdex_mesh::{Bounds, Mesh, PackedNormal};
-use printdex_render::{Material, RenderOptions, Sphere, View};
+use printdex_render::{Bed, Material, RenderOptions, Sphere, View};
 
 /// Largest CPU fallback picture, per side, in pixels.
 const MAX_CPU_SIDE: f32 = 2048.0;
@@ -320,15 +320,21 @@ impl Viewer {
             framing: self.view.framing(),
         };
         let (mesh, normals) = (loaded.mesh.clone(), loaded.normals.clone());
+        let (sphere, bed) = (loaded.sphere, Bed::under(loaded.bounds, loaded.sphere));
+        let (view, material) = (self.view, self.material);
         let req = self.request;
         Task::perform(
             async move {
                 let img = printdex_core::cpu::run_cpu(move || {
-                    printdex_render::render_with_normals(
+                    let mut img = printdex_render::render_with_normals(
                         &mesh,
                         normals.as_deref().map(|n| &n[..]),
                         &opts,
-                    )
+                    );
+                    if let Some(bed) = bed {
+                        bed.draw(&mut img, sphere, &view, material);
+                    }
+                    img
                 })
                 .await;
                 image::Handle::from_rgba(img.width, img.height, img.rgba)

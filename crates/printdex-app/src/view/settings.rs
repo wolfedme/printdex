@@ -2,9 +2,7 @@
 
 use super::focus::button;
 use super::focus::toggler;
-use iced::widget::{
-    Space, column, container, pick_list, row, scrollable, text, text_input, tooltip,
-};
+use iced::widget::{Space, column, container, row, scrollable, text, text_input, tooltip};
 use iced::{Alignment, Element, Length};
 use printdex_core::{ChangeMode, Library, LibraryKind, ScanPhase, WatchMode};
 
@@ -134,6 +132,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                     .padding([theme::S8, theme::S9])
             )
             .height(Length::Fill)
+            .direction(super::widgets::slim())
             .style(move |_, status| p.scrollbar(status)),
             p.t.ground,
             1.0 - app.motion.appear(Cue::Section),
@@ -218,7 +217,7 @@ fn libraries(app: &App, p: Palette) -> Element<'_, Message> {
 
 /// Per library: write `.printdex.toml` sidecars next to models.
 fn sidecars(app: &App, p: Palette) -> Element<'_, Message> {
-    let mut col = column![
+    let col = column![
         column![
             text(t("settings-sidecars"))
                 .size(theme::SIZE_SECTION)
@@ -229,16 +228,16 @@ fn sidecars(app: &App, p: Palette) -> Element<'_, Message> {
                 .color(p.n.ink_2),
         ]
         .spacing(theme::S2),
-        widgets::hairline(p),
     ]
-    .spacing(theme::S5);
+    .spacing(theme::S4);
+    let mut rows = Vec::new();
     for lib in &app.libraries {
         let id = lib.id;
         let control = toggler(lib.sidecar_enabled)
             .size(20)
             .style(move |_, status| p.toggler(status))
             .on_toggle(move |on| Message::Org(Org::SetSidecars(id, on)));
-        col = col.push(setting(
+        rows.push(setting_row(
             p,
             lib.display_name.clone(),
             if lib.sidecar_enabled {
@@ -249,7 +248,10 @@ fn sidecars(app: &App, p: Palette) -> Element<'_, Message> {
             control.into(),
         ));
     }
-    col.into()
+    if rows.is_empty() {
+        return col.into();
+    }
+    col.push(setting_group(p, rows)).into()
 }
 
 /// A change mode as shown in the picker.
@@ -314,7 +316,7 @@ pub(crate) fn summary_for(lib: &Library, watch: WatchMode) -> String {
 
 /// Per library: how changes outside the app are noticed.
 fn change_detection(app: &App, p: Palette) -> Element<'_, Message> {
-    let mut col = column![
+    let col = column![
         column![
             text(t("settings-changes"))
                 .size(theme::SIZE_SECTION)
@@ -325,28 +327,30 @@ fn change_detection(app: &App, p: Palette) -> Element<'_, Message> {
                 .color(p.n.ink_2),
         ]
         .spacing(theme::S2),
-        widgets::hairline(p),
     ]
-    .spacing(theme::S5);
+    .spacing(theme::S4);
+    let mut rows = Vec::new();
     for lib in &app.libraries {
         let id = lib.id;
-        let control = pick_list(
+        let control = widgets::pick(
+            p,
             mode_choices(),
             Some(ModeChoice(lib.change_mode)),
+            (theme::CONTROL_HEIGHT, Length::Shrink),
+            None,
             move |c| Message::Org(Org::SetChangeMode(id, c.0)),
-        )
-        .text_size(theme::SIZE_BODY)
-        .padding([7.0, theme::S4])
-        .style(move |_, status| p.pick(status))
-        .menu_style(move |_| p.pick_menu());
-        col = col.push(setting(
+        );
+        rows.push(setting_row(
             p,
             lib.display_name.clone(),
             change_summary(lib, &app.libraries),
-            control.into(),
+            control,
         ));
     }
-    col.into()
+    if rows.is_empty() {
+        return col.into();
+    }
+    col.push(setting_group(p, rows)).into()
 }
 
 const ACTIONS_WIDTH: f32 = 180.0;
@@ -687,7 +691,50 @@ fn confirm_row<'a>(p: Palette, lib: &Library) -> Element<'a, Message> {
     .into()
 }
 
-/// One labelled setting: title and explanation left, control right.
+/// Settings that belong together: one pane, a hairline between rows.
+pub(super) fn setting_group<'a>(
+    p: Palette,
+    rows: Vec<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut col = column![];
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            col = col.push(container(widgets::hairline(p)).padding([0.0, theme::S6]));
+        }
+        col = col.push(container(r).padding([theme::S5, theme::S6]));
+    }
+    container(col)
+        .width(Length::Fill)
+        .style(move |_| p.pane(false, false))
+        .into()
+}
+
+/// One labelled setting in a [`setting_group`]: title and explanation left,
+/// control right.
+pub(super) fn setting_row<'a>(
+    p: Palette,
+    title: String,
+    body: String,
+    control: Element<'a, Message>,
+) -> Element<'a, Message> {
+    row![
+        column![
+            text(title)
+                .size(theme::SIZE_BODY)
+                .font(theme::FONT_STRONG)
+                .color(p.n.ink),
+            text(body).size(theme::SIZE_CAPTION).color(p.n.ink_2),
+        ]
+        .spacing(theme::S1)
+        .width(Length::Fill),
+        control,
+    ]
+    .spacing(theme::S6)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// A setting on its own, closed by a hairline (Backup and Sync).
 pub(super) fn setting<'a>(
     p: Palette,
     title: String,
@@ -718,43 +765,10 @@ pub(super) fn setting<'a>(
 fn appearance(app: &App, p: Palette) -> Element<'_, Message> {
     let s = app.settings;
 
-    // Colour theme chips with a two-tone swatch (tint and accent).
-    let mut chips = row![].spacing(theme::S3);
+    // Each theme as a small window in its own colours.
+    let mut themes = row![].spacing(theme::S5);
     for ct in ColorTheme::ALL {
-        let tokens = ct.tokens(app.mode(), Surface::Solid);
-        let active = s.color_theme == ct;
-        let swatch = row![
-            container(Space::new().width(7).height(14)).style(move |_| p.swatch(tokens.tray)),
-            container(Space::new().width(7).height(14)).style(move |_| p.swatch(tokens.accent)),
-        ];
-        chips = chips.push(
-            button(
-                row![
-                    swatch,
-                    text(theme_name(ct))
-                        .size(theme::SIZE_CAPTION)
-                        .font(if active {
-                            theme::FONT_STRONG
-                        } else {
-                            theme::FONT_BODY
-                        }),
-                ]
-                .spacing(theme::S3)
-                .align_y(Alignment::Center),
-            )
-            .padding([5.0, theme::S4])
-            .style(move |_, status| {
-                if active {
-                    p.segment(true, status)
-                } else {
-                    p.button_secondary(status)
-                }
-            })
-            .on_press(Message::SettingsChanged(Settings {
-                color_theme: ct,
-                ..s
-            })),
-        );
+        themes = themes.push(theme_card(app, p, ct));
     }
 
     let mode_label = |m: ThemeMode| match m {
@@ -810,41 +824,166 @@ fn appearance(app: &App, p: Palette) -> Element<'_, Message> {
             .size(theme::SIZE_TITLE)
             .font(theme::FONT_BOLD)
             .color(p.n.ink),
-        column![
-            text(t("settings-color-theme"))
-                .size(theme::SIZE_BODY)
-                .font(theme::FONT_STRONG)
-                .color(p.n.ink),
-            text(t("settings-color-theme-body"))
-                .size(theme::SIZE_CAPTION)
-                .color(p.n.ink_2),
-            Space::new().height(theme::S3),
-            chips.wrap().vertical_spacing(theme::S3),
-            Space::new().height(theme::S4),
-            widgets::hairline(p),
-        ]
-        .spacing(theme::S1),
-        setting(p, t("settings-mode"), t("settings-mode-body"), modes),
-        setting(
+        setting_group(
             p,
-            t("settings-translucency"),
-            translucency_note,
-            translucency
+            vec![
+                column![
+                    text(t("settings-color-theme"))
+                        .size(theme::SIZE_BODY)
+                        .font(theme::FONT_STRONG)
+                        .color(p.n.ink),
+                    text(t("settings-color-theme-body"))
+                        .size(theme::SIZE_CAPTION)
+                        .color(p.n.ink_2),
+                    Space::new().height(theme::S4),
+                    themes.wrap().vertical_spacing(theme::S5),
+                ]
+                .spacing(theme::S1)
+                .into(),
+                setting_row(p, t("settings-mode"), t("settings-mode-body"), modes),
+            ]
         ),
-        setting(
+        setting_group(
             p,
-            t("settings-title-bar"),
-            t("settings-title-bar-body"),
-            title_bar.into()
-        ),
-        setting(
-            p,
-            t("settings-reduce-motion"),
-            t("settings-reduce-motion-body"),
-            motion.into()
+            vec![
+                setting_row(
+                    p,
+                    t("settings-translucency"),
+                    translucency_note,
+                    translucency
+                ),
+                setting_row(
+                    p,
+                    t("settings-title-bar"),
+                    t("settings-title-bar-body"),
+                    title_bar.into()
+                ),
+                setting_row(
+                    p,
+                    t("settings-reduce-motion"),
+                    t("settings-reduce-motion-body"),
+                    motion.into()
+                ),
+            ]
         ),
     ]
     .spacing(theme::S6)
+    .into()
+}
+
+const THEME_W: f32 = 116.0;
+const THEME_H: f32 = 74.0;
+
+/// A colour theme as a small Printdex window: rail, toolbar and two
+/// models in their trays, drawn with that theme's own colours.
+fn theme_card(app: &App, p: Palette, ct: ColorTheme) -> Element<'_, Message> {
+    use printdex_render::Material;
+    let s = app.settings;
+    let active = s.color_theme == ct;
+    let c = Palette::new(ct, app.mode(), Surface::Solid);
+    let bar = move |w: f32, color: iced::Color| {
+        container(Space::new().width(w).height(4)).style(move |_| container::Style {
+            background: Some(color.into()),
+            border: iced::Border {
+                radius: 2.0.into(),
+                ..iced::Border::default()
+            },
+            ..container::Style::default()
+        })
+    };
+    let rail = container(
+        column![
+            bar(18.0, c.t.accent),
+            bar(14.0, c.n.on_rail_2),
+            bar(16.0, c.n.on_rail_2),
+            bar(11.0, c.n.on_rail_2),
+        ]
+        .spacing(5),
+    )
+    .padding([9, 6])
+    .width(30)
+    .height(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(c.t.rail.into()),
+        border: iced::Border {
+            radius: iced::border::Radius {
+                top_left: theme::RADIUS_WELL - 1.0,
+                bottom_left: theme::RADIUS_WELL - 1.0,
+                ..iced::border::Radius::default()
+            },
+            ..iced::Border::default()
+        },
+        ..container::Style::default()
+    });
+    let model = move |m: Material| {
+        container(
+            container(Space::new().width(11).height(14)).style(move |_| container::Style {
+                border: iced::Border {
+                    radius: 2.5.into(),
+                    ..iced::Border::default()
+                },
+                ..c.material_dot(m)
+            }),
+        )
+        .center(Length::Fill)
+        .style(move |_| container::Style {
+            border: iced::Border {
+                radius: 5.0.into(),
+                color: c.n.edge,
+                width: 1.0,
+            },
+            ..c.material_well(m)
+        })
+    };
+    let window = container(row![
+        rail,
+        column![
+            row![
+                bar(26.0, c.n.rule),
+                Space::new().width(Length::Fill),
+                bar(13.0, c.t.primary),
+            ],
+            row![model(Material::Pla), model(Material::Petg)].spacing(6),
+        ]
+        .spacing(8)
+        .padding([9, 8]),
+    ])
+    .padding(2)
+    .width(THEME_W)
+    .height(THEME_H)
+    .style(move |_| container::Style {
+        background: Some(c.t.ground.into()),
+        border: iced::Border {
+            radius: theme::RADIUS_WELL.into(),
+            color: if active { p.t.accent } else { p.n.rule },
+            width: if active { 2.0 } else { 1.0 },
+        },
+        ..container::Style::default()
+    });
+    let mut name = row![].spacing(theme::S2).align_y(Alignment::Center);
+    if active {
+        name = name.push(icons::icon(Icon::Check, theme::ICON_CHIP, p.t.accent_ink));
+    }
+    let name = name.push(
+        text(theme_name(ct))
+            .size(theme::SIZE_CAPTION)
+            .font(if active {
+                theme::FONT_STRONG
+            } else {
+                theme::FONT_BODY
+            }),
+    );
+    button(
+        column![window, name]
+            .spacing(theme::S3)
+            .align_x(Alignment::Center),
+    )
+    .padding(theme::S2)
+    .style(move |_, status| p.button_ghost(status))
+    .on_press(Message::SettingsChanged(Settings {
+        color_theme: ct,
+        ..s
+    }))
     .into()
 }
 
@@ -860,8 +999,7 @@ fn limit_label(mb: u32) -> String {
 /// Settings › Apps: which app opens each printable format.
 fn apps(app: &App, p: Palette) -> Element<'_, Message> {
     use crate::files::Fx;
-    let mut col =
-        column![heading(p, t("settings-apps"), t("settings-apps-body"))].spacing(theme::S5);
+    let mut rows = Vec::new();
     for f in crate::apps::FORMATS {
         let chosen = app.files.apps.get(f);
         let body = match chosen {
@@ -892,14 +1030,19 @@ fn apps(app: &App, p: Palette) -> Element<'_, Message> {
             printdex_core::PrintableFormat::ThreeMf => "3MF",
             printdex_core::PrintableFormat::Obj => "OBJ",
         };
-        col = col.push(widgets::hairline(p)).push(setting(
+        rows.push(setting_row(
             p,
             t_args("settings-apps-format", &[("format", Arg::str(label))]),
             body,
             controls.into(),
         ));
     }
-    col.into()
+    column![
+        heading(p, t("settings-apps"), t("settings-apps-body")),
+        setting_group(p, rows),
+    ]
+    .spacing(theme::S6)
+    .into()
 }
 
 fn storage(app: &App, p: Palette) -> Element<'_, Message> {
@@ -961,19 +1104,24 @@ fn storage(app: &App, p: Palette) -> Element<'_, Message> {
             .color(p.n.ink),
     ]
     .push(share_note)
-    .push(setting(
+    .push(setting_group(
         p,
-        t("settings-cache-limit"),
-        t("settings-cache-limit-body"),
-        limits,
+        vec![
+            setting_row(
+                p,
+                t("settings-cache-limit"),
+                t("settings-cache-limit-body"),
+                limits,
+            ),
+            setting_row(p, t("settings-cache"), usage, clear.into()),
+            setting_row(
+                p,
+                t("settings-measure"),
+                t("settings-measure-body"),
+                measure.into(),
+            ),
+        ],
     ))
-    .push(setting(
-        p,
-        t("settings-measure"),
-        t("settings-measure-body"),
-        measure.into(),
-    ))
-    .push(setting(p, t("settings-cache"), usage, clear.into()))
     .push(
         text(folder)
             .size(theme::SIZE_DATA)
@@ -1015,11 +1163,14 @@ fn presets(app: &App, p: Palette) -> Element<'_, Message> {
                 .style(move |_| p.error_line()),
         );
     }
-    col = col.push(setting(
+    col = col.push(setting_group(
         p,
-        t("settings-presets-keep"),
-        t("settings-presets-keep-body"),
-        on.into(),
+        vec![setting_row(
+            p,
+            t("settings-presets-keep"),
+            t("settings-presets-keep-body"),
+            on.into(),
+        )],
     ));
 
     let mut folders = column![
@@ -1160,6 +1311,8 @@ fn presets(app: &App, p: Palette) -> Element<'_, Message> {
     .into()
 }
 
+const ABOUT_LOGO: f32 = 56.0;
+
 fn about(app: &App, p: Palette) -> Element<'_, Message> {
     let line = |label: String, value: String, mono: bool| -> Element<'_, Message> {
         row![
@@ -1196,23 +1349,45 @@ fn about(app: &App, p: Palette) -> Element<'_, Message> {
             .font(theme::FONT_BOLD)
             .color(p.n.ink),
         container(
-            column![
-                row![
-                    line(
-                        t("settings-version"),
-                        env!("CARGO_PKG_VERSION").to_owned(),
-                        true
-                    ),
-                    Space::new().width(Length::Fill),
-                    widgets::icon_button(
-                        p,
-                        Icon::Sparkle,
-                        t("whats-new-button"),
-                        Palette::button_secondary,
-                        Some(Message::WhatsNew(crate::whats_new::Wx::Show)),
-                    ),
+            row![
+                iced::widget::image(super::titlebar::logo())
+                    .width(ABOUT_LOGO)
+                    .height(ABOUT_LOGO),
+                column![
+                    row![
+                        text("Printdex")
+                            .size(theme::SIZE_DISPLAY)
+                            .font(theme::FONT_BOLD)
+                            .color(p.n.ink),
+                        text(env!("CARGO_PKG_VERSION"))
+                            .size(theme::SIZE_BODY)
+                            .font(theme::FONT_DATA)
+                            .color(p.n.ink_3),
+                    ]
+                    .spacing(theme::S4)
+                    .align_y(Alignment::Center),
+                    text(t("about-line"))
+                        .size(theme::SIZE_BODY)
+                        .color(p.n.ink_2),
                 ]
-                .align_y(Alignment::Center),
+                .spacing(theme::S1)
+                .width(Length::Fill),
+                widgets::icon_button(
+                    p,
+                    Icon::Sparkle,
+                    t("whats-new-button"),
+                    Palette::button_secondary,
+                    Some(Message::WhatsNew(crate::whats_new::Wx::Show)),
+                ),
+            ]
+            .spacing(theme::S6)
+            .align_y(Alignment::Center),
+        )
+        .padding(theme::S6)
+        .width(Length::Fill)
+        .style(move |_| p.pane(false, false)),
+        container(
+            column![
                 line(
                     t("settings-data-folder"),
                     app.options.data_dir.display().to_string(),
@@ -1303,13 +1478,17 @@ fn updates(app: &App, p: Palette) -> Element<'_, Message> {
     };
     column![
         title,
-        widgets::hairline(p),
-        setting(p, t("updates-auto"), t("updates-auto-hint"), auto.into()),
-        setting(
+        setting_group(
             p,
-            t("updates-prereleases"),
-            t("updates-prereleases-hint"),
-            pre.into()
+            vec![
+                setting_row(p, t("updates-auto"), t("updates-auto-hint"), auto.into()),
+                setting_row(
+                    p,
+                    t("updates-prereleases"),
+                    t("updates-prereleases-hint"),
+                    pre.into()
+                ),
+            ]
         ),
         row![
             text(status)

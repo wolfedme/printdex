@@ -323,6 +323,8 @@ pub struct App {
     pub updates: crate::updates::Updates,
     /// Release notes shown over the app ("What's new").
     pub whats_new: Option<Vec<crate::whats_new::Release>>,
+    /// The keyboard shortcuts sheet is open.
+    pub shortcuts: bool,
     /// Settings › AI and the advice panels.
     pub ai: crate::ai_ui::AiUi,
     /// Settings › Backup and the sidebar status line.
@@ -473,7 +475,7 @@ impl Seen {
         Seen {
             screen: app.screen,
             section: app.settings_section,
-            dialog: app.files.dialog.is_some() || app.whats_new.is_some(),
+            dialog: app.files.dialog.is_some() || app.whats_new.is_some() || app.shortcuts,
             menu: (
                 app.files.open_menu,
                 app.files.material_menu,
@@ -627,6 +629,8 @@ pub enum Message {
     Report(ReportUx),
     Updates(crate::updates::Ux),
     WhatsNew(crate::whats_new::Wx),
+    /// Show or hide the keyboard shortcuts sheet.
+    Shortcuts(bool),
     Backup(crate::backup_ui::Bx),
     Sync(crate::sync_ui::Sx),
     Ai(crate::ai_ui::Ax),
@@ -781,6 +785,7 @@ impl App {
             preset_watch: None,
             updates: crate::updates::Updates::default(),
             whats_new: None,
+            shortcuts: false,
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
             ai: crate::ai_ui::AiUi {
@@ -1215,6 +1220,10 @@ impl App {
             Message::Files(f) => self.on_files(f),
             Message::Updates(u) => self.on_updates(u),
             Message::WhatsNew(w) => self.on_whats_new(w),
+            Message::Shortcuts(open) => {
+                self.shortcuts = open;
+                Task::none()
+            }
             Message::Backup(b) => self.on_backup(b),
             Message::Sync(m) => self.on_sync(m),
             Message::Ai(m) => self.on_ai(m),
@@ -1582,6 +1591,7 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Escape if self.shortcuts => self.update(Message::Shortcuts(false)),
             Message::Escape if self.whats_new.is_some() => {
                 self.update(Message::WhatsNew(crate::whats_new::Wx::Close))
             }
@@ -3034,6 +3044,22 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
         Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
             Some(Message::Files(crate::files::Fx::Modifiers(m)))
         }
+        // By what the keys type, not where they are: "?" and "/" need
+        // Shift on many layouts.
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: keyboard::Key::Character(c),
+            modifiers,
+            ..
+        }) if status == event::Status::Ignored
+            && !modifiers.command()
+            && matches!(c.as_str(), "?" | "/") =>
+        {
+            Some(if c.as_str() == "?" {
+                Message::Shortcuts(true)
+            } else {
+                Message::FocusSearch
+            })
+        }
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
             let free = status == event::Status::Ignored;
             use crate::files::Fx;
@@ -3071,7 +3097,6 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
                 keyboard::Key::Character("l") if free && !modifiers.command() => {
                     Some(Message::Prints(Pr::OpenLog))
                 }
-                keyboard::Key::Character("/") if free => Some(Message::FocusSearch),
                 // Log a print: the outcome by its first letter (ignored
                 // when no form is open).
                 keyboard::Key::Character(c @ ("s" | "p"))
@@ -3626,6 +3651,33 @@ pub(crate) mod tests {
         assert!(a.files.picked.is_empty());
         let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
         assert_eq!(picked(&a), ids);
+    }
+
+    #[test]
+    fn question_mark_opens_the_shortcuts_and_esc_closes_them() {
+        // "?" and "/" by what is typed: Shift+ß and Shift+7 on a German
+        // keyboard.
+        let typed = |plain: &str, c: &str| {
+            on_event(
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Character(plain.into()),
+                    modified_key: keyboard::Key::Character(c.into()),
+                    physical_key: key::Physical::Code(key::Code::Minus),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::SHIFT,
+                    text: Some(c.into()),
+                    repeat: false,
+                }),
+                event::Status::Ignored,
+                window::Id::unique(),
+            )
+        };
+        assert!(matches!(typed("7", "/"), Some(Message::FocusSearch)));
+        let mut a = app();
+        let _ = a.update(typed("ß", "?").unwrap());
+        assert!(a.shortcuts);
+        let _ = a.update(Message::Escape);
+        assert!(!a.shortcuts);
     }
 
     #[test]

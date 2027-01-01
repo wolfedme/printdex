@@ -22,6 +22,7 @@ mod queue_popover;
 mod restore;
 mod section_heading;
 pub mod settings;
+mod shortcuts;
 mod sidebar;
 mod statusbar;
 mod sync;
@@ -91,6 +92,15 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
         Screen::Queue => queue::view(app, p),
         Screen::Library => library(app, p),
     };
+    let main = match app.screen {
+        Screen::Settings | Screen::Filament | Screen::Printers | Screen::Presets => column![
+            container(main).height(Length::Fill),
+            hairline(p),
+            statusbar::page(p),
+        ]
+        .into(),
+        Screen::Model(_) | Screen::Queue | Screen::Library => main,
+    };
     // Screens cross-fade: the new one comes up out of the ground.
     let main = anim::veil(main, p.t.ground, 1.0 - app.motion.appear(Cue::Screen));
     let mut r = row![
@@ -113,6 +123,9 @@ fn shell(app: &App, p: Palette) -> Element<'_, Message> {
     }
     let dialog_p = p.faded(app.motion.appear(Cue::Dialog));
     if let Some(dialog) = files::dialog(app, dialog_p) {
+        layers = layers.push(dialog);
+    }
+    if let Some(dialog) = shortcuts::dialog(app, dialog_p) {
         layers = layers.push(dialog);
     }
     if let Some(dialog) = whats_new::dialog(app, dialog_p) {
@@ -285,9 +298,9 @@ fn error_line<'a>(p: Palette, message: &str) -> Element<'a, Message> {
             text(message.to_owned())
                 .size(theme::SIZE_CAPTION)
                 .width(Length::Fill),
-            button(text("×").size(theme::SIZE_SECTION))
-                .padding([0, 6])
-                .style(move |_, _| p.bare())
+            button(icons::icon(Icon::Close, theme::ICON_DENSE, p.status.fail))
+                .padding(theme::S2)
+                .style(move |_, status| p.button_ghost(status))
                 .on_press(Message::DismissError),
         ]
         .spacing(theme::S4)

@@ -240,6 +240,7 @@ fn list<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
                 v.bounds().height,
             ))
         })
+        .direction(super::widgets::slim())
         .style(move |_, s| p.scrollbar(s));
     iced::widget::sensor(body)
         .on_show(|size| dm(DrawerMsg::Scrolled(0.0, size.height)))

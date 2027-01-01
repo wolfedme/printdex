@@ -2,8 +2,8 @@
 
 use super::anim::Slide;
 use super::focus::button;
-use iced::widget::{Space, container, row, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::{Space, container, pick_list, row, scrollable, stack, text};
+use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::Message;
 use crate::format::civil_date;
@@ -73,13 +73,127 @@ pub fn with_tip<'a>(
     content: impl Into<Element<'a, Message>>,
     label: String,
 ) -> Element<'a, Message> {
+    tip_at(p, content, label, iced::widget::tooltip::Position::Bottom)
+}
+
+/// [`with_tip`] beside the control, for rows in a list: below, it would
+/// cover the next row.
+pub fn with_side_tip<'a>(
+    p: Palette,
+    content: impl Into<Element<'a, Message>>,
+    label: String,
+) -> Element<'a, Message> {
+    tip_at(p, content, label, iced::widget::tooltip::Position::Right)
+}
+
+fn tip_at<'a>(
+    p: Palette,
+    content: impl Into<Element<'a, Message>>,
+    label: String,
+    at: iced::widget::tooltip::Position,
+) -> Element<'a, Message> {
     iced::widget::tooltip(
         content,
         container(text(label).size(theme::SIZE_CAPTION))
             .padding([3.0, theme::S3])
             .style(move |_| p.tooltip()),
-        iced::widget::tooltip::Position::Bottom,
+        at,
     )
+    .gap(theme::S2)
+    .into()
+}
+
+/// The page's vertical scrollbar: slim, and clear of the window edge.
+pub fn slim() -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(6)
+            .scroller_width(6)
+            .margin(2),
+    )
+}
+
+/// Room a [`pick`] keeps free at its right end for the chevron.
+const PICK_HANDLE: f32 = theme::S4 + theme::ICON_DENSE + theme::S3;
+
+/// A pick list as every other menu button: the same chevron, a hairline
+/// and the app's menu. `tall` px is its height, `width` its width.
+pub fn pick<'a, T, L, V>(
+    p: Palette,
+    options: L,
+    selected: Option<V>,
+    (tall, width): (f32, Length),
+    placeholder: Option<String>,
+    on_pick: impl Fn(T) -> Message + 'a,
+) -> Element<'a, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    L: std::borrow::Borrow<[T]> + 'a,
+    V: std::borrow::Borrow<T> + 'a,
+{
+    // 13px text in iced's default 1.3 line.
+    let line = theme::SIZE_BODY * 1.3;
+    let pad = ((tall - line) / 2.0).max(0.0);
+    let mut list = pick_list(options, selected, on_pick)
+        .handle(pick_list::Handle::None)
+        .width(width)
+        .text_size(theme::SIZE_BODY)
+        .text_line_height(iced::Pixels(line))
+        .padding(Padding {
+            top: pad,
+            bottom: pad,
+            left: theme::S4 + theme::S1,
+            right: PICK_HANDLE,
+        })
+        .style(move |_, status| p.pick(status))
+        .menu_style(move |_| p.pick_menu());
+    if let Some(words) = placeholder {
+        list = list.placeholder(words);
+    }
+    stack![
+        list,
+        container(icons::icon(Icon::ChevronDown, theme::ICON_DENSE, p.n.ink_2))
+            .padding(Padding {
+                right: theme::S4,
+                ..Padding::ZERO
+            })
+            .align_right(Length::Fill)
+            .center_y(Length::Fill),
+    ]
+    .into()
+}
+
+/// A key's name as a small cap: "Esc", "Ctrl ,".
+pub fn key<'a>(p: Palette, name: &'static str) -> Element<'a, Message> {
+    container(
+        text(name)
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_2)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([1.0, 5.0])
+    .style(move |_| p.key_cap())
+    .into()
+}
+
+/// A round count in a status colour (spools to reorder, tasks due).
+pub fn count_badge<'a>(n: usize, ink: iced::Color, wash: iced::Color) -> Element<'a, Message> {
+    container(
+        text(n.to_string())
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(ink),
+    )
+    .padding([0.0, theme::S3])
+    .style(move |_| container::Style {
+        background: Some(wash.into()),
+        border: iced::Border {
+            radius: theme::RADIUS_CHIP.into(),
+            ..iced::Border::default()
+        },
+        ..container::Style::default()
+    })
     .into()
 }
 
@@ -144,9 +258,9 @@ pub fn segmented<'a, T: Copy + PartialEq + 'a>(
             content = content.push(text(l).size(theme::SIZE_BODY));
         }
         r = r.push(
-            button(content)
+            button(container(content).center_y(Length::Fill))
                 .height(theme::CONTROL_HEIGHT - 6.0)
-                .padding([4.0, theme::S4])
+                .padding([0.0, theme::S4])
                 .style(move |_, status| p.segment_over_indicator(is_active, status))
                 .radius(theme::RADIUS_CONTROL - 3.0)
                 .on_press(on_pick(value)),

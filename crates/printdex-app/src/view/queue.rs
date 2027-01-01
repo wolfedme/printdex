@@ -19,8 +19,8 @@ use crate::log_form::format_duration;
 use crate::motion::{Cue, DROP, RISE};
 use crate::queue_ui::{
     Board, MatGroup, PAGE_ROW_HEIGHT, PageMsg, StockLine, TIME_CAPS, board_id, dimmed, done_text,
-    files_ok, group_material, group_text, left_text, material_groups, stock_line, stock_text,
-    summary, summary_text, time_label,
+    files_ok, finish_text, group_material, group_text, left_text, material_groups, stock_line,
+    stock_text, summary, summary_text, time_label,
 };
 use crate::settings::QueueSort;
 use crate::theme::{self, Palette};
@@ -33,9 +33,17 @@ const LEFT_COLUMN: f32 = 88.0;
 const TIME_COLUMN: f32 = 64.0;
 const ACTIONS_COLUMN: f32 = 96.0;
 const HEADER_HEIGHT: f32 = 36.0;
+const ROW_PADDING: Padding = Padding {
+    top: 0.0,
+    right: theme::S5,
+    bottom: 0.0,
+    left: theme::S3,
+};
+/// The "printed this week" line under the rows, with its padding.
+const FOOTER_HEIGHT: f32 = 48.0;
 /// Up next's preview.
-const HERO_W: f32 = 176.0;
-const HERO_H: f32 = 132.0;
+const HERO_W: f32 = 200.0;
+const HERO_H: f32 = 150.0;
 /// A By material pane's preview.
 const PANE_THUMB_W: f32 = 64.0;
 const PANE_THUMB_H: f32 = 48.0;
@@ -363,10 +371,28 @@ fn up_next<'a>(app: &'a App, p: Palette, item: &'a QueueItem, more: bool) -> Ele
     ]
     .spacing(theme::S4)
     .align_y(Alignment::Center);
+    if let Some(pips) = pips(p, item) {
+        meta_row = meta_row.push(pips);
+    }
     if let Some(badge) = reach_badge(p, item) {
         meta_row = meta_row.push(badge);
     }
     info = info.push(meta_row);
+    // What "1 h 20 m" means tonight.
+    if let Some(words) = item
+        .minutes_per_print
+        .filter(|_| ok)
+        .and_then(|m| finish_text(m, &jiff::ZonedDateTime::now()))
+    {
+        info = info.push(
+            row![
+                icons::icon(Icon::Clock, theme::ICON_CHIP, p.n.ink_3),
+                text(words).size(theme::SIZE_CAPTION).color(p.n.ink_2),
+            ]
+            .spacing(theme::S2)
+            .align_y(Alignment::Center),
+        );
+    }
 
     let mut actions = row![
         {
@@ -435,6 +461,35 @@ fn up_next<'a>(app: &'a App, p: Palette, item: &'a QueueItem, more: bool) -> Ele
     .into()
 }
 
+/// Up to this many copies are drawn as dots; more would be a smear.
+const PIPS_MAX: u32 = 10;
+
+/// One dot per copy wanted, the printed ones filled: how far along this
+/// entry is, at a glance. None for a single print or a big run.
+fn pips<'a>(p: Palette, item: &QueueItem) -> Option<Element<'a, Message>> {
+    let wanted = item.entry.wanted;
+    if !(2..=PIPS_MAX).contains(&wanted) {
+        return None;
+    }
+    let done = wanted.saturating_sub(item.left);
+    let mut r = row![].spacing(3.0).align_y(Alignment::Center);
+    for i in 0..wanted {
+        let printed = i < done;
+        r = r.push(
+            container(Space::new().width(6).height(6)).style(move |_| container::Style {
+                background: printed.then(|| p.status.ok.into()),
+                border: iced::Border {
+                    color: if printed { p.status.ok } else { p.n.ink_3 },
+                    width: 1.0,
+                    radius: theme::RADIUS_CHIP.into(),
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+    Some(r.into())
+}
+
 fn heading<'a>(p: Palette, label: String) -> iced::widget::Text<'a> {
     text(label.to_uppercase())
         .size(theme::SIZE_GROUP)
@@ -459,7 +514,8 @@ fn table<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
         .align_y(Alignment::Center),
     )
     .height(HEADER_HEIGHT)
-    .padding([0.0, theme::S5])
+    // The rows' own padding, so headings sit over their columns.
+    .padding(ROW_PADDING)
     .align_y(Alignment::Center);
 
     // Only the rows on screen are built; spacers stand in for the rest.
@@ -497,11 +553,10 @@ fn table<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
         .into(),
         None => rows.into(),
     };
-    let content = column![
-        rows,
-        container(done_footer(app, p)).padding([theme::S5, theme::S5]),
-    ]
-    .width(Length::Fill);
+    let footer = b.printed_week > 0 || !b.done.is_empty();
+    let content = column![rows]
+        .push(footer.then(|| container(done_footer(app, p)).padding([theme::S5, theme::S5])))
+        .width(Length::Fill);
     // While a row is dragged, the footer under the rows counts as the
     // gap after the last one (`drop_slot` stops there).
     let content: Element<'a, Message> = if b.drag.is_some() {
@@ -518,6 +573,7 @@ fn table<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .on_scroll(|v| pm(PageMsg::Scrolled(v.absolute_offset().y, v.bounds().height)))
+        .direction(super::widgets::slim())
         .style(move |_, s| p.scrollbar(s));
     // Its height from the first frame, so the keyboard can scroll it
     // before anything has scrolled.
@@ -525,11 +581,24 @@ fn table<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
         .on_show(|size| pm(PageMsg::Viewport(size.height)))
         .on_resize(|size| pm(PageMsg::Viewport(size.height)));
 
-    container(column![header, widgets::hairline(p), body])
-        .clip(true)
-        .height(Length::Fill)
-        .style(move |_| p.pane(false, false))
-        .into()
+    // A short queue gets a short table, not a tall empty pane; opened,
+    // the done list takes what room there is.
+    let natural = if b.show_done {
+        f32::INFINITY
+    } else {
+        HEADER_HEIGHT
+            + 1.0
+            + b.items.len() as f32 * PAGE_ROW_HEIGHT
+            + if footer { FOOTER_HEIGHT } else { 0.0 }
+    };
+    container(
+        container(column![header, widgets::hairline(p), body])
+            .clip(true)
+            .max_height(natural)
+            .style(move |_| p.pane(false, false)),
+    )
+    .height(Length::Fill)
+    .into()
 }
 
 /// "3 parts", "spare" and the folder under a name.
@@ -684,12 +753,16 @@ fn table_row<'a>(
         container(material_cell(p, item))
             .width(MATERIAL_COLUMN)
             .clip(true),
-        text(left_text(item))
-            .size(theme::SIZE_CAPTION)
-            .font(theme::FONT_MEDIUM)
-            .color(p.n.ink_2)
-            .wrapping(text::Wrapping::None)
-            .width(LEFT_COLUMN),
+        column![
+            text(left_text(item))
+                .size(theme::SIZE_CAPTION)
+                .font(theme::FONT_MEDIUM)
+                .color(p.n.ink_2)
+                .wrapping(text::Wrapping::None),
+        ]
+        .push(pips(p, item))
+        .spacing(theme::S2)
+        .width(LEFT_COLUMN),
         text(time_text(item))
             .size(theme::SIZE_DATA)
             .font(theme::FONT_DATA)
@@ -704,11 +777,7 @@ fn table_row<'a>(
 
     let cell = container(content)
         .height(PAGE_ROW_HEIGHT - 1.0)
-        .padding(Padding {
-            right: theme::S5,
-            left: theme::S3,
-            ..Padding::ZERO
-        })
+        .padding(ROW_PADDING)
         .align_y(Alignment::Center)
         .clip(true)
         .style(move |_| p.list_row_look(f32::from(u8::from(cursor)), 0.0, hovered));
@@ -820,6 +889,7 @@ fn by_material<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
         .padding([theme::S6, theme::S7]),
     )
     .height(Length::Fill)
+    .direction(super::widgets::slim())
     .style(move |_, s| p.scrollbar(s))
     .into()
 }

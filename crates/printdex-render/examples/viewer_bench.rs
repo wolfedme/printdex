@@ -63,7 +63,7 @@ fn main() {
         for f in 0..=frames {
             view.orbit_px(7.0, 0.0);
             let t = Instant::now();
-            viewer.prepare(&device, &queue, sphere, &view, Material::Pla, place);
+            viewer.prepare(&device, &queue, (sphere, None), &view, Material::Pla, place);
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             viewer.render(&mut enc, &view_t, [0, 0, W, H]);
             queue.submit([enc.finish()]);

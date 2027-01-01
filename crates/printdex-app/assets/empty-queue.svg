@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120">
+  <!-- The print queue: one print, and room for what comes next. Drawn by tools/gen_empty.py. -->
+<polygon points="22.0,78.0 52.0,91.5 52.0,55.5 22.0,42.0" fill="#7f8c9a" fill-opacity="0.06" stroke="#7f8c9a" stroke-width="1.25" stroke-dasharray="3.5 3" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="82.0,78.0 52.0,91.5 52.0,55.5 82.0,42.0" fill="#7f8c9a" fill-opacity="0.06" stroke="#7f8c9a" stroke-width="1.25" stroke-dasharray="3.5 3" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="52.0,28.5 82.0,42.0 52.0,55.5 22.0,42.0" fill="#7f8c9a" fill-opacity="0.06" stroke="#7f8c9a" stroke-width="1.25" stroke-dasharray="3.5 3" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="90.0,78.0 120.0,91.5 120.0,69.5 90.0,56.0" fill="#7f8c9a" fill-opacity="0.06" stroke="#7f8c9a" stroke-width="1.25" stroke-dasharray="3.5 3" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="150.0,78.0 120.0,91.5 120.0,69.5 150.0,56.0" fill="#7f8c9a" fill-opacity="0.06" stroke="#7f8c9a" stroke-width="1.25" stroke-dasharray="3.5 3" stroke-linejoin="round" stroke-linecap="round"/>
+<polygon points="120.0,42.5 150.0,56.0 120.0,69.5 90.0,56.0" fill="#7f8c9a" fill-opacity="0.06" stroke="#7f8c9a" stroke-width="1.25" stroke-dasharray="3.5 3" stroke-linejoin="round" stroke-linecap="round"/>
+<ellipse cx="188.0" cy="78.0" rx="24.0" ry="10.8" fill="#000" fill-opacity="0.16"/>
+<polygon points="158.0,78.0 188.0,91.5 188.0,61.5 158.0,48.0" fill="#2bb3b9" stroke="#006d78" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="218.0,78.0 188.0,91.5 188.0,61.5 218.0,48.0" fill="#008693" stroke="#006d78" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="188.0,34.5 218.0,48.0 188.0,61.5 158.0,48.0" fill="#90e2e1" stroke="#006d78" stroke-width="1" stroke-linejoin="round"/>
+</svg>

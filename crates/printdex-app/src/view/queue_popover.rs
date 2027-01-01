@@ -345,6 +345,7 @@ pub fn view<'a>(app: &App, p: Palette, pop: &QueuePopover) -> Element<'a, Messag
     container(
         scrollable(container(body).padding(theme::S5))
             .height(Length::Shrink)
+            .direction(super::widgets::slim())
             .style(move |_, s| p.scrollbar(s)),
     )
     .width(Length::Fill)

@@ -621,20 +621,43 @@ impl Palette {
     /// Tooltip bubble: opaque surface with an edge.
     pub fn tooltip(&self) -> container::Style {
         container::Style {
-            background: Some(
-                Color {
-                    a: self.fade,
-                    ..self.t.surface
-                }
-                .into(),
-            ),
+            background: Some(self.raised().into()),
             text_color: Some(self.n.ink),
             border: Border {
                 color: self.n.edge,
                 width: 1.0,
                 radius: 6.0.into(),
             },
+            shadow: self.cast(2.0),
             ..container::Style::default()
+        }
+    }
+
+    /// The pane colour of what floats over the page (tooltips, menus,
+    /// dialogs, toasts): opaque, and in the dark a step lighter than the
+    /// panes it covers, where a shadow alone hardly shows.
+    fn raised(&self) -> Color {
+        let c = Color {
+            a: 1.0,
+            ..self.t.surface
+        };
+        let c = match self.mode {
+            Mode::Light => c,
+            Mode::Dark => mix(c, self.n.ink, 0.05),
+        };
+        Color { a: self.fade, ..c }
+    }
+
+    /// The soft shadow under what floats: `depth` px down.
+    fn cast(&self, depth: f32) -> Shadow {
+        let a = match self.mode {
+            Mode::Light => 0.16,
+            Mode::Dark => 0.40,
+        };
+        Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, a * self.fade),
+            offset: iced::Vector::new(0.0, depth),
+            blur_radius: depth * 3.5,
         }
     }
 
@@ -649,24 +672,14 @@ impl Palette {
     /// A dialog or floating toast: opaque surface, soft shadow.
     pub fn dialog(&self) -> container::Style {
         container::Style {
-            background: Some(
-                Color {
-                    a: self.fade,
-                    ..self.t.surface
-                }
-                .into(),
-            ),
+            background: Some(self.raised().into()),
             text_color: Some(self.n.ink),
             border: Border {
                 color: self.n.edge,
                 width: 1.0,
                 radius: RADIUS_PANE.into(),
             },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.24 * self.fade),
-                offset: iced::Vector::new(0.0, 8.0),
-                blur_radius: 28.0,
-            },
+            shadow: self.cast(8.0),
             snap: true,
         }
     }
@@ -703,7 +716,6 @@ impl Palette {
     pub fn tray_color(&self, material: printdex_render::Material) -> Color {
         let ramp = material.ramp();
         let rgb = |c: [u8; 3]| Color::from_rgb8(c[0], c[1], c[2]);
-        let opaque = |c: Color| Color { a: 1.0, ..c };
         let c = match self.mode {
             Mode::Light => mix(opaque(self.t.tray), rgb(ramp.top), 0.30),
             Mode::Dark => mix(opaque(self.t.tray), rgb(ramp.side), 0.15),
@@ -877,6 +889,46 @@ impl Palette {
         }
     }
 
+    /// A button that stays down (Queue drawer, folder sections, a filter
+    /// in the menu): a secondary button that, while on, takes the Signal
+    /// Wash and keeps an edge, so it stays as solid as its neighbours.
+    pub fn button_toggle(&self, on: bool, status: button::Status) -> button::Style {
+        if !on {
+            return self.button_secondary(status);
+        }
+        let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(self.t.accent_soft.into()),
+            text_color: self.t.accent_ink,
+            border: Border {
+                color: if hot {
+                    self.t.accent
+                } else {
+                    mix(opaque(self.t.accent_soft), self.t.accent, 0.5)
+                },
+                width: 1.0,
+                radius: RADIUS_CONTROL.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+
+    /// A key on the keyboard (status bar hints, the shortcuts sheet): a
+    /// small cap with a hairline.
+    pub fn key_cap(&self) -> container::Style {
+        container::Style {
+            background: Some(self.n.rule_soft.into()),
+            text_color: Some(self.n.ink_2),
+            border: Border {
+                color: self.n.rule,
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            ..container::Style::default()
+        }
+    }
+
     /// A segment drawn over a sliding indicator (`view::anim::Slide`):
     /// the active one takes Signal Ink but no fill of its own.
     pub fn segment_over_indicator(&self, active: bool, status: button::Status) -> button::Style {
@@ -952,11 +1004,7 @@ impl Palette {
     /// The sort pick list's open menu.
     pub fn pick_menu(&self) -> menu::Style {
         menu::Style {
-            // Menus float over content: always opaque.
-            background: Background::Color(Color {
-                a: 1.0,
-                ..self.t.surface
-            }),
+            background: Background::Color(self.raised()),
             border: Border {
                 color: self.n.edge,
                 width: 1.0,
@@ -965,7 +1013,7 @@ impl Palette {
             text_color: self.n.ink,
             selected_text_color: self.t.accent_ink,
             selected_background: Background::Color(self.t.accent_soft),
-            shadow: Shadow::default(),
+            shadow: self.cast(6.0),
         }
     }
 
@@ -994,7 +1042,12 @@ impl Palette {
         | toggler::Status::Hovered { is_toggled: on }
         | toggler::Status::Disabled { is_toggled: on }) = status;
         toggler::Style {
-            background: Background::Color(if on { self.t.primary } else { self.n.rule }),
+            background: Background::Color(if on {
+                self.t.primary
+            } else {
+                // Off is a switch too, not a smudge: it needs 3:1.
+                mix(opaque(self.t.surface), self.n.ink, 0.5)
+            }),
             background_border_width: 0.0,
             background_border_color: Color::TRANSPARENT,
             foreground: Background::Color(Color {
@@ -1146,7 +1199,11 @@ impl Palette {
             background: None,
             border: Border::default(),
             scroller: scrollable::Scroller {
-                background: Background::Color(if active { self.n.ink_3 } else { self.n.rule }),
+                background: Background::Color(if active {
+                    mix(opaque(self.t.surface), self.n.ink, 0.35)
+                } else {
+                    self.n.rule
+                }),
                 border: Border {
                     radius: RADIUS_CHIP.into(),
                     ..Border::default()
@@ -1166,6 +1223,10 @@ impl Palette {
             },
         }
     }
+}
+
+fn opaque(c: Color) -> Color {
+    Color { a: 1.0, ..c }
 }
 
 /// Linear blend of two colours, alpha included.

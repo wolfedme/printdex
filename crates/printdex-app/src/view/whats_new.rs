@@ -60,6 +60,7 @@ pub fn dialog(app: &App, p: Palette) -> Option<Element<'_, Message>> {
                 ..iced::Padding::ZERO
             }))
             .height(Length::Shrink)
+            .direction(super::widgets::slim())
             .style(move |_, status| p.scrollbar(status)),
         )
         .max_height(app.window.height * NOTES_HEIGHT),
