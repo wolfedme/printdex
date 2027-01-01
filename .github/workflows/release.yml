@@ -1,29 +1,39 @@
 name: release
 
-# Builds, packages and signs a release when a `vX.Y.Z` tag is pushed, and
-# uploads everything to a draft GitHub release for Max to publish.
+# The whole release in one run (#322). Actions › release › Run workflow on
+# `dev` (or a hotfix/* branch):
 #
-# - Linux: AppImage (x86_64). Windows: Setup.exe + portable zip (x86_64).
-#   macOS: universal .app, ad-hoc signed, in a .dmg plus Velopack's zip.
-# - Velopack (`vpk pack`) makes the update packages and the
-#   `releases.<channel>.json` feeds the app's updater reads.
-# - Every file gets a minisign signature (`.minisig`), made with the
-#   MINISIGN_KEY / MINISIGN_PASSWORD secrets (see packaging/README.md).
+# 1. prepare: next version from the conventional commits since the last tag,
+#    Cargo.toml bump and CHANGELOG.md, as one commit that only travels
+#    between the jobs (a git bundle). Nothing is pushed yet.
+# 2. checks: the full ci.yml and deny.yml, next to the builds.
+# 3. Linux AppImage (x86_64), Windows Setup.exe + portable zip (x86_64),
+#    macOS universal .app, ad-hoc signed, in a .dmg plus Velopack's zip.
+#    Velopack (`vpk pack`) also makes the update packages and the
+#    `releases.<channel>.json` feeds the app's updater reads.
+# 4. draft: only when all of that passed. Signs every file with minisign
+#    (MINISIGN_KEY / MINISIGN_PASSWORD, see packaging/README.md), pushes the
+#    commit as `release/vX.Y.Z` and uploads a draft GitHub release.
 #
-# Changes to this file or to packaging/ run a dry run on the pull request:
-# everything is built and packaged, nothing is signed or released.
+# Publishing the draft is the one manual step: GitHub creates the tag then,
+# and release-published.yml brings the release commit into dev. Until then
+# nothing is final; run this again and it replaces the draft.
+#
+# A run on any other branch, or a pull request that touches the release
+# files, is a dry run: the same version bump and builds, nothing signed,
+# pushed or released.
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
   pull_request:
     paths:
       - ".github/workflows/release.yml"
       - "packaging/**"
-  workflow_dispatch:
+      - "scripts/release-prepare.sh"
+      - "cliff.toml"
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'pull_request' && github.ref || 'run' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -39,41 +49,99 @@ env:
   PACK_AUTHORS: Printdex
 
 jobs:
-  version:
-    name: version
+  prepare:
+    name: version and changelog
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
-      version: ${{ steps.v.outputs.version }}
-      release: ${{ steps.v.outputs.release }}
+      # Empty when there is nothing to release; every other job then skips.
+      version: ${{ steps.prep.outputs.version }}
+      release: ${{ steps.prep.outputs.release }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - id: v
-        shell: bash
+        with:
+          fetch-depth: 0
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2
+        with:
+          tool: git-cliff
+      - name: Bump version and changelog
+        id: prep
         run: |
-          cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version="${GITHUB_REF#refs/tags/v}"
-            # The tag may add a pre-release (v0.1.0-rc.1) but must match the crates.
-            if [[ "${version%%-*}" != "$cargo_version" ]]; then
-              echo "::error::tag v$version does not match Cargo.toml version $cargo_version"
-              exit 1
-            fi
-            echo "release=true" >> "$GITHUB_OUTPUT"
-          else
-            version="$cargo_version-dryrun.$GITHUB_RUN_NUMBER"
-            echo "release=false" >> "$GITHUB_OUTPUT"
+          release=false
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] &&
+            [[ "$GITHUB_REF" == refs/heads/dev || "$GITHUB_REF" == refs/heads/hotfix/* ]]; then
+            release=true
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Version: $version"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          scripts/release-prepare.sh | tee prepare.log
+          version=$(sed -n 's/^version=//p' prepare.log)
+          if [[ "$release" == true && -n "$version" ]] &&
+            git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "::error::v$version is already released, but this branch doesn't have it. Merge the 'Bring v$version into dev' pull request, then run this again."
+            exit 1
+          fi
+          git cliff --unreleased --tag "v${version:-0.0.0}" --strip header > NOTES.md
+          if [[ "$release" == false ]]; then
+            if [[ -z "$version" ]]; then
+              git commit -q --allow-empty -m "chore(release): dry run"
+              version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+            fi
+            version="$version-dryrun.$GITHUB_RUN_NUMBER"
+          fi
+          git bundle create release.bundle HEAD^..HEAD
+          {
+            echo "version=$version"
+            echo "release=$release"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${version:-Nothing to release}"
+            cat NOTES.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: prepared
+          path: |
+            release.bundle
+            NOTES.md
+
+  tests:
+    name: tests
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.version != ''
+    uses: ./.github/workflows/ci.yml
+    with:
+      group: release
+
+  deny:
+    name: dependencies
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.version != ''
+    uses: ./.github/workflows/deny.yml
+    with:
+      group: release
 
   linux:
     name: package (linux)
-    needs: version
+    needs: prepare
+    if: needs.prepare.outputs.version != ''
     # Oldest supported Ubuntu, so the AppImage runs on older glibc too.
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prepared
+          path: ${{ runner.temp }}/prepared
+      - name: Switch to the release commit
+        shell: bash
+        env:
+          PREPARED: ${{ runner.temp }}/prepared
+        run: |
+          git fetch -q "${PREPARED//\\//}/release.bundle" HEAD
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%h %s'
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -92,7 +160,7 @@ jobs:
       - name: Pack
         run: |
           vpk pack --packId "$PACK_ID" --packTitle "$PACK_TITLE" --packAuthors "$PACK_AUTHORS" \
-            --packVersion "${{ needs.version.outputs.version }}" \
+            --packVersion "${{ needs.prepare.outputs.version }}" \
             --packDir stage --mainExe printdex-app --runtime linux-x64 \
             --icon packaging/icons/printdex-512.png \
             --categories Graphics --outputDir out
@@ -112,11 +180,24 @@ jobs:
 
   windows:
     name: package (windows)
-    needs: version
+    needs: prepare
+    if: needs.prepare.outputs.version != ''
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prepared
+          path: ${{ runner.temp }}/prepared
+      - name: Switch to the release commit
+        shell: bash
+        env:
+          PREPARED: ${{ runner.temp }}/prepared
+        run: |
+          git fetch -q "${PREPARED//\\//}/release.bundle" HEAD
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%h %s'
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -137,7 +218,7 @@ jobs:
         shell: bash
         run: |
           vpk pack --packId "$PACK_ID" --packTitle "$PACK_TITLE" --packAuthors "$PACK_AUTHORS" \
-            --packVersion "${{ needs.version.outputs.version }}" \
+            --packVersion "${{ needs.prepare.outputs.version }}" \
             --packDir stage --mainExe printdex-app.exe --runtime win-x64 \
             --icon packaging/icons/printdex.ico --outputDir out
           ls -la out
@@ -148,11 +229,27 @@ jobs:
 
   macos:
     name: package (macos)
-    needs: version
-    runs-on: macos-latest
-    timeout-minutes: 60
+    needs: prepare
+    if: needs.prepare.outputs.version != ''
+    # Not macos-latest: arm64 runners often never arrive, which cancelled the
+    # builds of 0.2.0 and 0.3.0 after 15 minutes. The Intel image starts
+    # right away and builds the same universal app.
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prepared
+          path: ${{ runner.temp }}/prepared
+      - name: Switch to the release commit
+        shell: bash
+        env:
+          PREPARED: ${{ runner.temp }}/prepared
+        run: |
+          git fetch -q "${PREPARED//\\//}/release.bundle" HEAD
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%h %s'
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
@@ -178,7 +275,7 @@ jobs:
           lipo -info stage/printdex-app
       - name: Pack
         run: |
-          version="${{ needs.version.outputs.version }}"
+          version="${{ needs.prepare.outputs.version }}"
           vpk pack --packId "$PACK_ID" --packTitle "$PACK_TITLE" --packAuthors "$PACK_AUTHORS" \
             --packVersion "$version" --packDir stage --mainExe printdex-app \
             --icon packaging/icons/printdex.icns --bundleId io.github.printdex \
@@ -186,7 +283,7 @@ jobs:
           ls -la out
       - name: Ad-hoc sign and make the .dmg
         run: |
-          version="${{ needs.version.outputs.version }}"
+          version="${{ needs.prepare.outputs.version }}"
           mkdir -p dmg
           ditto -x -k out/*-Portable.zip dmg/
           app=$(ls -d dmg/*.app | head -1)
@@ -200,33 +297,37 @@ jobs:
           name: release-macos
           path: out/*
 
-  publish:
+  draft:
     name: sign and draft release
-    needs: [version, linux, windows, macos]
+    needs: [prepare, tests, deny, linux, windows, macos]
+    # A dry run skips tests and deny; anything that failed stops here.
+    if: ${{ !failure() && !cancelled() && needs.prepare.outputs.version != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: write # push release/vX.Y.Z, create the draft
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          fetch-depth: 0
+          name: prepared
+          path: ${{ runner.temp }}/prepared
+      - name: Switch to the release commit
+        shell: bash
+        env:
+          PREPARED: ${{ runner.temp }}/prepared
+        run: |
+          git fetch -q "${PREPARED//\\//}/release.bundle" HEAD
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%h %s'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
       - run: ls -la dist
-      - name: Release notes
-        id: notes
-        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4
-        with:
-          config: cliff.toml
-          args: ${{ needs.version.outputs.release == 'true' && '--latest' || '--unreleased' }} --strip header
-        env:
-          OUTPUT: NOTES.md
       - name: Sign every file
-        if: needs.version.outputs.release == 'true'
+        if: needs.prepare.outputs.release == 'true'
         env:
           MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
@@ -239,28 +340,48 @@ jobs:
           printf '%s\n' "$MINISIGN_KEY" > "$RUNNER_TEMP/minisign.key"
           for f in dist/*; do
             printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$f" \
-              -t "Printdex ${{ needs.version.outputs.version }} $(basename "$f")"
+              -t "Printdex ${{ needs.prepare.outputs.version }} $(basename "$f")"
           done
           rm -f "$RUNNER_TEMP/minisign.key"
           minisign -V -p packaging/minisign.pub -m "$(ls dist/*.nupkg | head -1)"
-      - name: Draft the GitHub release
-        if: needs.version.outputs.release == 'true'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          draft: true
-          prerelease: ${{ contains(needs.version.outputs.version, '-') }}
-          name: Printdex ${{ needs.version.outputs.version }}
-          body_path: NOTES.md
-          files: dist/*
-          fail_on_unmatched_files: true
+      - name: Push the release commit and draft the release
+        if: needs.prepare.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.prepare.outputs.version }}
+          NOTES: ${{ runner.temp }}/prepared/NOTES.md
+        run: |
+          # release/* branches can't be changed or deleted (ruleset), so a
+          # second run for the same version gets a branch of its own.
+          branch="release/$TAG"
+          commit=$(git rev-parse HEAD)
+          remote=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
+          if [[ -n "$remote" && "$remote" != "$commit" ]]; then
+            branch="$branch-run$GITHUB_RUN_NUMBER"
+          fi
+          git push origin "HEAD:refs/heads/$branch"
+          # Drafts of earlier runs are superseded. One whose tag exists comes
+          # from the old flow (tagged before publishing): leave it alone.
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq \
+            '.[] | select(.draft and .author.login == "github-actions[bot]") | "\(.id) \(.tag_name)"' |
+            while read -r id tag; do
+              if [[ -z "$(git ls-remote origin "refs/tags/$tag")" ]]; then
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+                echo "Replaced the unpublished draft of $tag."
+              fi
+            done
+          url=$(gh release create "$TAG" --draft --target "$branch" \
+            --title "Printdex ${TAG#v}" --notes-file "$NOTES" dist/*)
+          {
+            echo "### $TAG is ready"
+            echo "[Check the draft and click Publish]($url). The tag and dev follow by themselves."
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Dry run summary
-        if: needs.version.outputs.release != 'true'
+        if: needs.prepare.outputs.release != 'true'
         run: |
           {
-            echo "### Release dry run ${{ needs.version.outputs.version }}"
+            echo "### Release dry run ${{ needs.prepare.outputs.version }}"
             echo '```'
             ls -la dist
             echo '```'
-            echo '#### Notes'
-            cat NOTES.md
           } >> "$GITHUB_STEP_SUMMARY"

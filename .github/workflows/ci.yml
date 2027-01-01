@@ -1,7 +1,7 @@
 name: CI
 
-# Branches (#109): feature PRs go into `dev` (the default branch); `main`
-# only takes `dev` through a release PR, or a hotfix PR.
+# Every pull request goes into `dev`, the default branch. Releases come
+# straight from it (release.yml, which calls this workflow).
 #
 # Time budget: a PR stays under 5 minutes wall time (Max). The repo is
 # public, so standard runners cost no minutes; what's slow or noisy is
@@ -11,13 +11,7 @@ name: CI
 # - Push to dev: the same jobs plus bench smoke. Its runs save the build
 #   cache of every OS; PRs can only restore the default branch's, so this
 #   is what keeps the Windows and macOS PR jobs fast.
-# - PR into main: the same plus bench smoke. (The Linux job skip for a PR
-#   with head `dev` is from before release/vX.Y.Z branches, #168.)
-# - Push to main: nothing here; the PR tested that exact merge, and
-#   release-tag.yml tags the release.
-# - The release PR is opened by release-prepare.yml, whose token can't
-#   trigger workflows, so it starts this workflow by hand on the release
-#   commit (manual run = everything).
+# - Release: everything.
 # - Weekly / manual: everything, on dev.
 # - `ci: full` label on a PR into dev: bench smoke too.
 # - Docs, Markdown and design-tooling-only changes run nothing.
@@ -25,7 +19,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [dev, main]
+    branches: [dev]
     types: [opened, synchronize, reopened, labeled]
     paths-ignore:
       - "**/*.md"
@@ -48,11 +42,18 @@ on:
   schedule:
     - cron: "17 3 * * 1" # Mondays 03:17 UTC
   workflow_dispatch:
+  # release.yml runs this as part of a release. Its own concurrency group
+  # keeps a push to dev from queueing or cancelling it.
+  workflow_call:
+    inputs:
+      group:
+        type: string
+        required: true
 
 concurrency:
   # A new push to a PR cancels its older run. Adding an unrelated label gets its
   # own group, so it never cancels the real run.
-  group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name || 'run' }}
+  group: ci-${{ inputs.group || github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name || 'run' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -72,11 +73,9 @@ env:
 jobs:
   check:
     name: fmt + clippy + test (linux)
-    # Skip on label events (the run that opened/updated the PR already did
-    # this) and on the release PR, whose head dev's push already tested.
-    if: >-
-      github.event.action != 'labeled' &&
-      !(github.event_name == 'pull_request' && github.base_ref == 'main' && github.head_ref == 'dev')
+    # Every run except label events (the run that opened/updated the PR
+    # already tested that commit).
+    if: &all-os github.event.action != 'labeled'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -97,9 +96,7 @@ jobs:
 
   test-windows:
     name: test (windows)
-    # Every run except label events (the run that opened/updated the PR
-    # already tested that commit).
-    if: &all-os github.event.action != 'labeled'
+    if: *all-os
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -143,13 +140,11 @@ jobs:
 
   bench-smoke:
     name: bench smoke (20k parts)
-    # Too slow and noisy for every PR: dev pushes, release PRs, weekly,
+    # Too slow and noisy for every PR: dev pushes, releases, weekly,
     # manual, or the `ci: full` label.
     if: >-
       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       github.event_name == 'push' ||
-      (github.event_name == 'pull_request' && github.event.action != 'labeled' &&
-       github.base_ref == 'main') ||
       (github.event_name == 'pull_request' &&
        contains(github.event.pull_request.labels.*.name, 'ci: full') &&
        (github.event.action != 'labeled' || github.event.label.name == 'ci: full'))

@@ -20,15 +20,7 @@ Everything here is used by `.github/workflows/release.yml`.
 
 ## Making a release
 
-1. Set the version in the root `Cargo.toml` (`[workspace.package] version`)
-   and regenerate the changelog with `git cliff --tag vX.Y.Z -o CHANGELOG.md`.
-   Merge that to `main`.
-2. Tag `main` with `vX.Y.Z` (or `vX.Y.Z-rc.N` for a test release) and push
-   the tag. The workflow checks that the tag matches the version.
-3. The workflow builds and packages Linux, Windows and macOS, signs every
-   file and creates a **draft** release with notes from the changelog.
-   Check it, then publish it. The app's updater only sees published
-   releases.
+See [docs/releasing.md](../docs/releasing.md).
 
 Outputs: Linux AppImage; Windows `Setup.exe` and portable zip; macOS `.dmg`
 and portable zip (universal, ad-hoc signed, so the first launch needs
