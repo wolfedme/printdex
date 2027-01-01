@@ -2,6 +2,12 @@
 
 All notable changes to Printdex. Versions follow [Semantic Versioning](https://semver.org).
 
+## 0.3.1 (2027-01-01)
+
+### Fixes
+
+- **core:** Slicer preset edits right after a capture are no longer missed
+
 ## 0.3.0 (2026-12-22)
 
 ### Features

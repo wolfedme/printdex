@@ -793,31 +793,43 @@ fn watch_roots(
     watchers
 }
 
+/// The `user/` folders to watch now: every enabled config folder's, where
+/// it exists.
+async fn watch_dirs(engine: &Engine) -> Vec<PathBuf> {
+    if !engine.presets_enabled() {
+        return Vec::new();
+    }
+    engine
+        .db
+        .preset_roots()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.path.join("user"))
+        .filter(|d| d.is_dir())
+        .collect()
+}
+
 async fn watch_loop(
     engine: Engine,
     config: PresetWatchConfig,
     cancel: tokio_util::sync::CancellationToken,
 ) {
     loop {
+        // Watch before reading: an edit made during or right after the pass
+        // is then a nudge for the next one, not missed until the timer.
+        let dirs = watch_dirs(&engine).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _watchers = watch_roots(&dirs, &tx);
         if let Err(e) = engine.capture_presets().await {
             tracing::warn!(error = %e, "slicer preset capture failed");
         }
-        let dirs: Vec<PathBuf> = if engine.presets_enabled() {
-            engine
-                .db
-                .preset_roots()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|r| r.enabled)
-                .map(|r| r.path.join("user"))
-                .filter(|d| d.is_dir())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let _watchers = watch_roots(&dirs, &tx);
+        // The pass itself can find a new config folder (always the first
+        // time) or notice one moved: go round again to watch it.
+        if !cancel.is_cancelled() && watch_dirs(&engine).await != dirs {
+            continue;
+        }
         tokio::select! {
             () = cancel.cancelled() => return,
             () = tokio::time::sleep(config.interval) => {}

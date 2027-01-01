@@ -4,28 +4,36 @@ name: outside pull requests
 # Closes pull requests from anyone who isn't the owner, a collaborator or a
 # bot (Dependabot), with a friendly note pointing to issues instead.
 #
-# pull_request_target runs with this repository's token, so this workflow
-# never checks out or runs the pull request's code.
+# Runs on a timer, not on the pull request: a fork's `pull_request` run gets
+# a read-only token, and GitHub blocks `pull_request_target` in public
+# repositories since 2026-12-02 (every run ended in "startup failure").
+# It never checks out or runs a pull request's code.
 
 on:
-  pull_request_target:
-    types: [opened, reopened]
+  schedule:
+    - cron: "23 */6 * * *" # every 6 hours
+  workflow_dispatch:
 
 permissions:
   pull-requests: write
 
 jobs:
   close:
-    if: >-
-      github.event.pull_request.user.type != 'Bot' &&
-      !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Comment and close
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.html_url }}
+          REPO: ${{ github.repository }}
         run: |
-          gh pr comment "$PR" --body "Thanks for your interest in Printdex! The project isn't accepting outside pull requests yet (see CONTRIBUTING.md), so this one is closed automatically. Bug reports and ideas are very welcome as issues."
-          gh pr close "$PR"
+          set -euo pipefail
+          prs=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '
+            .[]
+            | select(.user.type != "Bot")
+            | select(.author_association | IN("OWNER", "MEMBER", "COLLABORATOR") | not)
+            | .html_url')
+          for pr in $prs; do
+            gh pr comment "$pr" --body "Thanks for your interest in Printdex! The project isn't accepting outside pull requests yet (see CONTRIBUTING.md), so this one is closed automatically. Bug reports and ideas are very welcome as issues."
+            gh pr close "$pr"
+          done
