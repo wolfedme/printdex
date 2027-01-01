@@ -111,7 +111,9 @@ zstd-safe = { opt-level = 3 }
 rustic_core = { opt-level = 3 }
 binrw = { opt-level = 3 }
 
-# iced's software renderer with one fix (merged damage regions); see
-# vendor/README.md. Remove once iced ships the fix.
+# iced's two renderers with one fix each (software: merged damage regions;
+# GPU: surface format with full alpha); see vendor/README.md. Remove once iced
+# ships the fixes.
 [patch.crates-io]
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
+iced_wgpu = { path = "vendor/iced_wgpu" }
