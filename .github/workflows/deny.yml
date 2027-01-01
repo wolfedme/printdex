@@ -3,26 +3,31 @@ name: cargo-deny
 # Advisories, licences, bans and sources. About a minute on one Linux
 # runner.
 # - PR into dev: only when dependencies or the policy change.
-# - Push to dev (every merge) and every PR into main (release and hotfix
-#   PRs): always, so an advisory published since the last dependency change
-#   shows up at the merge that would ship it, not first on the release PR
-#   (#253).
+# - Push to dev (every merge) and every release (release.yml calls this):
+#   always, so an advisory published since the last dependency change shows
+#   up at the merge that would ship it, not first in the release (#253).
 # - Daily on the default branch (dev), for advisories published in between.
 
 on:
-  # Every PR; one into dev skips the check unless it changes dependencies
-  # or the policy (see the first step). A path filter here would apply to
-  # PRs into main too.
+  # Skips the check unless the PR changes dependencies or the policy (see
+  # the first step).
   pull_request:
-    branches: [dev, main]
+    branches: [dev]
   push:
     branches: [dev]
   schedule:
     - cron: "41 4 * * *" # daily 04:41 UTC
   workflow_dispatch:
+  # release.yml runs this as part of a release. Its own concurrency group
+  # keeps a push to dev from queueing or cancelling it.
+  workflow_call:
+    inputs:
+      group:
+        type: string
+        required: true
 
 concurrency:
-  group: deny-${{ github.event.pull_request.number || github.ref }}
+  group: deny-${{ inputs.group || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -41,7 +46,7 @@ jobs:
       - name: Dependencies or policy changed?
         id: scope
         run: |
-          if [[ "$GITHUB_EVENT_NAME" != pull_request || "$GITHUB_BASE_REF" != dev ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           elif git diff --name-only HEAD^1 HEAD |
             grep -qE '(^|/)Cargo\.toml$|^Cargo\.lock$|^deny\.toml$|^\.github/workflows/deny\.yml$'; then

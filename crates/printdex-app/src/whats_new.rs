@@ -15,7 +15,7 @@ use crate::app::{App, Message, launch};
 const CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
 
 /// Every release's notes, newest first.
-pub const ALL_NOTES_URL: &str = "https://github.com/wolfedme/printdex/blob/main/CHANGELOG.md";
+pub const ALL_NOTES_URL: &str = "https://github.com/wolfedme/printdex/blob/HEAD/CHANGELOG.md";
 
 /// A release version, `major.minor.patch` (pre-release and build suffixes
 /// are ignored).

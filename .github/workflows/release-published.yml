@@ -1,0 +1,61 @@
+name: release published
+
+# Runs when a draft made by release.yml is published (#322). GitHub has just
+# tagged the release commit; this brings that commit (version bump,
+# CHANGELOG.md, and the fix itself for a hotfix) into dev through a pull
+# request it merges itself, because dev only takes pull requests. The next
+# release counts its commits from there.
+#
+# If it can't merge (a conflict), the run fails and the pull request stays
+# open to be finished by hand.
+
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: release-published
+  cancel-in-progress: false
+
+permissions:
+  contents: write # merge into dev
+  pull-requests: write # open the pull request
+  actions: write # start ci.yml on dev (merges by this token start nothing)
+
+jobs:
+  dev:
+    name: bring the release into dev
+    # Releases up to 0.3.1 were made another way and target a plain branch.
+    if: startsWith(github.event.release.target_commitish, 'release/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.event.release.target_commitish }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Open and merge the pull request
+        run: |
+          ahead=$(gh api "repos/$GH_REPO/compare/dev...$TAG" --jq .ahead_by)
+          if [[ "$ahead" == 0 ]]; then
+            echo "dev already has $TAG." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          pr=$(gh pr list --base dev --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [[ -z "$pr" ]]; then
+            url=$(gh pr create --base dev --head "$BRANCH" --title "Bring $TAG into dev" \
+              --body "Brings the $TAG release commit (version, CHANGELOG.md) into dev. Merged automatically; if it is still open, it has a conflict: resolve it and merge with **Create a merge commit**.")
+            pr="${url##*/}"
+          fi
+          # GitHub needs a moment to work out whether a new PR can merge.
+          for wait in 5 10 20 40; do
+            sleep "$wait"
+            if gh pr merge "$pr" --merge; then
+              echo "Merged #$pr: dev has $TAG." >> "$GITHUB_STEP_SUMMARY"
+              gh workflow run ci.yml --ref dev
+              exit 0
+            fi
+          done
+          echo "::error::Could not merge #$pr into dev. Resolve it and merge it with 'Create a merge commit' before the next release."
+          exit 1

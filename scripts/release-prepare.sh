@@ -1,18 +1,12 @@
 #!/usr/bin/env bash
-# Prepares a release on the checked-out branch (release-prepare.yml runs it
-# on dev or a hotfix/* branch): works out the next version from the
-# conventional commits since the last tag with git-cliff, bumps the
-# workspace version, rewrites CHANGELOG.md and commits
-# "chore(release): vX.Y.Z". Tagging happens after the release PR merges into
-# main (release-tag.yml). Pushing is left to the caller. Needs git-cliff.
+# Prepares a release on the checked-out commit (release.yml runs it): works
+# out the next version from the conventional commits since the last tag with
+# git-cliff, bumps the workspace version, rewrites CHANGELOG.md and commits
+# "chore(release): vX.Y.Z". Pushing and tagging are left to the caller.
+# Needs git-cliff.
 #
-# Writes `version=X.Y.Z` to $GITHUB_OUTPUT (empty when there is nothing to
-# release). Safe to run twice: an already-prepared version or no releasable
-# commits is a no-op.
+# Prints `version=X.Y.Z`, or `version=` when there is nothing to release.
 set -euo pipefail
-
-out="${GITHUB_OUTPUT:-/dev/null}"
-say() { echo "$*"; if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then echo "$*" >> "$GITHUB_STEP_SUMMARY"; fi; }
 
 current=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)
@@ -20,13 +14,8 @@ next=$(git cliff --bumped-version 2>/dev/null)
 version="${next#v}"
 
 if [[ -n "$last" && "$next" == "$last" ]]; then
-  say "No feat/fix/perf/build commits since $last: nothing to release."
-  echo "version=" >> "$out"
-  exit 0
-fi
-if [[ "$(git log -1 --format=%s)" == "chore(release): $next" ]]; then
-  say "$next is already prepared on this branch."
-  echo "version=$version" >> "$out"
+  echo "No feat/fix/perf/build commits since $last: nothing to release."
+  echo "version="
   exit 0
 fi
 
@@ -43,6 +32,9 @@ fi
 git cliff --tag "$next" -o CHANGELOG.md
 
 git add Cargo.toml Cargo.lock CHANGELOG.md
-git commit -q -m "chore(release): $next"
-say "Prepared $next (previous: ${last:-none})."
-echo "version=$version" >> "$out"
+# [skip ci]: release.yml has run every check on this commit, so the pull
+# request that brings it into dev doesn't need to (and would wait for a
+# manual "Approve and run").
+git commit -q -m "chore(release): $next" -m "[skip ci]"
+echo "Prepared $next (previous: ${last:-none})."
+echo "version=$version"
