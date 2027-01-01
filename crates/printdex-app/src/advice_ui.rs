@@ -373,7 +373,9 @@ pub fn explain_shown(cfg: &AiConfig) -> bool {
 pub fn model_label(cfg: &AiConfig) -> String {
     match cfg {
         AiConfig::Off => String::new(),
-        AiConfig::Local { model, .. } | AiConfig::Claude { model } => model.clone(),
+        AiConfig::Local { model, .. }
+        | AiConfig::Claude { model }
+        | AiConfig::Online { model, .. } => model.clone(),
     }
 }
 

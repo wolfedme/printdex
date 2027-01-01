@@ -3,7 +3,7 @@
 
 use iced::widget::{Space, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
-use printdex_core::advice::{AdviceError, AiConfig, Moment};
+use printdex_core::advice::{AdviceError, AiConfig, Moment, Service};
 use printdex_core::{ModelData, ModelId};
 
 use super::backup::input;
@@ -11,7 +11,7 @@ use super::focus::{button, toggler};
 use super::settings::{heading, setting, small_button};
 use super::widgets::{self, segmented};
 use crate::advice_ui::{AdviceState, SuggestView, model_label, suggest_view};
-use crate::ai_ui::{Ax, Kind};
+use crate::ai_ui::{AiUi, Ax, Kind, Place};
 use crate::app::{App, Message};
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
@@ -33,6 +33,7 @@ pub fn error_text(e: &AdviceError) -> String {
         AdviceError::ModelNotFound(m) => {
             t_args("ai-error-model", &[("model", Arg::str(m.clone()))])
         }
+        AdviceError::NeedsPlan(s) => t_args("ai-error-plan", &[("service", Arg::str(s.clone()))]),
         AdviceError::RateLimited => t("ai-error-rate"),
         AdviceError::Refused => t("ai-error-refused"),
         AdviceError::BadAnswer => t("ai-error-bad-answer"),
@@ -42,6 +43,182 @@ pub fn error_text(e: &AdviceError) -> String {
     }
 }
 
+/// A caption in quiet ink.
+fn caption<'a>(p: Palette, s: String) -> Element<'a, Message> {
+    text(s).size(theme::SIZE_CAPTION).color(p.n.ink_2).into()
+}
+
+/// A row to pick in a list: its name and, under it, what to know.
+fn pick<'a>(
+    p: Palette,
+    name: String,
+    about: Option<String>,
+    picked: bool,
+    msg: Ax,
+) -> Element<'a, Message> {
+    let mut c = column![text(name).size(theme::SIZE_BODY)];
+    if let Some(about) = about {
+        c = c.push(caption(p, about));
+    }
+    button(c)
+        .width(Length::Fill)
+        .padding([6.0, theme::S4])
+        .style(move |_, status| p.rail_item_wash(if picked { 1.0 } else { 0.0 }, status))
+        .on_press(ax(msg))
+        .into()
+}
+
+/// A strong label over `body`.
+fn labelled<'a>(p: Palette, label: String, body: Element<'a, Message>) -> Element<'a, Message> {
+    column![
+        text(label)
+            .size(theme::SIZE_BODY)
+            .font(theme::FONT_STRONG)
+            .color(p.n.ink),
+        body
+    ]
+    .spacing(theme::S2)
+    .into()
+}
+
+/// The models to pick from, or why there are none.
+fn model_list<'a>(
+    p: Palette,
+    ai: &'a AiUi,
+    model: &str,
+    help: Option<String>,
+    none: String,
+    on_pick: fn(String, bool) -> Ax,
+) -> Element<'a, Message> {
+    match &ai.models {
+        None => caption(p, t("ai-models-loading")),
+        Some(Err(e)) => {
+            let mut c = column![
+                text(e.clone())
+                    .size(theme::SIZE_CAPTION)
+                    .color(p.status.fail)
+            ]
+            .spacing(theme::S2);
+            if let Some(help) = help {
+                c = c.push(caption(p, help));
+            }
+            c.push(row![small_button(
+                p,
+                t("ai-models-retry"),
+                ax(Ax::LoadModels)
+            )])
+            .into()
+        }
+        Some(Ok(list)) if list.is_empty() => caption(p, none),
+        Some(Ok(list)) => {
+            let mut c = column![].spacing(theme::S1);
+            for (name, vision) in list {
+                let label = if *vision {
+                    t_args("ai-model-vision", &[("model", Arg::str(name.clone()))])
+                } else {
+                    name.clone()
+                };
+                c = c.push(pick(
+                    p,
+                    label,
+                    None,
+                    name == model,
+                    on_pick(name.clone(), *vision),
+                ));
+            }
+            // OpenRouter has dozens.
+            if list.len() > LONG_LIST {
+                scrollable(c).height(LIST_HEIGHT).into()
+            } else {
+                c.into()
+            }
+        }
+    }
+}
+
+/// Where Claude API keys are made.
+const CLAUDE_KEYS: &str = "https://platform.claude.com/settings/keys";
+
+/// Model lists longer than this scroll on their own.
+const LONG_LIST: usize = 8;
+const LIST_HEIGHT: f32 = 240.0;
+
+/// The online services, each with what it costs and does with the data.
+fn services<'a>(p: Palette, kind: Kind) -> Element<'a, Message> {
+    let mut c = column![].spacing(theme::S1);
+    let online = Service::ALL.map(Kind::Online);
+    // Claude before "Other".
+    let (named, other) = online.split_at(online.len() - 1);
+    for k in named.iter().chain(&[Kind::Claude]).chain(other) {
+        let about = match k {
+            Kind::Online(Service::Groq) => "ai-about-groq",
+            Kind::Online(Service::OpenRouter) => "ai-about-openrouter",
+            Kind::Online(Service::Gemini) => "ai-about-gemini",
+            Kind::Online(Service::Mistral) => "ai-about-mistral",
+            Kind::Online(Service::Other) => "ai-about-other",
+            Kind::Claude => "ai-about-claude",
+            Kind::Off | Kind::Local => continue,
+        };
+        let name = match k {
+            Kind::Online(s) => s.name().map_or_else(|| t("ai-other"), str::to_owned),
+            _ => t("ai-claude"),
+        };
+        c = c.push(pick(p, name, Some(t(about)), *k == kind, Ax::Provider(*k)));
+    }
+    labelled(p, t("ai-service"), c.into())
+}
+
+/// The key for the picked service: typed in, or saved.
+fn key_row<'a>(
+    p: Palette,
+    ai: &'a AiUi,
+    label: String,
+    hint: &str,
+    page: Option<&'static str>,
+) -> Element<'a, Message> {
+    let key: Element<'_, Message> = if ai.has_key {
+        row![
+            text(t("ai-key-saved"))
+                .size(theme::SIZE_BODY)
+                .color(p.n.ink_2)
+                .width(Length::Fill),
+            small_button(p, t("ai-key-forget"), ax(Ax::ForgetKey)),
+        ]
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        let mut r = row![
+            container(input(
+                p,
+                label,
+                hint,
+                &ai.key_draft,
+                |k| ax(Ax::Key(k)),
+                true
+            ))
+            .width(Length::Fill),
+            small_button(p, t("ai-key-save"), ax(Ax::SaveKey)),
+        ]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center);
+        if let Some(page) = page {
+            r = r.push(small_button(
+                p,
+                t("ai-key-get"),
+                Message::OpenUrl(page.to_owned()),
+            ));
+        }
+        r.into()
+    };
+    column![key, caption(p, t("ai-key-where"))]
+        .spacing(theme::S3)
+        .into()
+}
+
+fn sends<'a>(p: Palette, service: String) -> Element<'a, Message> {
+    caption(p, t_args("ai-sends", &[("service", Arg::str(service))]))
+}
+
 /// Settings › AI.
 pub fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     let ai = &app.ai;
@@ -49,118 +226,50 @@ pub fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     let provider = segmented(
         p,
         &[
-            (Kind::Off, None, Some(t("ai-off"))),
-            (Kind::Local, None, Some(t("ai-local"))),
-            (Kind::Claude, None, Some(t("ai-claude"))),
+            (Place::Off, None, Some(t("ai-off"))),
+            (Place::Local, None, Some(t("ai-local"))),
+            (Place::Online, None, Some(t("ai-online"))),
         ],
-        kind,
-        |k| ax(Ax::Provider(k)),
+        kind.place(),
+        move |place| ax(Ax::Provider(place.kind(kind))),
     );
     let mut col = column![
         heading(p, t("settings-ai"), t("settings-ai-body")),
         setting(p, t("ai-provider"), t("ai-provider-body"), provider),
     ]
     .spacing(theme::S5);
+    if kind.place() == Place::Online {
+        col = col.push(services(p, kind));
+    }
 
     match &ai.file.config {
         AiConfig::Off => {}
         AiConfig::Local { url, model } => {
-            col = col.push(input(
-                p,
-                t("ai-url"),
-                printdex_core::advice::provider::OLLAMA_URL,
-                url,
-                |u| ax(Ax::Url(u)),
-                false,
-            ));
-            let models: Element<'_, Message> = match &ai.models {
-                None => text(t("ai-models-loading"))
-                    .size(theme::SIZE_CAPTION)
-                    .color(p.n.ink_2)
-                    .into(),
-                Some(Err(e)) => column![
-                    text(e.clone())
-                        .size(theme::SIZE_CAPTION)
-                        .color(p.status.fail),
-                    text(t("ai-local-help"))
-                        .size(theme::SIZE_CAPTION)
-                        .color(p.n.ink_2),
-                    row![small_button(p, t("ai-models-retry"), ax(Ax::LoadModels))],
-                ]
-                .spacing(theme::S2)
-                .into(),
-                Some(Ok(list)) if list.is_empty() => text(t("ai-models-none"))
-                    .size(theme::SIZE_CAPTION)
-                    .color(p.n.ink_2)
-                    .into(),
-                Some(Ok(list)) => {
-                    let mut c = column![].spacing(theme::S1);
-                    for (name, vision) in list {
-                        let picked = name == model;
-                        let label = if *vision {
-                            t_args("ai-model-vision", &[("model", Arg::str(name.clone()))])
-                        } else {
-                            name.clone()
-                        };
-                        c = c.push(
-                            button(text(label).size(theme::SIZE_BODY))
-                                .width(Length::Fill)
-                                .padding([6.0, theme::S4])
-                                .style(move |_, status| {
-                                    p.rail_item_wash(if picked { 1.0 } else { 0.0 }, status)
-                                })
-                                .on_press(ax(Ax::LocalModel(name.clone()))),
-                        );
-                    }
-                    c.into()
-                }
-            };
-            col = col.push(
-                column![
-                    text(t("ai-model"))
-                        .size(theme::SIZE_BODY)
-                        .font(theme::FONT_STRONG)
-                        .color(p.n.ink),
-                    models
-                ]
-                .spacing(theme::S2),
-            );
+            col = col
+                .push(input(
+                    p,
+                    t("ai-url"),
+                    printdex_core::advice::provider::OLLAMA_URL,
+                    url,
+                    |u| ax(Ax::Url(u)),
+                    false,
+                ))
+                .push(labelled(
+                    p,
+                    t("ai-model"),
+                    model_list(
+                        p,
+                        ai,
+                        model,
+                        Some(t("ai-local-help")),
+                        t("ai-models-none"),
+                        |m, _| Ax::LocalModel(m),
+                    ),
+                ));
         }
         AiConfig::Claude { model } => {
-            let key: Element<'_, Message> = if ai.has_key {
-                row![
-                    text(t("ai-key-saved"))
-                        .size(theme::SIZE_BODY)
-                        .color(p.n.ink_2)
-                        .width(Length::Fill),
-                    small_button(p, t("ai-key-forget"), ax(Ax::ForgetKey)),
-                ]
-                .align_y(Alignment::Center)
-                .into()
-            } else {
-                row![
-                    container(input(
-                        p,
-                        t("ai-key"),
-                        "sk-ant-…",
-                        &ai.key_draft,
-                        |k| ax(Ax::Key(k)),
-                        true
-                    ))
-                    .width(Length::Fill),
-                    small_button(p, t("ai-key-save"), ax(Ax::SaveKey)),
-                ]
-                .spacing(theme::S3)
-                .align_y(Alignment::Center)
-                .into()
-            };
             col = col
-                .push(key)
-                .push(
-                    text(t("ai-key-where"))
-                        .size(theme::SIZE_CAPTION)
-                        .color(p.n.ink_2),
-                )
+                .push(key_row(p, ai, t("ai-key"), "sk-ant-…", Some(CLAUDE_KEYS)))
                 .push(input(
                     p,
                     t("ai-model"),
@@ -169,11 +278,66 @@ pub fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     |m| ax(Ax::ClaudeModel(m)),
                     false,
                 ))
-                .push(
-                    text(t("ai-claude-sends"))
-                        .size(theme::SIZE_CAPTION)
-                        .color(p.n.ink_2),
-                );
+                .push(sends(p, "Anthropic".to_owned()));
+        }
+        AiConfig::Online {
+            service: Service::Other,
+            url,
+            model,
+            ..
+        } => {
+            col = col
+                .push(input(
+                    p,
+                    t("ai-other-url"),
+                    "http://localhost:1234/v1",
+                    url,
+                    |u| ax(Ax::Url(u)),
+                    false,
+                ))
+                .push(key_row(p, ai, t("ai-key-optional"), "", None))
+                .push(input(
+                    p,
+                    t("ai-model"),
+                    "",
+                    model,
+                    |m| ax(Ax::OnlineModel(m, false)),
+                    false,
+                ));
+            col = if ai.models.is_some() || ai.listing {
+                col.push(model_list(
+                    p,
+                    ai,
+                    model,
+                    None,
+                    t("ai-models-empty"),
+                    Ax::OnlineModel,
+                ))
+            } else {
+                col.push(row![small_button(
+                    p,
+                    t("ai-models-show"),
+                    ax(Ax::LoadModels)
+                )])
+            };
+            col = col.push(caption(p, t("ai-other-pictures")));
+            if !url.trim().is_empty() {
+                col = col.push(sends(p, url.trim().to_owned()));
+            }
+        }
+        AiConfig::Online { service, model, .. } => {
+            let models = if ai.models.is_some() || ai.listing {
+                model_list(p, ai, model, None, t("ai-models-empty"), Ax::OnlineModel)
+            } else {
+                caption(
+                    p,
+                    t_args("ai-models-need-key", &[("model", Arg::str(model.clone()))]),
+                )
+            };
+            col = col
+                .push(key_row(p, ai, t("ai-key"), "", service.key_page()))
+                .push(labelled(p, t("ai-model"), models))
+                .push(sends(p, service.name().unwrap_or_default().to_owned()));
         }
     }
 

@@ -34,7 +34,7 @@ impl Ollama {
     }
 }
 
-fn client(timeout: Duration) -> reqwest::Client {
+pub(crate) fn client(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(5))
@@ -42,7 +42,7 @@ fn client(timeout: Duration) -> reqwest::Client {
         .unwrap_or_default()
 }
 
-fn transport(url: &str, e: &reqwest::Error) -> AdviceError {
+pub(crate) fn transport(url: &str, e: &reqwest::Error) -> AdviceError {
     if e.is_timeout() {
         AdviceError::TimedOut
     } else if e.is_connect() || e.is_request() {
@@ -172,64 +172,7 @@ pub async fn ollama_models(url: &str) -> Result<Vec<(String, bool)>, AdviceError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    /// A one-request-per-reply HTTP server answering each request with the
-    /// next of `replies` (status, JSON body). Returns its base URL.
-    async fn stub(replies: Vec<(u16, String)>) -> String {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move {
-            for (status, body) in replies {
-                let (mut s, _) = l.accept().await.unwrap();
-                let mut buf = vec![0u8; 1 << 20];
-                let mut got = Vec::new();
-                loop {
-                    let n = s.read(&mut buf).await.unwrap();
-                    got.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&got);
-                    if let Some(h) = text.find("\r\n\r\n") {
-                        let len = text[..h]
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length: ")
-                                    .map(|v| v.trim().parse::<usize>().unwrap())
-                            })
-                            .unwrap_or(0);
-                        if got.len() >= h + 4 + len {
-                            break;
-                        }
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                }
-                let resp = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                s.write_all(resp.as_bytes()).await.unwrap();
-            }
-        });
-        url
-    }
-
-    fn ctx() -> AdviceContext {
-        AdviceContext {
-            moment: "starting_settings",
-            model: "Benchy".into(),
-            parts: vec![],
-            findings: vec![],
-            material: None,
-            printers: vec![],
-            filament: None,
-            recipe: Default::default(),
-            recipe_notes: vec![],
-            attempt: None,
-            history: vec![],
-        }
-    }
+    use crate::advice::test_http::{ctx, stub};
 
     #[tokio::test]
     async fn ollama_returns_message_content() {
