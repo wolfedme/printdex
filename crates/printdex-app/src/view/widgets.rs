@@ -46,11 +46,12 @@ pub fn icon_button<'a>(
     style: fn(&Palette, iced::widget::button::Status) -> iced::widget::button::Style,
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
-    let fg = if on_press.is_some() {
-        p.n.ink_2
+    let idle = if on_press.is_some() {
+        iced::widget::button::Status::Active
     } else {
-        p.n.ink_3
+        iced::widget::button::Status::Disabled
     };
+    let fg = p.button_icon(&style(&p, idle));
     button(
         row![
             icons::icon(icon, theme::ICON, fg),
