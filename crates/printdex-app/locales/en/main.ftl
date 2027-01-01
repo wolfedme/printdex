@@ -1256,6 +1256,7 @@ printers-unadded = “{ $name }” is in your print log { $n ->
 } but isn't added yet.
 printers-empty-title = Keep your printers in shape
 printers-empty-body = Add a printer and Printdex counts its print hours from your print log, then tells you when the nozzle, belts or bed need care.
+printers-hours-title = Print hours
 printers-hours = { $h } h
 printers-hours-approx = ≈ { $h } h
 printers-kg-since = { $kg } kg since added

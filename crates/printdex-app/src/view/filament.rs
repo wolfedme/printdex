@@ -22,7 +22,8 @@ use crate::theme::{self, Palette};
 
 const DISC: f32 = 76.0;
 const SPOOL_WIDTH: f32 = 104.0;
-const CONTENT_MAX: f32 = 1080.0;
+/// Forms stay a readable width on the full-width page.
+const PANEL_MAX: f32 = 760.0;
 const FIELD_NARROW: f32 = 120.0;
 
 fn fx(m: Fx) -> Message {
@@ -103,14 +104,10 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     } else if lone && nothing_shown && ui.low_count() == 0 && ui.used_up_count() == 0 {
         widgets::centered_empty(no_match(p))
     } else {
-        scrollable(
-            container(body)
-                .max_width(CONTENT_MAX + 2.0 * theme::S7)
-                .padding(theme::S7),
-        )
-        .height(Length::Fill)
-        .style(move |_, s| p.scrollbar(s))
-        .into()
+        scrollable(container(body).width(Length::Fill).padding(theme::S7))
+            .height(Length::Fill)
+            .style(move |_, s| p.scrollbar(s))
+            .into()
     };
 
     column![
@@ -855,6 +852,7 @@ fn panel_box<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Elemen
     container(content)
         .padding(theme::S5)
         .width(Length::Fill)
+        .max_width(PANEL_MAX)
         .style(move |_| container::Style {
             border: iced::Border {
                 color: p.n.edge,

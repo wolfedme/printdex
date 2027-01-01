@@ -24,11 +24,40 @@ use crate::printers_ui::{
 };
 use crate::theme::{self, Palette};
 
-const CONTENT_MAX: f32 = 1080.0;
+/// Forms stay a readable width on the full-width page.
+const PANEL_MAX: f32 = 760.0;
+/// One printer's side column: hours, build volume, history.
+const SIDE_WIDTH: f32 = 320.0;
+/// The side column goes under the jobs when they would get narrower.
+const STACK_BELOW: f32 = 620.0;
+/// Jobs at least this wide put what to do in its own column.
+const TABLE_FROM: f32 = 820.0;
+/// Where a job stands: what's left, its bar, when it was last done.
+const STATUS_WIDTH: f32 = 148.0;
 const RAIL_HEIGHT: f32 = 78.0;
 const FIELD_NARROW: f32 = 110.0;
 /// Rail labels closer than this share a lane.
 const LABEL_GAP: f32 = 96.0;
+
+/// How one printer's page is arranged for a window width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Layout {
+    /// The side column sits under the jobs instead of beside them.
+    stacked: bool,
+    /// Each job spreads over columns instead of stacking its text.
+    table: bool,
+}
+
+fn layout(window_width: f32) -> Layout {
+    let content = window_width - theme::SIDEBAR_WIDTH - 1.0 - 2.0 * theme::S7;
+    let beside = content - SIDE_WIDTH - theme::S6;
+    let stacked = beside < STACK_BELOW;
+    let jobs = if stacked { content } else { beside };
+    Layout {
+        stacked,
+        table: jobs >= TABLE_FROM,
+    }
+}
 
 fn px(m: Px) -> Message {
     Message::Printers(m)
@@ -50,7 +79,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     }
     let open = ui.open.and_then(|id| ui.printer(id));
     match open {
-        Some(pv) => body = body.push(detail(ui, &app.motion, p, pv)),
+        Some(pv) => body = body.push(detail(ui, &app.motion, p, pv, layout(app.window.width))),
         None => {
             for u in &ui.page.unadded {
                 body = body.push(unadded_band(p, u));
@@ -79,14 +108,10 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     let content: Element<'_, Message> = if lone {
         widgets::centered_empty(empty(p))
     } else {
-        scrollable(
-            container(body)
-                .max_width(CONTENT_MAX + 2.0 * theme::S7)
-                .padding(theme::S7),
-        )
-        .height(Length::Fill)
-        .style(move |_, s| p.scrollbar(s))
-        .into()
+        scrollable(container(body).width(Length::Fill).padding(theme::S7))
+            .height(Length::Fill)
+            .style(move |_, s| p.scrollbar(s))
+            .into()
     };
     column![
         toolbar(ui, p),
@@ -115,6 +140,9 @@ fn toolbar<'a>(ui: &'a PrintersUi, p: Palette) -> Element<'a, Message> {
             .style(move |_, s| p.button_ghost(s))
             .on_press(px(Px::Open(None))),
         );
+    }
+    if let Some(pv) = ui.open.and_then(|id| ui.printer(id)) {
+        return widgets::page_bar(printer_bar(r, p, pv), p);
     }
     r = r.push(
         text(t("printers-title"))
@@ -152,6 +180,77 @@ fn toolbar<'a>(ui: &'a PrintersUi, p: Palette) -> Element<'a, Message> {
         );
     }
     super::widgets::page_bar(r, p)
+}
+
+/// The bar over one printer: its name, its model and what can be done
+/// with the printer itself.
+fn printer_bar<'a>(
+    bar: iced::widget::Row<'a, Message>,
+    p: Palette,
+    pv: &'a PrinterView,
+) -> iced::widget::Row<'a, Message> {
+    let id = pv.printer.id;
+    let model = pv.printer.model.as_deref().and_then(presets::get);
+    let mut name = row![
+        text(pv.printer.name.clone())
+            .size(theme::SIZE_TITLE)
+            .font(theme::FONT_BOLD)
+            .color(p.n.ink)
+            .wrapping(text::Wrapping::None)
+    ]
+    .spacing(theme::S4)
+    .align_y(Alignment::Center);
+    let model_name = model.map_or_else(|| t("printers-no-model"), |m| m.name.clone());
+    // A printer named after its model doesn't need it said twice.
+    if model_name.to_lowercase() != pv.printer.name.trim().to_lowercase() {
+        name = name.push(
+            text(model_name)
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3)
+                .wrapping(text::Wrapping::None),
+        );
+    }
+    let mut actions = row![
+        button(
+            row![
+                icons::icon(Icon::Wrench, theme::ICON_DENSE, p.n.ink),
+                text(t("printers-new-job")).size(theme::SIZE_BODY),
+            ]
+            .spacing(theme::S3)
+            .align_y(Alignment::Center),
+        )
+        .height(theme::CONTROL_HEIGHT)
+        .padding([7.0, theme::S5])
+        .style(move |_, s| p.button_secondary(s))
+        .on_press(px(Px::NewJob(id))),
+        Space::new().width(theme::S3),
+        ghost_icon(p, Icon::Rename, t("printers-rename"), px(Px::Rename(id))),
+    ]
+    .spacing(theme::S1)
+    .align_y(Alignment::Center);
+    if model.is_some() {
+        actions = actions.push(ghost_icon(
+            p,
+            Icon::Undo,
+            t("printers-reset"),
+            px(Px::Ask(Confirm::Reset(id))),
+        ));
+    }
+    actions = actions
+        .push(ghost_icon(
+            p,
+            Icon::Backup,
+            t("printers-archive"),
+            px(Px::Archive(id, true)),
+        ))
+        .push(ghost_icon(
+            p,
+            Icon::Remove,
+            t("printers-delete"),
+            px(Px::Ask(Confirm::DeletePrinter(id))),
+        ));
+    bar.push(container(name).width(Length::Fill).clip(true))
+        .push(actions)
 }
 
 /// "“Ender” printed 3 times but isn't added yet."
@@ -215,7 +314,7 @@ fn empty<'a>(p: Palette) -> Element<'a, Message> {
 }
 
 /// "≈ 412 h" and "3.1 kg · 6 prints estimated".
-fn odometer<'a>(p: Palette, pv: &PrinterView) -> Element<'a, Message> {
+fn hours_text(pv: &PrinterView) -> (String, String) {
     let hours = pv.total.minutes / 60;
     let approx = pv.total.estimated > 0;
     let big = if approx {
@@ -247,14 +346,18 @@ fn odometer<'a>(p: Palette, pv: &PrinterView) -> Element<'a, Message> {
             &[("date", Arg::str(widgets::date(r.at)))],
         ));
     }
+    (big, facts.join(" · "))
+}
+
+/// A printer's hours and where they come from, on one line.
+fn odometer<'a>(p: Palette, pv: &PrinterView) -> Element<'a, Message> {
+    let (big, facts) = hours_text(pv);
     row![
         text(big)
             .size(theme::SIZE_DISPLAY)
             .font(theme::FONT_DATA)
             .color(p.n.ink),
-        text(facts.join(" · "))
-            .size(theme::SIZE_CAPTION)
-            .color(p.n.ink_3),
+        text(facts).size(theme::SIZE_CAPTION).color(p.n.ink_3),
     ]
     .spacing(theme::S4)
     .align_y(Alignment::Center)
@@ -541,10 +644,11 @@ fn rail<'a>(p: Palette, pv: &PrinterView) -> Element<'a, Message> {
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{RAIL_HEIGHT}" viewBox="0 0 {w} {RAIL_HEIGHT}">"#
         );
         svg_s += &format!(
-            r#"<rect x="8" y="{}" width="{}" height="3" rx="1.5" fill="{}"/>"#,
+            r#"<rect x="8" y="{}" width="{}" height="3" rx="1.5" fill="{}" fill-opacity="{}"/>"#,
             line_y - 1.5,
             w - 16.0,
-            hex(p.n.rule)
+            hex(p.n.rule),
+            p.n.rule.a
         );
         // Overdue stretch behind now.
         let overdue = marks
@@ -659,65 +763,41 @@ fn rail<'a>(p: Palette, pv: &PrinterView) -> Element<'a, Message> {
     .into()
 }
 
-/// One printer in full: every job, its history and its settings.
+/// One printer in full: its jobs, and beside them (under them in a narrow
+/// window) its hours, build volume and history.
 fn detail<'a>(
     ui: &'a PrintersUi,
     m: &Motion,
     p: Palette,
     pv: &'a PrinterView,
+    l: Layout,
 ) -> Element<'a, Message> {
-    let id = pv.printer.id;
-    let model = pv.printer.model.as_deref().and_then(presets::get);
-    let mut actions = row![
-        ghost_icon(p, Icon::Clock, t("printers-counter"), px(Px::Counter(id))),
-        ghost_icon(p, Icon::Wrench, t("printers-new-job"), px(Px::NewJob(id))),
-        ghost_icon(p, Icon::Rename, t("printers-rename"), px(Px::Rename(id))),
-    ]
-    .spacing(theme::S1)
-    .align_y(Alignment::Center);
-    if model.is_some() {
-        actions = actions.push(ghost_icon(
-            p,
-            Icon::Undo,
-            t("printers-reset"),
-            px(Px::Ask(Confirm::Reset(id))),
-        ));
-    }
-    actions = actions
-        .push(ghost_icon(
-            p,
-            Icon::Backup,
-            t("printers-archive"),
-            px(Px::Archive(id, true)),
-        ))
-        .push(ghost_icon(
-            p,
-            Icon::Remove,
-            t("printers-delete"),
-            px(Px::Ask(Confirm::DeletePrinter(id))),
-        ));
-    let head = row![
-        column![
-            text(pv.printer.name.clone())
-                .size(theme::SIZE_DISPLAY)
-                .font(theme::FONT_BOLD)
-                .color(p.n.ink),
-            text(
-                model
-                    .map(|m| m.name.clone())
-                    .unwrap_or_else(|| t("printers-no-model"))
-            )
-            .size(theme::SIZE_CAPTION)
-            .color(p.n.ink_3),
+    let jobs = pane(p, jobs(m, p, pv, l.table));
+    let facts = facts(ui, p, pv, l.stacked);
+    let history = pane(p, history(ui, p));
+    if l.stacked {
+        column![facts, jobs, history].spacing(theme::S6).into()
+    } else {
+        row![
+            jobs,
+            column![facts, history].spacing(theme::S6).width(SIDE_WIDTH)
         ]
-        .spacing(theme::S1),
-        Space::new().width(Length::Fill),
-        odometer(p, pv),
-        actions,
-    ]
-    .spacing(theme::S5)
-    .align_y(Alignment::Center);
-    let mut col = column![head].spacing(theme::S6);
+        .spacing(theme::S6)
+        .into()
+    }
+}
+
+/// A heading inside one of the detail's panes.
+fn heading<'a>(p: Palette, s: String) -> iced::widget::Text<'a> {
+    text(s)
+        .size(theme::SIZE_BODY)
+        .font(theme::FONT_STRONG)
+        .color(p.n.ink)
+}
+
+/// Every job, grouped by where it stands, the most pressing first.
+fn jobs<'a>(m: &Motion, p: Palette, pv: &'a PrinterView, table: bool) -> Element<'a, Message> {
+    let mut col = column![].spacing(theme::S8);
     if pv.preset_updated {
         col = col.push(
             text(t("printers-preset-updated"))
@@ -725,7 +805,6 @@ fn detail<'a>(
                 .color(p.t.accent_ink),
         );
     }
-    col = col.push(volume_row(ui, p, pv, model));
     if pv
         .jobs
         .iter()
@@ -738,15 +817,31 @@ fn detail<'a>(
         if jobs.is_empty() {
             continue;
         }
+        let dot = state_color(p, state);
         let mut group = column![
-            text(state_text(state))
-                .size(theme::SIZE_GROUP)
-                .font(theme::FONT_STRONG)
-                .color(p.n.ink_3)
-        ]
-        .spacing(theme::S3);
+            row![
+                container(Space::new().width(8).height(8)).style(move |_| container::Style {
+                    background: Some(dot.into()),
+                    border: iced::Border {
+                        radius: theme::RADIUS_CHIP.into(),
+                        ..iced::Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+                heading(p, state_text(state)),
+                text(jobs.len().to_string())
+                    .size(theme::SIZE_CAPTION)
+                    .font(theme::FONT_DATA)
+                    .color(p.n.ink_3),
+            ]
+            .spacing(theme::S4)
+            .align_y(Alignment::Center),
+            Space::new().height(theme::S4),
+        ];
         for jv in jobs {
-            group = group.push(job_card(m, p, jv));
+            group = group
+                .push(widgets::hairline(p))
+                .push(job_row(m, p, jv, table));
         }
         col = col.push(group);
     }
@@ -757,13 +852,59 @@ fn detail<'a>(
                 .color(p.n.ink_2),
         );
     }
-    col = col.push(history(ui, p));
-    pane(p, col)
+    col.into()
 }
 
-/// The Build volume row: X × Y × Z in mm. Edits stay local until Enter or
+/// The printer's hours and build volume: one over the other in the side
+/// column, next to each other when it is under the jobs.
+fn facts<'a>(
+    ui: &'a PrintersUi,
+    p: Palette,
+    pv: &'a PrinterView,
+    wide: bool,
+) -> Element<'a, Message> {
+    let (big, from) = hours_text(pv);
+    let mut hours = column![
+        row![
+            heading(p, t("printers-hours-title")).width(Length::Fill),
+            button(
+                row![
+                    icons::icon(Icon::Clock, theme::ICON_DENSE, p.n.ink_2),
+                    text(t("printers-counter")).size(theme::SIZE_CAPTION),
+                ]
+                .spacing(theme::S2)
+                .align_y(Alignment::Center),
+            )
+            .padding([3.0, theme::S4])
+            .style(move |_, s| p.button_ghost(s))
+            .on_press(px(Px::Counter(pv.printer.id))),
+        ]
+        .align_y(Alignment::Center),
+        text(big)
+            .size(theme::SIZE_DISPLAY)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink),
+    ]
+    .spacing(theme::S2)
+    .width(Length::Fill);
+    if !from.is_empty() {
+        hours = hours.push(text(from).size(theme::SIZE_CAPTION).color(p.n.ink_3));
+    }
+    let model = pv.printer.model.as_deref().and_then(presets::get);
+    let volume = volume(ui, p, pv, model);
+    if wide {
+        pane(p, row![hours, volume].spacing(theme::S9))
+    } else {
+        pane(
+            p,
+            column![hours, widgets::hairline(p), volume].spacing(theme::S6),
+        )
+    }
+}
+
+/// The build volume: X × Y × Z in mm. Edits stay local until Enter or
 /// leaving the printer; wrong values are drawn in the error style.
-fn volume_row<'a>(
+fn volume<'a>(
     ui: &'a PrintersUi,
     p: Palette,
     pv: &'a PrinterView,
@@ -781,14 +922,17 @@ fn volume_row<'a>(
         "printers-volume-y",
         "printers-volume-z",
     ];
-    let mut r = row![
-        text(t("printers-volume"))
-            .size(theme::SIZE_BODY)
-            .font(theme::FONT_MEDIUM)
-            .color(p.n.ink)
-    ]
-    .spacing(theme::S3)
-    .align_y(Alignment::Center);
+    let mut head = row![heading(p, t("printers-volume")).width(Length::Fill)]
+        .height(theme::CONTROL_SMALL)
+        .align_y(Alignment::Center);
+    if from_preset {
+        head = head.push(
+            text(t("printers-volume-from-preset"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3),
+        );
+    }
+    let mut r = row![].spacing(theme::S3).align_y(Alignment::Center);
     for (i, ((key, value), bad)) in axes.into_iter().zip(&vals).zip(invalid).enumerate() {
         if i > 0 {
             r = r.push(text("×").size(theme::SIZE_BODY).color(p.n.ink_3));
@@ -800,7 +944,7 @@ fn volume_row<'a>(
                 .size(theme::SIZE_BODY)
                 .font(theme::FONT_DATA)
                 .padding([6.0, theme::S4])
-                .width(72)
+                .width(Length::Fill)
                 .style(move |_, status| {
                     let mut s = p.search_field(status);
                     if bad {
@@ -816,53 +960,36 @@ fn volume_row<'a>(
             .size(theme::SIZE_CAPTION)
             .color(p.n.ink_3),
     );
-    if from_preset {
-        r = r.push(
-            text(t("printers-volume-from-preset"))
-                .size(theme::SIZE_CAPTION)
-                .color(p.n.ink_3),
-        );
-    }
-    r.into()
+    column![head, r]
+        .spacing(theme::S2)
+        .width(Length::Fill)
+        .into()
 }
 
-/// A job in the detail: what to do, how often, where it stands.
-fn job_card<'a>(m: &Motion, p: Palette, jv: &'a JobView) -> Element<'a, Message> {
+/// A job in the detail: its name and interval, what to do, where it
+/// stands, and Done. `table` gives what to do its own column.
+fn job_row<'a>(m: &Motion, p: Palette, jv: &'a JobView, table: bool) -> Element<'a, Message> {
     let j = &jv.job;
-    let mut info = column![
-        row![
-            text(j.title.clone())
-                .size(theme::SIZE_BODY)
-                .font(theme::FONT_MEDIUM)
-                .color(p.n.ink),
-            text(every_text(j))
-                .size(theme::SIZE_CAPTION)
-                .color(p.n.ink_3),
-        ]
-        .spacing(theme::S4)
-        .align_y(Alignment::Center)
-    ]
-    .spacing(theme::S1)
-    .width(Length::Fill);
+    let name = text(j.title.clone())
+        .size(theme::SIZE_BODY)
+        .font(theme::FONT_MEDIUM)
+        .color(p.n.ink);
+    // The group's heading already says "When needed".
+    let every = j.scheduled().then(|| {
+        text(every_text(j))
+            .size(theme::SIZE_CAPTION)
+            .color(p.n.ink_3)
+    });
+    let mut how = column![].spacing(theme::S1);
     if !j.how_to.is_empty() {
-        info = info.push(
+        how = how.push(
             text(j.how_to.clone())
                 .size(theme::SIZE_CAPTION)
                 .color(p.n.ink_2),
         );
     }
-    let last = match jv.last_done {
-        Some(at) => t_args(
-            "printers-last-done",
-            &[("date", Arg::str(widgets::date(at)))],
-        ),
-        None => t("printers-never-done"),
-    };
-    let mut meta_row = row![text(last).size(theme::SIZE_CAPTION).color(p.n.ink_3)]
-        .spacing(theme::S4)
-        .align_y(Alignment::Center);
     if let Some(url) = j.source_url.clone() {
-        meta_row = meta_row.push(
+        how = how.push(
             button(
                 row![
                     text(t("printers-guide"))
@@ -878,60 +1005,84 @@ fn job_card<'a>(m: &Motion, p: Palette, jv: &'a JobView) -> Element<'a, Message>
             .on_press(Message::OpenUrl(url)),
         );
     }
-    info = info.push(meta_row);
-    let mut r = row![info].spacing(theme::S5).align_y(Alignment::Center);
+    let info: Element<'a, Message> = if table {
+        row![
+            column![name]
+                .push(every)
+                .spacing(theme::S1)
+                .width(Length::FillPortion(2)),
+            how.width(Length::FillPortion(3)),
+        ]
+        .spacing(theme::S8)
+        .width(Length::Fill)
+        .into()
+    } else {
+        column![
+            row![name]
+                .push(every)
+                .spacing(theme::S4)
+                .align_y(Alignment::Center),
+            how,
+        ]
+        .spacing(theme::S1)
+        .width(Length::Fill)
+        .into()
+    };
+    let last = match jv.last_done {
+        Some(at) => t_args(
+            "printers-last-done",
+            &[("date", Arg::str(widgets::date(at)))],
+        ),
+        None => t("printers-never-done"),
+    };
+    let mut status = column![].spacing(theme::S2).width(STATUS_WIDTH);
     if j.scheduled() {
-        r = r
+        status = status
             .push(
                 text(left_text(jv.status.left))
                     .size(theme::SIZE_CAPTION)
                     .font(theme::FONT_DATA)
-                    .color(p.n.ink_2),
+                    .color(p.n.ink),
             )
-            .push(bar(m, p, jv, 90.0));
+            .push(bar(m, p, jv, STATUS_WIDTH));
     }
-    r = r
-        .push(done_button(p, jv))
-        .push(ghost_icon(
+    status = status.push(text(last).size(theme::SIZE_CAPTION).color(p.n.ink_3));
+    let actions = row![
+        done_button(p, jv),
+        Space::new().width(theme::S2),
+        ghost_icon(
             p,
             Icon::Clock,
             t("printers-done-earlier"),
             px(Px::DoneEarlier(j.id)),
-        ))
-        .push(ghost_icon(
+        ),
+        ghost_icon(
             p,
             Icon::Rename,
             t("printers-edit-job"),
             px(Px::EditJob(j.id)),
-        ))
-        .push(ghost_icon(
+        ),
+        ghost_icon(
             p,
             Icon::Remove,
             t("printers-remove-job"),
             px(Px::Ask(Confirm::RemoveJob(j.id))),
-        ));
-    container(r)
-        .padding([theme::S4, theme::S5])
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(p.t.tray.into()),
-            border: iced::Border {
-                radius: theme::RADIUS_CONTROL.into(),
-                ..iced::Border::default()
-            },
-            ..container::Style::default()
-        })
-        .into()
+        ),
+    ]
+    .spacing(theme::S1)
+    .align_y(Alignment::Center);
+    container(
+        row![info, status, actions]
+            .spacing(theme::S8)
+            .align_y(Alignment::Center),
+    )
+    .padding([theme::S5, 0.0])
+    .width(Length::Fill)
+    .into()
 }
 
 fn history<'a>(ui: &'a PrintersUi, p: Palette) -> Element<'a, Message> {
-    let mut col = column![
-        text(t("printers-history"))
-            .size(theme::SIZE_GROUP)
-            .font(theme::FONT_STRONG)
-            .color(p.n.ink_3)
-    ]
-    .spacing(theme::S2);
+    let mut col = column![heading(p, t("printers-history"))].spacing(theme::S4);
     if ui.history.is_empty() {
         col = col.push(
             text(t("printers-history-empty"))
@@ -965,15 +1116,15 @@ fn history<'a>(ui: &'a PrintersUi, p: Palette) -> Element<'a, Message> {
         };
         col = col.push(
             row![
-                text(widgets::date(e.at()))
-                    .size(theme::SIZE_CAPTION)
-                    .font(theme::FONT_DATA)
-                    .color(p.n.ink_3)
-                    .width(110),
-                text(what)
-                    .size(theme::SIZE_CAPTION)
-                    .color(p.n.ink_2)
-                    .width(Length::Fill),
+                column![
+                    text(what).size(theme::SIZE_CAPTION).color(p.n.ink),
+                    text(widgets::date(e.at()))
+                        .size(theme::SIZE_DATA)
+                        .font(theme::FONT_DATA)
+                        .color(p.n.ink_3),
+                ]
+                .spacing(theme::S1)
+                .width(Length::Fill),
                 ghost_icon(p, Icon::Remove, t("printers-history-remove"), remove),
             ]
             .spacing(theme::S4)
@@ -1015,6 +1166,7 @@ fn panel_box<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Elemen
     container(content)
         .padding(theme::S5)
         .width(Length::Fill)
+        .max_width(PANEL_MAX)
         .style(move |_| container::Style {
             border: iced::Border {
                 color: p.n.edge,
@@ -1546,4 +1698,22 @@ fn confirm_panel<'a>(ui: &'a PrintersUi, p: Palette, c: Confirm) -> Option<Eleme
         .spacing(theme::S3)
         .align_y(Alignment::Center),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_follows_the_window() {
+        let l = |w| {
+            let l = layout(w);
+            (l.stacked, l.table)
+        };
+        assert_eq!(l(1920.0), (false, true));
+        assert_eq!(l(1280.0), (false, false));
+        // Too narrow for two columns: the jobs take the whole width.
+        assert_eq!(l(1200.0), (true, true));
+        assert_eq!(l(900.0), (true, false));
+    }
 }
