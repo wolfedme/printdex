@@ -592,13 +592,14 @@ impl Engine {
                 serde_json::from_str::<Target>(&row.settings).is_ok_and(|t| &t == target)
             });
             let kind = super::config::kind(target).to_owned();
+            let encrypted = !secrets.passphrase.is_empty();
+            let id = match existing {
+                Some(r) => r.id,
+                None => db.insert_place(Some(&settings), None, encrypted).await?,
+            };
+            db.set_place_encrypted(id, encrypted).await?;
             let rows = db
-                .set_backup_targets(&[(
-                    existing.map_or(0, |r| r.id),
-                    kind,
-                    settings,
-                    !secrets.passphrase.is_empty(),
-                )])
+                .set_backup_targets(&[(id, kind, settings, encrypted)])
                 .await?;
             let libs: Vec<LibraryId> = db.libraries().await?.iter().map(|l| l.id).collect();
             db.set_library_list(RELINK, &libs).await?;

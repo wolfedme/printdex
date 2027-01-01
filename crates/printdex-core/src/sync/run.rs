@@ -49,6 +49,97 @@ pub struct SpaceFile {
     /// Sealed check value (encrypted spaces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
+    /// The space's key, sealed with the stretched passphrase (format 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Whether `key` needs a passphrase (an empty one opens it otherwise).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passphrase: bool,
+    /// Files from before the space had a key are still there, unencrypted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mixed: bool,
+}
+
+/// Format of `space.toml`. 2 seals a random key with the passphrase; in 1
+/// the passphrase is the key. Batches have their own format number.
+pub const SPACE_FORMAT: u32 = 2;
+
+impl SpaceFile {
+    /// Whether the space needs a passphrase.
+    pub fn locked(&self) -> bool {
+        match self.key {
+            Some(_) => self.passphrase,
+            None => self.kdf.is_some(),
+        }
+    }
+
+    /// A new space locked with `pass` ("": none), and its key.
+    pub(crate) async fn create(pass: &str, library: Option<Uuid>) -> Result<(SpaceFile, SpaceKey)> {
+        let key = crypto::random_key();
+        let file = SpaceFile {
+            format: SPACE_FORMAT,
+            space_id: Uuid::now_v7(),
+            created_at: now_ms(),
+            library,
+            kdf: None,
+            check: None,
+            key: None,
+            passphrase: false,
+            mixed: false,
+        };
+        Ok((file.lock_with(pass, &key).await?, key))
+    }
+
+    /// This file with `key` locked by `pass` instead.
+    async fn lock_with(mut self, pass: &str, key: &SpaceKey) -> Result<SpaceFile> {
+        let kdf = crypto::params_for(pass);
+        let lock = stretch(pass, &kdf).await?;
+        self.format = SPACE_FORMAT;
+        self.key = Some(crypto::wrap(&lock, key)?);
+        self.kdf = Some(kdf);
+        self.check = None;
+        self.passphrase = !pass.is_empty();
+        Ok(self)
+    }
+
+    /// The same space under passphrase `new`, given its key (`None` for a
+    /// space that never had one: it gets one now, and what is already
+    /// there stays readable).
+    pub(crate) async fn relock(
+        &self,
+        key: Option<&SpaceKey>,
+        new: &str,
+    ) -> Result<(SpaceFile, SpaceKey)> {
+        let mut file = self.clone();
+        let key = key.cloned().unwrap_or_else(|| {
+            file.mixed = true;
+            crypto::random_key()
+        });
+        Ok((file.lock_with(new, &key).await?, key))
+    }
+
+    /// The key files of this space are sealed with (`None`: they aren't).
+    pub(crate) async fn open_key(&self, pass: &str) -> Result<Option<SpaceKey>> {
+        let Some(kdf) = &self.kdf else {
+            return Ok(None);
+        };
+        let lock = stretch(pass, kdf).await?;
+        if let Some(sealed) = &self.key {
+            return Ok(Some(crypto::unwrap(&lock, sealed)?));
+        }
+        crypto::verify(&lock, self.check.as_deref().ok_or(SyncError::Corrupt)?)?;
+        Ok(Some(lock))
+    }
+}
+
+/// Stretches a passphrase off the async workers.
+async fn stretch(pass: &str, kdf: &KdfParams) -> Result<SpaceKey> {
+    let (pass, kdf) = (pass.to_owned(), kdf.clone());
+    Ok(
+        tokio::task::spawn_blocking(move || crypto::derive(&pass, &kdf))
+            .await
+            .map_err(|e| SyncError::Storage(e.to_string()))??,
+    )
 }
 
 /// `libraries/<id>.toml`
@@ -82,6 +173,9 @@ pub struct SyncState {
     pub(crate) running: tokio::sync::Mutex<()>,
     /// Derived keys of encrypted spaces, by space row id.
     pub(crate) keys: Mutex<HashMap<i64, SpaceKey>>,
+    /// Spaces whose stored passphrase no longer fits (changed on another
+    /// computer).
+    pub(crate) rejected: Mutex<HashSet<i64>>,
     /// Models changed in this session, not yet persisted as dirty.
     pub(crate) dirty: Mutex<HashSet<ModelId>>,
     /// When device.toml was last written, per space.
@@ -98,7 +192,7 @@ pub struct SyncState {
     pub(crate) snapshot_after: std::sync::atomic::AtomicU64,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -126,7 +220,7 @@ pub struct SyncReport {
     pub warning: Option<String>,
 }
 
-/// Secret store keys.
+/// Names secrets of spaces had before places.
 pub(crate) fn pass_key(space: i64) -> String {
     format!("sync-{space}-passphrase")
 }
@@ -140,6 +234,8 @@ pub(crate) struct Open {
     pub row: SpaceRow,
     pub store: Arc<dyn SpaceStore>,
     pub key: Option<SpaceKey>,
+    /// Unencrypted files from before the key are still there.
+    pub mixed: bool,
     pub me: Uuid,
     pub device: String,
 }
@@ -243,11 +339,14 @@ impl Engine {
                     serde_json::from_str(row.target.as_deref().unwrap_or("null"))
                         .map_err(|_| SyncError::SpaceNotFound)?;
                 let secrets = crate::backup::TargetSecrets {
-                    secret: self.secrets.get(&secret_key(row.id)),
+                    secret: self.space_login(row),
                     passphrase: String::new(),
                 };
                 let limit = self.backup_config().await?.schedule.upload_limit_kib;
-                super::store::open_store(&target, &secrets, limit)
+                Ok(super::store::SubStore::within(
+                    super::store::open_store(&target, &secrets, limit)?,
+                    &row.folder,
+                ))
             }
         }
     }
@@ -259,19 +358,36 @@ impl Engine {
         row: &SpaceRow,
         file: &SpaceFile,
     ) -> Result<Option<SpaceKey>> {
-        if !row.encrypted && file.kdf.is_none() {
+        if file.locked() != row.encrypted {
+            // Another computer added or removed the passphrase.
+            self.db
+                .set_place_encrypted(row.place, file.locked())
+                .await?;
+        }
+        if file.kdf.is_none() {
             return Ok(None);
         }
         if let Some(k) = lock(&self.sync.keys).get(&row.id) {
             return Ok(Some(k.clone()));
         }
-        let pass = self
-            .secrets
-            .get(&pass_key(row.id))
-            .ok_or(SyncError::PassphraseNeeded)?;
-        let key = derive_checked(&pass, file).await?;
-        lock(&self.sync.keys).insert(row.id, key.clone());
-        Ok(Some(key))
+        let pass = if file.locked() {
+            self.space_passphrase(row)
+                .ok_or(SyncError::PassphraseNeeded)?
+        } else {
+            String::new()
+        };
+        match file.open_key(&pass).await {
+            Ok(Some(key)) => {
+                lock(&self.sync.rejected).remove(&row.id);
+                lock(&self.sync.keys).insert(row.id, key.clone());
+                Ok(Some(key))
+            }
+            Err(CoreError::Sync(SyncError::WrongPassphrase)) => {
+                lock(&self.sync.rejected).insert(row.id);
+                Err(SyncError::WrongPassphrase.into())
+            }
+            other => other,
+        }
     }
 
     pub(crate) async fn open_space(&self, row: SpaceRow) -> Result<Open> {
@@ -289,6 +405,7 @@ impl Engine {
             row,
             store,
             key,
+            mixed: file.mixed,
             me: self.install,
             device: self.device_name().await?,
         })
@@ -301,7 +418,8 @@ impl Engine {
         if !self.sync_enabled().await? {
             return Ok(Vec::new());
         }
-        let spaces = self.db.sync_spaces().await?;
+        let mut spaces = self.db.sync_spaces().await?;
+        spaces.retain(|s| s.active);
         if spaces.is_empty() {
             return Ok(Vec::new());
         }
@@ -1833,7 +1951,12 @@ impl Engine {
             return Ok(false);
         };
         let bytes = match &open.key {
-            Some(k) => crypto::open(k, &bytes)?,
+            Some(k) => match crypto::open(k, &bytes) {
+                Ok(plain) => plain,
+                // Uploaded before the space had a key.
+                Err(_) if open.mixed => bytes,
+                Err(e) => return Err(e.into()),
+            },
             None => bytes,
         };
         let head = bytes.get(..32).unwrap_or(&bytes);
@@ -1937,22 +2060,10 @@ pub fn library_space_dir(root: &std::path::Path) -> std::path::PathBuf {
 pub(crate) fn parse_space_file(bytes: &[u8]) -> Result<SpaceFile> {
     let file: SpaceFile =
         toml::from_str(&String::from_utf8_lossy(bytes)).map_err(|_| SyncError::Corrupt)?;
-    if file.format > FORMAT {
+    if file.format > SPACE_FORMAT {
         return Err(SyncError::NewerFormat(file.format).into());
     }
     Ok(file)
-}
-
-/// Derives a space key off the async workers and checks it.
-pub(crate) async fn derive_checked(pass: &str, file: &SpaceFile) -> Result<SpaceKey> {
-    let kdf = file.kdf.clone().ok_or(SyncError::Corrupt)?;
-    let check = file.check.clone().ok_or(SyncError::Corrupt)?;
-    let pass = pass.to_owned();
-    let key = tokio::task::spawn_blocking(move || crypto::derive(&pass, &kdf))
-        .await
-        .map_err(|e| SyncError::Storage(e.to_string()))??;
-    crypto::verify(&key, &check)?;
-    Ok(key)
 }
 
 /// What a capture found.

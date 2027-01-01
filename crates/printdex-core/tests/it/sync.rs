@@ -152,6 +152,19 @@ impl OwnCopies {
         }
     }
 
+    /// The key of a space without a passphrase, to read its batches.
+    fn key(&self) -> printdex_core::sync::crypto::SpaceKey {
+        use printdex_core::sync::crypto::{KdfParams, derive, unwrap};
+        #[derive(serde::Deserialize)]
+        struct File {
+            kdf: KdfParams,
+            key: String,
+        }
+        let text = fs::read_to_string(self.space_dir().join("space.toml")).unwrap();
+        let file: File = toml::from_str(&text).unwrap();
+        unwrap(&derive("", &file.kdf).unwrap(), &file.key).unwrap()
+    }
+
     fn space_dir(&self) -> PathBuf {
         self.dir.path().join("space")
     }
@@ -462,7 +475,7 @@ async fn oversized_synced_notes_are_clipped_not_refused() {
         .collect();
     batches.sort();
     let newest = batches.last().unwrap().clone();
-    let mut batch = log::decode(&fs::read(&newest).unwrap(), None).unwrap();
+    let mut batch = log::decode(&fs::read(&newest).unwrap(), Some(&fx.key())).unwrap();
     let huge = "n".repeat(3 * 1024 * 1024);
     let mut hit = 0;
     for r in &mut batch.records {
@@ -485,7 +498,7 @@ async fn oversized_synced_notes_are_clipped_not_refused() {
         }
     }
     assert_eq!(hit, 2, "the batch holds the notes and the duration");
-    fs::write(&newest, log::encode(&batch, None).unwrap()).unwrap();
+    fs::write(&newest, log::encode(&batch, Some(&fx.key())).unwrap()).unwrap();
     fx.a.sync().await;
     let notes = fx.a.notes("dragon").await;
     assert_eq!(notes.len(), printdex_core::model_data::TEXT_MAX_BYTES);
@@ -1387,7 +1400,7 @@ async fn old_peer_row_without_build_keeps_volume() {
         .collect();
     batches.sort();
     let newest = batches.last().unwrap().clone();
-    let mut batch = log::decode(&fs::read(&newest).unwrap(), None).unwrap();
+    let mut batch = log::decode(&fs::read(&newest).unwrap(), Some(&fx.key())).unwrap();
     let mut hit = 0;
     for r in &mut batch.records {
         if matches!(
@@ -1399,7 +1412,7 @@ async fn old_peer_row_without_build_keeps_volume() {
         }
     }
     assert_eq!(hit, 1, "the batch holds the printer row");
-    fs::write(&newest, log::encode(&batch, None).unwrap()).unwrap();
+    fs::write(&newest, log::encode(&batch, Some(&fx.key())).unwrap()).unwrap();
     // Printer rows B has published so far.
     let printer_rows_from_b = || {
         let mut n = 0;
@@ -1408,7 +1421,7 @@ async fn old_peer_row_without_build_keeps_volume() {
                 && p.to_string_lossy()
                     .contains(&fx.b.engine.install_id().to_string())
         }) {
-            let batch = log::decode(&fs::read(&path).unwrap(), None).unwrap();
+            let batch = log::decode(&fs::read(&path).unwrap(), Some(&fx.key())).unwrap();
             n += batch
                 .records
                 .iter()

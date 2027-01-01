@@ -43,7 +43,7 @@ impl Db {
     }
 
     /// Replaces the targets: rows with an id that still exists are updated,
-    /// `id == 0` rows are added, the rest removed. Returns the new rows.
+    /// other rows are added under their place's id, the rest removed. Returns the new rows.
     pub async fn set_backup_targets(
         &self,
         targets: &[(i64, String, String, bool)],
@@ -72,31 +72,21 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             } else {
-                sqlx::query!(
-                    "INSERT INTO backup_targets (kind, settings, encrypted, created_at)
-                     VALUES (?, ?, ?, ?)",
-                    kind,
-                    settings,
-                    encrypted,
-                    now
+                sqlx::query(
+                    "INSERT INTO backup_targets (id, kind, settings, encrypted, created_at)
+                     VALUES (?, ?, ?, ?, ?)",
                 )
+                .bind(id)
+                .bind(kind)
+                .bind(settings)
+                .bind(encrypted)
+                .bind(now)
                 .execute(&mut *tx)
                 .await?;
             }
         }
         tx.commit().await?;
         self.backup_targets().await
-    }
-
-    pub async fn set_target_encrypted(&self, id: i64, encrypted: bool) -> Result<()> {
-        sqlx::query!(
-            "UPDATE backup_targets SET encrypted = ? WHERE id = ?",
-            encrypted,
-            id
-        )
-        .execute(self.writer())
-        .await?;
-        Ok(())
     }
 
     /// Libraries with a model-backup choice: (library, on).

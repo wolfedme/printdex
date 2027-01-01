@@ -516,6 +516,71 @@ impl SpaceStore for MemStore {
     }
 }
 
+/// A folder inside another store (`sync/` next to a backup).
+#[derive(Debug)]
+pub struct SubStore {
+    inner: Arc<dyn SpaceStore>,
+    folder: String,
+}
+
+impl SubStore {
+    /// `inner` itself when `folder` is empty.
+    pub fn within(inner: Arc<dyn SpaceStore>, folder: &str) -> Arc<dyn SpaceStore> {
+        if folder.is_empty() {
+            return inner;
+        }
+        Arc::new(SubStore {
+            inner,
+            folder: folder.to_owned(),
+        })
+    }
+
+    fn full(&self, path: &str) -> Result<String> {
+        Ok(format!("{}/{}", self.folder, checked(path)?))
+    }
+
+    fn dir(&self, dir: &str) -> Result<String> {
+        if dir.is_empty() {
+            return Ok(self.folder.clone());
+        }
+        self.full(dir)
+    }
+}
+
+impl SpaceStore for SubStore {
+    fn list<'a>(&'a self, dir: &'a str) -> StoreFuture<'a, Vec<String>> {
+        Box::pin(async move { self.inner.list(&self.dir(dir)?).await })
+    }
+
+    fn list_dirs<'a>(&'a self, dir: &'a str) -> StoreFuture<'a, Vec<String>> {
+        Box::pin(async move { self.inner.list_dirs(&self.dir(dir)?).await })
+    }
+
+    fn read<'a>(&'a self, path: &'a str) -> StoreFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move { self.inner.read(&self.full(path)?).await })
+    }
+
+    fn write<'a>(&'a self, path: &'a str, bytes: Vec<u8>) -> StoreFuture<'a, ()> {
+        Box::pin(async move { self.inner.write(&self.full(path)?, bytes).await })
+    }
+
+    fn write_once<'a>(&'a self, path: &'a str, bytes: Vec<u8>) -> StoreFuture<'a, bool> {
+        Box::pin(async move { self.inner.write_once(&self.full(path)?, bytes).await })
+    }
+
+    fn delete<'a>(&'a self, path: &'a str) -> StoreFuture<'a, ()> {
+        Box::pin(async move { self.inner.delete(&self.full(path)?).await })
+    }
+
+    fn location(&self) -> String {
+        format!(
+            "{}/{}",
+            self.inner.location().trim_end_matches('/'),
+            self.folder
+        )
+    }
+}
+
 /// The store for a target space.
 pub fn open_store(
     target: &Target,

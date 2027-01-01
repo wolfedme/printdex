@@ -24,6 +24,7 @@ mod monitor;
 mod open;
 mod part_columns;
 mod photos_bounds;
+mod places;
 mod presets;
 mod prints;
 mod queue;

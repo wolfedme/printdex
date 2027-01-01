@@ -17,6 +17,8 @@ pub mod store;
 
 pub use api::{DEBOUNCE, FORGET_AFTER_MS, INTERVAL};
 pub use api::{ParkedModel, RemoteLibrary, SpaceInfo, SyncAttribution};
+pub(crate) use api::{space_name, target_location};
 pub use log::{Batch, Hlc, Key, Record, Stamp};
 pub use run::{BATCH_RECORDS, SNAPSHOT_AFTER, SyncReport, library_space_dir};
-pub use store::{FolderStore, FtpsStore, MemStore, RemoteStore, SpaceStore, open_store};
+pub(crate) use run::{SPACE_FILE, SpaceFile, lock, parse_space_file, pass_key, secret_key};
+pub use store::{FolderStore, FtpsStore, MemStore, RemoteStore, SpaceStore, SubStore, open_store};

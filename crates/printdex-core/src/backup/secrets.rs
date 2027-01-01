@@ -146,6 +146,30 @@ impl Store {
         }
     }
 
+    /// The secret under `key`, or under `old`, the name an earlier version
+    /// filed it by. An old entry moves to `key`; it is only dropped once
+    /// the new one reads back, so a failing store loses nothing.
+    pub fn get_moved(&self, key: &str, old: &str) -> Option<String> {
+        if let Some(v) = self.get(key) {
+            return Some(v);
+        }
+        let v = self.get(old)?;
+        if let Some(b) = self.backend()
+            && matches!(b.get(old), Ok(Some(_)))
+        {
+            let moved = b.set(key, &v).is_ok() && b.get(key).ok().flatten().as_ref() == Some(&v);
+            if !moved {
+                tracing::warn!("a stored secret could not be refiled; keeping the old entry");
+                return Some(v);
+            }
+            let _ = b.delete(old);
+        }
+        let mut session = self.session();
+        session.remove(old);
+        session.insert(key.to_owned(), v.clone());
+        Some(v)
+    }
+
     /// Forgets `key` everywhere.
     pub fn delete(&self, key: &str) {
         self.session().remove(key);
@@ -175,6 +199,51 @@ mod tests {
         assert!(!b.set("k", "w", false));
         assert_eq!(b.get("k").as_deref(), Some("w"));
         assert_eq!(Store::with_backend(Some(os)).get("k"), None);
+    }
+
+    /// A store that reads but can't be written.
+    #[derive(Debug)]
+    struct ReadOnly(MemoryBackend);
+
+    impl SecretBackend for ReadOnly {
+        fn get(&self, key: &str) -> Result<Option<String>, String> {
+            self.0.get(key)
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("locked".into())
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            self.0.delete(key)
+        }
+    }
+
+    #[test]
+    fn an_old_entry_moves_to_its_new_name() {
+        let os = Arc::new(MemoryBackend::default());
+        os.set("old", "v").unwrap();
+        let s = Store::with_backend(Some(os.clone()));
+        assert_eq!(s.get_moved("new", "old").as_deref(), Some("v"));
+        assert_eq!(os.get("new").unwrap().as_deref(), Some("v"));
+        assert_eq!(os.get("old").unwrap(), None);
+    }
+
+    #[test]
+    fn an_old_entry_stays_when_it_cannot_move() {
+        let inner = MemoryBackend::default();
+        inner.set("old", "v").unwrap();
+        let os = Arc::new(ReadOnly(inner));
+        let s = Store::with_backend(Some(os.clone()));
+        assert_eq!(s.get_moved("new", "old").as_deref(), Some("v"));
+        assert_eq!(os.get("old").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn a_session_only_secret_is_not_remembered_by_moving() {
+        let os = Arc::new(MemoryBackend::default());
+        let s = Store::with_backend(Some(os.clone()));
+        s.set("old", "v", false);
+        assert_eq!(s.get_moved("new", "old").as_deref(), Some("v"));
+        assert!(os.values().is_empty());
     }
 
     #[test]

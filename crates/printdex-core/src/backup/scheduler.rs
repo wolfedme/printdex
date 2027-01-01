@@ -329,7 +329,13 @@ impl Engine {
         s.configured = target.is_some_and(|t| self.target_secrets_known(t));
         if target.is_some() && !s.configured {
             s.blocked = Some(Attention::PassphraseNeeded);
-        } else if s.configured && !had_config {
+        } else if s.configured
+            && (self
+                .backup
+                .retry
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+                || !had_config)
+        {
             // Secrets arrived or the target changed: try again.
             s.blocked = None;
             s.failures = 0;
@@ -343,16 +349,19 @@ impl Engine {
                 .unwrap_or(s.configured_at);
         }
         s.models = config.schedule.models;
-        s.last_data_ok = self.db.last_ok_run("data", None).await?;
-        s.last_prune = self.db.last_ok_run("prune", None).await?;
-        s.last_check = self.db.last_ok_run("check", None).await?;
+        // Runs from before this place was chosen went somewhere else.
+        let here = target.map_or(0, |_| s.configured_at);
+        let since = |at: Option<i64>| at.filter(|at| *at >= here);
+        s.last_data_ok = since(self.db.last_ok_run("data", None).await?);
+        s.last_prune = since(self.db.last_ok_run("prune", None).await?);
+        s.last_check = since(self.db.last_ok_run("check", None).await?);
         let mut libs = Vec::new();
         for lib in self.db.libraries().await? {
             libs.push(LibState {
                 id: lib.id,
                 on: config.models_on(lib.id),
                 online: online.get(&lib.id).copied().unwrap_or(true),
-                last_ok: self.db.last_ok_run("models", Some(lib.id)).await?,
+                last_ok: since(self.db.last_ok_run("models", Some(lib.id)).await?),
             });
         }
         s.libraries = libs;

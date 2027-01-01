@@ -62,7 +62,7 @@ fn row(kind: BackupKind) -> (&'static str, Option<LibraryId>) {
 }
 
 /// The repository kept open between jobs, with what it was opened with.
-struct Cached {
+pub(crate) struct Cached {
     target: Target,
     secrets: TargetSecrets,
     repo: Repo,
@@ -72,12 +72,14 @@ struct Cached {
 #[derive(Default)]
 pub struct BackupState {
     /// Held for the length of a job, so jobs never overlap.
-    job: tokio::sync::Mutex<Option<Cached>>,
+    pub(crate) job: tokio::sync::Mutex<Option<Cached>>,
     cancel: Mutex<CancellationToken>,
     /// Settings files the app wants in the data snapshot.
     extra_files: Mutex<Vec<PathBuf>>,
     /// What the scheduler last found needs attention.
     pub(crate) attention: Mutex<Vec<super::Attention>>,
+    /// The place or its secrets changed: the scheduler tries again now.
+    pub(crate) retry: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for BackupState {
