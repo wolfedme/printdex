@@ -342,6 +342,10 @@ impl Engine {
                     secret: self.space_login(row),
                     passphrase: String::new(),
                 };
+                // Servers can ban a computer for logins that keep failing.
+                if secrets.secret.is_none() && crate::backup::config::needs_secret(&target) {
+                    return Err(SyncError::Credentials.into());
+                }
                 let limit = self.backup_config().await?.schedule.upload_limit_kib;
                 Ok(super::store::SubStore::within(
                     super::store::open_store(&target, &secrets, limit)?,
@@ -1039,10 +1043,11 @@ impl Engine {
         let first_log = logs.first().copied();
         // Read the snapshot when batches we haven't seen are gone already.
         let need_snap = newest_snap > cursor && first_log.is_none_or(|f| f > cursor + 1);
+        // Also without changes: its name and when it was last seen.
+        self.read_device(open, other).await?;
         if logs.is_empty() && !need_snap {
             return Ok(0);
         }
-        self.read_device(open, other).await?;
         let mut taken = 0;
         let mut cursor = cursor;
         if need_snap {

@@ -391,7 +391,7 @@ impl Engine {
         }
     }
 
-    fn publish_attention(&self, now: Vec<Attention>) {
+    pub(crate) fn publish_attention(&self, now: Vec<Attention>) {
         let mut cur = self
             .backup
             .attention

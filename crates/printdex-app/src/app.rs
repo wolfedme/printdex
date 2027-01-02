@@ -175,8 +175,8 @@ pub enum SettingsSection {
     Apps,
     Ai,
     Storage,
+    /// Backup & sync.
     Backup,
-    Sync,
     Presets,
     About,
 }
@@ -269,11 +269,15 @@ pub(crate) fn boot_failure_text(reason: BootFailure, dir: &std::path::Path) -> (
 
 /// Opens the engine on `dir`; the result is the boot message.
 pub(crate) async fn open_engine(dir: PathBuf, cache: PathBuf) -> Message {
-    Message::Booted(
-        Engine::open_with_cache(&dir, &cache)
-            .await
-            .map_err(Arc::new),
-    )
+    let opened = Engine::open_with_cache(&dir, &cache).await;
+    if let Ok(engine) = &opened {
+        // Before backups and sync start. Both work without it, so a failure
+        // is only noted.
+        if let Err(e) = engine.carry_over_places().await {
+            tracing::warn!(error = %e, "joining backup and sync places");
+        }
+    }
+    Message::Booted(opened.map_err(Arc::new))
 }
 
 /// Sets the damaged database in `dir` aside (off the UI thread).
@@ -328,6 +332,7 @@ pub struct App {
     /// Settings › AI and the advice panels.
     pub ai: crate::ai_ui::AiUi,
     /// Settings › Backup and the sidebar status line.
+    pub places: crate::places_ui::PlacesUi,
     pub backup: crate::backup_ui::BackupUi,
     /// Settings › Sync, the sidebar sync line and the model view's
     /// "Edited elsewhere".
@@ -631,6 +636,7 @@ pub enum Message {
     WhatsNew(crate::whats_new::Wx),
     /// Show or hide the keyboard shortcuts sheet.
     Shortcuts(bool),
+    Places(crate::places_ui::Lx),
     Backup(crate::backup_ui::Bx),
     /// Adding or changing a backup target's passphrase.
     Passphrase(crate::passphrase::Px),
@@ -791,6 +797,7 @@ impl App {
             updates: crate::updates::Updates::default(),
             whats_new: None,
             shortcuts: false,
+            places: crate::places_ui::PlacesUi::default(),
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
             ai: crate::ai_ui::AiUi {
@@ -1229,6 +1236,7 @@ impl App {
                 self.shortcuts = open;
                 Task::none()
             }
+            Message::Places(m) => self.on_places(m),
             Message::Backup(b) => self.on_backup(b),
             Message::Passphrase(m) => self.on_passphrase(m),
             Message::Sync(m) => self.on_sync(m),
@@ -1607,6 +1615,10 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Escape if self.sync.popover => {
+                self.sync.popover = false;
+                Task::none()
+            }
             Message::Escape if self.shortcuts => self.update(Message::Shortcuts(false)),
             Message::Escape if self.whats_new.is_some() => {
                 self.update(Message::WhatsNew(crate::whats_new::Wx::Close))
@@ -1707,7 +1719,6 @@ impl App {
                 match section {
                     SettingsSection::Storage => self.measure_cache(),
                     SettingsSection::Backup => self.load_backup(),
-                    SettingsSection::Sync => self.load_sync(),
                     SettingsSection::Ai => self.load_ai(),
                     SettingsSection::Presets => {
                         self.presets.pending_folder = None;
@@ -3045,6 +3056,7 @@ pub fn error_text(e: &CoreError) -> String {
         ),
         CoreError::Backup(b) => crate::backup_ui::backup_error_text(b),
         CoreError::Sync(s) => crate::sync_ui::sync_error_text(s),
+        CoreError::Place(e) => crate::places_ui::place_error_text(e),
         _ => t("error-other"),
     }
 }

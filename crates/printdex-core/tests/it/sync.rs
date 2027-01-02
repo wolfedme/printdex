@@ -748,6 +748,16 @@ async fn attribution_names_the_other_device() {
     assert_eq!(who.notes, None);
 }
 
+#[tokio::test]
+async fn a_new_device_name_arrives_without_other_changes() {
+    let fx = OwnCopies::new("").await;
+    fx.round().await;
+    fx.b.engine.set_device_name("Laptop").await.unwrap();
+    fx.round().await;
+    let devices = fx.a.engine.sync_status().await.unwrap().remove(0).devices;
+    assert!(devices.iter().any(|d| d.name == "Laptop"), "{devices:?}");
+}
+
 fn files_under(dir: &Path) -> Vec<PathBuf> {
     if !dir.exists() {
         return Vec::new();

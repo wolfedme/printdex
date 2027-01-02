@@ -105,6 +105,7 @@ fn target_step<'a>(
         .collect();
     let mut place = column![
         sub_heading(p, t("restore-title"), t("restore-body")),
+        super::places::saved(app, p),
         segmented(p, &kinds, kind, |k| msg(Rx::Kind(k))),
     ]
     .spacing(theme::S4);

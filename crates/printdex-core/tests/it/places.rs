@@ -75,7 +75,8 @@ impl Pc {
             .engine
             .add_place(at(folder), &pw(pass), true)
             .await
-            .unwrap();
+            .unwrap()
+            .id;
         self.engine.set_place_backup(id, true).await.unwrap();
         self.engine.set_place_sync(id, true).await.unwrap();
         id
@@ -136,12 +137,13 @@ async fn one_place_does_both_and_a_second_computer_finds_it() {
     assert!(nas.join("config").is_file(), "the backup is at the top");
     assert!(nas.join("sync/space.toml").is_file());
     let p = a.place(id).await;
-    assert!(p.backup && p.sync && p.encrypted && !p.needs_secrets);
+    assert!(p.backup && p.sync && p.encrypted && !p.missing.any());
     assert!(p.last_backup.is_some());
 
     let b = Pc::open(&b, None).await;
     let locked = b.engine.test_place(&at(&nas), &pw("no")).await.unwrap();
     assert_eq!((locked.backup, locked.sync), (Found::Locked, Found::Locked));
+    assert!(locked.refused());
     let err = b.engine.add_place(at(&nas), &pw("no"), true).await;
     assert!(matches!(
         err,
@@ -151,7 +153,12 @@ async fn one_place_does_both_and_a_second_computer_finds_it() {
     let check = b.engine.test_place(&at(&nas), &pw("pw")).await.unwrap();
     assert_eq!((check.backup, check.sync), (Found::Opens, Found::Opens));
     assert_eq!(check.computers, 1);
-    let idb = b.engine.add_place(at(&nas), &pw("pw"), true).await.unwrap();
+    let idb = b
+        .engine
+        .add_place(at(&nas), &pw("pw"), true)
+        .await
+        .unwrap()
+        .id;
     let started = b.engine.set_place_sync(idb, true).await.unwrap();
     assert_eq!((started.linked, started.unmatched), (1, false));
     b.sync().await;
@@ -205,7 +212,12 @@ async fn backup_moves_and_runs_again_at_the_new_place() {
     a.back_up().await;
     let old = walk(&nas);
     let usb = t.path().join("usb");
-    let second = a.engine.add_place(at(&usb), &pw("x"), true).await.unwrap();
+    let second = a
+        .engine
+        .add_place(at(&usb), &pw("x"), true)
+        .await
+        .unwrap()
+        .id;
     tokio::time::sleep(Duration::from_millis(5)).await;
     a.engine.set_place_backup(second, true).await.unwrap();
     assert!(!a.place(first).await.backup && a.place(first).await.sync);
@@ -238,7 +250,8 @@ async fn a_library_place_syncs_but_never_backs_up() {
         .engine
         .add_place(PlaceAt::Library(a.lib), &pw(""), true)
         .await
-        .unwrap();
+        .unwrap()
+        .id;
     let err = a.engine.set_place_backup(id, true).await;
     assert!(matches!(
         err,
@@ -289,17 +302,19 @@ async fn passphrase_changes_for_both_jobs_and_other_computers_ask_once() {
 
     let b = Pc::open(&b_dir, Some(os)).await;
     b.engine.sync_now().await.unwrap();
-    assert!(b.place(idb).await.needs_secrets);
-    let wrong = b.engine.unlock_place(idb, None, "first", true).await;
+    assert!(b.place(idb).await.missing.any());
+    let wrong = b.engine.unlock_place(idb, None, Some("first"), true).await;
     assert!(wrong.is_err());
     b.engine
-        .unlock_place(idb, None, "third", true)
+        .unlock_place(idb, None, Some("third"), true)
         .await
         .unwrap();
+    let old_failure = b.place(idb).await.space.unwrap().last_error;
+    assert_eq!(old_failure, None, "shown after it was solved");
     b.sync().await;
     assert_eq!(b.notes().await, "third");
     b.back_up().await;
-    assert!(!b.place(idb).await.needs_secrets);
+    assert!(!b.place(idb).await.missing.any());
 }
 
 /// The backup step fails (its key folder can't be written): sync goes back
@@ -430,11 +445,31 @@ async fn separate_setups_join_only_with_the_same_passphrase() {
             let all = a.engine.places().await.unwrap();
             assert_eq!(all.len(), places, "{backup:?} {sync:?}");
             assert!(all.iter().any(|p| p.backup) && all.iter().any(|p| p.sync));
-            assert!(all.iter().all(|p| !p.needs_secrets));
+            assert!(all.iter().all(|p| !p.missing.any()));
         }
         a.back_up().await;
         a.sync().await;
     }
+}
+
+/// A passphrase given for data that has none is told apart from a wrong one.
+#[tokio::test]
+async fn data_without_a_passphrase_is_recognised() {
+    let (_t, a, b, nas) = dirs();
+    let a = Pc::open(&a, None).await;
+    a.both(&nas, "").await;
+    a.back_up().await;
+    a.sync().await;
+    let b = Pc::open(&b, None).await;
+    let c = b.engine.test_place(&at(&nas), &pw("new")).await.unwrap();
+    assert_eq!((c.backup, c.sync), (Found::Plain, Found::Plain));
+    assert!(
+        b.engine
+            .add_place(at(&nas), &pw("new"), true)
+            .await
+            .is_err()
+    );
+    b.engine.add_place(at(&nas), &pw(""), true).await.unwrap();
 }
 
 #[tokio::test]
@@ -483,7 +518,12 @@ async fn older_sync_data_gains_and_changes_a_passphrase() {
         };
         fs::write(nas.join("space.toml"), space).unwrap();
         for pc in [&a, &b] {
-            let id = pc.engine.add_place(at(&nas), &pw(old), true).await.unwrap();
+            let id = pc
+                .engine
+                .add_place(at(&nas), &pw(old), true)
+                .await
+                .unwrap()
+                .id;
             pc.engine.set_place_sync(id, true).await.unwrap();
             pc.sync().await;
         }
@@ -523,8 +563,11 @@ async fn older_sync_data_gains_and_changes_a_passphrase() {
         // B first reads everything now: old files and new ones.
         b.engine.sync_now().await.unwrap();
         let idb = b.engine.places().await.unwrap()[0].id;
-        if b.place(idb).await.needs_secrets {
-            b.engine.unlock_place(idb, None, "new", true).await.unwrap();
+        if b.place(idb).await.missing.any() {
+            b.engine
+                .unlock_place(idb, None, Some("new"), true)
+                .await
+                .unwrap();
         }
         b.sync().await;
         assert_eq!(b.notes().await, "written before", "{old:?}");

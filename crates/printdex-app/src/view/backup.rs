@@ -1,18 +1,17 @@
-//! Settings › Backup and the sidebar's backup line.
+//! The backup parts of Settings › Backup & sync: a running job, what is
+//! backed up, the schedule and the history, and the address fields that
+//! places and the restore wizard share.
 
 use super::focus::button;
 use super::focus::toggler;
 use iced::widget::{Space, checkbox, column, container, progress_bar, row, text, text_input};
 use iced::{Alignment, Element, Length};
-use printdex_core::backup::{Attention, ModelSchedule, Target};
+use printdex_core::backup::{Attention, ModelSchedule};
 
-use super::settings::{heading, setting, small_button};
-use super::widgets::{self, icon_button, segmented};
+use super::settings::{setting, small_button};
+use super::widgets::{self, segmented};
 use crate::app::{App, Message};
-use crate::backup_ui::{
-    BackupUi, Bx, Field, Form, Kind, Probe, StatusLine, UPLOAD_LIMITS, needs_secret, prompt_text,
-    target_kinds,
-};
+use crate::backup_ui::{Bx, Field, Form, Kind, UPLOAD_LIMITS};
 use crate::format::size;
 use crate::i18n::{Arg, t, t_args};
 use crate::icons::{self, Icon};
@@ -47,80 +46,6 @@ pub fn when_full(ms: i64) -> String {
     format!("{}, {}", widgets::date(ms), at.strftime("%H:%M"))
 }
 
-/// The sidebar footer line, while backups are set up.
-pub fn status<'a>(b: &BackupUi, p: Palette) -> Option<Element<'a, Message>> {
-    let line = b.status_line()?;
-    let (label, color, icon) = match line {
-        StatusLine::Idle => (t("backup-status-idle"), p.n.on_rail_2, Icon::Backup),
-        StatusLine::Running(Some(pct)) => (
-            t_args(
-                "backup-status-running",
-                &[("percent", Arg::count(u64::from(pct)))],
-            ),
-            p.n.on_rail,
-            Icon::Refresh,
-        ),
-        StatusLine::Running(None) => (t("backup-status-starting"), p.n.on_rail, Icon::Refresh),
-        StatusLine::Last(ms) => (
-            t_args("backup-status-last", &[("time", Arg::str(when(ms)))]),
-            p.n.on_rail_2,
-            Icon::Backup,
-        ),
-        StatusLine::NeedsAttention => (t("backup-status-attention"), p.status.fail, Icon::Alert),
-    };
-    Some(
-        button(
-            row![
-                icons::icon(icon, theme::ICON_DENSE, color),
-                text(label)
-                    .size(theme::SIZE_CAPTION)
-                    .color(color)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(theme::ICON_GAP)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([4, 8])
-        .style(move |_, status| p.rail_item(false, status))
-        .on_press(Message::Backup(Bx::Open))
-        .into(),
-    )
-}
-
-pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
-    let b = &app.backup;
-    let mut col = column![heading(p, t("settings-backup"), t("backup-body"))].spacing(theme::S6);
-    if let Some(e) = &b.error {
-        col = col.push(error_banner(p, e.clone()));
-    }
-    if app.restore.wizard.is_some() {
-        return col.push(super::restore::wizard(app, p)).into();
-    }
-    if let Some(r) = &app.restore.replaced {
-        col = col.push(super::restore::replaced_card(
-            p,
-            r,
-            app.restore.confirm_discard,
-        ));
-    }
-    let body: Element<'_, Message> = match (&b.config, &b.form) {
-        (_, Some(form)) if form.confirming => confirm_setup(app, p, form),
-        (_, Some(form)) => setup(app, p, form),
-        (None, None) => text(t("backup-loading"))
-            .size(theme::SIZE_BODY)
-            .color(p.n.ink_2)
-            .into(),
-        (Some(_), None) if b.target().is_none() => empty(p),
-        (Some(_), None) => configured(app, p),
-    };
-    col.push(body).into()
-}
-
-pub(super) fn error_banner<'a>(p: Palette, e: String) -> Element<'a, Message> {
-    error_banner_with(p, e, Message::Backup(Bx::DismissError))
-}
-
 pub(super) fn error_banner_with<'a>(
     p: Palette,
     e: String,
@@ -153,44 +78,6 @@ pub(super) fn sub_heading<'a>(p: Palette, title: String, body: String) -> Elemen
         text(body).size(theme::SIZE_CAPTION).color(p.n.ink_2),
     ]
     .spacing(theme::S2)
-    .into()
-}
-
-fn empty<'a>(p: Palette) -> Element<'a, Message> {
-    container(
-        column![
-            icons::icon(Icon::Backup, 28.0, p.n.ink_2),
-            text(t("backup-empty-title"))
-                .size(theme::SIZE_SECTION)
-                .font(theme::FONT_BOLD)
-                .color(p.n.ink),
-            text(t("backup-empty-body"))
-                .size(theme::SIZE_BODY)
-                .color(p.n.ink_2),
-            Space::new().height(theme::S2),
-            row![
-                icon_button(
-                    p,
-                    Icon::Plus,
-                    t("backup-set-up"),
-                    Palette::button_primary,
-                    Some(Message::Backup(Bx::StartSetup)),
-                ),
-                icon_button(
-                    p,
-                    Icon::Undo,
-                    t("restore-start"),
-                    Palette::button_secondary,
-                    Some(Message::Restore(crate::restore_ui::Rx::Start)),
-                ),
-            ]
-            .spacing(theme::S3),
-        ]
-        .spacing(theme::S3),
-    )
-    .padding(theme::S7)
-    .width(Length::Fill)
-    .style(move |_| p.pane(false, false))
     .into()
 }
 
@@ -229,24 +116,6 @@ pub(super) fn input<'a>(
     .into()
 }
 
-fn field<'a>(
-    p: Palette,
-    label: String,
-    placeholder: &str,
-    value: &str,
-    f: Field,
-) -> Element<'a, Message> {
-    let secure = matches!(f, Field::Secret | Field::Passphrase | Field::Passphrase2);
-    input(
-        p,
-        label,
-        placeholder,
-        value,
-        move |v| Message::Backup(Bx::Input(f, v)),
-        secure,
-    )
-}
-
 pub(super) fn check<'a>(
     p: Palette,
     label: String,
@@ -263,174 +132,17 @@ pub(super) fn check<'a>(
     super::focus::wrap(check, 4.0)
 }
 
-fn library_name(app: &App, id: printdex_core::LibraryId) -> String {
+pub(super) fn library_name(app: &App, id: printdex_core::LibraryId) -> String {
     app.library(id)
         .map(|l| l.display_name.clone())
         .unwrap_or_else(|| t("backup-removed-library"))
 }
 
-fn estimate(app: &App, id: printdex_core::LibraryId) -> String {
+pub(super) fn estimate(app: &App, id: printdex_core::LibraryId) -> String {
     match app.backup.estimates.get(&id) {
         Some(bytes) => t_args("backup-estimate", &[("size", Arg::str(size(*bytes)))]),
         None => String::new(),
     }
-}
-
-fn setup<'a>(app: &'a App, p: Palette, f: &'a Form) -> Element<'a, Message> {
-    let kind = f.kind.unwrap_or(Kind::Folder);
-    let kinds: Vec<_> = target_kinds(cfg!(windows))
-        .into_iter()
-        .map(|k| (k, None, Some(kind_label(k))))
-        .collect();
-    let mut place = column![
-        sub_heading(p, t("backup-where"), t("backup-where-body")),
-        segmented(p, &kinds, kind, |k| Message::Backup(Bx::Kind(k))),
-    ]
-    .spacing(theme::S4);
-    place = place.push(target_fields(
-        p,
-        f,
-        |f, v| Message::Backup(Bx::Input(f, v)),
-        Message::Backup(Bx::PickFolder),
-        Message::Backup(Bx::PickKeyFile),
-        "/media/backup/printdex",
-    ));
-    let (probe_text, probe_color) = match &f.probe {
-        Probe::None => (String::new(), p.n.ink_2),
-        Probe::Testing => (t("backup-testing"), p.n.ink_2),
-        Probe::Ok(c) if c.has_backup => (t("backup-test-existing"), p.status.ok),
-        Probe::Ok(_) => (t("backup-test-ok"), p.status.ok),
-        Probe::Failed(e) => (e.clone(), p.status.fail),
-    };
-    let can_test = f.target().is_some() && f.test_blocker().is_none() && f.probe != Probe::Testing;
-    place = place.push(
-        row![
-            icon_button(
-                p,
-                Icon::Link,
-                t("backup-test"),
-                Palette::button_secondary,
-                can_test.then_some(Message::Backup(Bx::Test)),
-            ),
-            text(probe_text)
-                .size(theme::SIZE_CAPTION)
-                .color(probe_color)
-                .width(Length::Fill),
-        ]
-        .spacing(theme::S4)
-        .align_y(Alignment::Center),
-    );
-
-    // Encryption.
-    let encrypt = toggler(f.encrypted)
-        .size(20)
-        .style(move |_, status| p.toggler(status))
-        .on_toggle(|on| Message::Backup(Bx::Encrypted(on)));
-    let mut lock = column![setting(
-        p,
-        t("backup-encrypt"),
-        if kind == Kind::Folder {
-            t("backup-encrypt-body-folder")
-        } else {
-            t("backup-encrypt-body-remote")
-        },
-        encrypt.into()
-    )]
-    .spacing(theme::S4);
-    if f.encrypted {
-        lock = lock
-            .push(field(
-                p,
-                t("backup-field-passphrase"),
-                "",
-                &f.passphrase,
-                Field::Passphrase,
-            ))
-            .push(field(
-                p,
-                t("backup-field-passphrase2"),
-                "",
-                &f.passphrase2,
-                Field::Passphrase2,
-            ))
-            .push(check(p, t("backup-ack"), f.ack, |on| {
-                Message::Backup(Bx::Ack(on))
-            }));
-    }
-    let has_secrets = f.encrypted || f.target().is_some_and(|t| needs_secret(&t));
-    if has_secrets {
-        lock = lock.push(check(p, t("backup-remember"), f.remember, |on| {
-            Message::Backup(Bx::Remember(on))
-        }));
-        if !app.backup.persistent {
-            lock = lock.push(
-                text(t("backup-no-keyring"))
-                    .size(theme::SIZE_CAPTION)
-                    .color(p.n.ink_3),
-            );
-        }
-    }
-
-    // Model files.
-    let mut models = column![
-        sub_heading(p, t("backup-models"), t("backup-models-body")),
-        widgets::hairline(p),
-    ]
-    .spacing(theme::S5);
-    for (id, on) in &f.models {
-        let id = *id;
-        models = models.push(setting(
-            p,
-            library_name(app, id),
-            estimate(app, id),
-            toggler(*on)
-                .size(20)
-                .style(move |_, status| p.toggler(status))
-                .on_toggle(move |on| Message::Backup(Bx::FormModels(id, on)))
-                .into(),
-        ));
-    }
-    if f.models.is_empty() {
-        models = models.push(
-            text(t("backup-models-none"))
-                .size(theme::SIZE_CAPTION)
-                .color(p.n.ink_3),
-        );
-    }
-
-    let blocker = f.save_blocker().unwrap_or_default();
-    let actions = row![
-        text(blocker)
-            .size(theme::SIZE_CAPTION)
-            .color(p.n.ink_3)
-            .width(Length::Fill),
-        icon_button(
-            p,
-            Icon::Close,
-            t("settings-cancel"),
-            Palette::button_secondary,
-            Some(Message::Backup(Bx::CancelSetup)),
-        ),
-        icon_button(
-            p,
-            Icon::Check,
-            if f.saving {
-                t("backup-saving")
-            } else {
-                t("backup-save")
-            },
-            Palette::button_primary,
-            f.can_save().then_some(Message::Backup(Bx::Save)),
-        ),
-    ]
-    .spacing(theme::S3)
-    .align_y(Alignment::Center);
-
-    container(column![place, widgets::hairline(p), lock, models, actions].spacing(theme::S7))
-        .padding(theme::S7)
-        .width(Length::Fill)
-        .style(move |_| p.pane(false, false))
-        .into()
 }
 
 /// The fields of a folder, S3, WebDAV, SFTP or FTPS place (backup targets,
@@ -696,94 +408,7 @@ fn field_with<'a>(
     )
 }
 
-fn target_summary(t_: &Target) -> (String, String) {
-    match t_ {
-        Target::Folder { path } => (t("backup-kind-folder"), path.display().to_string()),
-        Target::S3 {
-            endpoint,
-            bucket,
-            prefix,
-            ..
-        } => (
-            t("backup-kind-s3"),
-            if prefix.is_empty() {
-                format!("{bucket} · {endpoint}")
-            } else {
-                format!("{bucket}/{prefix} · {endpoint}")
-            },
-        ),
-        Target::WebDav { url, user } => (t("backup-kind-webdav"), format!("{user} · {url}")),
-        Target::Sftp {
-            host,
-            port,
-            user,
-            path,
-            ..
-        } => (t("backup-kind-sftp"), format!("{user}@{host}:{port}{path}")),
-        Target::Ftps {
-            host,
-            port,
-            user,
-            path,
-            ..
-        } => (
-            t("backup-kind-ftps"),
-            format!("{user}@{host}:{port}/{}", path.trim_start_matches('/')),
-        ),
-    }
-}
-
-fn confirm_setup<'a>(app: &'a App, p: Palette, f: &'a Form) -> Element<'a, Message> {
-    let libs: Vec<_> = f.models_on().collect();
-    let bytes: u64 = libs
-        .iter()
-        .filter_map(|id| app.backup.estimates.get(id))
-        .sum();
-    let place = f
-        .target()
-        .map(|t_| target_summary(&t_).1)
-        .unwrap_or_default();
-    container(
-        column![
-            sub_heading(
-                p,
-                t("backup-confirm-title"),
-                t_args(
-                    "backup-confirm-body",
-                    &[
-                        ("size", Arg::str(size(bytes))),
-                        ("count", Arg::count(libs.len() as u64)),
-                        ("target", Arg::str(place)),
-                    ],
-                ),
-            ),
-            row![
-                Space::new().width(Length::Fill),
-                icon_button(
-                    p,
-                    Icon::Undo,
-                    t("backup-back"),
-                    Palette::button_secondary,
-                    Some(Message::Backup(Bx::BackToForm)),
-                ),
-                icon_button(
-                    p,
-                    Icon::Backup,
-                    t("backup-confirm-yes"),
-                    Palette::button_primary,
-                    Some(Message::Backup(Bx::ConfirmSave)),
-                ),
-            ]
-            .spacing(theme::S3),
-        ]
-        .spacing(theme::S6),
-    )
-    .padding(theme::S7)
-    .width(Length::Fill)
-    .style(move |_| p.pane(false, false))
-    .into()
-}
-
+/// What is wrong with the backup, in words.
 fn attention_text(app: &App, a: &Attention) -> String {
     match a {
         Attention::DataStale => t("backup-attn-data-stale"),
@@ -801,67 +426,6 @@ fn attention_text(app: &App, a: &Attention) -> String {
         Attention::PassphraseNeeded => t("backup-attn-passphrase"),
         Attention::CheckFailed => t("backup-attn-check"),
     }
-}
-
-/// Asks for the secrets this computer doesn't have.
-fn prompt<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message>> {
-    let b = &app.backup;
-    let target = b.target()?;
-    if b.secrets_known {
-        return None;
-    }
-    let pr = &b.prompt;
-    let (title, body) = prompt_text(target);
-    let mut col = column![sub_heading(p, t(title), t(body))].spacing(theme::S4);
-    if needs_secret(&target.target) {
-        col = col.push(input(
-            p,
-            t(if matches!(target.target, Target::S3 { .. }) {
-                "backup-field-secret-key"
-            } else {
-                "backup-field-password"
-            }),
-            "",
-            &pr.secret,
-            |v| Message::Backup(Bx::PromptInput(Field::Secret, v)),
-            true,
-        ));
-    }
-    if target.encrypted {
-        col = col.push(input(
-            p,
-            t("backup-field-passphrase"),
-            "",
-            &pr.passphrase,
-            |v| Message::Backup(Bx::PromptInput(Field::Passphrase, v)),
-            true,
-        ));
-    }
-    col = col.push(check(p, t("backup-remember"), pr.remember, |on| {
-        Message::Backup(Bx::PromptRemember(on))
-    }));
-    let mut actions = row![].spacing(theme::S4).align_y(Alignment::Center);
-    actions = actions.push(
-        text(pr.error.clone().unwrap_or_default())
-            .size(theme::SIZE_CAPTION)
-            .color(p.status.fail)
-            .width(Length::Fill),
-    );
-    actions = actions.push(icon_button(
-        p,
-        Icon::Check,
-        t("backup-unlock"),
-        Palette::button_primary,
-        pr.can_unlock(target).then_some(Message::Backup(Bx::Unlock)),
-    ));
-    col = col.push(actions);
-    Some(
-        container(col)
-            .padding(theme::S6)
-            .width(Length::Fill)
-            .style(move |_| p.pane(true, false))
-            .into(),
-    )
 }
 
 fn run_kind(app: &App, r: &printdex_core::backup::BackupRun) -> String {
@@ -883,55 +447,19 @@ fn run_kind(app: &App, r: &printdex_core::backup::BackupRun) -> String {
     }
 }
 
-fn configured(app: &App, p: Palette) -> Element<'_, Message> {
-    let b = &app.backup;
-    let Some(target) = b.target() else {
-        return Space::new().into();
-    };
-    let config = b.config.as_ref();
-    let mut col = column![].spacing(theme::S7);
-    if let Some(pr) = prompt(app, p) {
-        col = col.push(pr);
-    }
-    // The prompt above already asks for what is missing.
-    let attention: Vec<_> = b
+/// What needs attention, apart from secrets: the card asks for those.
+pub(super) fn attention(app: &App) -> Vec<String> {
+    app.backup
         .attention
         .iter()
-        .filter(|a| b.secrets_known || !matches!(a, Attention::PassphraseNeeded))
-        .collect();
-    if !attention.is_empty() {
-        let mut list = column![].spacing(theme::S3);
-        for a in attention {
-            list = list.push(
-                row![
-                    icons::icon(Icon::Alert, theme::ICON, p.status.fail),
-                    text(attention_text(app, a))
-                        .size(theme::SIZE_BODY)
-                        .color(p.n.ink),
-                ]
-                .spacing(theme::S4)
-                .align_y(Alignment::Center),
-            );
-        }
-        col = col.push(
-            container(list)
-                .padding([theme::S5, theme::S6])
-                .width(Length::Fill)
-                .style(move |_| p.pane(false, false)),
-        );
-    }
+        .filter(|a| !matches!(a, Attention::PassphraseNeeded | Attention::Credentials))
+        .map(|a| attention_text(app, a))
+        .collect()
+}
 
-    // The target card.
-    let (kind, place) = target_summary(&target.target);
-    let lock = if target.encrypted {
-        t("backup-encrypted")
-    } else {
-        t("backup-not-encrypted")
-    };
-    let used = match b.size {
-        Some(bytes) => t_args("backup-size", &[("size", Arg::str(size(bytes)))]),
-        None => String::new(),
-    };
+/// The running backup with its progress and Cancel.
+pub(super) fn progress(app: &App, p: Palette) -> Option<Element<'_, Message>> {
+    let b = &app.backup;
     let state: Element<'_, Message> = match b.running {
         Some(r) => {
             #[expect(
@@ -1011,111 +539,31 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
             .size(theme::SIZE_BODY)
             .color(p.n.ink)
             .into(),
-        None => row![
-            text(match b.last_ok() {
-                Some(ms) => t_args("backup-last", &[("time", Arg::str(when(ms)))]),
-                None => t("backup-never"),
-            })
-            .size(theme::SIZE_BODY)
-            .color(p.n.ink_2)
-            .width(Length::Fill),
-            icon_button(
-                p,
-                Icon::Backup,
-                t("backup-now"),
-                Palette::button_primary,
-                b.secrets_known.then_some(Message::Backup(Bx::BackUpNow)),
-            ),
-        ]
-        .spacing(theme::S4)
-        .align_y(Alignment::Center)
-        .into(),
+        None => return None,
     };
-    let mut card = column![
-        row![
-            icons::icon(
-                if target.target.is_folder() {
-                    Icon::Folder
-                } else {
-                    Icon::Link
-                },
-                theme::ICON,
-                p.n.ink_2
-            ),
-            column![
-                text(kind)
-                    .size(theme::SIZE_BODY)
-                    .font(theme::FONT_STRONG)
-                    .color(p.n.ink),
-                text(place)
-                    .size(theme::SIZE_DATA)
-                    .font(theme::FONT_DATA)
-                    .color(p.n.ink_2)
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(theme::S1)
-            .width(Length::Fill),
-            column![
-                text(lock).size(theme::SIZE_CAPTION).color(p.n.ink_2),
-                text(used).size(theme::SIZE_CAPTION).color(p.n.ink_3),
-            ]
-            .spacing(theme::S1)
-            .align_x(Alignment::End),
-        ]
-        .spacing(theme::S4)
-        .align_y(Alignment::Center),
-        widgets::hairline(p),
-        state,
-    ]
-    .spacing(theme::S5);
-    if let Some(f) = b.passphrase.as_ref().filter(|f| f.target == target.id) {
-        card = card
-            .push(widgets::hairline(p))
-            .push(super::passphrase::form(
-                p,
-                f,
-                target.encrypted,
-                b.busy(),
-                b.persistent,
-            ));
-    } else if b.secrets_known {
-        card = card.push(
-            row![
-                Space::new().width(Length::Fill),
-                super::passphrase::open_button(p, target.id, target.encrypted),
-            ]
-            .align_y(Alignment::Center),
-        );
-    }
-    if b.confirm_remove {
-        card = card.push(
-            row![
-                icons::icon(Icon::Alert, theme::ICON, p.status.fail),
-                text(t("backup-remove-confirm"))
-                    .size(theme::SIZE_BODY)
-                    .color(p.n.ink)
-                    .width(Length::Fill),
-                small_button(p, t("settings-cancel"), Message::Backup(Bx::CancelRemove)),
-                button(text(t("backup-remove-yes")).size(theme::SIZE_CAPTION))
-                    .padding([4.0, theme::S4])
-                    .style(move |_, status| p.button_danger(status))
-                    .on_press(Message::Backup(Bx::ConfirmRemove)),
-            ]
-            .spacing(theme::S3)
-            .align_y(Alignment::Center),
-        );
-    }
-    col = col.push(
-        container(card)
-            .padding(theme::S6)
-            .width(Length::Fill)
-            .style(move |_| p.pane(false, false)),
-    );
+    Some(state)
+}
+
+/// What is backed up, when, and what ran: shown while a place has backups
+/// on.
+pub(super) fn details(app: &App, p: Palette) -> Element<'_, Message> {
+    let b = &app.backup;
+    let config = b.config.as_ref();
+    let mut col = column![].spacing(theme::S7);
 
     // Model files per library.
     let mut models = column![
-        sub_heading(p, t("backup-models"), t("backup-models-body")),
+        sub_heading(p, t("place-what"), t("backup-models-body")),
         widgets::hairline(p),
+        setting(
+            p,
+            t("backup-run-data"),
+            t("place-what-data"),
+            text(t("place-what-always"))
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_2)
+                .into(),
+        ),
     ]
     .spacing(theme::S5);
     for lib in &app.libraries {
@@ -1123,7 +571,10 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
         let on = config.is_some_and(|c| c.models_on(id));
         models = models.push(setting(
             p,
-            lib.display_name.clone(),
+            t_args(
+                "backup-run-models",
+                &[("library", Arg::str(lib.display_name.clone()))],
+            ),
             estimate(app, id),
             toggler(on)
                 .size(20)
@@ -1180,7 +631,11 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
         ),
     ]
     .spacing(theme::S5);
-    if !target.target.is_folder() {
+    // The limit holds for sync too, so any server counts.
+    if app.places.list.iter().any(|pl| {
+        (pl.backup || pl.sync)
+            && matches!(&pl.at, printdex_core::places::PlaceAt::Target(t) if !t.is_folder())
+    }) {
         let limits: Vec<_> = UPLOAD_LIMITS
             .iter()
             .map(|l| {
@@ -1270,18 +725,5 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
     }
     col = col.push(history);
 
-    col = col.push(
-        row![
-            Space::new().width(Length::Fill),
-            icon_button(
-                p,
-                Icon::Remove,
-                t("backup-remove"),
-                Palette::button_secondary,
-                (!b.confirm_remove && !b.busy()).then_some(Message::Backup(Bx::AskRemove)),
-            ),
-        ]
-        .align_y(Alignment::Center),
-    );
     col.into()
 }

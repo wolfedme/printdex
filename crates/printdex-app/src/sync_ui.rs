@@ -1,120 +1,21 @@
-//! Settings › Sync, the sidebar's sync line and its popover, and the
+//! Sync in Settings › Backup & sync, the sidebar's sync line and its popover, and the
 //! "Edited elsewhere" entries and "on Laptop" notes of the model view.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::Task;
 use printdex_core::db::{DeviceRow, EditEntry};
 use printdex_core::ids::Uuid;
+use printdex_core::places::PlaceInfo;
 use printdex_core::sync::log::{AttemptField, Key, ModelField, RecipeField};
 use printdex_core::sync::{
     FORGET_AFTER_MS, ParkedModel, RemoteLibrary, SpaceInfo, SyncAttribution,
 };
-use printdex_core::{CoreError, Library, LibraryId, ModelId, SyncError};
+use printdex_core::{CoreError, LibraryId, ModelId, SyncError};
 
-use crate::app::{App, Message, Screen, SettingsSection};
-use crate::backup_ui::{Field, Form, Kind};
+use crate::app::{App, Message};
 use crate::i18n::{Arg, t, t_args};
-
-/// Where a new space lives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Place {
-    /// `<library>/.printdex/sync`: every computer opens the same library
-    /// (a NAS share).
-    Library,
-    /// A folder, S3, WebDAV or SFTP place: each computer has its own copy.
-    Target,
-}
-
-/// The "Add space" form.
-#[derive(Clone)]
-pub struct AddSpace {
-    pub place: Place,
-    /// The library to sync (required inside a library; linked first for
-    /// another place).
-    pub library: Option<LibraryId>,
-    /// Where and how, for another place; the passphrase fields for both.
-    pub form: Form,
-    /// The space exists and is encrypted: only its passphrase is asked.
-    pub joining: bool,
-    pub saving: bool,
-    pub error: Option<String>,
-}
-
-impl AddSpace {
-    /// A fresh form. With a library given (from "Sync this library…"),
-    /// the space goes inside it.
-    pub fn new(libraries: &[Library], library: Option<LibraryId>) -> AddSpace {
-        let mut a = AddSpace {
-            place: Place::Library,
-            library: library.or_else(|| libraries.first().map(|l| l.id)),
-            form: Form::new(&[]),
-            joining: false,
-            saving: false,
-            error: None,
-        };
-        a.set_place(Place::Library);
-        a
-    }
-
-    /// Encryption starts off inside a library (the files stay on your own
-    /// share) and on for another place.
-    pub fn set_place(&mut self, place: Place) {
-        self.place = place;
-        self.form.encrypted = place == Place::Target;
-        self.joining = false;
-        self.error = None;
-    }
-
-    pub fn set_kind(&mut self, kind: Kind) {
-        self.form.set_kind(kind);
-        self.form.encrypted = true;
-        self.joining = false;
-    }
-
-    /// Why the form can't be saved yet (`None`: it can).
-    pub fn save_blocker(&self) -> Option<String> {
-        if self.place == Place::Library && self.library.is_none() {
-            return Some(t("sync-need-library"));
-        }
-        if self.place == Place::Target {
-            if self.form.target().is_none() {
-                return Some(t("sync-need-fields"));
-            }
-            if let Some(b) = self.form.test_blocker() {
-                return Some(b);
-            }
-        }
-        if self.form.encrypted {
-            if self.form.passphrase.is_empty() {
-                return Some(t("backup-need-passphrase"));
-            }
-            if !self.joining {
-                if self.form.passphrase != self.form.passphrase2 {
-                    return Some(t("backup-passphrase-mismatch"));
-                }
-                if !self.form.ack {
-                    return Some(t("backup-need-ack"));
-                }
-            }
-        }
-        None
-    }
-
-    pub fn can_save(&self) -> bool {
-        !self.saving && self.save_blocker().is_none()
-    }
-
-    fn passphrase(&self) -> String {
-        if self.form.encrypted {
-            self.form.passphrase.clone()
-        } else {
-            String::new()
-        }
-    }
-}
 
 /// Linking a local library to one in a space.
 #[derive(Clone, Debug, PartialEq)]
@@ -159,16 +60,6 @@ impl LinkDialog {
     }
 }
 
-/// Unlocking an encrypted space whose passphrase isn't stored here.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Unlock {
-    pub space: i64,
-    pub passphrase: String,
-    pub remember: bool,
-    pub busy: bool,
-    pub error: Option<String>,
-}
-
 /// The open model's sync extras.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelSync {
@@ -177,20 +68,17 @@ pub struct ModelSync {
     pub attribution: SyncAttribution,
 }
 
-/// What Settings › Sync loads from the engine.
+/// The places and what sync adds to them.
 #[derive(Clone, Debug)]
 pub struct Loaded {
-    pub enabled: bool,
     pub device: String,
     pub me: Uuid,
-    pub spaces: Vec<SpaceInfo>,
+    pub places: Vec<PlaceInfo>,
     pub queued: usize,
 }
 
 #[derive(Default)]
 pub struct SyncUi {
-    pub loaded: bool,
-    pub enabled: bool,
     /// The device name field, and the name as saved.
     pub device: String,
     pub device_saved: String,
@@ -201,11 +89,8 @@ pub struct SyncUi {
     /// Spaces syncing right now.
     pub running: HashSet<i64>,
     pub expanded: HashSet<i64>,
-    pub add: Option<AddSpace>,
     pub link: Option<LinkDialog>,
-    pub unlock: Option<Unlock>,
     pub parked: Option<(i64, Vec<ParkedModel>)>,
-    pub confirm_remove: Option<i64>,
     pub confirm_forget: Option<(i64, Uuid)>,
     pub popover: bool,
     pub error: Option<String>,
@@ -215,11 +100,6 @@ pub struct SyncUi {
 impl SyncUi {
     pub fn space(&self, id: i64) -> Option<&SpaceInfo> {
         self.spaces.iter().find(|s| s.id == id)
-    }
-
-    /// Whether the sidebar shows the sync line.
-    pub fn shown(&self) -> bool {
-        !self.spaces.is_empty()
     }
 }
 
@@ -231,10 +111,10 @@ pub enum Tone {
     Attention,
 }
 
-/// The sidebar line: "Synced 2 min ago", "Waiting for NAS",
-/// "Passphrase needed", "Sync off".
-pub fn sync_status_text(enabled: bool, spaces: &[SpaceInfo], now_ms: i64) -> (String, Tone) {
-    if !enabled || spaces.is_empty() {
+/// Sync's part of the sidebar line, over the spaces in use: "Synced 2 min
+/// ago", "Waiting for NAS", "Passphrase needed".
+pub fn sync_status_text(spaces: &[SpaceInfo], now_ms: i64) -> (String, Tone) {
+    if spaces.is_empty() {
         return (t("sync-status-off"), Tone::Quiet);
     }
     if spaces.iter().any(|s| s.locked) {
@@ -339,31 +219,11 @@ pub enum Sx {
     /// The sidebar line: opens its popover.
     TogglePopover,
     ClosePopover,
-    /// Opens Settings › Sync.
-    Open,
-    /// "Sync this library…": Settings › Sync with the form for `lib`.
-    SyncLibrary(LibraryId),
-    SetEnabled(bool),
     DeviceInput(String),
     SaveDevice,
     Expand(i64),
     SyncNow,
     Synced(Res<()>),
-    StartAdd,
-    CancelAdd,
-    Place(Place),
-    AddLibrary(LibraryId),
-    Kind(Kind),
-    Input(Field, String),
-    Encrypted(bool),
-    Ack(bool),
-    Remember(bool),
-    PickFolder,
-    FolderPicked(Option<PathBuf>),
-    PickKeyFile,
-    KeyFilePicked(Option<PathBuf>),
-    Save,
-    Added(Option<LibraryId>, Res<SpaceInfo>),
     StartLink(i64, Option<LibraryId>),
     LinkLoaded(i64, Option<LibraryId>, Res<Vec<RemoteLibrary>>),
     LinkLibrary(LibraryId),
@@ -371,18 +231,9 @@ pub enum Sx {
     ConfirmLink,
     CancelLink,
     Unlink(i64, LibraryId),
-    StartUnlock(i64),
-    UnlockInput(String),
-    UnlockRemember(bool),
-    ConfirmUnlock,
-    CancelUnlock,
-    Unlocked(Res<()>),
     ShowParked(i64),
     ParkedLoaded(i64, Res<Vec<ParkedModel>>),
     HideParked,
-    AskRemove(i64),
-    CancelRemove,
-    ConfirmRemove,
     AskForget(i64, Uuid),
     CancelForget,
     ConfirmForget,
@@ -401,7 +252,7 @@ fn sx(m: Sx) -> Message {
 }
 
 impl App {
-    /// Loads Settings › Sync and the sidebar line.
+    /// Loads the places with their sync state, and the sidebar line.
     pub(crate) fn load_sync(&self) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
@@ -409,10 +260,9 @@ impl App {
         Task::perform(
             async move {
                 Ok(Loaded {
-                    enabled: engine.sync_enabled().await?,
                     device: engine.device_name().await?,
                     me: engine.install_id(),
-                    spaces: engine.sync_status().await?,
+                    places: engine.places().await?,
                     queued: engine.sync_queued().await?,
                 })
             },
@@ -450,51 +300,7 @@ impl App {
         )
     }
 
-    fn add_space(&mut self) -> Task<Message> {
-        let Some(a) = self.sync.add.as_mut() else {
-            return Task::none();
-        };
-        if !a.can_save() {
-            return Task::none();
-        }
-        a.saving = true;
-        a.error = None;
-        let Some(engine) = self.engine.clone() else {
-            return Task::none();
-        };
-        let lib = a.library;
-        let pass = a.passphrase();
-        match a.place {
-            Place::Library => {
-                let Some(l) = lib else {
-                    return Task::none();
-                };
-                Task::perform(
-                    async move { engine.add_library_space(l, &pass).await.map_err(Arc::new) },
-                    move |r| sx(Sx::Added(None, r)),
-                )
-            }
-            Place::Target => {
-                let Some(target) = a.form.target() else {
-                    return Task::none();
-                };
-                let mut secrets = a.form.secrets();
-                secrets.passphrase = String::new();
-                let remember = a.form.remember;
-                Task::perform(
-                    async move {
-                        engine
-                            .add_target_space(target, &secrets, &pass, remember)
-                            .await
-                            .map_err(Arc::new)
-                    },
-                    move |r| sx(Sx::Added(lib, r)),
-                )
-            }
-        }
-    }
-
-    fn open_link(&self, space: i64, lib: Option<LibraryId>) -> Task<Message> {
+    pub(crate) fn open_link(&self, space: i64, lib: Option<LibraryId>) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
@@ -510,7 +316,7 @@ impl App {
         };
         self.sync
             .running
-            .extend(self.sync.spaces.iter().map(|s| s.id));
+            .extend(self.sync.spaces.iter().filter(|s| s.active).map(|s| s.id));
         Task::perform(
             async move { engine.sync_now().await.map(|_| ()).map_err(Arc::new) },
             |r| sx(Sx::Synced(r)),
@@ -531,14 +337,14 @@ impl App {
         let engine = self.engine.clone();
         match msg {
             Sx::Loaded(Ok(l)) => {
-                self.sync.loaded = true;
-                self.sync.enabled = l.enabled;
+                self.places.loaded = true;
                 if self.sync.device == self.sync.device_saved {
                     self.sync.device.clone_from(&l.device);
                 }
                 self.sync.device_saved = l.device;
                 self.sync.me = Some(l.me);
-                self.sync.spaces = l.spaces;
+                self.sync.spaces = l.places.iter().filter_map(|p| p.space.clone()).collect();
+                self.places.list = l.places;
                 self.sync.queued = l.queued;
                 Task::none()
             }
@@ -557,25 +363,6 @@ impl App {
             Sx::ClosePopover => {
                 self.sync.popover = false;
                 Task::none()
-            }
-            Sx::Open => {
-                self.sync.popover = false;
-                self.screen = Screen::Settings;
-                self.settings_section = SettingsSection::Sync;
-                self.load_sync()
-            }
-            Sx::SyncLibrary(lib) => {
-                self.screen = Screen::Settings;
-                self.settings_section = SettingsSection::Sync;
-                self.sync.add = Some(AddSpace::new(&self.libraries, Some(lib)));
-                self.load_sync()
-            }
-            Sx::SetEnabled(on) => {
-                self.sync.enabled = on;
-                let Some(engine) = engine else {
-                    return Task::none();
-                };
-                self.after(async move { engine.set_sync_enabled(on).await })
             }
             Sx::DeviceInput(s) => {
                 self.sync.device = s;
@@ -605,122 +392,6 @@ impl App {
                     self.sync.error = Some(err_text(&e));
                 }
                 self.load_sync()
-            }
-            Sx::StartAdd => {
-                self.sync.add = Some(AddSpace::new(&self.libraries, None));
-                Task::none()
-            }
-            Sx::CancelAdd => {
-                self.sync.add = None;
-                Task::none()
-            }
-            Sx::Place(place) => {
-                if let Some(a) = &mut self.sync.add {
-                    a.set_place(place);
-                }
-                Task::none()
-            }
-            Sx::AddLibrary(lib) => {
-                if let Some(a) = &mut self.sync.add {
-                    a.library = Some(lib);
-                    a.joining = false;
-                }
-                Task::none()
-            }
-            Sx::Kind(k) => {
-                if let Some(a) = &mut self.sync.add {
-                    a.set_kind(k);
-                }
-                Task::none()
-            }
-            Sx::Input(f, v) => {
-                if let Some(a) = &mut self.sync.add {
-                    a.form.set(f, v);
-                    // The refusal was about the certificate just trusted.
-                    if f == Field::TrustedCert {
-                        a.error = None;
-                    }
-                }
-                Task::none()
-            }
-            Sx::Encrypted(on) => {
-                if let Some(a) = &mut self.sync.add {
-                    a.form.encrypted = on;
-                    a.joining = false;
-                }
-                Task::none()
-            }
-            Sx::Ack(on) => {
-                if let Some(a) = &mut self.sync.add {
-                    a.form.ack = on;
-                }
-                Task::none()
-            }
-            Sx::Remember(on) => {
-                if let Some(a) = &mut self.sync.add {
-                    a.form.remember = on;
-                }
-                Task::none()
-            }
-            Sx::PickFolder => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title(t("sync-pick-folder"))
-                        .pick_folder()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                },
-                |p| sx(Sx::FolderPicked(p)),
-            ),
-            Sx::PickKeyFile => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title(t("backup-pick-key"))
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                },
-                |p| sx(Sx::KeyFilePicked(p)),
-            ),
-            Sx::FolderPicked(Some(path)) => {
-                if let Some(a) = &mut self.sync.add {
-                    a.form.set(Field::Path, path.display().to_string());
-                }
-                Task::none()
-            }
-            Sx::KeyFilePicked(Some(path)) => {
-                if let Some(a) = &mut self.sync.add {
-                    a.form.set(Field::KeyFile, path.display().to_string());
-                }
-                Task::none()
-            }
-            Sx::FolderPicked(None) | Sx::KeyFilePicked(None) => Task::none(),
-            Sx::Save => self.add_space(),
-            Sx::Added(lib, Ok(info)) => {
-                self.sync.add = None;
-                self.sync.expanded.insert(info.id);
-                let id = info.id;
-                let is_target = info.libraries.is_empty();
-                let mut tasks = vec![self.load_sync()];
-                if is_target {
-                    tasks.push(self.open_link(id, lib));
-                }
-                tasks.push(self.sync_now_task());
-                Task::batch(tasks)
-            }
-            Sx::Added(_, Err(e)) => {
-                if let Some(a) = &mut self.sync.add {
-                    a.saving = false;
-                    if matches!(*e, CoreError::Sync(SyncError::PassphraseNeeded)) {
-                        // The space exists and is encrypted: ask for its
-                        // passphrase only.
-                        a.form.encrypted = true;
-                        a.joining = true;
-                    }
-                    a.form.note_error(&e);
-                    a.error = Some(err_text(&e));
-                }
-                Task::none()
             }
             Sx::StartLink(space, lib) => self.open_link(space, lib),
             Sx::LinkLoaded(space, lib, Ok(remotes)) => {
@@ -771,64 +442,6 @@ impl App {
                 };
                 self.after(async move { engine.unlink_library(space, lib).await })
             }
-            Sx::StartUnlock(space) => {
-                self.sync.unlock = Some(Unlock {
-                    space,
-                    remember: true,
-                    ..Unlock::default()
-                });
-                Task::none()
-            }
-            Sx::UnlockInput(s) => {
-                if let Some(u) = &mut self.sync.unlock {
-                    u.passphrase = s;
-                    u.error = None;
-                }
-                Task::none()
-            }
-            Sx::UnlockRemember(on) => {
-                if let Some(u) = &mut self.sync.unlock {
-                    u.remember = on;
-                }
-                Task::none()
-            }
-            Sx::ConfirmUnlock => {
-                let Some(u) = self.sync.unlock.as_mut() else {
-                    return Task::none();
-                };
-                let Some(engine) = engine else {
-                    return Task::none();
-                };
-                if u.passphrase.is_empty() {
-                    return Task::none();
-                }
-                u.busy = true;
-                let (space, pass, remember) = (u.space, u.passphrase.clone(), u.remember);
-                Task::perform(
-                    async move {
-                        engine
-                            .unlock_space(space, &pass, remember)
-                            .await
-                            .map_err(Arc::new)
-                    },
-                    |r| sx(Sx::Unlocked(r)),
-                )
-            }
-            Sx::CancelUnlock => {
-                self.sync.unlock = None;
-                Task::none()
-            }
-            Sx::Unlocked(Ok(())) => {
-                self.sync.unlock = None;
-                Task::batch([self.load_sync(), self.sync_now_task()])
-            }
-            Sx::Unlocked(Err(e)) => {
-                if let Some(u) = &mut self.sync.unlock {
-                    u.busy = false;
-                    u.error = Some(err_text(&e));
-                }
-                Task::none()
-            }
             Sx::ShowParked(space) => {
                 let Some(engine) = engine else {
                     return Task::none();
@@ -849,21 +462,6 @@ impl App {
             Sx::HideParked => {
                 self.sync.parked = None;
                 Task::none()
-            }
-            Sx::AskRemove(id) => {
-                self.sync.confirm_remove = Some(id);
-                Task::none()
-            }
-            Sx::CancelRemove => {
-                self.sync.confirm_remove = None;
-                Task::none()
-            }
-            Sx::ConfirmRemove => {
-                let (Some(id), Some(engine)) = (self.sync.confirm_remove.take(), engine) else {
-                    return Task::none();
-                };
-                self.sync.expanded.remove(&id);
-                self.after(async move { engine.remove_space(id).await })
             }
             Sx::AskForget(space, install) => {
                 self.sync.confirm_forget = Some((space, install));
@@ -955,20 +553,6 @@ mod tests {
     use super::*;
     use printdex_core::db::SpaceKind;
 
-    fn lib(n: u128) -> Library {
-        Library {
-            id: LibraryId(Uuid::from_u128(n)),
-            path: PathBuf::from(format!("/lib/{n}")),
-            display_name: format!("Lib {n}"),
-            kind: printdex_core::LibraryKind::Local,
-            change_mode: printdex_core::ChangeMode::Auto,
-            sidecar_enabled: false,
-            last_full_scan_at: None,
-            read_only: false,
-            folder_count: None,
-        }
-    }
-
     fn space(id: i64) -> SpaceInfo {
         SpaceInfo {
             id,
@@ -985,41 +569,6 @@ mod tests {
             place: id,
             active: true,
         }
-    }
-
-    #[test]
-    fn add_space_flow_defaults() {
-        let libs = [lib(1), lib(2)];
-        let mut a = AddSpace::new(&libs, None);
-        assert_eq!(a.place, Place::Library);
-        assert_eq!(a.library, Some(libs[0].id));
-        assert!(!a.form.encrypted);
-        assert!(a.can_save());
-        a.set_place(Place::Target);
-        assert!(a.form.encrypted);
-        // A folder target is encrypted too (it may be a cloud folder).
-        a.set_kind(Kind::Folder);
-        assert!(a.form.encrypted);
-        a.form.set(Field::Path, "/mnt/share/sync".into());
-        assert!(!a.can_save(), "needs a passphrase");
-        a.form.passphrase = "secret".into();
-        a.form.passphrase2 = "secret".into();
-        a.form.ack = true;
-        assert!(a.can_save());
-        a.set_place(Place::Library);
-        assert!(!a.form.encrypted);
-        // From "Sync this library…".
-        let b = AddSpace::new(&libs, Some(libs[1].id));
-        assert_eq!(b.library, Some(libs[1].id));
-    }
-
-    #[test]
-    fn joining_encrypted_space_asks_passphrase_once() {
-        let mut a = AddSpace::new(&[lib(1)], None);
-        a.form.encrypted = true;
-        a.joining = true;
-        a.form.passphrase = "secret".into();
-        assert!(a.can_save());
     }
 
     #[test]
@@ -1066,31 +615,24 @@ mod tests {
     #[test]
     fn status_text_cases() {
         let now = 1_000_000 + 2 * 60_000;
-        assert_eq!(sync_status_text(true, &[], now).0, t("sync-status-off"));
-        assert_eq!(
-            sync_status_text(false, &[space(1)], now).0,
-            t("sync-status-off")
-        );
-        let (s, tone) = sync_status_text(true, &[space(1)], now);
+        assert_eq!(sync_status_text(&[], now).0, t("sync-status-off"));
+        let (s, tone) = sync_status_text(&[space(1)], now);
         assert_eq!(s, "Synced 2 min ago");
         assert_eq!(tone, Tone::Quiet);
         let mut down = space(2);
         down.last_error = Some("the sync space cannot be reached".into());
-        let (s, tone) = sync_status_text(true, &[space(1), down], now);
+        let (s, tone) = sync_status_text(&[space(1), down], now);
         assert_eq!(s, "Waiting for NAS");
         assert_eq!(tone, Tone::Attention);
         let mut locked = space(3);
         locked.locked = true;
         assert_eq!(
-            sync_status_text(true, &[space(1), locked], now).0,
+            sync_status_text(&[space(1), locked], now).0,
             "Passphrase needed"
         );
         let mut never = space(4);
         never.last_sync_at = None;
-        assert_eq!(
-            sync_status_text(true, &[never], now).0,
-            t("sync-status-never")
-        );
+        assert_eq!(sync_status_text(&[never], now).0, t("sync-status-never"));
     }
 
     #[test]

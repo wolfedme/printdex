@@ -36,6 +36,15 @@ pub(super) fn form<'a>(
     } else {
         "backup-passphrase-add-body"
     };
+    if f.removing && !f.saving {
+        return super::sync::confirm(
+            p,
+            t("place-passphrase-remove-confirm"),
+            t("place-passphrase-remove"),
+            Message::Passphrase(Px::AskRemove(false)),
+            Message::Passphrase(Px::Remove),
+        );
+    }
     let note = |s: String| text(s).size(theme::SIZE_CAPTION).color(p.n.ink_2);
     let mut col = column![
         note(t(body)),
@@ -82,6 +91,13 @@ pub(super) fn form<'a>(
     ]
     .spacing(theme::S4)
     .align_y(Alignment::Center);
+    if encrypted && !f.saving && !busy {
+        actions = actions.push(small_button(
+            p,
+            t("place-passphrase-remove"),
+            Message::Passphrase(Px::AskRemove(true)),
+        ));
+    }
     if !f.saving {
         actions = actions.push(small_button(
             p,
