@@ -166,11 +166,13 @@ impl Engine {
                 .secrets
                 .set(&self.secret_key(target, "secret"), s, remember);
         }
-        stored &= self.secrets.set(
-            &self.secret_key(target, "passphrase"),
-            &secrets.passphrase,
-            remember,
-        );
+        let key = self.secret_key(target, "passphrase");
+        if secrets.passphrase.is_empty() {
+            // Not encrypted: there is nothing to keep.
+            self.secrets.delete(&key);
+        } else {
+            stored &= self.secrets.set(&key, &secrets.passphrase, remember);
+        }
         stored
     }
 
