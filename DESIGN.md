@@ -398,6 +398,7 @@ Desktop window only; native OS window decorations, which the mockup does not dra
 - **List view:** the same models as a dense table inside one 14px pane, with a small opaque material thumbnail per row.
 - **Model:** header with breadcrumb, name and catalogue number, and actions; below, a main column (3D viewer, parts row, notes) and a 384px side column (recipe card, tags, details, print log).
 - **Log a print:** an inline panel replaces the side column, so the model stays visible. Its Save row is pinned to the bottom of the window over the side column, so Save never scrolls out of reach. A log filled in from the recipe folds the settings into one "Same settings as the recipe" line with summary chips and a Change button; they unfold on Change or when a setting is in error.
+- **Printers and Filament:** the page fills the window; only forms stop at 760px. One printer: its name and actions sit in the page bar; below, a pane of maintenance jobs (hairline rows grouped by state, with progress and Done in aligned columns) and a 320px side column (print hours, build volume, history). When the jobs pane would drop under 620px, hours and volume go above the jobs and history below; from 820px what to do gets its own column.
 - **Settings:** 200px section list and a body capped near 760px per setting row.
 
 Spacing scale: 2, 4, 6, 8, 12, 16, 20, 24, 32px.
