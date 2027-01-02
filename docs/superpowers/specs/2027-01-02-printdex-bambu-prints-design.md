@@ -1,6 +1,6 @@
 # Prints from Bambu printers: design
 
-Status: draft for Max's review. Issue #349. Thread "Read print data from Bambu printers", 2027-01-02.
+Status: approved by Max 2027-01-02 (PR #350). Issue #349. Plan: `docs/superpowers/plans/2027-01-02-printdex-bambu-prints.md`.
 
 ## 1. Intent
 
