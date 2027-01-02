@@ -439,6 +439,7 @@ Soft, consistent corners: 14px on panes (model panes, viewer, recipe card, log f
 - **Secondary:** pane glass fill, `rule` border, `ink` text; hover `rule-soft`.
 - **Pressed:** Signal Wash fill, Signal Ink text, accent border (the header "Log a print" while its panel is open).
 - **Ghost:** no border or fill, `ink-2` text.
+- **Icon colour:** the label's colour on filled, ghost and disabled buttons; `ink-2` beside a full-`ink` label (`Palette::button_icon`).
 
 ### Focus
 App-drawn: a 2px accent ring outside a 1px gap in the `ground` colour, on exactly one element at a time. Tab and Shift+Tab move it through inputs, buttons, segments, chips and switches (iced can only focus text inputs, so `view/focus.rs` wraps the rest); Enter or Space presses the focused control. Focus only comes from the keyboard: a click never shows the ring, and a click or Escape drops it. Disabled controls are skipped.
