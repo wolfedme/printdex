@@ -41,14 +41,14 @@ pub enum SpaceKind {
 }
 
 impl SpaceKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             SpaceKind::Library => "library",
             SpaceKind::Target => "target",
         }
     }
 
-    fn parse(s: &str) -> SpaceKind {
+    pub(crate) fn parse(s: &str) -> SpaceKind {
         if s == "library" {
             SpaceKind::Library
         } else {
@@ -73,6 +73,12 @@ pub struct SpaceRow {
     pub since_snap: u64,
     pub last_sync_at: Option<i64>,
     pub last_error: Option<String>,
+    /// The place it is in.
+    pub place: i64,
+    /// Its folder inside the place ('' at the top).
+    pub folder: String,
+    /// The Sync switch.
+    pub active: bool,
 }
 
 /// A key's winning stamp and value.
@@ -130,6 +136,9 @@ fn space_row(r: &sqlx::sqlite::SqliteRow) -> SpaceRow {
         since_snap: u(r.get("since_snap")),
         last_sync_at: r.get("last_sync_at"),
         last_error: r.get("last_error"),
+        place: r.get::<Option<i64>, _>("place_id").unwrap_or(0),
+        folder: r.get("folder"),
+        active: r.get::<i64, _>("active") != 0,
     }
 }
 
@@ -165,28 +174,27 @@ impl Db {
 
     // ---- spaces ----
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_space(
         &self,
-        kind: SpaceKind,
-        library: Option<LibraryId>,
-        target: Option<&str>,
+        place: &super::places::PlaceRow,
+        folder: &str,
         name: &str,
         space_id: Uuid,
-        encrypted: bool,
         now: i64,
     ) -> Result<i64> {
         let id = sqlx::query(
-            "INSERT INTO sync_spaces (kind, library_id, target, name, space_id, encrypted, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sync_spaces (kind, library_id, target, name, space_id, encrypted, created_at, place_id, folder)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(kind.as_str())
-        .bind(library)
-        .bind(target)
+        .bind(place.kind.as_str())
+        .bind(place.library_id)
+        .bind(place.target.as_deref())
         .bind(name)
         .bind(space_id)
-        .bind(i64::from(encrypted))
+        .bind(place.encrypted)
         .bind(now)
+        .bind(place.id)
+        .bind(folder)
         .execute(self.writer())
         .await?
         .last_insert_rowid();

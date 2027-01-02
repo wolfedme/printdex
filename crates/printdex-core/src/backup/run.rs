@@ -93,6 +93,8 @@ pub struct BackupState {
     extra_files: Mutex<Vec<PathBuf>>,
     /// What the scheduler last found needs attention.
     pub(crate) attention: Mutex<Vec<super::Attention>>,
+    /// The place or its secrets changed: the scheduler tries again now.
+    pub(crate) retry: std::sync::atomic::AtomicBool,
 }
 
 /// Set while a job runs, however it ends.

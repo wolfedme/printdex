@@ -129,6 +129,22 @@ pub enum CoreError {
     Backup(#[from] BackupError),
     #[error("sync: {0}")]
     Sync(#[from] SyncError),
+    #[error("{0}")]
+    Place(#[from] PlaceError),
+}
+
+/// Why a backup & sync place can't be used as asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PlaceError {
+    #[error("place not found")]
+    NotFound,
+    #[error("this place is already added")]
+    AlreadyAdded,
+    /// The new address doesn't hold this place's backup or sync data.
+    #[error("the backup or sync data of this place is not at the new address")]
+    NothingThere,
+    #[error("a backup inside a library would be lost with it")]
+    BackupInLibrary,
 }
 
 /// Why a sync could not run or a file in a sync space was skipped.

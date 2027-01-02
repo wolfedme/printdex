@@ -982,6 +982,8 @@ mod tests {
             last_error: None,
             parked: 0,
             locked: false,
+            place: id,
+            active: true,
         }
     }
 

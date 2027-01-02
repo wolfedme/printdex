@@ -41,6 +41,7 @@ pub mod model_data;
 pub mod monitor;
 pub mod paths;
 pub mod photos;
+pub mod places;
 pub mod presets;
 pub mod presets_api;
 pub mod queue;
@@ -64,7 +65,7 @@ pub use db::{
     SmartCounts, SortOrder, Stats, format_number, preview_ramp,
 };
 pub use engine::{Engine, LibraryStatus};
-pub use error::{BackupError, CoreError, Result, SyncError};
+pub use error::{BackupError, CoreError, PlaceError, Result, SyncError};
 pub use events::{EngineEvent, ScanPhase, ThumbSource};
 pub use filament::{
     EventKind, Filament, FilamentView, Spool, SpoolEvent, SpoolUse, SpoolView, StockRule,

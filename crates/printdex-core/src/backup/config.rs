@@ -91,7 +91,9 @@ pub(crate) fn needs_secret(t: &Target) -> bool {
 }
 
 impl Engine {
-    fn secret_key(&self, target: i64, what: &str) -> String {
+    /// Name a place's secret is filed under. A backup target has its
+    /// place's id, so these names are older than places.
+    pub(crate) fn secret_key(&self, target: i64, what: &str) -> String {
         format!("{}/target-{target}/{what}", self.install)
     }
 
@@ -120,19 +122,29 @@ impl Engine {
     pub async fn configure_backup(&self, config: BackupConfig) -> Result<BackupConfig> {
         self.user_write(async {
             let before = self.db.backup_targets().await?;
-            let rows: Vec<_> = config
-                .targets
-                .iter()
-                .map(|t| {
-                    let settings =
-                        serde_json::to_string(&t.target).map_err(|_| BackupError::TargetInvalid)?;
-                    Ok((t.id, kind(&t.target).to_owned(), settings, t.encrypted))
-                })
-                .collect::<Result<_>>()?;
+            let mut rows = Vec::new();
+            for t in &config.targets {
+                let settings =
+                    serde_json::to_string(&t.target).map_err(|_| BackupError::TargetInvalid)?;
+                let id = if before.iter().any(|b| b.id == t.id) {
+                    let name = crate::sync::space_name(&t.target);
+                    self.db
+                        .update_place(t.id, kind(&t.target), &settings, &name)
+                        .await?;
+                    t.id
+                } else {
+                    self.db
+                        .insert_place(Some(&settings), None, t.encrypted)
+                        .await?
+                };
+                rows.push((id, kind(&t.target).to_owned(), settings, t.encrypted));
+            }
             let after = self.db.set_backup_targets(&rows).await?;
             for gone in before.iter().filter(|b| after.iter().all(|a| a.id != b.id)) {
-                for what in ["secret", "passphrase"] {
-                    self.secrets.delete(&self.secret_key(gone.id, what));
+                // Sync may still use the place.
+                if self.space_at(gone.id).await?.is_none() {
+                    self.db.delete_place(gone.id).await?;
+                    self.forget_place_secrets(gone.id);
                 }
             }
             self.db
@@ -220,48 +232,17 @@ impl Engine {
 
     /// The backup at target `id` doesn't open with the passphrase this
     /// install has (another computer changed it): forgets it, so the user
-    /// is asked for the new one.
+    /// is asked for the new one. Sync in the same place asks too.
     pub(crate) async fn forget_passphrase(&self, id: i64) -> Result<()> {
         self.secrets.delete(&self.secret_key(id, "passphrase"));
-        self.db.set_target_encrypted(id, true).await
+        self.db.set_place_encrypted(id, true).await
     }
 
-    /// Changes target `id`'s passphrase ("" turns encryption off). Existing
-    /// snapshots stay readable with the new one. Waits for a running job.
-    /// Returns whether the passphrase was remembered, like
-    /// [`Engine::set_target_secrets`].
+    /// Changes target `id`'s passphrase ("" turns encryption off), for sync
+    /// in the same place too. Existing snapshots stay readable with the new
+    /// one. Waits for a running job. Returns whether the passphrase was
+    /// remembered, like [`Engine::set_target_secrets`].
     pub async fn change_passphrase(&self, id: i64, new: &str, remember: bool) -> Result<bool> {
-        self.user_write(async {
-            // No job may open the repository with the old passphrase while
-            // it changes, nor keep one open.
-            let mut slot = self.backup.hold().await;
-            let config = self.backup_config().await?;
-            let t = config
-                .targets
-                .into_iter()
-                .find(|t| t.id == id)
-                .ok_or(BackupError::TargetInvalid)?;
-            let secrets = self
-                .target_secrets(&t)
-                .ok_or(BackupError::WrongPassphrase)?;
-            let new_owned = new.to_owned();
-            let target = t.target.clone();
-            tokio::task::spawn_blocking(move || {
-                match Repo::open(&target, &secrets, &RepoOptions::default()) {
-                    Ok(mut repo) => repo.change_passphrase(&new_owned),
-                    // Nothing backed up yet: the first backup uses it.
-                    Err(crate::CoreError::Backup(BackupError::NoRepository)) => Ok(()),
-                    Err(e) => Err(e),
-                }
-            })
-            .await
-            .map_err(|e| BackupError::Repository(e.to_string()))??;
-            slot.close();
-            self.db.set_target_encrypted(id, !new.is_empty()).await?;
-            Ok(self
-                .secrets
-                .set(&self.secret_key(id, "passphrase"), new, remember))
-        })
-        .await
+        self.change_place_passphrase(id, new, remember).await
     }
 }

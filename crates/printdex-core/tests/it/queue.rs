@@ -1087,6 +1087,11 @@ async fn upgrade_from_before_the_queue_keeps_models_and_prints() {
             "DROP TABLE queue_printed",
             // The file-action planned count (0019) came later.
             "ALTER TABLE file_ops DROP COLUMN planned",
+            // Places (0027) came later.
+            "ALTER TABLE sync_spaces DROP COLUMN active",
+            "ALTER TABLE sync_spaces DROP COLUMN folder",
+            "ALTER TABLE sync_spaces DROP COLUMN place_id",
+            "DROP TABLE places",
             // Printer maintenance (0018) came later.
             "DROP TABLE maintenance_notified",
             "DROP TABLE printer_tombstones",

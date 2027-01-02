@@ -13,6 +13,7 @@ mod missing;
 mod models;
 pub(crate) mod numbers;
 pub(crate) mod organize;
+pub mod places;
 pub mod presets;
 mod prints;
 pub(crate) mod queue;
@@ -668,6 +669,52 @@ mod open_error_tests {
 
 #[cfg(test)]
 mod migration_tests {
+    /// Setups from before places (0027) get one each, and a backup target
+    /// shares its id with its place.
+    #[tokio::test]
+    async fn older_setups_become_places() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("old.db");
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut conn = sqlx::SqliteConnection::connect_with(&opts)
+            .await
+            .expect("connect");
+        let mut old = sqlx::migrate!("./migrations");
+        let all = old.migrations.to_vec();
+        old.migrations = all.into_iter().filter(|m| m.version < 27).collect();
+        old.run(&mut conn).await.expect("older migrations");
+        sqlx::raw_sql(
+            r#"INSERT INTO backup_targets (id, kind, settings, encrypted, created_at)
+                 VALUES (4, 'folder', '{"kind":"folder","path":"/b"}', 1, 10);
+               INSERT INTO sync_spaces (id, kind, target, name, space_id, created_at)
+                 VALUES (1, 'target', '{"kind":"folder","path":"/s"}', 's', x'00', 20);"#,
+        )
+        .execute(&mut conn)
+        .await
+        .expect("old rows");
+        sqlx::migrate!("./migrations")
+            .run(&mut conn)
+            .await
+            .expect("places migration");
+        let places: Vec<(i64, String, bool)> =
+            sqlx::query_as("SELECT id, target, encrypted FROM places ORDER BY id")
+                .fetch_all(&mut conn)
+                .await
+                .expect("places");
+        assert_eq!(places.len(), 2);
+        assert_eq!((places[0].0, places[0].2), (4, true));
+        assert!(places[1].1.contains("/s"));
+        let space: (i64, String, bool) =
+            sqlx::query_as("SELECT place_id, folder, active FROM sync_spaces")
+                .fetch_one(&mut conn)
+                .await
+                .expect("space");
+        assert_eq!(space, (places[1].0, String::new(), true));
+    }
+
     /// Two branches merged migrations with the same number once (0008),
     /// which made every fresh database fail to open.
     #[test]

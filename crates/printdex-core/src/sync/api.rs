@@ -6,11 +6,9 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use super::crypto::{self, KdfParams};
-use super::log::{AttemptField, FORMAT, Key, ModelField, RecipeField};
+use super::log::{AttemptField, Key, ModelField, RecipeField};
 use super::run::{
-    LibraryFile, SPACE_FILE, SpaceFile, derive_checked, library_path, library_space_dir,
-    parse_space_file, pass_key, secret_key,
+    LibraryFile, SPACE_FILE, SpaceFile, library_path, library_space_dir, lock, parse_space_file,
 };
 use super::state::Identity;
 use super::store::{FolderStore, SpaceStore};
@@ -49,6 +47,10 @@ pub struct SpaceInfo {
     pub parked: usize,
     /// The passphrase is needed before this space can sync.
     pub locked: bool,
+    /// The place it is in.
+    pub place: i64,
+    /// The place's Sync switch.
+    pub active: bool,
 }
 
 /// A library published in a target space.
@@ -85,7 +87,7 @@ pub struct SyncAttribution {
 }
 
 impl Engine {
-    async fn space_row(&self, id: i64) -> Result<SpaceRow> {
+    pub(crate) async fn space_row(&self, id: i64) -> Result<SpaceRow> {
         Ok(self
             .db
             .sync_space(id)
@@ -107,19 +109,10 @@ impl Engine {
             let store = FolderStore::new(library_space_dir(&library.path));
             let (file, created) = self.create_or_join(&store, passphrase, true).await?;
             let lib_sync = file.library.ok_or(SyncError::Corrupt)?;
+            let place = self.db.insert_place(None, Some(lib), file.locked()).await?;
             let id = self
-                .db
-                .insert_space(
-                    SpaceKind::Library,
-                    Some(lib),
-                    None,
-                    &library.display_name,
-                    file.space_id,
-                    file.kdf.is_some(),
-                    now_ms(),
-                )
+                .add_space(place, "", &library.display_name, &file, passphrase, true)
                 .await?;
-            self.after_add(id, &file, passphrase, true).await?;
             if created {
                 self.write_library_file(&store, lib_sync, &library.display_name)
                     .await?;
@@ -145,45 +138,51 @@ impl Engine {
                 .create_or_join(store.as_ref(), passphrase, false)
                 .await?;
             let json = serde_json::to_string(&target).map_err(|_| SyncError::Corrupt)?;
-            let id = self
+            let place = self
                 .db
-                .insert_space(
-                    SpaceKind::Target,
-                    None,
-                    Some(&json),
-                    &space_name(&target),
-                    file.space_id,
-                    file.kdf.is_some(),
-                    now_ms(),
-                )
+                .insert_place(Some(&json), None, file.locked())
                 .await?;
             if let Some(s) = &secrets.secret {
-                self.secrets.set(&secret_key(id), s, remember);
+                self.set_place_login(place, s, remember);
             }
-            self.after_add(id, &file, passphrase, remember).await?;
+            let id = self
+                .add_space(place, "", &space_name(&target), &file, passphrase, remember)
+                .await?;
             self.space_info(id).await
         })
         .await
     }
 
-    async fn after_add(
+    /// Records a space that exists in `place`, with its passphrase.
+    pub(crate) async fn add_space(
         &self,
-        id: i64,
+        place: i64,
+        folder: &str,
+        name: &str,
         file: &SpaceFile,
         passphrase: &str,
         remember: bool,
-    ) -> Result<()> {
-        if file.kdf.is_some() {
-            self.secrets.set(&pass_key(id), passphrase, remember);
+    ) -> Result<i64> {
+        let row = self
+            .db
+            .place(place)
+            .await?
+            .ok_or(SyncError::SpaceNotFound)?;
+        let id = self
+            .db
+            .insert_space(&row, folder, name, file.space_id, now_ms())
+            .await?;
+        if file.locked() {
+            self.set_place_passphrase(place, passphrase, remember);
         }
         self.sync.rematch_all([id]);
         self.sync.poke.notify_one();
-        Ok(())
+        Ok(id)
     }
 
     /// Reads `space.toml`, or writes a new one. Returns it and whether it
     /// was created.
-    async fn create_or_join(
+    pub(crate) async fn create_or_join(
         &self,
         store: &dyn SpaceStore,
         passphrase: &str,
@@ -192,32 +191,15 @@ impl Engine {
         for _ in 0..2 {
             if let Some(bytes) = store.read(SPACE_FILE).await? {
                 let file = parse_space_file(&bytes)?;
-                if file.kdf.is_some() {
+                if file.locked() {
                     if passphrase.is_empty() {
                         return Err(SyncError::PassphraseNeeded.into());
                     }
-                    derive_checked(passphrase, &file).await?;
+                    file.open_key(passphrase).await?;
                 }
                 return Ok((file, false));
             }
-            let (kdf, check) = if passphrase.is_empty() {
-                (None, None)
-            } else {
-                let kdf = KdfParams::generate();
-                let (k, p) = (kdf.clone(), passphrase.to_owned());
-                let key = tokio::task::spawn_blocking(move || crypto::derive(&p, &k))
-                    .await
-                    .map_err(|e| SyncError::Storage(e.to_string()))??;
-                (Some(kdf), Some(crypto::check_value(&key)?))
-            };
-            let file = SpaceFile {
-                format: FORMAT,
-                space_id: Uuid::now_v7(),
-                created_at: now_ms(),
-                library: with_library.then(Uuid::now_v7),
-                kdf,
-                check,
-            };
+            let (file, _) = SpaceFile::create(passphrase, with_library.then(Uuid::now_v7)).await?;
             let text = toml::to_string(&file).map_err(|_| SyncError::Corrupt)?;
             if store.write_once(SPACE_FILE, text.into_bytes()).await? {
                 return Ok((file, true));
@@ -227,7 +209,12 @@ impl Engine {
         Err(SyncError::Corrupt.into())
     }
 
-    async fn write_library_file(&self, store: &dyn SpaceStore, id: Uuid, name: &str) -> Result<()> {
+    pub(crate) async fn write_library_file(
+        &self,
+        store: &dyn SpaceStore,
+        id: Uuid,
+        name: &str,
+    ) -> Result<()> {
         let file = LibraryFile {
             id,
             name: name.to_owned(),
@@ -240,7 +227,7 @@ impl Engine {
         Ok(())
     }
 
-    async fn link_in(&self, space: i64, lib: LibraryId, lib_sync: Uuid) -> Result<()> {
+    pub(crate) async fn link_in(&self, space: i64, lib: LibraryId, lib_sync: Uuid) -> Result<()> {
         self.db.link_library(space, lib, lib_sync).await?;
         // Publish everything this library already has.
         let ids = self.db.library_model_ids(lib).await?;
@@ -260,13 +247,11 @@ impl Engine {
                 .await?
                 .ok_or(SyncError::Unreachable("space.toml is missing".into()))?;
             let file = parse_space_file(&bytes)?;
-            let key = derive_checked(passphrase, &file).await?;
-            self.sync
-                .keys
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(space, key);
-            self.secrets.set(&pass_key(space), passphrase, remember);
+            if let Some(key) = file.open_key(passphrase).await? {
+                lock(&self.sync.keys).insert(space, key);
+            }
+            lock(&self.sync.rejected).remove(&space);
+            self.set_place_passphrase(row.place, passphrase, remember);
             self.sync.poke.notify_one();
             Ok(())
         })
@@ -383,15 +368,14 @@ impl Engine {
     /// deleted.
     pub async fn remove_space(&self, space: i64) -> Result<()> {
         self.user_write(async {
-            self.space_row(space).await?;
+            let row = self.space_row(space).await?;
             self.db.remove_space(space).await?;
-            self.secrets.delete(&pass_key(space));
-            self.secrets.delete(&secret_key(space));
-            self.sync
-                .keys
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&space);
+            self.forget_space(space);
+            // The place goes too, unless backups use it.
+            if self.backup_target_at(row.place).await?.is_none() {
+                self.db.delete_place(row.place).await?;
+                self.forget_place_secrets(row.place);
+            }
             Ok(())
         })
         .await
@@ -422,13 +406,8 @@ impl Engine {
                 .map_or_else(|| row.name.clone(), |t| target_location(&t)),
         };
         let locked = row.encrypted
-            && !self
-                .sync
-                .keys
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains_key(&id)
-            && self.secrets.get(&pass_key(id)).is_none();
+            && !lock(&self.sync.keys).contains_key(&id)
+            && (lock(&self.sync.rejected).contains(&id) || self.space_passphrase(&row).is_none());
         Ok(SpaceInfo {
             id,
             kind: row.kind,
@@ -441,6 +420,8 @@ impl Engine {
             last_error: row.last_error.clone(),
             parked: self.parked_models(id).await?.len(),
             locked,
+            place: row.place,
+            active: row.active,
         })
     }
 
@@ -675,7 +656,7 @@ async fn scheduler_loop(engine: Engine) {
 
 /// Where a target space is, for people: a folder path, an S3 bucket, a
 /// WebDAV URL or `user@host:path`.
-fn target_location(target: &Target) -> String {
+pub(crate) fn target_location(target: &Target) -> String {
     match target {
         Target::Folder { path } => path.display().to_string(),
         Target::S3 {
@@ -703,7 +684,7 @@ fn target_location(target: &Target) -> String {
 
 /// A short name for a target space: the folder's name, the bucket, or the
 /// server's host.
-fn space_name(target: &Target) -> String {
+pub(crate) fn space_name(target: &Target) -> String {
     let named = match target {
         Target::Folder { path } => path.file_name().map(|n| n.to_string_lossy().into_owned()),
         Target::S3 { bucket, .. } => Some(bucket.clone()),

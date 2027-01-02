@@ -1,7 +1,11 @@
 //! Optional encryption of a sync space with a passphrase (design §10).
 //!
 //! The passphrase is stretched with scrypt (parameters and salt in
-//! `space.toml`, never the passphrase) into a 256-bit key. Every batch,
+//! `space.toml`, never the passphrase) into a 256-bit key. Since format 2
+//! that key only locks the space's own random key, which `space.toml`
+//! holds sealed, so a new passphrase rewrites one small file. A space
+//! without a passphrase is locked with an empty one. In format 1 the
+//! stretched passphrase is the space's key. Every batch,
 //! snapshot and photo is sealed with XChaCha20-Poly1305 under a fresh
 //! random 192-bit nonce, stored in front of the ciphertext.
 
@@ -52,6 +56,34 @@ impl KdfParams {
             p: 1,
         }
     }
+}
+
+/// Parameters for `pass`. An empty passphrase hides nothing, so stretching
+/// it hard would only cost time.
+pub fn params_for(pass: &str) -> KdfParams {
+    let mut p = KdfParams::generate();
+    if pass.is_empty() {
+        p.log_n = 4;
+    }
+    p
+}
+
+/// A fresh random key for a new space.
+pub fn random_key() -> SpaceKey {
+    SpaceKey(XChaCha20Poly1305::generate_key(&mut OsRng).into())
+}
+
+/// `key` sealed under `lock` (hex), for `space.toml`.
+pub fn wrap(lock: &SpaceKey, key: &SpaceKey) -> Result<String, SyncError> {
+    Ok(hex(&seal(lock, &key.0)?))
+}
+
+/// The key [`wrap`] sealed; [`SyncError::WrongPassphrase`] when `lock`
+/// doesn't open it.
+pub fn unwrap(lock: &SpaceKey, sealed: &str) -> Result<SpaceKey, SyncError> {
+    let sealed = unhex(sealed).ok_or(SyncError::Corrupt)?;
+    let plain = open(lock, &sealed)?;
+    Ok(SpaceKey(plain.try_into().map_err(|_| SyncError::Corrupt)?))
 }
 
 /// Lowercase hex of `bytes`.
@@ -128,6 +160,21 @@ pub fn verify(key: &SpaceKey, check: &str) -> Result<(), SyncError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_key_opens_with_its_passphrase_only() {
+        let (a, b) = (fast(), fast());
+        let key = random_key();
+        let sealed = wrap(&derive("one", &a).unwrap(), &key).unwrap();
+        let back = unwrap(&derive("one", &a).unwrap(), &sealed).unwrap();
+        assert_eq!(back.0, key.0);
+        for wrong in [derive("two", &a).unwrap(), derive("one", &b).unwrap()] {
+            assert!(matches!(
+                unwrap(&wrong, &sealed),
+                Err(SyncError::WrongPassphrase)
+            ));
+        }
+    }
 
     fn fast() -> KdfParams {
         KdfParams {
