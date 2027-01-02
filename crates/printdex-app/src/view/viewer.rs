@@ -15,7 +15,7 @@ use iced::advanced::{Clipboard, Shell, renderer};
 use iced::widget::shader::{self, Viewport};
 use iced::{Element, Event, Length, Point, Rectangle, Size, keyboard, mouse, wgpu};
 use printdex_mesh::{Mesh, PackedNormal};
-use printdex_render::{GpuViewer, Material, Placement, Sphere, View};
+use printdex_render::{Bed, GpuViewer, Material, Placement, Sphere, View};
 
 use crate::viewer::{Loaded, Msg};
 
@@ -32,6 +32,7 @@ pub struct Scene {
     pub mesh: Arc<Mesh>,
     pub normals: Option<Arc<Vec<PackedNormal>>>,
     pub sphere: Sphere,
+    pub bed: Option<Bed>,
     pub view: View,
 }
 
@@ -53,6 +54,7 @@ impl Scene {
             mesh: loaded.mesh.clone(),
             normals: loaded.normals.clone(),
             sphere: loaded.sphere,
+            bed: Bed::under(loaded.bounds, loaded.sphere),
             view,
         }
     }
@@ -233,7 +235,7 @@ impl shader::Primitive for Primitive {
         pipeline.viewer.prepare(
             device,
             queue,
-            scene.sphere,
+            (scene.sphere, scene.bed),
             &scene.view,
             scene.material,
             place,

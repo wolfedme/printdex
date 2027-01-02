@@ -8,7 +8,7 @@ use printdex_core::{ModelData, ModelId};
 
 use super::backup::input;
 use super::focus::{button, toggler};
-use super::settings::{heading, setting, small_button};
+use super::settings::{heading, setting_group, setting_row, small_button};
 use super::widgets::{self, segmented};
 use crate::advice_ui::{AdviceState, SuggestView, model_label, suggest_view};
 use crate::ai_ui::{AiUi, Ax, Kind, Place};
@@ -235,7 +235,15 @@ pub fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     );
     let mut col = column![
         heading(p, t("settings-ai"), t("settings-ai-body")),
-        setting(p, t("ai-provider"), t("ai-provider-body"), provider),
+        setting_group(
+            p,
+            vec![setting_row(
+                p,
+                t("ai-provider"),
+                t("ai-provider-body"),
+                provider
+            )]
+        ),
     ]
     .spacing(theme::S5);
     if kind.place() == Place::Online {
@@ -368,11 +376,14 @@ pub fn settings(app: &App, p: Palette) -> Element<'_, Message> {
             .size(20)
             .style(move |_, status| p.toggler(status))
             .on_toggle(|on| ax(Ax::Pictures(on)));
-        col = col.push(widgets::hairline(p)).push(setting(
+        col = col.push(setting_group(
             p,
-            t("ai-pictures"),
-            t("ai-pictures-body"),
-            pictures.into(),
+            vec![setting_row(
+                p,
+                t("ai-pictures"),
+                t("ai-pictures-body"),
+                pictures.into(),
+            )],
         ));
         let sent: Element<'_, Message> = match (&ai.last_sent, ai.show_sent) {
             (None, _) => text(t("ai-sent-none"))
@@ -412,6 +423,70 @@ pub fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         );
     }
     col.into()
+}
+
+/// The advice under the print log: while neither "Suggest settings" nor
+/// the model check has been used, one quiet pane offers both; each gets a
+/// pane of its own once it has something to say.
+pub fn advice<'a>(
+    app: &'a App,
+    p: Palette,
+    id: ModelId,
+    data: &'a ModelData,
+) -> Element<'a, Message> {
+    let suggest = suggest_view(
+        &app.ai.file.config,
+        data.recipe.as_ref(),
+        app.ai.advice.get(&(id, Moment::StartingSettings)),
+    );
+    let offer = match suggest {
+        SuggestView::SetUp => Some((t("ai-suggest-setup"), ax(Ax::OpenSettings))),
+        SuggestView::Ready => Some((t("ai-suggest"), ax(Ax::Suggest(id)))),
+        _ => None,
+    };
+    let unchecked = !app.ai.checks.contains_key(&id);
+    if !unchecked || (offer.is_none() && !matches!(suggest, SuggestView::Hidden)) {
+        let mut col = column![].spacing(theme::S6);
+        if let Some(panel) = suggest_panel(app, p, id, data) {
+            col = col.push(panel);
+        }
+        return col.push(model_check_panel(app, p, id)).into();
+    }
+    let line = |title: String, body: String, label: String, msg: Message| {
+        row![
+            column![
+                text(title)
+                    .size(theme::SIZE_BODY)
+                    .font(theme::FONT_STRONG)
+                    .color(p.n.ink),
+                text(body).size(theme::SIZE_CAPTION).color(p.n.ink_2),
+            ]
+            .spacing(theme::S1)
+            .width(Length::Fill),
+            small_button(p, label, msg),
+        ]
+        .spacing(theme::S6)
+        .align_y(Alignment::Center)
+    };
+    let mut col = column![super::prints::section_head(
+        p,
+        Icon::Tip,
+        t("advice-title"),
+        None
+    )]
+    .spacing(theme::S5);
+    if let Some((label, msg)) = offer {
+        col = col
+            .push(line(t("ai-suggest-title"), t("advice-suggest"), label, msg))
+            .push(widgets::hairline(p));
+    }
+    col = col.push(line(
+        t("check-title"),
+        t("advice-check"),
+        t("check-run"),
+        ax(Ax::Check(id)),
+    ));
+    super::prints::pane(p, col)
 }
 
 /// "Suggest settings" under the recipe card while a recipe setting is

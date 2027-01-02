@@ -88,7 +88,7 @@ pub fn empty_scope<'a>(p: Palette, scope: &Scope) -> Element<'a, Message> {
 /// The print queue with nothing in it: how things get there.
 pub fn empty_queue<'a>(p: Palette) -> Element<'a, Message> {
     centered(column![
-        icons::icon(Icon::List, theme::S9, p.n.ink_3),
+        picture(Picture::Queue),
         text(t("queue-empty-title"))
             .size(theme::SIZE_SECTION)
             .font(theme::FONT_BOLD)
@@ -98,7 +98,33 @@ pub fn empty_queue<'a>(p: Palette) -> Element<'a, Message> {
             .color(p.n.ink_2)
             .width(BODY_WIDTH)
             .align_x(Alignment::Center),
+        action(p, Icon::Library, t("queue-empty-action"), Message::Back),
     ])
+}
+
+/// The pictures of the empty pages (drawn by `tools/gen_empty.py`), each
+/// showing what will be there in the library's own material colours.
+#[derive(Clone, Copy)]
+pub enum Picture {
+    Queue,
+    Filament,
+    Printers,
+    Presets,
+    Results,
+}
+
+fn picture<'a>(which: Picture) -> Element<'a, Message> {
+    let bytes: &'static [u8] = match which {
+        Picture::Queue => include_bytes!("../../assets/empty-queue.svg"),
+        Picture::Filament => include_bytes!("../../assets/empty-filament.svg"),
+        Picture::Printers => include_bytes!("../../assets/empty-printers.svg"),
+        Picture::Presets => include_bytes!("../../assets/empty-presets.svg"),
+        Picture::Results => include_bytes!("../../assets/empty-results.svg"),
+    };
+    iced::widget::svg(iced::widget::svg::Handle::from_memory(bytes))
+        .width(SHELF_W)
+        .height(SHELF_W / 2.0)
+        .into()
 }
 
 /// Three prints waiting on the bed, one per material colour: the
@@ -124,7 +150,7 @@ pub fn no_results<'a>(p: Palette, query: &str, chips: bool) -> Element<'a, Messa
         )
     };
     centered(column![
-        icons::icon(Icon::Search, theme::S9, p.n.ink_3),
+        picture(Picture::Results),
         text(title)
             .size(theme::SIZE_SECTION)
             .font(theme::FONT_BOLD)
@@ -172,17 +198,17 @@ fn recovery<'a>(p: Palette, query: bool, chips: bool) -> Element<'a, Message> {
 }
 
 /// The empty state of a page that scrolls (Filament, Printers): the same
-/// icon, title, body and main action as the library's, set near the top
+/// picture, title, body and main action as the library's, set near the top
 /// because a scrolling page has no height to centre in.
 pub fn page<'a>(
     p: Palette,
-    icon: Icon,
+    which: Picture,
     title: String,
     body: String,
     action: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let mut col = column![
-        icons::icon(icon, theme::S9, p.n.ink_3),
+        picture(which),
         text(title)
             .size(theme::SIZE_SECTION)
             .font(theme::FONT_BOLD)

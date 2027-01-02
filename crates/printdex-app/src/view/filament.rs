@@ -2,7 +2,7 @@
 //! as a disc in its own colour whose wound ring shrinks as grams go
 //! (filament spools design §7, layout A "Shelf").
 
-use iced::widget::{Space, column, container, pick_list, row, scrollable, svg, text, text_input};
+use iced::widget::{Space, column, container, row, scrollable, svg, text, text_input};
 use iced::{Alignment, Color, Element, Length, Padding};
 use printdex_core::filament::{StockRule, format_spool_number};
 use printdex_core::{EventKind, FilamentView, Material, SpoolEvent, SpoolView};
@@ -41,7 +41,9 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         );
     }
     match &ui.panel {
-        Some(Panel::Filament(form)) => body = body.push(filament_form(p, form)),
+        Some(Panel::Filament(form)) => {
+            body = body.push(container(filament_form(p, form)).max_width(CONTENT_MAX));
+        }
         Some(Panel::ConfirmDelete(Target::Filament(id))) => {
             if let Some(f) = ui.drawer.iter().find(|f| f.filament.id == *id) {
                 body = body.push(confirm(
@@ -71,8 +73,9 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         if shown.is_empty() && ui.loaded {
             body = body.push(no_match(p));
         }
-        for (material, rows) in shown {
-            body = body.push(shelf(ui, &app.motion, p, material, &rows));
+        let room = app.window.width - theme::SIDEBAR_WIDTH - 1.0 - 2.0 * theme::S7;
+        for line in shelf_lines(shown, room) {
+            body = body.push(shelf_line(ui, &app.motion, p, line, room));
         }
         let used_up = ui.used_up_count();
         if used_up > 0 {
@@ -103,14 +106,11 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     } else if lone && nothing_shown && ui.low_count() == 0 && ui.used_up_count() == 0 {
         widgets::centered_empty(no_match(p))
     } else {
-        scrollable(
-            container(body)
-                .max_width(CONTENT_MAX + 2.0 * theme::S7)
-                .padding(theme::S7),
-        )
-        .height(Length::Fill)
-        .style(move |_, s| p.scrollbar(s))
-        .into()
+        scrollable(container(body).padding(theme::S7))
+            .height(Length::Fill)
+            .direction(super::widgets::slim())
+            .style(move |_, s| p.scrollbar(s))
+            .into()
     };
 
     column![
@@ -295,15 +295,87 @@ fn low_band<'a>(ui: &'a FilamentUi, p: Palette) -> Element<'a, Message> {
 
 type Rows<'a> = [(&'a FilamentView, Vec<&'a SpoolView>)];
 
-/// One material: its heading, its spools in a wrapping row, and the
-/// selected spool's detail bar and panel.
+/// A material's name and its filaments with their spools.
+type Shelf<'a> = (String, Vec<(&'a FilamentView, Vec<&'a SpoolView>)>);
+
+/// Room for a shelf's heading when it holds one spool.
+const SHELF_MIN: f32 = 236.0;
+/// A last line that fills less than this share of the page keeps its
+/// shelves at their own width instead of stretching them.
+const STRETCH_FROM: f32 = 0.7;
+
+/// How wide a shelf is with its spools side by side.
+fn shelf_width(rows: &Rows<'_>) -> f32 {
+    let n: usize = rows.iter().map(|(_, s)| s.len().max(1)).sum();
+    (n as f32 * (SPOOL_WIDTH + theme::S4) - theme::S4 + 2.0 * theme::S6).max(SHELF_MIN)
+}
+
+/// Shelves side by side, as many to a line as fit in `room`, in order.
+fn shelf_lines(shelves: Vec<Shelf<'_>>, room: f32) -> Vec<Vec<Shelf<'_>>> {
+    let mut lines: Vec<Vec<Shelf<'_>>> = Vec::new();
+    let mut used = f32::INFINITY;
+    for s in shelves {
+        let w = shelf_width(&s.1);
+        match lines.last_mut() {
+            Some(line) if used + theme::S6 + w <= room => {
+                used += theme::S6 + w;
+                line.push(s);
+            }
+            _ => {
+                used = w;
+                lines.push(vec![s]);
+            }
+        }
+    }
+    lines
+}
+
+/// One line of shelves, and under it the selected spool's details, so
+/// picking a spool never moves the spools beside it.
+fn shelf_line<'a>(
+    ui: &'a FilamentUi,
+    m: &Motion,
+    p: Palette,
+    line: Vec<Shelf<'a>>,
+    room: f32,
+) -> Element<'a, Message> {
+    let gaps = theme::S6 * line.len().saturating_sub(1) as f32;
+    let natural: f32 = line.iter().map(|(_, r)| shelf_width(r)).sum::<f32>() + gaps;
+    let scale = if natural < room * STRETCH_FROM {
+        1.0
+    } else {
+        ((room - gaps) / (natural - gaps)).max(0.0)
+    };
+    let mut r = row![].spacing(theme::S6);
+    let mut selected = None;
+    for (material, rows) in line {
+        let width = shelf_width(&rows) * scale;
+        let (pane, picked) = shelf(ui, m, p, material, &rows);
+        selected = selected.or(picked);
+        r = r.push(container(pane).width(width.min(room)));
+    }
+    let mut col = column![r].spacing(theme::S4);
+    if let Some((f, s)) = selected {
+        col = col.push(detail_bar(p, m, f, s));
+        if let Some(panel) = spool_panel(ui, p, s) {
+            col = col.push(panel);
+        }
+    }
+    col.into()
+}
+
+/// One material: its heading and its spools in a wrapping row, and the
+/// selected spool if it is among them.
 fn shelf<'a>(
     ui: &'a FilamentUi,
     m: &Motion,
     p: Palette,
     material: String,
     rows: &Rows<'a>,
-) -> Element<'a, Message> {
+) -> (
+    Element<'a, Message>,
+    Option<(&'a FilamentView, &'a SpoolView)>,
+) {
     let count: usize = rows.iter().map(|(_, s)| s.len()).sum();
     let grams: u64 = rows
         .iter()
@@ -326,7 +398,7 @@ fn shelf<'a>(
         }
     }
     let ramp = printdex_core::preview_ramp(Material::parse(&material));
-    let mut col = column![
+    let col = column![
         row![
             container(Space::new().width(8).height(8)).style(move |_| p.material_dot(ramp)),
             text(material)
@@ -348,17 +420,11 @@ fn shelf<'a>(
         spools.wrap().vertical_spacing(theme::S4),
     ]
     .spacing(theme::S5);
-    if let Some((f, s)) = selected {
-        col = col.push(detail_bar(p, m, f, s));
-        if let Some(panel) = spool_panel(ui, p, s) {
-            col = col.push(panel);
-        }
-    }
-    container(col)
+    let pane = container(col)
         .padding(theme::S6)
         .width(Length::Fill)
-        .style(move |_| p.pane(false, false))
-        .into()
+        .style(move |_| p.pane(false, false));
+    (pane.into(), selected)
 }
 
 fn spool_item<'a>(
@@ -616,6 +682,17 @@ fn disc<'a>(p: Palette, f: &FilamentView, frac: f32, size: f32) -> Element<'a, M
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
 <circle cx="50" cy="50" r="47" fill="{flange}" stroke="{rim}" stroke-opacity="0.4" stroke-width="1.5"/>"#
     );
+    // The flange's cut-outs, covered while the spool is full: they come
+    // into view as it runs down.
+    for i in 0..6_u8 {
+        let a = f32::from(i) * std::f32::consts::FRAC_PI_3;
+        s.push_str(&format!(
+            r#"<circle cx="{:.1}" cy="{:.1}" r="6" fill="{}" stroke="{rim}" stroke-opacity="0.35" stroke-width="1"/>"#,
+            50.0 + 31.0 * a.sin(),
+            50.0 - 31.0 * a.cos(),
+            hex(base)
+        ));
+    }
     if frac > 0.0 {
         if low_contrast {
             s.push_str(&format!(
@@ -1350,14 +1427,14 @@ fn filament_form<'a>(p: Palette, form: &'a FilamentForm) -> Element<'a, Message>
             text(t("filament-material"))
                 .size(theme::SIZE_DATA)
                 .color(p.n.ink_2),
-            pick_list(materials, Some(form.material.clone()), |m| fx(Fx::Input(
-                FilamentInput::Material,
-                m
-            )))
-            .text_size(theme::SIZE_BODY)
-            .padding([6.0, theme::S4])
-            .style(move |_, s| p.pick(s))
-            .menu_style(move |_| p.pick_menu()),
+            widgets::pick(
+                p,
+                materials,
+                Some(form.material.clone()),
+                (theme::CONTROL_SMALL + 4.0, Length::Fill),
+                None,
+                |m| fx(Fx::Input(FilamentInput::Material, m)),
+            ),
         ]
         .spacing(theme::S1)
         .width(FIELD_NARROW),
@@ -1503,7 +1580,7 @@ fn filament_form<'a>(p: Palette, form: &'a FilamentForm) -> Element<'a, Message>
 fn empty_drawer<'a>(p: Palette) -> Element<'a, Message> {
     super::empty::page(
         p,
-        Icon::Spool,
+        super::empty::Picture::Filament,
         t("filament-empty-title"),
         t("filament-empty-body"),
         Some(super::empty::action(
@@ -1647,20 +1724,29 @@ pub(super) fn spool_rows<'a>(
                         ..p.swatch(Color::from_rgb8(cr, cg, cb))
                     })
                     .into(),
-                _ => Space::new().width(18).height(18).into(),
+                // No spool picked: the ring one will fill.
+                _ => container(Space::new().width(18).height(18))
+                    .style(move |_| container::Style {
+                        border: iced::Border {
+                            radius: theme::RADIUS_CHIP.into(),
+                            color: p.n.rule,
+                            width: 1.5,
+                        },
+                        ..container::Style::default()
+                    })
+                    .into(),
             },
         };
         let mut line = row![
             dot,
-            pick_list(choices.clone(), selected, move |c: SpoolChoice| pr(
-                Pr::SpoolPick(i, c.id)
-            ))
-            .placeholder(placeholder)
-            .width(Length::Fill)
-            .text_size(theme::SIZE_BODY)
-            .padding([5.0, theme::S4])
-            .style(move |_, s| p.pick(s))
-            .menu_style(move |_| p.pick_menu()),
+            widgets::pick(
+                p,
+                choices.clone(),
+                selected,
+                (theme::CONTROL_SMALL + 2.0, Length::Fill),
+                Some(placeholder),
+                move |c: SpoolChoice| pr(Pr::SpoolPick(i, c.id)),
+            ),
             container(
                 row![
                     text_input("", &r.grams)
@@ -1791,14 +1877,14 @@ pub(super) fn recipe_filament<'a>(
             text(t("form-recipe-filament"))
                 .size(theme::SIZE_DATA)
                 .color(p.n.ink_2),
-            pick_list(choices, selected, |c: FilamentChoice| Message::Prints(
-                crate::prints::Pr::RecipeFilament(c.id)
-            ))
-            .width(Length::Fill)
-            .text_size(theme::SIZE_BODY)
-            .padding([5.0, theme::S4])
-            .style(move |_, s| p.pick(s))
-            .menu_style(move |_| p.pick_menu()),
+            widgets::pick(
+                p,
+                choices,
+                selected,
+                (theme::CONTROL_SMALL + 2.0, Length::Fill),
+                None,
+                |c: FilamentChoice| Message::Prints(crate::prints::Pr::RecipeFilament(c.id)),
+            ),
         ]
         .spacing(theme::S1)
         .into(),
@@ -1843,4 +1929,24 @@ pub(super) fn attempt_spools<'a>(
         );
     }
     any.then(|| r.wrap().vertical_spacing(theme::S2).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shelves_share_a_line_while_they_fit() {
+        let shelf = |n: &str| -> Shelf<'static> { (n.to_owned(), Vec::new()) };
+        let names = |room: f32| -> Vec<Vec<String>> {
+            shelf_lines(vec![shelf("PLA"), shelf("PETG"), shelf("TPU")], room)
+                .into_iter()
+                .map(|l| l.into_iter().map(|(n, _)| n).collect())
+                .collect()
+        };
+        let two = 2.0 * SHELF_MIN + theme::S6;
+        assert_eq!(names(two), [vec!["PLA", "PETG"], vec!["TPU"]]);
+        // Too narrow for one still puts one on each line.
+        assert_eq!(names(50.0).len(), 3);
+    }
 }

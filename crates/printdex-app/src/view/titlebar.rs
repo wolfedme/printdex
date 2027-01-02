@@ -18,7 +18,7 @@ pub const HEIGHT: f32 = 34.0;
 const EDGE: f32 = 5.0;
 const CONTROL_WIDTH: f32 = 46.0;
 
-fn logo() -> image::Handle {
+pub(super) fn logo() -> image::Handle {
     image::Handle::from_bytes(
         include_bytes!("../../../../packaging/icons/printdex-256.png").as_slice(),
     )

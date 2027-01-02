@@ -40,6 +40,8 @@ const THUMB_W: f32 = 64.0;
 const THUMB_H: f32 = 52.0;
 /// The header without extras: padding, crumbs, title row.
 const HEADER_BASE: f32 = 2.0 * theme::S5 + 24.0 + theme::S3 + theme::CONTROL_HEIGHT;
+/// Windows narrower than this give the model's name its own line.
+const TITLE_LINE_BELOW: f32 = 1040.0;
 /// The chip row under the title.
 const CHIP_ROW: f32 = theme::S3 + 26.0;
 /// The caption under the well, with its gap.
@@ -415,30 +417,43 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     let open = current
         .filter(|_| !gone && app.model_path(&d.rel_path).is_some())
         .map(|_| Message::OpenPart);
+    let actions = row![
+        if compact {
+            tip(p, Icon::FolderOpen, t("model-show-in-folder"), reveal)
+        } else {
+            icon_button(
+                p,
+                Icon::FolderOpen,
+                t("model-show-in-folder"),
+                Palette::button_ghost,
+                reveal,
+            )
+        },
+        file_actions(p, gone, app.targets_read_only()),
+        restore_button(app, p, d.id),
+        open_button(app, p, open),
+        super::queue_popover::header_button(app, p, d.id, compact),
+        log_button(p, app.prints.form.as_ref().map(|f| f.mode)),
+    ]
+    .spacing(theme::S4)
+    .align_y(Alignment::Center);
+    // In the smallest windows the name gets a line of its own; beside the
+    // actions only its first letters would be left.
+    let own_line = app.window.width < TITLE_LINE_BELOW;
+    let head: Element<'a, Message> = if own_line {
+        column![title(p, d, favourite), actions]
+            .spacing(theme::S3)
+            .into()
+    } else {
+        row![title(p, d, favourite), actions]
+            .spacing(theme::S4)
+            .align_y(Alignment::Center)
+            .into()
+    };
     let header = container(
         column![
             crumbs,
-            row![
-                title(p, d, favourite),
-                if compact {
-                    tip(p, Icon::FolderOpen, t("model-show-in-folder"), reveal)
-                } else {
-                    icon_button(
-                        p,
-                        Icon::FolderOpen,
-                        t("model-show-in-folder"),
-                        Palette::button_ghost,
-                        reveal,
-                    )
-                },
-                file_actions(p, gone, app.targets_read_only()),
-                restore_button(app, p, d.id),
-                open_button(app, p, open),
-                super::queue_popover::header_button(app, p, d.id, compact),
-                log_button(p, app.prints.form.as_ref().map(|f| f.mode)),
-            ]
-            .spacing(theme::S4)
-            .align_y(Alignment::Center),
+            head,
             organize::header_row(&app.org, &app.motion, p, d.id),
         ]
         .spacing(theme::S3),
@@ -466,7 +481,15 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     } else {
         0.0
     };
-    let lay = layout(app.window, title_bar + HEADER_BASE + CHIP_ROW + fit_row);
+    let title_line = if own_line {
+        theme::S3 + theme::CONTROL_HEIGHT
+    } else {
+        0.0
+    };
+    let lay = layout(
+        app.window,
+        title_bar + HEADER_BASE + CHIP_ROW + fit_row + title_line,
+    );
 
     // Main column: preview, parts, other files.
     let caption = current.map_or_else(String::new, |pt| {
@@ -636,11 +659,11 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
                 side = side.push(super::queue_popover::side_strip(p, item));
             }
             side = side.push(prints::recipe_card(p, data, app.prints.suggestion.as_ref()));
-            if let Some(panel) = super::ai::suggest_panel(app, p, d.id, data) {
-                side = side.push(panel);
-            }
-            side = side.push(super::ai::model_check_panel(app, p, d.id));
-            side.push(prints::print_log(app, p, data)).push(details)
+            // The log stays in sight next to the recipe; what Printdex can
+            // work out about the model comes after what you know.
+            side.push(prints::print_log(app, p, data))
+                .push(super::ai::advice(app, p, d.id, data))
+                .push(details)
         }
         (None, None) => side.push(details),
     };
@@ -667,6 +690,7 @@ fn loaded<'a>(app: &'a App, p: Palette, d: &'a ModelDetail, part: usize) -> Elem
     };
     let body = scrollable(container(content).padding([GROUP_GAP, GUTTER]))
         .height(Length::Fill)
+        .direction(super::widgets::slim())
         .style(move |_, status| p.scrollbar(status));
 
     // Key hints only; the added date lives in Details. The viewer hint

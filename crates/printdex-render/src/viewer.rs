@@ -16,6 +16,7 @@ use glam::{Vec2, Vec3};
 use printdex_mesh::{Bounds, Mesh, PackedNormal, pack};
 use wgpu::util::DeviceExt;
 
+use crate::bed::Bed;
 use crate::camera::{Fit, View, finite, finite2};
 use crate::cast::to_u32;
 use crate::material::{AO_RADIUS, Lighting, Material};
@@ -57,6 +58,10 @@ struct U {
     half_dir: vec4<f32>,
     // highlight colour
     sheen: vec4<f32>,
+    // build plate: centre x, y, height, distance between lines
+    bed: vec4<f32>,
+    // half footprint x, y, reach, presence (0 draws none)
+    foot: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -213,6 +218,51 @@ fn to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, x <= vec3<f32>(0.0031308));
 }
 
+// bed::Bed::sample: line (x) and shadow (y) strength of the build plate
+// behind output pixel `o`.
+fn plate(o: vec2<i32>) -> vec2<f32> {
+    if u.foot.w <= 0.0 {
+        return vec2<f32>(0.0);
+    }
+    let per_px = 1.0 / max(u.fit.x, 1e-9);
+    let px = (vec2<f32>(o) + 0.5) * u.extra.x;
+    let s = vec2<f32>(px.x - u.fit.y, u.fit.z - px.y) * per_px;
+    let flat = u.right.xyz * s.x + u.up.xyz * s.y;
+    let e = u.eye.xyz;
+    let d = (flat + e * ((u.bed.z - flat.z) / e.z)).xy - u.bed.xy;
+    let r = u.right.xy - e.xy * (u.right.z / e.z);
+    let v = u.up.xy - e.xy * (u.up.z / e.z);
+    let gap = vec2<f32>(length(vec2<f32>(r.x, v.x)), length(vec2<f32>(r.y, v.y))) * per_px * u.extra.x;
+    let fade = 1.0 - smoothstep(0.35, 1.0, length(d) / u.foot.z);
+    let thin = ruled(d, u.bed.w, gap) * BED_LINE;
+    let major = ruled(d, u.bed.w * 5.0, gap) * BED_MAJOR;
+    let q = abs(d / u.foot.xy);
+    let k = pow(q.x * q.x * q.x + q.y * q.y * q.y, 1.0 / 3.0);
+    let shadow = BED_SHADOW * (1.0 - smoothstep(0.7, 1.35, k));
+    return vec2<f32>(max(thin, major) * fade, shadow) * u.foot.w;
+}
+
+fn ruled(d: vec2<f32>, step: f32, gap: vec2<f32>) -> f32 {
+    let off = d - floor(d / step + 0.5) * step;
+    let cover = 1.0 - min(abs(off) / gap, vec2<f32>(1.0));
+    return max(cover.x, cover.y);
+}
+
+// `rgb` covering `cover` of output pixel `o`, over the build plate.
+fn on_plate(o: vec2<i32>, rgb: vec3<f32>, cover: f32) -> vec4<f32> {
+    let b = plate(o);
+    let under = b.x + b.y * (1.0 - b.x);
+    let alpha = cover + under * (1.0 - cover);
+    if alpha <= 0.0 {
+        discard;
+    }
+    var ink = u.side.rgb;
+    if u.params.y < 0.5 {
+        ink = to_srgb(ink);
+    }
+    return vec4<f32>((rgb * cover + ink * b.x * (1.0 - cover)) / alpha, alpha);
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let o = vec2<i32>(floor(pos.xy - u.params.zw));
@@ -251,7 +301,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         count += 1.0;
     }
     if count == 0.0 {
-        discard;
+        return on_plate(o, vec3<f32>(0.0), 0.0);
     }
     var rgb = vec3<f32>(0.0);
     if inside {
@@ -281,7 +331,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if u.params.y < 0.5 {
         rgb = to_srgb(rgb);
     }
-    return vec4<f32>(rgb, count / f32(ss * ss));
+    return on_plate(o, rgb, count / f32(ss * ss));
 }
 "#;
 
@@ -298,6 +348,7 @@ fn composite_source() -> String {
         "const SHADE_UNTIL: f32 = {};\nconst SIDE_FROM: f32 = {};\nconst SIDE_UNTIL: f32 = {};\n\
          const TOP_FROM: f32 = {};\nconst SPECULAR: f32 = {};\nconst AO_STRENGTH: f32 = {};\n\
          const AO_SAMPLES: i32 = {};\nconst CREASE: f32 = {};\n\
+         const BED_LINE: f32 = {};\nconst BED_MAJOR: f32 = {};\nconst BED_SHADOW: f32 = {};\n\
          const AO_TURNS = array<f32, 4>({turns});\n",
         f(shade_until),
         f(side_from),
@@ -307,12 +358,15 @@ fn composite_source() -> String {
         f(AO_STRENGTH),
         AO_SAMPLES,
         f(printdex_mesh::CREASE_DEGREES.to_radians().cos()),
+        f(crate::bed::LINE),
+        f(crate::bed::MAJOR),
+        f(crate::bed::SHADOW),
     );
     format!("{UNIFORMS_WGSL}{consts}{COMPOSITE}")
 }
 
-/// Size of [`Uniforms`] in bytes: fourteen `vec4<f32>`.
-const UNIFORM_BYTES: usize = 14 * 16;
+/// Size of [`Uniforms`] in bytes: sixteen `vec4<f32>`.
+const UNIFORM_BYTES: usize = 16 * 16;
 
 /// Everything the shaders need for one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -330,9 +384,11 @@ pub struct Placement {
 }
 
 impl Uniforms {
-    /// The uniforms for drawing a mesh with bounding `sphere` from `view`.
+    /// The uniforms for drawing a mesh with bounding `sphere` from `view`,
+    /// standing on `bed` if there is one.
     pub fn new(
         sphere: Sphere,
+        bed: Option<Bed>,
         view: &View,
         material: Material,
         place: Placement,
@@ -348,7 +404,14 @@ impl Uniforms {
         let v3 = |v: Vec3| [v.x, v.y, v.z, 0.0];
         let c3 = |[r, g, b]: [f32; 3]| [r, g, b, 1.0];
         let [top, side, shade, edge] = light.tones;
-        let rows: [[f32; 4]; 14] = [
+        let (bed, foot) = match bed {
+            Some(b) => (
+                [b.center.x, b.center.y, b.z, b.step],
+                [b.half.x, b.half.y, b.reach, Bed::presence(&basis)],
+            ),
+            None => ([0.0; 4], [0.0; 4]),
+        };
+        let rows: [[f32; 4]; 16] = [
             v3(basis.right),
             v3(basis.up),
             v3(basis.toward_eye),
@@ -373,6 +436,8 @@ impl Uniforms {
             ],
             v3(light.half),
             c3(light.sheen),
+            bed,
+            foot,
         ];
         let mut out = [0.0; UNIFORM_BYTES / 4];
         for (dst, row) in out.as_chunks_mut::<4>().0.iter_mut().zip(rows) {
@@ -692,12 +757,13 @@ impl GpuViewer {
     }
 
     /// Prepares a frame: (re)creates offscreen textures for the size and
-    /// writes the uniforms for drawing `sphere` from `view`.
+    /// writes the uniforms for drawing `sphere` from `view`, on its `bed`
+    /// (`None` leaves the build plate out).
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        sphere: Sphere,
+        (sphere, bed): (Sphere, Option<Bed>),
         view: &View,
         material: Material,
         place: Placement,
@@ -720,7 +786,7 @@ impl GpuViewer {
         }
         self.ss = ss;
         self.place = Some(place);
-        let u = Uniforms::new(sphere, view, material, place, ss, self.srgb_target);
+        let u = Uniforms::new(sphere, bed, view, material, place, ss, self.srgb_target);
         queue.write_buffer(&self.uniforms, 0, &u.bytes());
     }
 
@@ -904,9 +970,9 @@ mod tests {
         d: &wgpu::Device,
         q: &wgpu::Queue,
         mesh: &Mesh,
+        on_bed: bool,
         view: &View,
-        w: u32,
-        h: u32,
+        (w, h): (u32, u32),
     ) -> Vec<u8> {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut v = GpuViewer::new(d, format);
@@ -917,7 +983,10 @@ mod tests {
         v.prepare(
             d,
             q,
-            sphere,
+            (
+                sphere,
+                Bed::under(mesh.bounds().unwrap(), sphere).filter(|_| on_bed),
+            ),
             view,
             Material::Unknown,
             Placement {
@@ -1015,8 +1084,7 @@ mod tests {
         view.zoom_lines(2.0);
         view.pan_px(15.0, -10.0, 240.0);
         let (w, h) = (320, 240);
-        let gpu = crop(&draw(&d, &q, &mesh, &view, w, h), w, h);
-        let cpu = render(
+        let mut cpu = render(
             &mesh,
             &RenderOptions {
                 width: w,
@@ -1026,14 +1094,36 @@ mod tests {
                 framing: view.framing(),
             },
         );
-        let differ = gpu
-            .chunks(4)
-            .zip(cpu.rgba.chunks(4))
-            .filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 8))
-            .count();
         let total = (w * h) as usize;
         assert!(cpu.rgba.chunks(4).filter(|p| p[3] > 0).count() > total / 20);
-        assert!(differ * 100 < total, "{differ} of {total} pixels differ");
+        // Alone, then on its build plate.
+        for on_bed in [false, true] {
+            if on_bed {
+                let sphere = Sphere::of(&mesh).unwrap();
+                Bed::under(mesh.bounds().unwrap(), sphere).unwrap().draw(
+                    &mut cpu,
+                    sphere,
+                    &view,
+                    Material::Unknown,
+                );
+            }
+            let gpu = crop(&draw(&d, &q, &mesh, on_bed, &view, (w, h)), w, h);
+            // Blended over clear, the GPU's colour is already times alpha.
+            let shown = |p: &[u8], i: usize| {
+                let a = u32::from(p[3]);
+                let c = u32::from(p[i]);
+                if i == 3 { a } else { c * a / 255 }
+            };
+            let differ = gpu
+                .chunks(4)
+                .zip(cpu.rgba.chunks(4))
+                .filter(|(p, q)| (0..4).any(|i| u32::from(p[i]).abs_diff(shown(q, i)) > 8))
+                .count();
+            assert!(
+                differ * 100 < total,
+                "{differ} of {total} pixels differ (bed: {on_bed})"
+            );
+        }
     }
 
     #[test]
@@ -1048,7 +1138,7 @@ mod tests {
             zoom: 8.0,
             pan: Vec2::ZERO,
         };
-        let full = draw(&d, &q, &mesh, &view, 64, 48);
+        let full = draw(&d, &q, &mesh, true, &view, (64, 48));
         let inside = crop(&full, 64, 48);
         assert!(
             inside.chunks(4).all(|p| p[3] == 255),

@@ -13,6 +13,7 @@
     )
 )]
 
+pub mod bed;
 pub mod camera;
 mod cast;
 pub mod gpu;
@@ -20,6 +21,7 @@ pub mod material;
 pub mod raster;
 pub mod viewer;
 
+pub use bed::Bed;
 pub use camera::{Camera, Framing, View};
 pub use gpu::{GpuError, GpuRenderer};
 pub use material::{Material, Ramp};

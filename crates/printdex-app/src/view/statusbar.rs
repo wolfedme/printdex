@@ -46,6 +46,8 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                 hint(p, "F", t("status-key-favourite")),
                 hint(p, "Esc", t("status-key-clear")),
             ]
+            // The sheet with every key, when there's room to say so.
+            .push((!app.compact()).then(|| hint(p, "?", t("status-key-shortcuts"))))
             .spacing(theme::S6)
             .align_y(Alignment::Center),
         ]
@@ -71,15 +73,32 @@ fn measuring_label(app: &App) -> Option<String> {
 
 pub(super) fn hint<'a>(p: Palette, key: &'static str, label: String) -> Element<'a, Message> {
     row![
-        container(text(key).size(theme::SIZE_DATA).font(theme::FONT_DATA))
-            .padding([0.0, theme::S3])
-            .style(move |_| p.chip()),
+        super::widgets::key(p, key),
         text(label)
             .size(theme::SIZE_CAPTION)
             .font(theme::FONT_MEDIUM),
     ]
-    .spacing(theme::S2)
+    .spacing(theme::S3)
     .align_y(Alignment::Center)
+    .into()
+}
+
+/// The bar under a page that has only its way out to say (Filament,
+/// Printers, Presets, Settings), so every screen ends the same way.
+pub fn page<'a>(p: Palette) -> Element<'a, Message> {
+    container(
+        row![
+            Space::new().width(Length::Fill),
+            hint(p, "?", t("status-key-shortcuts")),
+            hint(p, "Esc", t("status-key-back")),
+        ]
+        .spacing(theme::S6)
+        .align_y(Alignment::Center),
+    )
+    .height(theme::STATUSBAR_HEIGHT)
+    .padding([0.0, theme::S7])
+    .align_y(Alignment::Center)
+    .style(move |_| p.bar())
     .into()
 }
 

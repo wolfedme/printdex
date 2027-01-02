@@ -4,7 +4,7 @@
 use std::fmt;
 
 use super::focus::button;
-use iced::widget::{Space, container, pick_list, row, stack, text, text_input};
+use iced::widget::{Space, container, row, stack, text, text_input};
 use iced::{Alignment, Element, Length, Padding};
 use printdex_core::{PrintableFormat, Scope, Smart, SortOrder};
 
@@ -19,6 +19,9 @@ use crate::settings::{Settings, ViewMode};
 use crate::theme::{self, Palette};
 
 const SEARCH_WIDTH: f32 = 300.0;
+/// The smallest windows: every control still has to fit in the bar.
+const TIGHT_BELOW: f32 = 980.0;
+const SEARCH_WIDTH_TIGHT: f32 = 150.0;
 const SEARCH_WIDTH_COMPACT: f32 = 220.0;
 
 /// A sort order with its translated name, for the pick list.
@@ -117,7 +120,9 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .align_y(Alignment::Center),
     ]
     // Narrower in compact windows so the sort and view controls fit.
-    .width(if compact {
+    .width(if app.window.width < TIGHT_BELOW {
+        SEARCH_WIDTH_TIGHT
+    } else if compact {
         SEARCH_WIDTH_COMPACT
     } else {
         SEARCH_WIDTH
@@ -145,13 +150,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             .align_y(Alignment::Center),
         )
         .padding([5.0, theme::S4])
-        .style(move |_, status| {
-            if menu_open {
-                p.segment(true, status)
-            } else {
-                p.button_secondary(status)
-            }
-        })
+        .style(move |_, status| p.button_toggle(menu_open, status))
         .on_press(Message::ToggleFilterMenu),
     );
 
@@ -169,23 +168,20 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                 .color(p.n.ink_3),
         );
     }
-    let sort = sort.push(
-        pick_list(
-            sorts,
-            Some(SortChoice(app.search.query.sort)),
-            move |SortChoice(sort)| {
-                if in_collection {
-                    Message::QuerySort(sort)
-                } else {
-                    Message::SettingsChanged(Settings { sort, ..settings })
-                }
-            },
-        )
-        .text_size(theme::SIZE_BODY)
-        .padding([7.0, theme::S4])
-        .style(move |_, status| p.pick(status))
-        .menu_style(move |_| p.pick_menu()),
-    );
+    let sort = sort.push(widgets::pick(
+        p,
+        sorts,
+        Some(SortChoice(app.search.query.sort)),
+        (theme::CONTROL_HEIGHT, Length::Shrink),
+        None,
+        move |SortChoice(sort)| {
+            if in_collection {
+                Message::QuerySort(sort)
+            } else {
+                Message::SettingsChanged(Settings { sort, ..settings })
+            }
+        },
+    ));
     // Folder sections: a switch beside the sort (a pick list can't hold
     // one). A collection in its own order is never sectioned.
     let own_order = in_collection && app.search.query.sort == SortOrder::Collection;
@@ -198,13 +194,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             button(icons::icon(Icon::Folder, theme::ICON, p.n.ink_2))
                 .height(theme::CONTROL_HEIGHT)
                 .padding([8.0, theme::S4])
-                .style(move |_, status| {
-                    if on {
-                        p.segment(true, status)
-                    } else {
-                        p.button_secondary(status)
-                    }
-                })
+                .style(move |_, status| p.button_toggle(on, status))
                 .on_press(Message::SettingsChanged(Settings {
                     group_by_folder: !on,
                     ..settings
@@ -264,13 +254,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         button(drawer_label)
             .height(theme::CONTROL_HEIGHT)
             .padding([8.0, if compact { theme::S4 } else { theme::S5 }])
-            .style(move |_, status| {
-                if drawer_on {
-                    p.segment(true, status)
-                } else {
-                    p.button_secondary(status)
-                }
-            })
+            .style(move |_, status| p.button_toggle(drawer_on, status))
             .on_press(crate::drawer::DrawerMsg::Show(!drawer_on).into()),
         t(if drawer_on {
             "drawer-button-hide"
@@ -366,13 +350,7 @@ pub fn filter_bar(app: &App, p: Palette) -> Element<'_, Message> {
         r = r.push(
             button(content)
                 .padding([4.0, theme::S4])
-                .style(move |_, status| {
-                    if active {
-                        p.segment(true, status)
-                    } else {
-                        p.button_secondary(status)
-                    }
-                })
+                .style(move |_, status| p.button_toggle(active, status))
                 .on_press(Message::ToggleChip(chip)),
         );
     }

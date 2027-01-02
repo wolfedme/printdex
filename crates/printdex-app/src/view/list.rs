@@ -91,6 +91,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
                 height: v.bounds().height,
             })
         })
+        .direction(super::widgets::slim())
         .style(move |_, status| p.scrollbar(status));
 
     container(
@@ -167,8 +168,7 @@ fn list_row<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message
             // The folder opens in the library; root models have none.
             let folder = parent_path(&hit.rel_path);
             let label = text(folder.to_owned())
-                .size(theme::SIZE_DATA)
-                .font(theme::FONT_DATA)
+                .size(theme::SIZE_CAPTION)
                 .color(p.n.ink_3)
                 .wrapping(text::Wrapping::None);
             let cell: iced::Element<'_, Message> = if folder.is_empty() {
