@@ -22,7 +22,8 @@ use crate::theme::{self, Palette};
 
 const DISC: f32 = 76.0;
 const SPOOL_WIDTH: f32 = 104.0;
-const CONTENT_MAX: f32 = 1080.0;
+/// Forms stay a readable width on the full-width page.
+const PANEL_MAX: f32 = 760.0;
 const FIELD_NARROW: f32 = 120.0;
 
 fn fx(m: Fx) -> Message {
@@ -42,7 +43,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     }
     match &ui.panel {
         Some(Panel::Filament(form)) => {
-            body = body.push(container(filament_form(p, form)).max_width(CONTENT_MAX));
+            body = body.push(filament_form(p, form));
         }
         Some(Panel::ConfirmDelete(Target::Filament(id))) => {
             if let Some(f) = ui.drawer.iter().find(|f| f.filament.id == *id) {
@@ -106,7 +107,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     } else if lone && nothing_shown && ui.low_count() == 0 && ui.used_up_count() == 0 {
         widgets::centered_empty(no_match(p))
     } else {
-        scrollable(container(body).padding(theme::S7))
+        scrollable(container(body).width(Length::Fill).padding(theme::S7))
             .height(Length::Fill)
             .direction(super::widgets::slim())
             .style(move |_, s| p.scrollbar(s))
@@ -932,6 +933,7 @@ fn panel_box<'a>(p: Palette, content: impl Into<Element<'a, Message>>) -> Elemen
     container(content)
         .padding(theme::S5)
         .width(Length::Fill)
+        .max_width(PANEL_MAX)
         .style(move |_| container::Style {
             border: iced::Border {
                 color: p.n.edge,
