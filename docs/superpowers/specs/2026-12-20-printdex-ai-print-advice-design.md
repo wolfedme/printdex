@@ -106,3 +106,12 @@ Exact thresholds, the render angles, where the facts are computed (on page open 
 - Core: facts on fixture meshes (cube, overhang bridge, tall pin) give the expected overhang share, contact and orientation; findings thresholds; answer parsing drops invalid fields; context never contains paths (test).
 - Providers: Claude via the SDK's mock transport; Ollama against a tiny local HTTP stub.
 - App: Use suggestions fills only empty fields; Off state; screenshots of each moment for the PRs.
+
+## Addendum 2027-01-01: online services beyond Claude (#339)
+
+- **Why:** a Claude API key is billed apart from a Claude subscription, and Anthropic [doesn't let third-party apps use a subscription](https://code.claude.com/docs/en/legal-and-compliance). Max wants choices that cost nothing extra.
+- **Settings › AI** is now Off / On this computer / Online. Online lists Groq (default), OpenRouter, Google Gemini, Mistral, Claude and Other, each with what it costs and whether it may train on what is sent. One key per service in the keychain.
+- **One client** (`advice/online.rs`) for all but Claude: the OpenAI chat API with a JSON schema, falling back to plain JSON when the model can't take one. Model and "reads pictures" come from the service's own list and are kept in `ai.toml`.
+- **Other** takes any address, so a new free tier needs no new release. Its key is optional, and its address is only contacted on a press, never while typing.
+- **Checked 2027-01-01:** [Mistral's free mode includes no API usage](https://docs.mistral.ai/admin/billing-usage/usage-limits) (HTTP 402), so Mistral is labelled as needing a plan or credits. [Google's terms](https://ai.google.dev/gemini-api/terms) ask for paid keys in apps offered in the EEA, UK and Switzerland. [Groq's agreement](https://console.groq.com/docs/legal/services-agreement) rules out training on inputs; its free limits (8,000 tokens a minute) cap a question at two pictures.
+- No limits are quoted as numbers in the app, since they change often.

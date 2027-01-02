@@ -379,6 +379,7 @@ impl App {
                     Some(o) if !c.active => {
                         if (at.x - o.x).hypot(at.y - o.y) >= DRAG_THRESHOLD {
                             c.active = true;
+                            self.files.press = None;
                         }
                     }
                     Some(_) => {}
@@ -551,6 +552,8 @@ mod tests {
         assert!(!a.queue.drawer.card.as_ref().unwrap().over);
         let _ = a.update(mv(120.0).into());
         assert!(a.queue.drawer.card.as_ref().unwrap().active);
+        let _ = a.update(Message::Released(ids[0]));
+        assert_eq!(a.screen, Screen::Library, "a drag is not a click");
         let _ = a.update(DrawerMsg::Hover(true).into());
         let _ = a.update(DrawerMsg::Over(ROW_HEIGHT * 0.2).into());
         let c = a.queue.drawer.card.clone().unwrap();

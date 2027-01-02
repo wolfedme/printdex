@@ -100,7 +100,7 @@ Secrets (remote passwords/keys, and the passphrase if the user lets Printdex rem
 - "Remember passphrase on this computer" (default on) stores it in the OS credential store so backups run unattended. If off, scheduled backups pause and the status indicator asks for the passphrase.
 - Clear warning at setup: "If you lose this passphrase, nobody can restore this backup, including Printdex." Require a checkbox acknowledgment.
 - Changing the passphrase later is supported (restic key management) without re-uploading.
-- Turning encryption on/off for an existing backup is **not** supported in MVP; it means starting a new backup at a new location. *(Claude's call)*
+- A passphrase can be added to a backup that was set up without one (Max, 2027-01-01). It replaces the key that opened with an empty passphrase, so nothing is uploaded again; a copy of the backup made earlier still opens without it. Turning encryption off again isn't offered.
 
 ## 8. Keeping space low (Max: low space use is a priority; compression wanted)
 

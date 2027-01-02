@@ -387,6 +387,10 @@ pub struct BackupUi {
     pub estimates: HashMap<LibraryId, u64>,
     pub form: Option<Form>,
     pub running: Option<Running>,
+    /// "Back up now" was pressed and its jobs haven't all ended.
+    pub requested: bool,
+    /// Cancel was pressed and the job hasn't stopped yet.
+    pub cancelling: bool,
     pub attention: Vec<Attention>,
     /// The library whose model switch waits for "Back up models".
     pub confirm_models: Option<LibraryId>,
@@ -396,6 +400,8 @@ pub struct BackupUi {
     /// Whether "Remember on this computer" survives a restart here.
     pub persistent: bool,
     pub prompt: Prompt,
+    /// The open "add a passphrase" form.
+    pub passphrase: Option<crate::passphrase::PassphraseForm>,
     pub error: Option<String>,
     pub scheduler: Option<Arc<BackupScheduler>>,
 }
@@ -414,6 +420,11 @@ impl BackupUi {
             .max()
     }
 
+    /// Whether a backup runs or is about to.
+    pub fn busy(&self) -> bool {
+        self.running.is_some() || self.requested
+    }
+
     /// The sidebar line; `None` while backups aren't set up.
     pub fn status_line(&self) -> Option<StatusLine> {
         self.target()?;
@@ -421,6 +432,9 @@ impl BackupUi {
             let pct = (r.total > 0)
                 .then(|| u8::try_from((r.done.min(r.total) * 100) / r.total).unwrap_or(100));
             return Some(StatusLine::Running(pct));
+        }
+        if self.requested {
+            return Some(StatusLine::Running(None));
         }
         if !self.secrets_known || !self.attention.is_empty() {
             return Some(StatusLine::NeedsAttention);
@@ -493,7 +507,7 @@ pub fn backup_error_text(e: &BackupError) -> String {
     }
 }
 
-fn err_text(e: &CoreError) -> String {
+pub(crate) fn err_text(e: &CoreError) -> String {
     match e {
         CoreError::Backup(b) => backup_error_text(b),
         CoreError::Cancelled => t("backup-cancelled"),
@@ -588,10 +602,13 @@ impl App {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
-        if self.backup.running.is_some() {
+        if self.backup.busy() {
             return Task::none();
         }
         self.backup.error = None;
+        // Shown at once: the first job only starts after its files are
+        // copied aside.
+        self.backup.requested = true;
         Task::perform(
             async move {
                 engine
@@ -868,12 +885,17 @@ impl App {
             Bx::BackUpNow => self.back_up_now(),
             Bx::Cancel => {
                 if let Some(engine) = &self.engine {
+                    self.backup.cancelling = self.backup.running.is_some();
                     engine.cancel_backup();
                 }
                 Task::none()
             }
-            Bx::Ran(Ok(())) => Task::none(),
+            Bx::Ran(Ok(())) => {
+                self.backup.requested = false;
+                Task::none()
+            }
             Bx::Ran(Err(e)) => {
+                self.backup.requested = false;
                 if !matches!(*e, CoreError::Cancelled) {
                     self.backup.error = Some(err_text(&e));
                 }
@@ -889,6 +911,7 @@ impl App {
             }
             Bx::ConfirmRemove => {
                 self.backup.confirm_remove = false;
+                self.backup.passphrase = None;
                 self.backup.size = None;
                 self.backup.attention.clear();
                 self.change_config(|c| c.targets.clear())
@@ -951,11 +974,24 @@ impl App {
         }
     }
 
+    /// Events were lost: a backup whose end was among them is over.
+    pub(crate) fn backup_events_lost(&mut self) -> Task<Message> {
+        let over = self.backup.running.is_some()
+            && self.engine.as_ref().is_some_and(|e| !e.backup_running());
+        if !over {
+            return Task::none();
+        }
+        self.backup.running = None;
+        self.backup.cancelling = false;
+        self.load_backup()
+    }
+
     /// Engine events about backups.
     pub(crate) fn on_backup_event(&mut self, event: printdex_core::EngineEvent) -> Task<Message> {
         use printdex_core::EngineEvent as E;
         match event {
             E::BackupStarted { kind } => {
+                self.backup.cancelling = false;
                 self.backup.running = Some(Running {
                     kind,
                     done: 0,
@@ -969,10 +1005,12 @@ impl App {
             }
             E::BackupFinished { .. } => {
                 self.backup.running = None;
+                self.backup.cancelling = false;
                 self.load_backup()
             }
             E::BackupFailed { error, .. } => {
                 self.backup.running = None;
+                self.backup.cancelling = false;
                 if matches!(
                     *error,
                     CoreError::Backup(BackupError::SecretsNeeded | BackupError::WrongPassphrase)
@@ -1123,6 +1161,45 @@ mod tests {
         a.backup.attention.clear();
         a.backup.secrets_known = false;
         assert_eq!(a.backup.status_line(), Some(StatusLine::NeedsAttention));
+    }
+
+    #[tokio::test]
+    async fn back_up_now_and_cancel_answer_at_once() {
+        use printdex_core::EngineEvent as E;
+        let mut a = app();
+        configured(&mut a);
+        let dir = tempfile::tempdir().unwrap();
+        a.engine = Some(printdex_core::Engine::open(dir.path()).await.unwrap());
+        let _ = a.on_backup(Bx::BackUpNow);
+        assert!(a.backup.busy());
+        assert_eq!(a.backup.status_line(), Some(StatusLine::Running(None)));
+        // There is no job to stop yet.
+        let _ = a.on_backup(Bx::Cancel);
+        assert!(!a.backup.cancelling);
+
+        let kind = BackupKind::Data;
+        let _ = a.on_backup_event(E::BackupStarted { kind });
+        let _ = a.on_backup(Bx::Cancel);
+        assert!(a.backup.cancelling);
+        // Progress still on its way doesn't bring the Cancel button back.
+        let _ = a.on_backup_event(E::BackupProgress {
+            kind,
+            done: 1,
+            total: 2,
+        });
+        assert!(a.backup.cancelling);
+        let error = Arc::new(CoreError::Cancelled);
+        let _ = a.on_backup_event(E::BackupFailed {
+            kind,
+            error: error.clone(),
+        });
+        let _ = a.on_backup(Bx::Ran(Err(error)));
+        assert!(!a.backup.busy() && !a.backup.cancelling);
+
+        // The end of a job was lost: no backup stays "running" for good.
+        let _ = a.on_backup_event(E::BackupStarted { kind });
+        let _ = a.backup_events_lost();
+        assert!(!a.backup.busy());
     }
 
     #[test]

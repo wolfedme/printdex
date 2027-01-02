@@ -162,9 +162,6 @@ impl Engine {
     }
 }
 
-/// Where the Claude key is kept in the secrets store.
-const CLAUDE_KEY: &str = "ai-claude-key";
-
 /// One advice answer, who gave it, and the request as sent (pictures left
 /// out), for Settings › AI "What gets sent".
 #[derive(Clone, Debug, PartialEq)]
@@ -186,18 +183,50 @@ impl Engine {
             .findings)
     }
 
-    /// Keeps the Claude API key in the OS keychain (`None` forgets it).
-    pub fn set_ai_key(&self, key: Option<&str>) {
+    /// Keeps the API key for the service in `cfg` in the OS keychain
+    /// (`None` forgets it). Each service has its own.
+    pub fn set_ai_key(&self, cfg: &crate::advice::AiConfig, key: Option<&str>) {
+        let Some(slot) = cfg.key_slot() else {
+            return;
+        };
         match key.map(str::trim).filter(|k| !k.is_empty()) {
             Some(k) => {
-                self.secrets.set(CLAUDE_KEY, k, true);
+                self.secrets.set(slot, k, true);
             }
-            None => self.secrets.delete(CLAUDE_KEY),
+            None => self.secrets.delete(slot),
         }
     }
 
-    pub fn has_ai_key(&self) -> bool {
-        self.secrets.get(CLAUDE_KEY).is_some()
+    /// Whether the service in `cfg` has a key saved.
+    pub fn has_ai_key(&self, cfg: &crate::advice::AiConfig) -> bool {
+        self.ai_key(cfg).is_some()
+    }
+
+    fn ai_key(&self, cfg: &crate::advice::AiConfig) -> Option<String> {
+        self.secrets.get(cfg.key_slot()?)
+    }
+
+    /// The models to pick from in `cfg`, each with whether it reads
+    /// pictures. Claude's is typed in, so it has no list.
+    pub async fn ai_models(
+        &self,
+        cfg: &crate::advice::AiConfig,
+    ) -> std::result::Result<Vec<(String, bool)>, crate::advice::AdviceError> {
+        use crate::advice::{AiConfig, ollama, online::Online};
+        match cfg {
+            AiConfig::Off | AiConfig::Claude { .. } => Ok(Vec::new()),
+            AiConfig::Local { url, .. } => ollama::ollama_models(url).await,
+            AiConfig::Online {
+                service,
+                url,
+                model,
+                vision,
+            } => {
+                Online::new(*service, url, model, *vision, self.ai_key(cfg))
+                    .models()
+                    .await
+            }
+        }
     }
 
     async fn provider(
@@ -205,7 +234,9 @@ impl Engine {
         cfg: &crate::advice::AiConfig,
     ) -> std::result::Result<Box<dyn crate::advice::AdviceProvider>, crate::advice::AdviceError>
     {
-        use crate::advice::{AdviceError, AiConfig, claude::Claude, ollama};
+        use crate::advice::{
+            AdviceError, AiConfig, Service, claude::Claude, ollama, online::Online,
+        };
         match cfg {
             AiConfig::Off => Err(AdviceError::Off),
             AiConfig::Local { url, model } => {
@@ -213,14 +244,27 @@ impl Engine {
                 Ok(Box::new(ollama::Ollama::new(url, model, vision)))
             }
             AiConfig::Claude { model } => {
-                let key = self.secrets.get(CLAUDE_KEY).ok_or(AdviceError::NoKey)?;
+                let key = self.ai_key(cfg).ok_or(AdviceError::NoKey)?;
                 Ok(Box::new(Claude::new(&key, model)?))
+            }
+            AiConfig::Online {
+                service,
+                url,
+                model,
+                vision,
+            } => {
+                let key = self.ai_key(cfg);
+                // A server of the user's own may not want one.
+                if key.is_none() && *service != Service::Other {
+                    return Err(AdviceError::NoKey);
+                }
+                Ok(Box::new(Online::new(*service, url, model, *vision, key)))
             }
         }
     }
 
     /// Checks that `cfg` answers: lists the server's models (local) or
-    /// sends a tiny request (Claude). The label on success.
+    /// sends a tiny request (online). The label on success.
     pub async fn ai_test(
         &self,
         cfg: &crate::advice::AiConfig,
@@ -285,7 +329,7 @@ impl Engine {
             if let Moment::AfterFailure(aid) = moment {
                 images.extend(self.attempt_photos(id, aid).await.map_err(other)?);
             }
-            images
+            fewer(images, p.max_images())
         } else {
             Vec::new()
         };
@@ -389,8 +433,36 @@ impl Engine {
     }
 }
 
+/// At most `max` of `images`: the first render, then the last ones (photos
+/// of the failed print, or the turned render).
+fn fewer(mut images: Vec<crate::advice::Image>, max: usize) -> Vec<crate::advice::Image> {
+    if images.len() > max {
+        let from = images.len() - max;
+        images.drain(1..=from);
+        images.truncate(max);
+    }
+    images
+}
+
 /// Triangles kept for renders sent to the AI.
 const VIEW_TRIANGLES: usize = 200_000;
 
 /// Photos of a failed print sent with "What should I change?".
 const MAX_PHOTOS: usize = 3;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fewer_keeps_the_first_and_the_last() {
+        let images = |r: std::ops::Range<u8>| -> Vec<crate::advice::Image> {
+            r.map(|n| crate::advice::Image { png: vec![n] }).collect()
+        };
+        let left = |max| -> Vec<u8> { fewer(images(0..5), max).iter().map(|i| i.png[0]).collect() };
+        assert_eq!(left(2), [0, 4]);
+        assert_eq!(left(3), [0, 3, 4]);
+        assert_eq!(left(5), [0, 1, 2, 3, 4]);
+        assert_eq!(left(usize::MAX), [0, 1, 2, 3, 4]);
+    }
+}

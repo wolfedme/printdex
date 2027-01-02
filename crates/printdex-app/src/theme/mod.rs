@@ -762,14 +762,19 @@ impl Palette {
         }
     }
 
-    /// Check mark on a picked model: Ink on Signal in a primary circle.
-    pub fn check_badge(&self) -> container::Style {
+    /// The checkbox on a card: filled with the primary once picked.
+    pub fn pick_box(&self, picked: bool) -> container::Style {
+        let (bg, edge) = if picked {
+            (self.t.primary, self.t.primary)
+        } else {
+            (self.t.surface, self.n.ink_3)
+        };
         container::Style {
-            background: Some(self.t.primary.into()),
-            text_color: Some(self.t.on_primary),
+            background: Some(bg.into()),
             border: Border {
-                radius: RADIUS_CHIP.into(),
-                ..Border::default()
+                color: edge,
+                width: 1.0,
+                radius: 6.0.into(),
             },
             ..container::Style::default()
         }
@@ -807,6 +812,18 @@ impl Palette {
             },
             shadow: Shadow::default(),
             snap: true,
+        }
+    }
+
+    /// Icon colour for a button drawn in `style`. Beside a full-ink label
+    /// the icon steps back to `ink-2`; on a filled, ghost or disabled
+    /// button it takes the label's own colour, which is the one picked to
+    /// be readable there.
+    pub fn button_icon(&self, style: &button::Style) -> Color {
+        if style.text_color == self.n.ink {
+            self.n.ink_2
+        } else {
+            style.text_color
         }
     }
 
@@ -1320,6 +1337,25 @@ mod tests {
                     contrast(p.n.on_rail, p.t.rail) >= 4.5,
                     "{t:?} {mode:?} rail"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn button_icons_read_on_every_fill() {
+        use button::Status::{Active, Disabled};
+        for t in ColorTheme::ALL {
+            for mode in [Mode::Light, Mode::Dark] {
+                let p = Palette::new(t, mode, Surface::Solid);
+                let at = format!("{t:?} {mode:?}");
+                let icon = |s: button::Style| p.button_icon(&s);
+                assert_eq!(icon(p.button_primary(Active)), p.t.on_primary, "{at}");
+                assert_eq!(icon(p.button_danger(Active)), Color::WHITE, "{at}");
+                // Quiet buttons keep the quieter icon.
+                assert_eq!(icon(p.button_secondary(Active)), p.n.ink_2, "{at}");
+                assert_eq!(icon(p.button_ghost(Active)), p.n.ink_2, "{at}");
+                assert_eq!(icon(p.button_primary(Disabled)), p.n.ink_3, "{at}");
+                assert_eq!(icon(p.button_secondary(Disabled)), p.n.ink_3, "{at}");
             }
         }
     }

@@ -230,9 +230,18 @@ impl Engine {
         .map_err(|e| BackupError::Repository(e.to_string()))?
     }
 
+    /// The backup at target `id` doesn't open with the passphrase this
+    /// install has (another computer changed it): forgets it, so the user
+    /// is asked for the new one. Sync in the same place asks too.
+    pub(crate) async fn forget_passphrase(&self, id: i64) -> Result<()> {
+        self.secrets.delete(&self.secret_key(id, "passphrase"));
+        self.db.set_place_encrypted(id, true).await
+    }
+
     /// Changes target `id`'s passphrase ("" turns encryption off), for sync
     /// in the same place too. Existing snapshots stay readable with the new
-    /// one.
+    /// one. Waits for a running job. Returns whether the passphrase was
+    /// remembered, like [`Engine::set_target_secrets`].
     pub async fn change_passphrase(&self, id: i64, new: &str, remember: bool) -> Result<bool> {
         self.change_place_passphrase(id, new, remember).await
     }

@@ -4,11 +4,12 @@
 //! on a blocking thread. Long operations take a [`CancellationToken`] and
 //! a progress callback: both are wired in through [`Guarded`], a backend
 //! wrapper that fails the next read or write once the token is cancelled.
+//! Remote uploads also stop halfway.
 //! A cancelled backup leaves only unreferenced packs behind, which the
 //! repository format tolerates (prune removes them).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rustic_backend::local::LocalBackend;
@@ -25,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ftps::{Ftps, FtpsConfig, FtpsError};
 use super::remote::{RemoteBackend, Throttle, layered_operator};
+use super::transfer::Transfer;
 use crate::error::{BackupError, CoreError, Result};
 use crate::paths::path_key;
 
@@ -159,7 +161,8 @@ pub struct RepoOptions {
     pub throttle: Option<u32>,
 }
 
-/// Bytes done and total of a running backup or restore.
+/// Bytes done and total of a running backup (source bytes whose data is
+/// stored on the target) or restore.
 pub type ProgressFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// One snapshot.
@@ -268,43 +271,19 @@ pub const KEEP: Keep = Keep {
     monthly: 12,
 };
 
-/// The cancel token and progress sink of the operation in flight.
-#[derive(Default)]
-struct Shared {
-    cancel: Mutex<CancellationToken>,
-    progress: Mutex<Option<ProgressFn>>,
-}
-
-impl Shared {
-    fn cancelled(&self) -> bool {
-        self.cancel
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_cancelled()
-    }
-
-    fn begin(&self, cancel: &CancellationToken, progress: Option<ProgressFn>) {
-        *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel.clone();
-        *self.progress.lock().unwrap_or_else(PoisonError::into_inner) = progress;
-    }
-
-    fn end(&self) {
-        self.begin(&CancellationToken::new(), None);
-    }
-
-    fn check(&self) -> RusticResult<()> {
-        if self.cancelled() {
-            Err(RusticError::new(ErrorKind::Other, "cancelled"))
-        } else {
-            Ok(())
-        }
+/// Fails once the operation in flight is cancelled.
+fn go_on(transfer: &Transfer) -> RusticResult<()> {
+    if transfer.cancelled() {
+        Err(RusticError::new(ErrorKind::Other, "cancelled"))
+    } else {
+        Ok(())
     }
 }
 
 /// Passes everything to the real backend, failing once cancelled.
 struct Guarded {
     inner: Arc<dyn WriteBackend>,
-    shared: Arc<Shared>,
+    shared: Arc<Transfer>,
 }
 
 impl ReadBackend for Guarded {
@@ -312,15 +291,15 @@ impl ReadBackend for Guarded {
         self.inner.location()
     }
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
-        self.shared.check()?;
+        go_on(&self.shared)?;
         self.inner.list_with_size(tpe)
     }
     fn list(&self, tpe: FileType) -> RusticResult<Vec<Id>> {
-        self.shared.check()?;
+        go_on(&self.shared)?;
         self.inner.list(tpe)
     }
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.shared.check()?;
+        go_on(&self.shared)?;
         self.inner.read_full(tpe, id)
     }
     fn read_partial(
@@ -331,7 +310,7 @@ impl ReadBackend for Guarded {
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
-        self.shared.check()?;
+        go_on(&self.shared)?;
         self.inner.read_partial(tpe, id, cacheable, offset, length)
     }
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
@@ -341,7 +320,7 @@ impl ReadBackend for Guarded {
 
 impl WriteBackend for Guarded {
     fn create(&self) -> RusticResult<()> {
-        self.shared.check()?;
+        go_on(&self.shared)?;
         self.inner.create()
     }
     fn write_bytes(
@@ -351,18 +330,28 @@ impl WriteBackend for Guarded {
         cacheable: bool,
         content: BytesList,
     ) -> RusticResult<()> {
-        self.shared.check()?;
-        self.inner.write_bytes(tpe, id, cacheable, content)
+        go_on(&self.shared)?;
+        // Data packs carry the files; packs of folder listings (the
+        // cacheable ones), indexes and snapshots are small.
+        let data = tpe == FileType::Pack && !cacheable;
+        if data {
+            self.shared.pack_started(content.size() as u64);
+        }
+        let out = self.inner.write_bytes(tpe, id, cacheable, content);
+        if data {
+            self.shared.pack_ended(out.is_ok());
+        }
+        out
     }
     fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
-        self.shared.check()?;
+        go_on(&self.shared)?;
         self.inner.remove(tpe, id, cacheable)
     }
 }
 
 /// Sends rustic's byte progress (backup and restore) to the current sink.
 #[derive(Clone)]
-struct Bars(Arc<Shared>);
+struct Bars(Arc<Transfer>);
 
 impl std::fmt::Debug for Bars {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -373,59 +362,29 @@ impl std::fmt::Debug for Bars {
 impl ProgressBars for Bars {
     fn progress(&self, kind: ProgressType, _prefix: &str) -> Progress {
         match kind {
-            ProgressType::Bytes => Progress::new(ByteProgress {
-                shared: self.0.clone(),
-                state: Mutex::new((0, 0)),
-            }),
+            ProgressType::Bytes => Progress::new(ByteProgress(self.0.clone())),
             _ => Progress::hidden(),
         }
     }
 }
 
 #[derive(Debug)]
-struct ByteProgress {
-    shared: Arc<Shared>,
-    /// Done, total.
-    state: Mutex<(u64, u64)>,
-}
-
-impl std::fmt::Debug for Shared {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Shared")
-    }
-}
-
-impl ByteProgress {
-    fn report(&self, f: impl FnOnce(&mut (u64, u64))) {
-        let (done, total) = {
-            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            f(&mut s);
-            *s
-        };
-        let sink = self
-            .shared
-            .progress
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(sink) = sink {
-            sink(done, total);
-        }
-    }
-}
+struct ByteProgress(Arc<Transfer>);
 
 impl RusticProgress for ByteProgress {
     fn is_hidden(&self) -> bool {
         false
     }
     fn set_length(&self, len: u64) {
-        self.report(|s| s.1 = len);
+        self.0.set_total(len);
     }
     fn set_title(&self, _title: &str) {}
     fn inc(&self, inc: u64) {
-        self.report(|s| s.0 += inc);
+        self.0.read(inc);
     }
-    fn finish(&self) {}
+    fn finish(&self) {
+        self.0.finished();
+    }
 }
 
 /// An open repository.
@@ -435,7 +394,7 @@ pub struct Repo {
     be: Arc<dyn WriteBackend>,
     backends: RepositoryBackends,
     options: RepositoryOptions,
-    shared: Arc<Shared>,
+    shared: Arc<Transfer>,
 }
 
 impl std::fmt::Debug for Repo {
@@ -451,12 +410,15 @@ fn backend(
     target: &Target,
     secrets: &TargetSecrets,
     opts: &RepoOptions,
+    transfer: &Arc<Transfer>,
 ) -> Result<Arc<dyn WriteBackend>> {
     if let Target::Folder { path } = target {
         let p = path.to_str().ok_or(BackupError::TargetInvalid)?;
         return Ok(Arc::new(LocalBackend::new(p, []).map_err(classify)?));
     }
-    Ok(Arc::new(remote_backend(target, secrets, opts)?))
+    Ok(Arc::new(
+        remote_backend(target, secrets, opts)?.watched_by(transfer.clone()),
+    ))
 }
 
 /// The OpenDAL backend for a remote target.
@@ -510,6 +472,7 @@ pub(crate) fn ftps_error(e: FtpsError) -> crate::CoreError {
         FtpsError::Credentials => BackupError::Credentials,
         FtpsError::Unreachable(m) => BackupError::Unreachable(m),
         FtpsError::Full => BackupError::Full,
+        FtpsError::Stopped => return crate::CoreError::Cancelled,
         FtpsError::Refused(m) | FtpsError::Other(m) => BackupError::Repository(m),
     }
     .into()
@@ -641,8 +604,8 @@ impl Repo {
         {
             std::fs::create_dir_all(path).map_err(|e| classify_io(&e))?;
         }
-        let inner = backend(target, secrets, opts)?;
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Transfer::default());
+        let inner = backend(target, secrets, opts, &shared)?;
         let be: Arc<dyn WriteBackend> = Arc::new(Guarded {
             inner,
             shared: shared.clone(),
@@ -688,14 +651,16 @@ impl Repo {
     }
 
     /// Runs `f` with the token and progress sink installed, mapping a
-    /// cancelled run to [`CoreError::Cancelled`].
+    /// cancelled run to [`CoreError::Cancelled`]. `uploads` when progress
+    /// means bytes stored on the target.
     fn guarded<T>(
         &mut self,
         cancel: &CancellationToken,
         progress: Option<ProgressFn>,
+        uploads: bool,
         f: impl FnOnce(&mut Self) -> RusticResult<T>,
     ) -> Result<T> {
-        self.shared.begin(cancel, progress);
+        self.shared.begin(cancel, progress, uploads);
         let out = f(self);
         let cancelled = self.shared.cancelled();
         self.shared.end();
@@ -744,7 +709,7 @@ impl Repo {
         opts.excludes = Excludes::default()
             .globs(filter.globs.clone())
             .iglobs(filter.iglobs.clone());
-        self.guarded(cancel, progress, move |me| {
+        self.guarded(cancel, progress, true, move |me| {
             let repo = me.take()?;
             let indexed = repo.to_indexed_ids()?;
             let out = indexed.backup(&opts, &source, snap);
@@ -791,7 +756,7 @@ impl Repo {
         let inner = inner.to_string_lossy().replace('\\', "/");
         std::fs::create_dir_all(dest).map_err(|e| classify_io(&e))?;
         let dest_str = format!("{}/", dest.to_string_lossy().trim_end_matches(['/', '\\']));
-        self.guarded(cancel, progress, move |me| {
+        self.guarded(cancel, progress, false, move |me| {
             let repo = me.take()?;
             let indexed = repo.to_indexed()?;
             let out = (|| {
@@ -1005,6 +970,16 @@ impl Repo {
                 .map_err(classify)?;
         if let Some(old) = old {
             reopened.delete_key(&old).map_err(classify)?;
+            // Some servers refuse to delete without it counting as an
+            // error: never call a backup protected while the old
+            // passphrase still opens it.
+            let keys = self.be.list(FileType::Key).map_err(classify)?;
+            if keys.contains(&*old) {
+                return Err(BackupError::Repository(
+                    "the old passphrase could not be removed from the backup".into(),
+                )
+                .into());
+            }
         }
         self.repo = Some(reopened);
         Ok(())

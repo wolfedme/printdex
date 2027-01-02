@@ -111,7 +111,7 @@ pub fn actions<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Mess
             .spacing(theme::S3)
             .align_y(Alignment::Center),
         )
-        .center_x(Length::Fill),
+        .center(Length::Fill),
     )
     .width(QUEUE_BUTTON_WIDTH)
     .height(theme::CONTROL_SMALL)

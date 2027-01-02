@@ -451,7 +451,7 @@ impl Engine {
     pub async fn remove_place(&self, id: i64) -> Result<()> {
         self.user_write(async {
             self.place_row(id).await?;
-            let _job = self.backup.job.lock().await;
+            let _job = self.backup.hold().await;
             let _sync = self.sync.running.lock().await;
             let space = self.space_at(id).await?;
             self.db.delete_place(id).await?;
@@ -476,7 +476,7 @@ impl Engine {
             if is_on == on {
                 return Ok(());
             }
-            let _job = self.backup.job.lock().await;
+            let _job = self.backup.hold().await;
             let rows = if on {
                 let kind = crate::backup::config::kind(&target).to_owned();
                 vec![(id, kind, to_json(&target)?, row.encrypted)]
@@ -648,7 +648,7 @@ impl Engine {
         if check.backup == Found::Locked || check.sync == Found::Locked {
             return Err(BackupError::WrongPassphrase.into());
         }
-        let job = self.backup.job.lock().await;
+        let job = self.backup.hold().await;
         let running = self.sync.running.lock().await;
         let backup = self.backup_target_at(id).await?.is_some();
         let space = self.space_at(id).await?;
@@ -708,7 +708,7 @@ impl Engine {
         new: &str,
         remember: bool,
     ) -> Result<bool> {
-        let _job = self.backup.job.lock().await;
+        let mut job = self.backup.hold().await;
         let _sync = self.sync.running.lock().await;
         self.user_write(async {
             let row = self.place_row(id).await?;
@@ -752,6 +752,7 @@ impl Engine {
                     return Err(e);
                 }
             }
+            job.close();
             self.db.set_place_encrypted(id, !new.is_empty()).await?;
             let stored = self.set_place_passphrase(id, new, remember);
             if let (Some(s), Some((.., key))) = (space, found) {

@@ -10,11 +10,15 @@
 //! self-signed one), so the tests can check trusting it by fingerprint.
 
 use printdex_core::backup::ftps::{Ftps, FtpsConfig, FtpsError};
+use std::sync::Arc;
+
+use printdex_core::backup::secrets::Store;
 use printdex_core::backup::{
-    BackupJob, Globs, Repo, RepoOptions, SnapshotFilter, Target, TargetSecrets,
+    BackupConfig, BackupJob, BackupScope, Globs, Repo, RepoOptions, SnapshotFilter, Target,
+    TargetConfig, TargetSecrets,
 };
 use printdex_core::sync::open_store;
-use printdex_core::{BackupError, CoreError};
+use printdex_core::{BackupError, CoreError, Engine};
 use tokio_util::sync::CancellationToken;
 
 struct Server {
@@ -263,4 +267,158 @@ async fn sync_store_round_trip() {
     store.delete("dev/1").await.unwrap();
     assert_eq!(store.list("dev").await.unwrap(), ["2"]);
     assert!(store.location().starts_with("ftps://"));
+}
+
+/// 100 MB that don't compress, in files of 4 MB.
+fn big_library(dir: &std::path::Path) {
+    let mut rng = fastrand::Rng::with_seed(7);
+    for i in 0..25 {
+        let mut data = vec![0u8; 4_000_000];
+        rng.fill(&mut data);
+        std::fs::write(dir.join(format!("m{i:02}.stl")), data).unwrap();
+    }
+}
+
+fn job<'a>(source: &'a std::path::Path, filter: &'a Globs) -> BackupJob<'a> {
+    BackupJob {
+        source,
+        as_path: "/models",
+        filter,
+        tags: &[],
+        host: "h",
+    }
+}
+
+/// The counter is what reached the server, not what was read: it used to
+/// be full long before the upload was done.
+#[test]
+#[ignore = "needs an FTPS server: set PRINTDEX_TEST_FTPS"]
+fn progress_follows_the_upload() {
+    let s = server();
+    let src = tempfile::tempdir().unwrap();
+    big_library(src.path());
+    let opts = RepoOptions {
+        throttle: Some(8 * 1024 * 1024),
+        ..RepoOptions::default()
+    };
+    let fp = fingerprint(&s);
+    let mut repo =
+        Repo::open_or_init(&target(&s, &folder(), Some(fp)), &secrets(&s, ""), &opts).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let start = std::time::Instant::now();
+    let sink = seen.clone();
+    repo.backup(
+        &job(src.path(), &Globs::default()),
+        &CancellationToken::new(),
+        Some(Arc::new(move |done, total| {
+            sink.lock()
+                .unwrap()
+                .push((start.elapsed().as_secs_f64(), done, total));
+        })),
+    )
+    .unwrap();
+    let all = start.elapsed().as_secs_f64();
+    let seen = seen.lock().unwrap();
+    let full = seen.iter().find(|(_, d, t)| *t > 0 && d == t).unwrap().0;
+    let half = seen
+        .iter()
+        .find(|(_, d, t)| *t > 0 && d * 2 >= *t)
+        .unwrap()
+        .0;
+    println!("half {half:.1} s, full {full:.1} s, finished {all:.1} s");
+    assert!(seen.windows(2).all(|w| w[0].1 <= w[1].1), "never goes back");
+    assert!(full > all * 0.8, "full at {full:.1} s of {all:.1} s");
+    assert!(half > all * 0.2, "half at {half:.1} s");
+}
+
+#[test]
+#[ignore = "needs an FTPS server: set PRINTDEX_TEST_FTPS"]
+fn cancel_interrupts_an_upload() {
+    let s = server();
+    let src = tempfile::tempdir().unwrap();
+    big_library(src.path());
+    // A 32 MB pack takes half a minute at this speed.
+    let opts = RepoOptions {
+        throttle: Some(1024 * 1024),
+        ..RepoOptions::default()
+    };
+    let root = folder();
+    let fp = fingerprint(&s);
+    let t = target(&s, &root, Some(fp));
+    let mut repo = Repo::open_or_init(&t, &secrets(&s, ""), &opts).unwrap();
+    let cancel = CancellationToken::new();
+    let clicked = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            cancel.cancel();
+            std::time::Instant::now()
+        })
+    };
+    let err = repo
+        .backup(&job(src.path(), &Globs::default()), &cancel, None)
+        .unwrap_err();
+    let took = clicked.join().unwrap().elapsed();
+    println!("cancelled after {took:?}");
+    assert!(matches!(err, CoreError::Cancelled), "{err:?}");
+    assert!(took.as_secs_f64() < 3.0, "{took:?}");
+    // No half-uploaded file stays, and the same repository works again.
+    let c = client(&s, &root);
+    for d in c.list("data").unwrap().iter().filter(|e| e.is_dir) {
+        for f in c.list(&format!("data/{}", d.name)).unwrap() {
+            assert!(!f.name.starts_with(".printdex-upload-"), "{f:?}");
+        }
+    }
+    std::fs::remove_dir_all(src.path()).unwrap();
+    std::fs::create_dir(src.path()).unwrap();
+    std::fs::write(src.path().join("a.stl"), b"small").unwrap();
+    repo.backup(
+        &job(src.path(), &Globs::default()),
+        &CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+    repo.check(100.0).unwrap();
+}
+
+/// Measuring the backup's size opens the repository first; the limit must
+/// still hold for the backup that reuses it, and follow the settings.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an FTPS server: set PRINTDEX_TEST_FTPS"]
+async fn upload_limit_holds_after_measuring_the_size() {
+    let s = server();
+    let (fp, root) = (fingerprint(&s), folder());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open_with_cache(&dir.path().join("data"), &dir.path().join("cache"))
+        .await
+        .unwrap()
+        .with_secret_store(Arc::new(Store::with_backend(None)));
+    let mut config = BackupConfig {
+        targets: vec![TargetConfig {
+            id: 0,
+            target: target(&s, &root, Some(fp)),
+            encrypted: false,
+        }],
+        ..BackupConfig::default()
+    };
+    config = engine.configure_backup(config).await.unwrap();
+    engine.set_target_secrets(config.targets[0].id, &secrets(&s, ""), false);
+    let extra = dir.path().join("settings.bin");
+    let run = async |seed: u64| {
+        let mut data = vec![0u8; 3 * 1024 * 1024];
+        fastrand::Rng::with_seed(seed).fill(&mut data);
+        std::fs::write(&extra, data).unwrap();
+        engine.set_backup_files(vec![extra.clone()]);
+        let start = std::time::Instant::now();
+        engine.backup_now(BackupScope::Data).await.unwrap();
+        start.elapsed().as_secs_f64()
+    };
+    run(1).await;
+    assert!(engine.backup_size().await.unwrap().unwrap() > 3_000_000);
+    config.schedule.upload_limit_kib = Some(1024);
+    engine.configure_backup(config).await.unwrap();
+    engine.backup_size().await.unwrap();
+    // A one-second burst, then 2 MiB at 1 MiB/s.
+    let limited = run(2).await;
+    assert!(limited > 1.8, "{limited:.1} s");
 }

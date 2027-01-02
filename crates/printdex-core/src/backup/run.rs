@@ -2,6 +2,7 @@
 //! a history row and a cached open repository.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio_util::sync::CancellationToken;
@@ -62,24 +63,71 @@ fn row(kind: BackupKind) -> (&'static str, Option<LibraryId>) {
 }
 
 /// The repository kept open between jobs, with what it was opened with.
-pub(crate) struct Cached {
+struct Cached {
     target: Target,
     secrets: TargetSecrets,
+    throttle: Option<u32>,
     repo: Repo,
+}
+
+impl Cached {
+    /// Whether it can be used again: same place, and the same upload limit,
+    /// which is fixed when a repository is opened.
+    fn fits(&self, target: &Target, secrets: &TargetSecrets, opts: &RepoOptions) -> bool {
+        self.target == *target && self.secrets == *secrets && self.throttle == opts.throttle
+    }
 }
 
 /// Backup state shared by engine clones.
 #[derive(Default)]
 pub struct BackupState {
     /// Held for the length of a job, so jobs never overlap.
-    pub(crate) job: tokio::sync::Mutex<Option<Cached>>,
+    job: tokio::sync::Mutex<Option<Cached>>,
     cancel: Mutex<CancellationToken>,
+    /// How often a cancel was asked for: one that arrives between two jobs
+    /// of [`BackupScope::All`] still stops the rest.
+    cancels: AtomicU64,
+    /// A job runs (from its start event to its end event).
+    running: AtomicBool,
     /// Settings files the app wants in the data snapshot.
     extra_files: Mutex<Vec<PathBuf>>,
     /// What the scheduler last found needs attention.
     pub(crate) attention: Mutex<Vec<super::Attention>>,
     /// The place or its secrets changed: the scheduler tries again now.
     pub(crate) retry: std::sync::atomic::AtomicBool,
+}
+
+/// Set while a job runs, however it ends.
+struct RunningFlag<'a>(&'a AtomicBool);
+
+impl<'a> RunningFlag<'a> {
+    fn set(flag: &'a AtomicBool) -> RunningFlag<'a> {
+        flag.store(true, Ordering::SeqCst);
+        RunningFlag(flag)
+    }
+}
+
+impl Drop for RunningFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Keeps jobs from starting, see [`BackupState::hold`].
+pub(crate) struct Hold<'a>(tokio::sync::MutexGuard<'a, Option<Cached>>);
+
+impl Hold<'_> {
+    /// Closes the repository kept open between jobs.
+    pub(crate) fn close(&mut self) {
+        *self.0 = None;
+    }
+}
+
+impl BackupState {
+    /// Waits for the running job and keeps others from starting.
+    pub(crate) async fn hold(&self) -> Hold<'_> {
+        Hold(self.job.lock().await)
+    }
 }
 
 impl std::fmt::Debug for BackupState {
@@ -102,11 +150,17 @@ impl Engine {
     /// Stops the running backup job, if any. It fails with
     /// [`CoreError::Cancelled`] and leaves the repository valid.
     pub fn cancel_backup(&self) {
+        self.backup.cancels.fetch_add(1, Ordering::SeqCst);
         self.backup
             .cancel
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .cancel();
+    }
+
+    /// Whether a backup job runs, for subscribers that missed its events.
+    pub fn backup_running(&self) -> bool {
+        self.backup.running.load(Ordering::SeqCst)
     }
 
     /// The newest `limit` backup jobs, newest first.
@@ -120,9 +174,13 @@ impl Engine {
             BackupScope::Data => Ok(vec![self.backup_data().await?]),
             BackupScope::Models(lib) => Ok(vec![self.backup_models(lib).await?]),
             BackupScope::All => {
+                let asked = self.backup.cancels.load(Ordering::SeqCst);
                 let mut out = vec![self.backup_data().await?];
                 let config = self.backup_config().await?;
                 for (lib, on) in config.libraries {
+                    if self.backup.cancels.load(Ordering::SeqCst) != asked {
+                        return Err(CoreError::Cancelled);
+                    }
                     if on {
                         out.push(self.backup_models(lib).await?);
                     }
@@ -146,6 +204,16 @@ impl Engine {
         Ok((target, secrets))
     }
 
+    /// How to open the repository at `target`: with a local cache for remote
+    /// ones, and the upload limit from the settings.
+    async fn repo_options(&self, target: &Target) -> Result<RepoOptions> {
+        let schedule = self.backup_config().await?.schedule;
+        Ok(RepoOptions {
+            cache_dir: (!target.is_folder()).then(|| self.cache_dir.join("backup")),
+            throttle: schedule.upload_limit_kib.map(|k| k.saturating_mul(1024)),
+        })
+    }
+
     /// Runs `f` on the open repository (opening or creating it first) on a
     /// blocking thread, with events and a history row for `kind`. `f`
     /// returns the snapshot it made, if any. When `f` fails with
@@ -159,37 +227,34 @@ impl Engine {
             + 'static,
     {
         let (row_kind, library) = row(kind);
+        let mut slot = self.backup.job.lock().await;
+        // Read once it's this job's turn: the passphrase may have changed
+        // while it waited.
         let (target, secrets) = match self.current_target().await {
             Ok(t) => t,
             Err(e) => return Err(self.job_failed(kind, None, e).await),
         };
-        let mut slot = self.backup.job.lock().await;
+        let target_id = target.id;
         // Measuring waits while the job reads (or writes) files.
         let _measuring = self.thumbnails().pause_measuring();
         let run = self.db.begin_backup_run(row_kind, library).await?;
-        let _ = self.events.send(EngineEvent::BackupStarted { kind });
+        // Cancellable before anyone hears that it started.
         let cancel = CancellationToken::new();
         *self
             .backup
             .cancel
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = cancel.clone();
+        let running = RunningFlag::set(&self.backup.running);
+        let _ = self.events.send(EngineEvent::BackupStarted { kind });
         let events = self.events.clone();
         let progress: ProgressFn = Arc::new(move |done, total| {
             let _ = events.send(EngineEvent::BackupProgress { kind, done, total });
         });
+        let opts = self.repo_options(&target.target).await?;
         let cached = slot
             .take()
-            .filter(|c| c.target == target.target && c.secrets == secrets);
-        let opts = RepoOptions {
-            cache_dir: (!target.target.is_folder()).then(|| self.cache_dir.join("backup")),
-            throttle: self
-                .backup_config()
-                .await?
-                .schedule
-                .upload_limit_kib
-                .map(|k| k.saturating_mul(1024)),
-        };
+            .filter(|c| c.fits(&target.target, &secrets, &opts));
         let joined = tokio::task::spawn_blocking(move || {
             let mut repo = match cached {
                 Some(c) => c.repo,
@@ -202,6 +267,7 @@ impl Engine {
             let keep = repo.is_open().then_some(Cached {
                 target: target.target,
                 secrets,
+                throttle: opts.throttle,
                 repo,
             });
             (keep, out)
@@ -212,6 +278,7 @@ impl Engine {
             Err(e) => (None, Err(BackupError::Repository(e.to_string()).into())),
         };
         *slot = keep;
+        drop(running);
         drop(slot);
         match out {
             Ok(snapshot) => {
@@ -239,7 +306,14 @@ impl Engine {
                     snapshot: None,
                 })
             }
-            Err(e) => Err(self.job_failed(kind, Some(run), e).await),
+            Err(e) => {
+                if matches!(e, CoreError::Backup(BackupError::WrongPassphrase))
+                    && let Err(db) = self.forget_passphrase(target_id).await
+                {
+                    tracing::warn!(error = %db, "could not forget a wrong passphrase");
+                }
+                Err(self.job_failed(kind, Some(run), e).await)
+            }
         }
     }
 
@@ -413,15 +487,12 @@ impl Engine {
     /// The repository's size on the target, or `None` when nothing has
     /// been backed up there yet. Waits for a running job.
     pub async fn backup_size(&self) -> Result<Option<u64>> {
-        let (target, secrets) = self.current_target().await?;
         let mut slot = self.backup.job.lock().await;
+        let (target, secrets) = self.current_target().await?;
+        let opts = self.repo_options(&target.target).await?;
         let cached = slot
             .take()
-            .filter(|c| c.target == target.target && c.secrets == secrets);
-        let opts = RepoOptions {
-            cache_dir: (!target.target.is_folder()).then(|| self.cache_dir.join("backup")),
-            throttle: None,
-        };
+            .filter(|c| c.fits(&target.target, &secrets, &opts));
         let joined = tokio::task::spawn_blocking(move || {
             let repo = match cached {
                 Some(c) => c.repo,
@@ -437,6 +508,7 @@ impl Engine {
             let keep = repo.is_open().then_some(Cached {
                 target: target.target,
                 secrets,
+                throttle: opts.throttle,
                 repo,
             });
             (keep, out)

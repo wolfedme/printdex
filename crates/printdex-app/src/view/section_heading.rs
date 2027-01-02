@@ -40,6 +40,19 @@ pub fn view<'a>(app: &'a App, p: Palette, section: &Section, folded: bool) -> El
         tip,
     );
 
+    // The library before the title and the count after it: the same small
+    // text, on the title's baseline.
+    let caption = |s: String| {
+        super::widgets::on_baseline(
+            text(s)
+                .size(theme::SIZE_CAPTION)
+                .color(p.n.ink_3)
+                .wrapping(text::Wrapping::None),
+            theme::SIZE_CAPTION,
+            theme::SIZE_SECTION,
+        )
+    };
+
     let mut line = row![fold].spacing(theme::S3).align_y(Alignment::Center);
     // With several libraries on one page, say whose folder this is.
     let several = app.libraries.len() > 1
@@ -48,12 +61,7 @@ pub fn view<'a>(app: &'a App, p: Palette, section: &Section, folded: bool) -> El
             Scope::Library(_) | Scope::Folder(..)
         );
     if several && !key.loose {
-        line = line.push(
-            text(library_name.clone())
-                .size(theme::SIZE_CAPTION)
-                .color(p.n.ink_3)
-                .wrapping(text::Wrapping::None),
-        );
+        line = line.push(caption(library_name.clone()));
     }
     let title = |s: String| {
         text(s)
@@ -81,16 +89,10 @@ pub fn view<'a>(app: &'a App, p: Palette, section: &Section, folded: bool) -> El
         )
     };
     let n = section.len as u64;
-    line = line.push(
-        text(t_args(
-            "section-count",
-            &[("count", Arg::count(n)), ("n", Arg::str(group(n)))],
-        ))
-        .size(theme::SIZE_DATA)
-        .font(theme::FONT_DATA)
-        .color(p.n.ink_3)
-        .wrapping(text::Wrapping::None),
-    );
+    line = line.push(caption(t_args(
+        "section-count",
+        &[("count", Arg::count(n)), ("n", Arg::str(group(n)))],
+    )));
     // Headings sit 8px above what they name (DESIGN.md › Layout).
     container(column![
         Space::new().height(Length::Fill),

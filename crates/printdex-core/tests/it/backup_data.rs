@@ -289,8 +289,8 @@ async fn interrupted_backup_retries_cleanly() {
     let engine = fx.engine.clone();
     let canceller = tokio::spawn(async move {
         while let Ok(e) = events.recv().await {
-            if let EngineEvent::BackupProgress { done, .. } = e
-                && done > 1_000_000
+            if let EngineEvent::BackupProgress { total, .. } = e
+                && total > 0
             {
                 engine.cancel_backup();
                 break;

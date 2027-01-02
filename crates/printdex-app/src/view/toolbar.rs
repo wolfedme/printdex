@@ -481,7 +481,11 @@ pub fn header(app: &App, p: Palette) -> Element<'_, Message> {
     }
     let mut r = row![
         title,
-        text(caption).size(theme::SIZE_CAPTION).color(p.n.ink_2),
+        widgets::on_baseline(
+            text(caption).size(theme::SIZE_CAPTION).color(p.n.ink_2),
+            theme::SIZE_CAPTION,
+            theme::SIZE_TITLE,
+        ),
     ]
     .spacing(theme::S5)
     .align_y(Alignment::Center);

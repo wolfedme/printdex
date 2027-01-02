@@ -324,6 +324,8 @@ fn ftps_error(e: FtpsError) -> SyncError {
         FtpsError::Credentials => SyncError::Credentials,
         FtpsError::Unreachable(m) => SyncError::Unreachable(m),
         FtpsError::Full => SyncError::Full,
+        // Only a watched upload can be stopped, and sync has none.
+        e @ FtpsError::Stopped => SyncError::Storage(e.to_string()),
         FtpsError::Refused(m) | FtpsError::Other(m) => SyncError::Storage(m),
     }
 }
