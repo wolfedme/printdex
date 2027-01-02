@@ -1,6 +1,6 @@
 //! Settings › AI and the advice panels' state (AI print advice spec,
 //! goal 4). The choice lives in `ai.toml` next to `settings.toml`; the
-//! Claude key in the OS keychain through the engine. Nothing here syncs.
+//! keys in the OS keychain through the engine. Nothing here syncs.
 
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use printdex_core::ModelId;
 use printdex_core::advice::{
-    AdviceError, AiConfig, Moment,
+    AdviceError, AiConfig, Moment, Service,
     provider::{CLAUDE_MODEL, OLLAMA_URL},
 };
 
@@ -55,7 +55,25 @@ impl AiFile {
                     .filter(|m| !m.is_empty())
                     .unwrap_or_else(|| CLAUDE_MODEL.to_owned()),
             },
-            _ => AiConfig::Off,
+            Some(name) => match Service::ALL.into_iter().find(|s| service_key(*s) == name) {
+                Some(service) => {
+                    let usual = AiConfig::online(service);
+                    match s("model").filter(|m| !m.is_empty()) {
+                        None => usual,
+                        Some(model) => AiConfig::Online {
+                            service,
+                            url: s("url").unwrap_or_default(),
+                            model,
+                            vision: t
+                                .get("reads_pictures")
+                                .and_then(toml::Value::as_bool)
+                                .unwrap_or(false),
+                        },
+                    }
+                }
+                None => AiConfig::Off,
+            },
+            None => AiConfig::Off,
         };
         if let Some(p) = t.get("pictures").and_then(toml::Value::as_bool) {
             f.pictures = p;
@@ -77,6 +95,19 @@ impl AiFile {
             AiConfig::Claude { model } => {
                 t.insert("provider".into(), "claude".into());
                 t.insert("model".into(), model.clone().into());
+            }
+            AiConfig::Online {
+                service,
+                url,
+                model,
+                vision,
+            } => {
+                t.insert("provider".into(), service_key(*service).into());
+                if *service == Service::Other {
+                    t.insert("url".into(), url.clone().into());
+                }
+                t.insert("model".into(), model.clone().into());
+                t.insert("reads_pictures".into(), (*vision).into());
             }
         }
         t.insert("pictures".into(), self.pictures.into());
@@ -100,12 +131,45 @@ impl AiFile {
     }
 }
 
-/// Which provider the segmented control shows.
+/// The `provider` of `service` in `ai.toml`.
+fn service_key(service: Service) -> &'static str {
+    match service {
+        Service::Groq => "groq",
+        Service::OpenRouter => "openrouter",
+        Service::Gemini => "gemini",
+        Service::Mistral => "mistral",
+        Service::Other => "other",
+    }
+}
+
+/// Which provider is picked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Off,
     Local,
     Claude,
+    Online(Service),
+}
+
+/// Where the AI runs, for the segmented control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Off,
+    Local,
+    Online,
+}
+
+impl Place {
+    /// The provider picked when the user comes here: online, the free
+    /// service that doesn't train on what it gets.
+    pub fn kind(self, now: Kind) -> Kind {
+        match self {
+            _ if now.place() == self => now,
+            Place::Off => Kind::Off,
+            Place::Local => Kind::Local,
+            Place::Online => Kind::Online(Service::Groq),
+        }
+    }
 }
 
 impl Kind {
@@ -114,6 +178,15 @@ impl Kind {
             AiConfig::Off => Kind::Off,
             AiConfig::Local { .. } => Kind::Local,
             AiConfig::Claude { .. } => Kind::Claude,
+            AiConfig::Online { service, .. } => Kind::Online(*service),
+        }
+    }
+
+    pub fn place(self) -> Place {
+        match self {
+            Kind::Off => Place::Off,
+            Kind::Local => Place::Local,
+            Kind::Claude | Kind::Online(_) => Place::Online,
         }
     }
 }
@@ -125,8 +198,10 @@ pub struct AiUi {
     /// The key being typed (never shown back once saved).
     pub key_draft: String,
     pub has_key: bool,
-    /// Installed Ollama models (name, reads images), or why not.
+    /// Models to pick from (name, reads pictures), or why not.
     pub models: Option<Result<Vec<(String, bool)>, String>>,
+    /// The model list is being fetched.
+    pub listing: bool,
     pub testing: bool,
     pub test: Option<Result<String, String>>,
     /// The last request as sent, for "What gets sent".
@@ -155,13 +230,17 @@ pub enum Ax {
     Provider(Kind),
     Url(String),
     LocalModel(String),
+    /// A model from an online service's list, and whether it reads
+    /// pictures.
+    OnlineModel(String, bool),
     ClaudeModel(String),
     Key(String),
     SaveKey,
     ForgetKey,
     Pictures(bool),
     LoadModels,
-    Models(Result<Vec<(String, bool)>, String>),
+    /// The models of the provider they were asked from.
+    Models(Kind, Result<Vec<(String, bool)>, String>),
     Test,
     Tested(Result<String, String>),
     ShowSent(bool),
@@ -202,6 +281,21 @@ impl From<Ax> for Message {
 }
 
 impl AiUi {
+    /// Whether the provider can be asked for its models now: with a key
+    /// where it needs one. Another service's address is asked only on a
+    /// press, since it may be half typed.
+    fn can_list_models(&self) -> bool {
+        match &self.file.config {
+            AiConfig::Off | AiConfig::Claude { .. } => false,
+            AiConfig::Local { .. } => true,
+            AiConfig::Online { service, .. } => match service {
+                Service::OpenRouter => true,
+                Service::Other => false,
+                _ => self.has_key,
+            },
+        }
+    }
+
     /// Applies a settings change; whether the file needs saving.
     pub fn apply(&mut self, m: &Ax) -> bool {
         let c = &mut self.file.config;
@@ -219,14 +313,37 @@ impl AiUi {
                     Kind::Claude => AiConfig::Claude {
                         model: CLAUDE_MODEL.to_owned(),
                     },
+                    Kind::Online(service) => AiConfig::online(*service),
                 };
+                // A key typed for one service must not be saved for another.
+                self.key_draft.clear();
                 self.test = None;
                 self.models = None;
+                self.listing = false;
                 true
             }
             (Ax::Url(u), AiConfig::Local { url, .. }) => {
                 *url = u.clone();
                 self.models = None;
+                true
+            }
+            (
+                Ax::Url(u),
+                AiConfig::Online {
+                    service: Service::Other,
+                    url,
+                    ..
+                },
+            ) => {
+                *url = u.clone();
+                self.models = None;
+                self.test = None;
+                true
+            }
+            (Ax::OnlineModel(m, reads), AiConfig::Online { model, vision, .. }) => {
+                *model = m.clone();
+                *vision = *reads;
+                self.test = None;
                 true
             }
             (Ax::LocalModel(m), AiConfig::Local { model, .. }) => {
@@ -255,8 +372,11 @@ impl App {
 
     /// Opening Settings › AI: key state and the local model list.
     pub fn load_ai(&mut self) -> Task<Message> {
-        self.ai.has_key = self.engine.as_ref().is_some_and(|e| e.has_ai_key());
-        if matches!(self.ai.file.config, AiConfig::Local { .. }) && self.ai.models.is_none() {
+        self.ai.has_key = self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.has_ai_key(&self.ai.file.config));
+        if self.ai.models.is_none() && self.ai.can_list_models() {
             return self.on_ai(Ax::LoadModels);
         }
         Task::none()
@@ -270,10 +390,11 @@ impl App {
                 tracing::warn!(error = %e, "saving ai.toml failed");
             }
             return match m {
-                Ax::Provider(Kind::Local) | Ax::Url(_) => self.on_ai(Ax::LoadModels),
-                Ax::Provider(Kind::Claude) => {
-                    self.ai.has_key = self.engine.as_ref().is_some_and(|e| e.has_ai_key());
-                    Task::none()
+                Ax::Provider(_) => self.load_ai(),
+                // Only for Ollama: a half-typed address of another service
+                // must not be sent its key.
+                Ax::Url(_) if matches!(self.ai.file.config, AiConfig::Local { .. }) => {
+                    self.on_ai(Ax::LoadModels)
                 }
                 _ => Task::none(),
             };
@@ -285,36 +406,42 @@ impl App {
             }
             Ax::SaveKey => {
                 if let Some(e) = &self.engine {
-                    e.set_ai_key(Some(&self.ai.key_draft));
-                    self.ai.has_key = e.has_ai_key();
+                    e.set_ai_key(&self.ai.file.config, Some(&self.ai.key_draft));
                 }
                 self.ai.key_draft.clear();
                 self.ai.test = None;
-                Task::none()
+                self.ai.models = None;
+                self.load_ai()
             }
             Ax::ForgetKey => {
                 if let Some(e) = &self.engine {
-                    e.set_ai_key(None);
+                    e.set_ai_key(&self.ai.file.config, None);
                 }
                 self.ai.has_key = false;
                 self.ai.test = None;
                 Task::none()
             }
             Ax::LoadModels => {
-                let AiConfig::Local { url, .. } = &self.ai.file.config else {
+                let Some(engine) = self.engine.clone() else {
                     return Task::none();
                 };
-                let url = url.clone();
+                self.ai.models = None;
+                self.ai.listing = true;
+                let cfg = self.ai.file.config.clone();
+                let kind = Kind::of(&cfg);
                 Task::perform(
                     async move {
-                        printdex_core::advice::ollama::ollama_models(&url)
+                        engine
+                            .ai_models(&cfg)
                             .await
                             .map_err(|e| crate::view::ai::error_text(&e))
                     },
-                    |r| Message::Ai(Ax::Models(r)),
+                    move |r| Message::Ai(Ax::Models(kind, r)),
                 )
             }
-            Ax::Models(r) => {
+            Ax::Models(kind, _) if kind != Kind::of(&self.ai.file.config) => Task::none(),
+            Ax::Models(_, r) => {
+                self.ai.listing = false;
                 // Pick the first model when none is chosen yet.
                 if let (Ok(list), AiConfig::Local { model, .. }) = (&r, &mut self.ai.file.config)
                     && model.is_empty()
@@ -500,6 +627,19 @@ mod tests {
                 },
                 pictures: true,
             },
+            AiFile {
+                config: AiConfig::online(Service::Gemini),
+                pictures: true,
+            },
+            AiFile {
+                config: AiConfig::Online {
+                    service: Service::Other,
+                    url: "http://nas:1234/v1".into(),
+                    model: "qwen".into(),
+                    vision: false,
+                },
+                pictures: true,
+            },
         ] {
             assert_eq!(AiFile::parse(&f.to_toml()), f);
         }
@@ -531,6 +671,31 @@ mod tests {
         );
         assert!(!ui.apply(&Ax::Provider(Kind::Claude)));
         assert!(!ui.apply(&Ax::Url("x".into())), "url only applies to local");
+    }
+
+    #[test]
+    fn online_starts_with_a_free_service_and_keeps_the_picked_one() {
+        assert_eq!(Place::Online.kind(Kind::Off), Kind::Online(Service::Groq));
+        assert_eq!(Place::Online.kind(Kind::Claude), Kind::Claude);
+        assert_eq!(Place::Local.kind(Kind::Claude), Kind::Local);
+    }
+
+    #[test]
+    fn another_service_drops_the_typed_key_and_the_models() {
+        let mut ui = AiUi::default();
+        ui.apply(&Ax::Provider(Kind::Online(Service::Groq)));
+        ui.key_draft = "gsk".into();
+        ui.models = Some(Ok(vec![("a".into(), false)]));
+        ui.apply(&Ax::Provider(Kind::Online(Service::Mistral)));
+        assert!(ui.key_draft.is_empty());
+        assert!(ui.models.is_none());
+        assert!(!ui.can_list_models(), "no key yet");
+        assert!(ui.apply(&Ax::OnlineModel("m".into(), true)));
+        assert!(!ui.apply(&Ax::Url("x".into())), "Mistral has its own");
+        assert!(matches!(
+            &ui.file.config,
+            AiConfig::Online { model, vision: true, .. } if model == "m"
+        ));
     }
 
     #[test]
