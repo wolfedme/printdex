@@ -14,12 +14,21 @@ pub async fn stub(replies: Vec<(u16, String)>) -> String {
 
 /// [`stub`], also keeping each request as received.
 pub async fn stub_recording(replies: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let mut replies = replies.into_iter();
+    serve(move |_| replies.next().unwrap_or((500, String::new()))).await
+}
+
+/// A server answering each request (as received) with what `reply` makes of
+/// it. Its base URL and the requests so far.
+pub async fn serve(
+    mut reply: impl FnMut(&str) -> (u16, String) + Send + 'static,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
     tokio::spawn(async move {
-        for (status, body) in replies {
+        loop {
             let (mut s, _) = l.accept().await.unwrap();
             let mut buf = vec![0u8; 1 << 20];
             let mut got = Vec::new();
@@ -44,10 +53,9 @@ pub async fn stub_recording(replies: Vec<(u16, String)>) -> (String, Arc<Mutex<V
                     break;
                 }
             }
-            record
-                .lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&got).into_owned());
+            let got = String::from_utf8_lossy(&got).into_owned();
+            let (status, body) = reply(&got);
+            record.lock().unwrap().push(got);
             let resp = format!(
                 "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()

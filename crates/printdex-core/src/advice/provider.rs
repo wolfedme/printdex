@@ -26,6 +26,12 @@ pub enum AiConfig {
     Claude {
         model: String,
     },
+    /// The user's own ChatGPT plan, through OpenAI's "Sign in with ChatGPT".
+    ChatGpt {
+        /// Empty until the account's models are known.
+        model: String,
+        vision: bool,
+    },
     Online {
         service: Service,
         /// Base address, only for [`Service::Other`].
@@ -52,7 +58,7 @@ impl AiConfig {
     /// it takes no key.
     pub(crate) fn key_slot(&self) -> Option<&'static str> {
         match self {
-            AiConfig::Off | AiConfig::Local { .. } => None,
+            AiConfig::Off | AiConfig::Local { .. } | AiConfig::ChatGpt { .. } => None,
             AiConfig::Claude { .. } => Some("ai-claude-key"),
             AiConfig::Online { service, .. } => Some(match service {
                 Service::Groq => "ai-groq-key",
@@ -153,6 +159,14 @@ pub enum AdviceError {
     ModelNotFound(String),
     #[error("{0} needs a paid plan or credits")]
     NeedsPlan(String),
+    #[error("not signed in with ChatGPT")]
+    SignedOut,
+    #[error("the sign-in was declined")]
+    Declined,
+    #[error("this ChatGPT account has no plan use for other apps")]
+    NoPlanUse,
+    #[error("the ChatGPT plan's limit is reached")]
+    PlanLimit,
     #[error("rate limited")]
     RateLimited,
     #[error("the AI declined to answer")]

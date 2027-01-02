@@ -29,7 +29,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["disk", "sys
 rayon = "1.12"
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate", "uuid"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-uuid = { version = "1", features = ["v7"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
@@ -81,6 +81,8 @@ suppaftp = { version = "13", default-features = false, features = ["rustls-aws-l
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
 sha2 = "0.11"
+# Checks the signature of ChatGPT sign-ins; the crypto library rustls uses.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

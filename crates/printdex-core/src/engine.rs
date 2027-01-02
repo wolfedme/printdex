@@ -76,6 +76,8 @@ pub struct Engine {
     pub(crate) cache_dir: PathBuf,
     /// Backup secrets (session and OS credential store).
     pub(crate) secrets: Arc<crate::backup::secrets::Store>,
+    /// The ChatGPT sign-in for print advice.
+    pub(crate) chatgpt: Arc<crate::advice::chatgpt::ChatGpt>,
     /// Sync jobs, keys and the changes waiting to be published.
     pub(crate) sync: Arc<crate::sync::run::SyncState>,
     /// Holds `locks/instance.lock` until `close` or the last clone drops, so only
@@ -339,6 +341,7 @@ impl Engine {
             backup: Arc::new(crate::backup::run::BackupState::default()),
             cache_dir: cache_dir.to_path_buf(),
             secrets: Arc::new(crate::backup::secrets::Store::default()),
+            chatgpt: Arc::default(),
             sync: Arc::new(crate::sync::run::SyncState::default()),
             instance: Arc::new(Mutex::new(Some(instance))),
             data_on_share,

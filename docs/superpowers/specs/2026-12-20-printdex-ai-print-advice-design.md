@@ -115,3 +115,11 @@ Exact thresholds, the render angles, where the facts are computed (on page open 
 - **Other** takes any address, so a new free tier needs no new release. Its key is optional, and its address is only contacted on a press, never while typing.
 - **Checked 2027-01-01:** [Mistral's free mode includes no API usage](https://docs.mistral.ai/admin/billing-usage/usage-limits) (HTTP 402), so Mistral is labelled as needing a plan or credits. [Google's terms](https://ai.google.dev/gemini-api/terms) ask for paid keys in apps offered in the EEA, UK and Switzerland. [Groq's agreement](https://console.groq.com/docs/legal/services-agreement) rules out training on inputs; its free limits (8,000 tokens a minute) cap a question at two pictures.
 - No limits are quoted as numbers in the app, since they change often.
+
+## Addendum 2027-01-02: Sign in with ChatGPT (#346)
+
+- **Why:** OpenAI [lets open-source desktop apps](https://developers.openai.com/siwc/token-sharing-open-source) run requests on the user's own ChatGPT plan, so a subscriber pays nothing extra. Anthropic has no such route.
+- **Sign-in** (`advice/chatgpt.rs`): the system browser, PKCE, and a one-time listener on 127.0.0.1 that ignores anything without the right `state`. The ID token's RS256 signature and claims are checked. First use registers this computer and gets its own client id.
+- **Kept:** refresh token, client id, random computer id and email in the OS keychain; the one-hour access token only in memory. Nothing in `ai.toml` but the model.
+- **Requests:** the Responses API, unstored and streamed, with the same schema and pictures; only a stream that says it completed counts.
+- **Never** falls back to another way of paying. A temporary failure keeps the sign-in; only OpenAI's "this token is over" ends it. Signing out also revokes the session.
