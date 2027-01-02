@@ -2134,7 +2134,7 @@
     },
     "fonts": [
       {
-        "family": "Figtree",
+        "family": "Inter",
         "license": "SIL OFL",
         "bundled": true,
         "use": "All interface text"
@@ -2174,7 +2174,7 @@
       "refersTo": "button-primary",
       "description": "The one main action on a screen, such as Log a print or Save attempt.",
       "html": "<button class=\"ds-btn-primary\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M20 6 9 17l-5-5\"/></svg>Save attempt</button>",
-      "css": ".ds-btn-primary { display:inline-flex; align-items:center; gap:7px; height:32px; padding:0 12px; border-radius:10px; border:1px solid #f4ce23; background:#f4ce23; color:#241901; font:500 13px/1.4 Figtree, system-ui, sans-serif; cursor:pointer; } .ds-btn-primary:hover { background:#ebbf0d; border-color:#ebbf0d; } .ds-btn-primary:focus-visible { outline:none; box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; }"
+      "css": ".ds-btn-primary { display:inline-flex; align-items:center; gap:7px; height:32px; padding:0 12px; border-radius:10px; border:1px solid #f4ce23; background:#f4ce23; color:#241901; font:500 13px/1.4 Inter, system-ui, sans-serif; cursor:pointer; } .ds-btn-primary:hover { background:#ebbf0d; border-color:#ebbf0d; } .ds-btn-primary:focus-visible { outline:none; box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; }"
     },
     {
       "name": "Secondary Button",
@@ -2182,7 +2182,7 @@
       "refersTo": "button",
       "description": "Ordinary actions on a translucent pane: Open in slicer, Add library.",
       "html": "<button class=\"ds-btn\">Open in OrcaSlicer</button>",
-      "css": ".ds-btn { display:inline-flex; align-items:center; gap:7px; height:32px; padding:0 12px; border-radius:10px; border:1px solid #1b21301f; background:#ffffffbf; color:#1a1d23; font:500 13px/1.4 Figtree, system-ui, sans-serif; cursor:pointer; } .ds-btn:hover { background:#1b21300f; } .ds-btn:focus-visible { outline:none; box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; } .ds-btn[aria-pressed=true] { background:#fcf3c8cc; color:#7b5100; border-color:#a47807; }"
+      "css": ".ds-btn { display:inline-flex; align-items:center; gap:7px; height:32px; padding:0 12px; border-radius:10px; border:1px solid #1b21301f; background:#ffffffbf; color:#1a1d23; font:500 13px/1.4 Inter, system-ui, sans-serif; cursor:pointer; } .ds-btn:hover { background:#1b21300f; } .ds-btn:focus-visible { outline:none; box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; } .ds-btn[aria-pressed=true] { background:#fcf3c8cc; color:#7b5100; border-color:#a47807; }"
     },
     {
       "name": "Ghost Button",
@@ -2190,7 +2190,7 @@
       "refersTo": "button-ghost",
       "description": "Low-weight actions: Show in folder, Cancel, Show earlier attempts.",
       "html": "<button class=\"ds-btn-ghost\">Show in folder</button>",
-      "css": ".ds-btn-ghost { display:inline-flex; align-items:center; gap:7px; height:32px; padding:0 12px; border-radius:10px; border:1px solid transparent; background:none; color:#4c5057; font:500 13px/1.4 Figtree, system-ui, sans-serif; cursor:pointer; } .ds-btn-ghost:hover { background:#1b21300f; color:#1a1d23; } .ds-btn-ghost:focus-visible { outline:none; box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; }"
+      "css": ".ds-btn-ghost { display:inline-flex; align-items:center; gap:7px; height:32px; padding:0 12px; border-radius:10px; border:1px solid transparent; background:none; color:#4c5057; font:500 13px/1.4 Inter, system-ui, sans-serif; cursor:pointer; } .ds-btn-ghost:hover { background:#1b21300f; color:#1a1d23; } .ds-btn-ghost:focus-visible { outline:none; box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; }"
     },
     {
       "name": "Search Field",
@@ -2198,7 +2198,7 @@
       "refersTo": "search-field",
       "description": "Toolbar search with its key cap; instant results.",
       "html": "<label class=\"ds-search\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"11\" cy=\"11\" r=\"8\"/><path d=\"m21 21-4.3-4.3\"/></svg><input placeholder=\"Search library\"><span class=\"ds-kbd\">Ctrl K</span></label>",
-      "css": ".ds-search { display:flex; align-items:center; gap:8px; height:32px; width:320px; padding:0 10px; border:1px solid #1b21301f; border-radius:10px; background:#f3f4f6db; color:#656971; font:400 13px/1.4 Figtree, system-ui, sans-serif; } .ds-search input { border:0; background:none; outline:0; flex:1; min-width:0; font:inherit; color:#1a1d23; } .ds-search:focus-within { box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; } .ds-kbd { font:400 11px/16px 'JetBrains Mono', ui-monospace, monospace; border:1px solid #1b21301f; border-bottom-width:2px; border-radius:3px; padding:0 4px; color:#4c5057; background:#ffffffbf; }"
+      "css": ".ds-search { display:flex; align-items:center; gap:8px; height:32px; width:320px; padding:0 10px; border:1px solid #1b21301f; border-radius:10px; background:#f3f4f6db; color:#656971; font:400 13px/1.4 Inter, system-ui, sans-serif; } .ds-search input { border:0; background:none; outline:0; flex:1; min-width:0; font:inherit; color:#1a1d23; } .ds-search:focus-within { box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; } .ds-kbd { font:400 11px/16px 'JetBrains Mono', ui-monospace, monospace; border:1px solid #1b21301f; border-bottom-width:2px; border-radius:3px; padding:0 4px; color:#4c5057; background:#ffffffbf; }"
     },
     {
       "name": "Recipe Chip",
@@ -2206,7 +2206,7 @@
       "refersTo": "chip-recipe",
       "description": "Full-round requirement chip on model panes and log entries; mono only when it holds a measurement.",
       "html": "<span class=\"ds-chip\">PETG</span> <span class=\"ds-chip ds-chip-data\">0.20 mm</span>",
-      "css": ".ds-chip { display:inline-flex; align-items:center; height:17px; padding:0 7px; border-radius:999px; background:#1b21300f; color:#1a1d23; font:400 11px/17px Figtree, system-ui, sans-serif; white-space:nowrap; } .ds-chip-data { font-family:'JetBrains Mono', ui-monospace, monospace; }"
+      "css": ".ds-chip { display:inline-flex; align-items:center; height:17px; padding:0 7px; border-radius:999px; background:#1b21300f; color:#1a1d23; font:400 11px/17px Inter, system-ui, sans-serif; white-space:nowrap; } .ds-chip-data { font-family:'JetBrains Mono', ui-monospace, monospace; }"
     },
     {
       "name": "Filter Chip",
@@ -2214,7 +2214,7 @@
       "refersTo": "chip-filter",
       "description": "Active search filter in the toolbar, removable.",
       "html": "<span class=\"ds-fchip\"><span class=\"dot\"></span><span class=\"k\">Material</span> PETG <span aria-hidden=\"true\">×</span></span>",
-      "css": ".ds-fchip { display:inline-flex; align-items:center; gap:5px; height:24px; padding:0 6px 0 8px; border:1px solid #1b21301f; border-radius:10px; background:#ffffffbf; color:#1a1d23; font:500 12px/1.4 Figtree, system-ui, sans-serif; } .ds-fchip .k { color:#656971; } .ds-fchip .dot { width:7px; height:7px; border-radius:50%; background:#2bb3b9; }"
+      "css": ".ds-fchip { display:inline-flex; align-items:center; gap:5px; height:24px; padding:0 6px 0 8px; border:1px solid #1b21301f; border-radius:10px; background:#ffffffbf; color:#1a1d23; font:500 12px/1.4 Inter, system-ui, sans-serif; } .ds-fchip .k { color:#656971; } .ds-fchip .dot { width:7px; height:7px; border-radius:50%; background:#2bb3b9; }"
     },
     {
       "name": "Model Pane",
@@ -2222,7 +2222,7 @@
       "refersTo": "model-pane",
       "description": "Signature component: frosted pane with an opaque preview in its material colour on a tray of the same material, name, catalogue number, recipe chips and last print.",
       "html": "<div class=\"ds-pane\" tabindex=\"0\"><div class=\"ds-well\"><svg viewBox=\"0 0 100 70\" width=\"70%\"><polygon points=\"50,8 90,28 50,48 10,28\" fill=\"#90e2e1\" stroke=\"#006d78\" stroke-width=\".6\"/><polygon points=\"10,28 50,48 50,64 10,44\" fill=\"#2bb3b9\" stroke=\"#006d78\" stroke-width=\".6\"/><polygon points=\"50,48 90,28 90,44 50,64\" fill=\"#008693\" stroke=\"#006d78\" stroke-width=\".6\"/></svg></div><div class=\"ds-name\"><b>Gridfinity bin 2×3</b><span class=\"ds-no\">№ 0412</span></div><div class=\"ds-row\"><span class=\"ds-chip\">PETG</span><span class=\"ds-chip ds-chip-data\">0.20 mm</span></div><div class=\"ds-st\"><span class=\"ok\">✓ Printed 3×</span> · 12 Nov</div></div>",
-      "css": ".ds-pane { width:180px; padding:8px; border:1px solid #ffffffe6; border-radius:14px; background:#ffffffbf; color:#1a1d23; font:400 13px/1.4 Figtree, system-ui, sans-serif; } .ds-pane:focus-visible { outline:none; box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; } .ds-pane[aria-selected=true] { background:#fcf3c8cc; box-shadow:0 0 0 2px #a47807; } .ds-well { aspect-ratio:1/0.82; border-radius:9px; background:#d0eaecb2; display:grid; place-items:center; } .ds-name { display:flex; gap:8px; margin-top:8px; } .ds-name b { flex:1; font-weight:600; } .ds-no { font:400 11px/1.6 'JetBrains Mono', ui-monospace, monospace; color:#656971; } .ds-row { display:flex; gap:4px; margin-top:4px; } .ds-chip { height:17px; padding:0 7px; border-radius:999px; background:#1b21300f; font-size:11px; line-height:17px; } .ds-chip-data { font-family:'JetBrains Mono', ui-monospace, monospace; } .ds-st { margin-top:4px; font-size:12px; color:#4c5057; } .ds-st .ok { color:#1a813f; font-weight:600; }"
+      "css": ".ds-pane { width:180px; padding:8px; border:1px solid #ffffffe6; border-radius:14px; background:#ffffffbf; color:#1a1d23; font:400 13px/1.4 Inter, system-ui, sans-serif; } .ds-pane:focus-visible { outline:none; box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; } .ds-pane[aria-selected=true] { background:#fcf3c8cc; box-shadow:0 0 0 2px #a47807; } .ds-well { aspect-ratio:1/0.82; border-radius:9px; background:#d0eaecb2; display:grid; place-items:center; } .ds-name { display:flex; gap:8px; margin-top:8px; } .ds-name b { flex:1; font-weight:600; } .ds-no { font:400 11px/1.6 'JetBrains Mono', ui-monospace, monospace; color:#656971; } .ds-row { display:flex; gap:4px; margin-top:4px; } .ds-chip { height:17px; padding:0 7px; border-radius:999px; background:#1b21300f; font-size:11px; line-height:17px; } .ds-chip-data { font-family:'JetBrains Mono', ui-monospace, monospace; } .ds-st { margin-top:4px; font-size:12px; color:#4c5057; } .ds-st .ok { color:#1a813f; font-weight:600; }"
     },
     {
       "name": "Sidebar Item",
@@ -2230,7 +2230,7 @@
       "refersTo": "rail-item",
       "description": "Library, collection, filter and tag rows in the frosted sidebar; active row takes the signal wash.",
       "html": "<ul class=\"ds-nav\"><li class=\"on\">Workshop SSD<span>1,284</span></li><li>Desk organizers<span>38</span></li><li>Never printed<span>804</span></li></ul>",
-      "css": ".ds-nav { list-style:none; margin:0; padding:8px; width:216px; background:#e8eaeed1; border-radius:10px; font:400 13px/1.4 Figtree, system-ui, sans-serif; color:#13161c; } .ds-nav li { display:flex; align-items:center; min-height:28px; padding:5px 8px; border-radius:10px; } .ds-nav li span { margin-left:auto; font-size:12px; color:#3f424a; font-variant-numeric:tabular-nums; } .ds-nav li:hover { background:#fafbfca6; } .ds-nav li.on { background:#fcf3c8cc; } .ds-nav li.on::before { color:#7b5100; }"
+      "css": ".ds-nav { list-style:none; margin:0; padding:8px; width:216px; background:#e8eaeed1; border-radius:10px; font:400 13px/1.4 Inter, system-ui, sans-serif; color:#13161c; } .ds-nav li { display:flex; align-items:center; min-height:28px; padding:5px 8px; border-radius:10px; } .ds-nav li span { margin-left:auto; font-size:12px; color:#3f424a; font-variant-numeric:tabular-nums; } .ds-nav li:hover { background:#fafbfca6; } .ds-nav li.on { background:#fcf3c8cc; } .ds-nav li.on::before { color:#7b5100; }"
     },
     {
       "name": "Segmented Control",
@@ -2238,7 +2238,7 @@
       "refersTo": "segment",
       "description": "Grid/list toggle, Solid/Wire, theme choice; the pressed segment takes the signal wash.",
       "html": "<div class=\"ds-seg\"><button aria-pressed=\"true\">System</button><button aria-pressed=\"false\">Light</button><button aria-pressed=\"false\">Dark</button></div>",
-      "css": ".ds-seg { display:inline-flex; gap:2px; padding:2px; border:1px solid #1b21301f; border-radius:10px; background:#ffffffbf; } .ds-seg button { border:0; background:none; padding:5px 10px; border-radius:8px; color:#4c5057; font:400 13px/1.4 Figtree, system-ui, sans-serif; cursor:pointer; transition:background 260ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-seg button:hover { color:#1a1d23; background:#1b21300f; } .ds-seg button[aria-pressed=true] { background:#fcf3c8cc; color:#7b5100; } .ds-seg button:focus-visible { outline:none; box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; }"
+      "css": ".ds-seg { display:inline-flex; gap:2px; padding:2px; border:1px solid #1b21301f; border-radius:10px; background:#ffffffbf; } .ds-seg button { border:0; background:none; padding:5px 10px; border-radius:8px; color:#4c5057; font:400 13px/1.4 Inter, system-ui, sans-serif; cursor:pointer; transition:background 260ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-seg button:hover { color:#1a1d23; background:#1b21300f; } .ds-seg button[aria-pressed=true] { background:#fcf3c8cc; color:#7b5100; } .ds-seg button:focus-visible { outline:none; box-shadow:0 0 0 1px #f3f4f6db, 0 0 0 3px #a47807; }"
     }
   ],
   "narrative": {
@@ -2248,7 +2248,7 @@
       "Frosted glass panes over one OS-compositor blur; solid tints wherever blur is unavailable.",
       "Model previews are opaque and drawn in their material colour (PETG teal, PLA orange, TPU magenta, ASA/ABS neutral, unknown in natural filament), standing in a tray of that colour.",
       "One accent per colour theme, for selection, focus, the main action, pressed segments and the active sidebar item.",
-      "Figtree for the interface, JetBrains Mono only for measured and numbered data.",
+      "Inter for the interface, JetBrains Mono only for measured and numbered data.",
       "14px panes, 10px controls, full-round recipe chips; solid 1px borders only.",
       "Colour theme is a user setting with five generated presets; light, dark and system theme are a separate setting."
     ],
@@ -2275,7 +2275,7 @@
       },
       {
         "name": "The Mono Means Measured Rule",
-        "body": "JetBrains Mono only for text that carries digits as data: measurements, catalogue numbers, paths, sizes, recipe values (plus keyboard key caps). Words stay in Figtree even inside a data chip (\"PETG\", \"supports\"), and so do counts and dates in running text (\"3 parts\", \"Attempt 3\", \"12 Nov\"), which use tabular figures.",
+        "body": "JetBrains Mono only for text that carries digits as data: measurements, catalogue numbers, paths, sizes, recipe values (plus keyboard key caps). Words stay in Inter even inside a data chip (\"PETG\", \"supports\"), and so do counts and dates in running text (\"3 parts\", \"Attempt 3\", \"12 Nov\"), which use tabular figures.",
         "section": "typography"
       },
       {

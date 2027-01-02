@@ -267,16 +267,16 @@ pub fn ellipsize(content: &str, size: f32, font: iced::Font, width: f32) -> Stri
     cut(fits)
 }
 
-/// Small Figtree text beside a larger title in a centred row, moved down
+/// Small Inter text beside a larger title in a centred row, moved down
 /// so both stand on one baseline (iced centres boxes, not baselines).
 pub fn on_baseline<'a>(
     small: impl Into<Element<'a, Message>>,
     size: f32,
     title: f32,
 ) -> Element<'a, Message> {
-    // Figtree's baseline is 0.35 em under the middle of its line, and
+    // Inter's baseline is 0.36 em under the middle of its line, and
     // padding on top moves a centred box by half of itself.
-    let top = (2.0 * 0.35 * (title - size)).round();
+    let top = (2.0 * 0.36 * (title - size)).round();
     container(small)
         .padding(iced::Padding::ZERO.top(top))
         .into()
