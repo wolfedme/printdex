@@ -50,6 +50,7 @@ suppaftp.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
 sha2.workspace = true
+aws-lc-rs.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 opendal = { workspace = true, features = ["services-sftp"] }
@@ -65,6 +66,8 @@ fault-injection = []
 test-support = []
 
 [dev-dependencies]
+# Makes the keys that sign test identities.
+aws-lc-rs = { workspace = true, features = ["ring-io"] }
 anthropic = { workspace = true, features = ["test-util"] }
 # Itself, with fault injection on, for tests/it.
 printdex-core = { path = ".", features = ["fault-injection", "test-support"] }

@@ -376,6 +376,8 @@ pub fn model_label(cfg: &AiConfig) -> String {
         AiConfig::Local { model, .. }
         | AiConfig::Claude { model }
         | AiConfig::Online { model, .. } => model.clone(),
+        AiConfig::ChatGpt { model, .. } if model.is_empty() => "ChatGPT".to_owned(),
+        AiConfig::ChatGpt { model, .. } => model.clone(),
     }
 }
 

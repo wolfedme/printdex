@@ -216,6 +216,7 @@ impl Engine {
         match cfg {
             AiConfig::Off | AiConfig::Claude { .. } => Ok(Vec::new()),
             AiConfig::Local { url, .. } => ollama::ollama_models(url).await,
+            AiConfig::ChatGpt { .. } => self.chatgpt.models(&self.secrets).await,
             AiConfig::Online {
                 service,
                 url,
@@ -227,6 +228,35 @@ impl Engine {
                     .await
             }
         }
+    }
+
+    /// Signs in with ChatGPT: `open` shows the sign-in page in the browser,
+    /// then this waits for the answer. The account's email.
+    pub async fn chatgpt_sign_in(
+        &self,
+        open: impl FnOnce(String) -> std::result::Result<(), String>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<String, crate::advice::AdviceError> {
+        tokio::select! {
+            () = cancel.cancelled() => Err(crate::advice::AdviceError::Cancelled),
+            r = self.chatgpt.sign_in(&self.secrets, open) => r,
+        }
+    }
+
+    /// The ChatGPT account known here, and whether it is signed in.
+    pub fn chatgpt_account(&self) -> Option<(String, bool)> {
+        crate::advice::chatgpt::account(&self.secrets)
+    }
+
+    /// Ends the ChatGPT sign-in here and at OpenAI. An error means it ended
+    /// only here.
+    pub async fn chatgpt_sign_out(&self) -> std::result::Result<(), crate::advice::AdviceError> {
+        self.chatgpt.sign_out(&self.secrets).await
+    }
+
+    /// Forgets the known account, so the next sign-in can be another one.
+    pub fn chatgpt_forget_account(&self) {
+        crate::advice::chatgpt::forget_account(&self.secrets);
     }
 
     async fn provider(
@@ -246,6 +276,20 @@ impl Engine {
             AiConfig::Claude { model } => {
                 let key = self.ai_key(cfg).ok_or(AdviceError::NoKey)?;
                 Ok(Box::new(Claude::new(&key, model)?))
+            }
+            AiConfig::ChatGpt { model, vision } => {
+                // Signed in, but no model picked yet: the account's first.
+                let (model, vision) = if model.is_empty() {
+                    let models = self.chatgpt.models(&self.secrets).await?;
+                    models.into_iter().next().ok_or(AdviceError::NoPlanUse)?
+                } else {
+                    (model.clone(), *vision)
+                };
+                Ok(Box::new(self.chatgpt.provider(
+                    self.secrets.clone(),
+                    model,
+                    vision,
+                )))
             }
             AiConfig::Online {
                 service,

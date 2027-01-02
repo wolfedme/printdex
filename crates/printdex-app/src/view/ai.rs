@@ -3,6 +3,7 @@
 
 use iced::widget::{Space, column, container, row, scrollable, text};
 use iced::{Alignment, Element, Length};
+use printdex_core::advice::chatgpt::USAGE_PAGE;
 use printdex_core::advice::{AdviceError, AiConfig, Moment, Service};
 use printdex_core::{ModelData, ModelId};
 
@@ -34,6 +35,10 @@ pub fn error_text(e: &AdviceError) -> String {
             t_args("ai-error-model", &[("model", Arg::str(m.clone()))])
         }
         AdviceError::NeedsPlan(s) => t_args("ai-error-plan", &[("service", Arg::str(s.clone()))]),
+        AdviceError::SignedOut => t("ai-error-signed-out"),
+        AdviceError::Declined => t("ai-error-declined"),
+        AdviceError::NoPlanUse => t("ai-error-no-plan-use"),
+        AdviceError::PlanLimit => t("ai-error-plan-limit"),
         AdviceError::RateLimited => t("ai-error-rate"),
         AdviceError::Refused => t("ai-error-refused"),
         AdviceError::BadAnswer => t("ai-error-bad-answer"),
@@ -147,20 +152,26 @@ const LIST_HEIGHT: f32 = 240.0;
 fn services<'a>(p: Palette, kind: Kind) -> Element<'a, Message> {
     let mut c = column![].spacing(theme::S1);
     let online = Service::ALL.map(Kind::Online);
-    // Claude before "Other".
+    // ChatGPT and Claude before "Other".
     let (named, other) = online.split_at(online.len() - 1);
-    for k in named.iter().chain(&[Kind::Claude]).chain(other) {
+    for k in named
+        .iter()
+        .chain(&[Kind::ChatGpt, Kind::Claude])
+        .chain(other)
+    {
         let about = match k {
             Kind::Online(Service::Groq) => "ai-about-groq",
             Kind::Online(Service::OpenRouter) => "ai-about-openrouter",
             Kind::Online(Service::Gemini) => "ai-about-gemini",
             Kind::Online(Service::Mistral) => "ai-about-mistral",
             Kind::Online(Service::Other) => "ai-about-other",
+            Kind::ChatGpt => "ai-about-chatgpt",
             Kind::Claude => "ai-about-claude",
             Kind::Off | Kind::Local => continue,
         };
         let name = match k {
             Kind::Online(s) => s.name().map_or_else(|| t("ai-other"), str::to_owned),
+            Kind::ChatGpt => t("ai-chatgpt"),
             _ => t("ai-claude"),
         };
         c = c.push(pick(p, name, Some(t(about)), *k == kind, Ax::Provider(*k)));
@@ -213,6 +224,73 @@ fn key_row<'a>(
     column![key, caption(p, t("ai-key-where"))]
         .spacing(theme::S3)
         .into()
+}
+
+/// Signing in with ChatGPT, or the account that is.
+fn chatgpt_account<'a>(p: Palette, ai: &'a AiUi) -> Element<'a, Message> {
+    let mut c = column![].spacing(theme::S3);
+    if ai.signing_out {
+        c = c.push(caption(p, t("ai-chatgpt-signing-out")));
+    } else if ai.signing_in.is_some() {
+        c = c.push(
+            row![
+                caption(p, t("ai-chatgpt-waiting")),
+                small_button(p, t("ai-cancel"), ax(Ax::CancelSignIn)),
+            ]
+            .spacing(theme::S4)
+            .align_y(Alignment::Center),
+        );
+    } else if let Some((email, true)) = &ai.account {
+        c = c.push(
+            row![
+                column![
+                    text(t_args(
+                        "ai-chatgpt-account",
+                        &[("email", Arg::str(email.clone()))]
+                    ))
+                    .size(theme::SIZE_BODY)
+                    .color(p.n.ink),
+                    caption(p, t("ai-chatgpt-using")),
+                ]
+                .width(Length::Fill),
+                small_button(
+                    p,
+                    t("ai-chatgpt-usage"),
+                    Message::OpenUrl(USAGE_PAGE.to_owned())
+                ),
+                small_button(p, t("ai-chatgpt-sign-out"), ax(Ax::SignOut)),
+            ]
+            .spacing(theme::S3)
+            .align_y(Alignment::Center),
+        );
+    } else {
+        let mut r = row![widgets::icon_button(
+            p,
+            Icon::ExternalLink,
+            t("ai-chatgpt-sign-in"),
+            Palette::button_secondary,
+            Some(ax(Ax::SignIn)),
+        )]
+        .spacing(theme::S3)
+        .align_y(Alignment::Center);
+        if let Some((email, _)) = &ai.account {
+            r = r
+                .push(caption(
+                    p,
+                    t_args("ai-chatgpt-known", &[("email", Arg::str(email.clone()))]),
+                ))
+                .push(small_button(p, t("ai-chatgpt-other"), ax(Ax::OtherAccount)));
+        }
+        c = c.push(r);
+    }
+    if let Some(e) = &ai.sign_error {
+        c = c.push(
+            text(e.clone())
+                .size(theme::SIZE_CAPTION)
+                .color(p.status.fail),
+        );
+    }
+    c.into()
 }
 
 fn sends<'a>(p: Palette, service: String) -> Element<'a, Message> {
@@ -287,6 +365,17 @@ pub fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     false,
                 ))
                 .push(sends(p, "Anthropic".to_owned()));
+        }
+        AiConfig::ChatGpt { model, .. } => {
+            let models = if ai.models.is_some() || ai.listing {
+                model_list(p, ai, model, None, t("ai-models-empty"), Ax::OnlineModel)
+            } else {
+                caption(p, t("ai-chatgpt-models"))
+            };
+            col = col
+                .push(chatgpt_account(p, ai))
+                .push(labelled(p, t("ai-model"), models))
+                .push(sends(p, "OpenAI".to_owned()));
         }
         AiConfig::Online {
             service: Service::Other,

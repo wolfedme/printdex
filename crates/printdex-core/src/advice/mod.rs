@@ -3,6 +3,7 @@
 //! answer it gives back. Nothing here changes a model file.
 
 pub mod answer;
+pub mod chatgpt;
 pub mod claude;
 pub mod context;
 pub mod facts;
