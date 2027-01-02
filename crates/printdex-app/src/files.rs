@@ -50,7 +50,7 @@ pub enum Dialog {
 
 #[derive(Default)]
 pub struct FilesUi {
-    /// Models picked with Ctrl/Shift-click, in click order. Empty means
+    /// Models picked with their checkbox or Ctrl/Shift-click, in click order. Empty means
     /// the selection is just `App::selected`. Change it only through
     /// [`App::set_picked`] and friends, which keep `picked_read_only`.
     pub picked: IndexSet<ModelId>,
@@ -58,6 +58,9 @@ pub struct FilesUi {
     /// selection, the results or the libraries change, so drawing the
     /// selection bar does not walk the selection.
     pub picked_read_only: bool,
+    /// The card a plain press went down on: letting go over it opens it.
+    /// Leaving the card or dragging it forgets the press.
+    pub press: Option<ModelId>,
     /// Where a Shift-click range starts.
     pub anchor: Option<ModelId>,
     pub modifiers: Modifiers,
@@ -93,6 +96,8 @@ pub fn bulk_tag_id() -> Id {
 pub enum Fx {
     Modifiers(Modifiers),
     SelectAll,
+    /// A card's checkbox: picks or drops it; with Shift, picks up to it.
+    Toggle(ModelId),
     ClearSelection,
     AskRename,
     RenameInput(String),
@@ -294,44 +299,45 @@ impl App {
             .map(|r| r.library_id)
     }
 
-    /// A click on card `id`, with the current modifier keys: Ctrl/Cmd
-    /// toggles it in the selection, Shift extends from the anchor, a plain
-    /// click selects only it. Returns whether it was a plain click.
-    pub fn click_select(&mut self, id: ModelId) -> bool {
+    /// A press on card `id`, with the current modifier keys: Ctrl/Cmd
+    /// toggles it in the selection, Shift extends from the anchor. A plain
+    /// press leaves the selection alone and opens the card when let go.
+    pub fn card_press(&mut self, id: ModelId) {
         let m = self.files.modifiers;
+        self.files.press = None;
         if m.command() {
-            if self.files.picked.is_empty()
-                && let Some(cur) = self.selected
-                && cur != id
-            {
-                self.files.picked.insert(cur);
-            }
-            // Removing keeps the click order of the others.
-            if !self.files.picked.shift_remove(&id) {
-                self.files.picked.insert(id);
-            }
-            self.files.anchor = Some(id);
-            self.sync_picked();
-            false
+            self.toggle_picked(id);
         } else if m.shift() {
-            let anchor = self.files.anchor.or(self.selected).unwrap_or(id);
-            let pos = |x: ModelId| self.search.position(x);
-            if let (Some(a), Some(b)) = (pos(anchor), pos(id)) {
-                let (lo, hi) = (a.min(b), a.max(b));
-                // Only models on show: a folded section in between stays out.
-                let layout = self.layout();
-                let ids: Vec<ModelId> = layout
-                    .items(0..layout.rows().len())
-                    .filter(|i| (lo..=hi).contains(i))
-                    .filter_map(|i| self.search.id(i))
-                    .collect();
-                self.set_picked(ids);
-            }
-            false
+            self.pick_range(id);
         } else {
-            self.set_picked([]);
             self.files.anchor = Some(id);
-            true
+            self.files.press = Some(id);
+        }
+    }
+
+    fn toggle_picked(&mut self, id: ModelId) {
+        // Removing keeps the click order of the others.
+        if !self.files.picked.shift_remove(&id) {
+            self.files.picked.insert(id);
+        }
+        self.files.anchor = Some(id);
+        self.sync_picked();
+    }
+
+    /// Picks everything on show from the anchor to `id`.
+    fn pick_range(&mut self, id: ModelId) {
+        let anchor = self.files.anchor.or(self.selected).unwrap_or(id);
+        let pos = |x: ModelId| self.search.position(x);
+        if let (Some(a), Some(b)) = (pos(anchor), pos(id)) {
+            let (lo, hi) = (a.min(b), a.max(b));
+            // Only models on show: a folded section in between stays out.
+            let layout = self.layout();
+            let ids: Vec<ModelId> = layout
+                .items(0..layout.rows().len())
+                .filter(|i| (lo..=hi).contains(i))
+                .filter_map(|i| self.search.id(i))
+                .collect();
+            self.set_picked(ids);
         }
     }
 
@@ -340,6 +346,16 @@ impl App {
         match msg {
             Fx::Modifiers(m) => {
                 self.files.modifiers = m;
+                Task::none()
+            }
+            Fx::Toggle(id) => {
+                self.files.press = None;
+                if self.files.modifiers.shift() {
+                    self.pick_range(id);
+                } else {
+                    self.toggle_picked(id);
+                }
+                self.set_selected(Some(id));
                 Task::none()
             }
             Fx::SelectAll => {

@@ -84,6 +84,90 @@ pub fn with_tip<'a>(
     .into()
 }
 
+/// Side of the box that picks a model.
+pub const PICK_BOX: f32 = 20.0;
+
+/// The checkbox that picks model `id`: a box at the start of a button the
+/// caller sizes, so the whole button takes the press.
+pub fn pick_box<'a>(
+    p: Palette,
+    id: printdex_core::ModelId,
+    picked: bool,
+) -> iced::widget::Button<'a, Message> {
+    let mark: Element<'a, Message> = if picked {
+        icons::icon(Icon::Check, theme::ICON_DENSE, p.t.on_primary).into()
+    } else {
+        Space::new().into()
+    };
+    let square = container(mark)
+        .center(PICK_BOX)
+        .style(move |_| p.pick_box(picked));
+    // Not a Tab stop: there is one on every card.
+    iced::widget::button(container(square).center_y(Length::Fill))
+        .padding(0)
+        .style(|_, _| iced::widget::button::Style::default())
+        .on_press(Message::Files(crate::files::Fx::Toggle(id)))
+}
+
+/// Width of `content` on one line.
+pub fn text_width(content: &str, size: f32, font: iced::Font) -> f32 {
+    use iced::advanced::text::{self, Paragraph};
+    if content.is_empty() {
+        return 0.0;
+    }
+    iced::advanced::graphics::text::Paragraph::with_text(text::Text {
+        content,
+        bounds: iced::Size::INFINITE,
+        size: size.into(),
+        line_height: text::LineHeight::default(),
+        font,
+        align_x: text::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+    })
+    .min_width()
+}
+
+/// `content` on one line of `width`, its end replaced by "…" when it is
+/// longer (iced 0.14 can only clip).
+pub fn ellipsize(content: &str, size: f32, font: iced::Font, width: f32) -> String {
+    if text_width(content, size, font) <= width {
+        return content.to_owned();
+    }
+    let chars: Vec<char> = content.chars().collect();
+    let cut = |n: usize| {
+        let kept: String = chars.iter().take(n).collect();
+        format!("{}…", kept.trim_end())
+    };
+    // The most characters that still fit.
+    let (mut fits, mut over) = (0, chars.len());
+    while over - fits > 1 {
+        let mid = usize::midpoint(fits, over);
+        if text_width(&cut(mid), size, font) <= width {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    cut(fits)
+}
+
+/// Small Figtree text beside a larger title in a centred row, moved down
+/// so both stand on one baseline (iced centres boxes, not baselines).
+pub fn on_baseline<'a>(
+    small: impl Into<Element<'a, Message>>,
+    size: f32,
+    title: f32,
+) -> Element<'a, Message> {
+    // Figtree's baseline is 0.35 em under the middle of its line, and
+    // padding on top moves a centred box by half of itself.
+    let top = (2.0 * 0.35 * (title - size)).round();
+    container(small)
+        .padding(iced::Padding::ZERO.top(top))
+        .into()
+}
+
 /// Section heading with an optional caption after it.
 pub fn section<'a>(p: Palette, title: String, caption: Option<String>) -> Element<'a, Message> {
     let mut r = row![
@@ -235,4 +319,20 @@ pub fn centered_empty<'a>(content: Element<'a, Message>) -> Element<'a, Message>
         .padding([theme::S7, theme::S8])
         .center(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_names_end_in_an_ellipsis_that_fits() {
+        let cut = |s: &str, w| ellipsize(s, theme::SIZE_BODY, theme::FONT_STRONG, w);
+        assert_eq!(cut("Vase", 172.0), "Vase");
+        let long = "Gridfinity_Lid_2x1_Aufhänger_With_Label_Slot";
+        let short = cut(long, 172.0);
+        assert!(short.ends_with('…') && short.len() < long.len(), "{short}");
+        assert!(text_width(&short, theme::SIZE_BODY, theme::FONT_STRONG) <= 172.0);
+        assert_eq!(cut(long, 0.0), "…");
+    }
 }

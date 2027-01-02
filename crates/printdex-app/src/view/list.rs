@@ -136,19 +136,23 @@ fn list_row<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message
     .height(32)
     .style(move |_| p.material_well(material));
     let mut thumb = iced::widget::stack![well];
-    if picked {
-        thumb = thumb.push(
-            container(
-                container(icons::icon(Icon::Check, theme::ICON_CHIP, p.t.on_primary))
-                    .padding(2)
-                    .style(move |_| p.check_badge()),
-            )
-            .width(40)
-            .height(32)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-        );
-    }
+    // The checkbox covers the thumbnail, so only picked rows and the one
+    // hovered or under the cursor show it.
+    let check = if picked {
+        1.0
+    } else {
+        super::queue_popover::actions_shown(app, id)
+    };
+    thumb = thumb.push(if check > 0.0 {
+        container(
+            super::widgets::pick_box(p.faded(check), id, picked)
+                .width(40)
+                .height(32)
+                .padding([6, 10]),
+        )
+    } else {
+        container(Space::new())
+    });
     let thumb = container(thumb).width(THUMB_COLUMN - theme::S5);
     let content = row![
         thumb,
@@ -213,11 +217,10 @@ fn list_row<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Message
         .clip(true)
         .style(move |_| p.list_row_look(wash, ring, hovered));
 
-    // One mouse area handles both: a button inside would take the press,
-    // and the double click would never arrive.
+    // As on the grid's cards: a click opens the model when it is let go.
     mouse_area(column![cell, super::widgets::hairline(p)])
         .on_press(Message::Select(id))
-        .on_double_click(Message::OpenModel(id))
+        .on_release(Message::Released(id))
         .interaction(iced::mouse::Interaction::Pointer)
         .on_enter(Message::Hover(Some(id)))
         .on_exit(Message::Hover(None))
@@ -255,7 +258,7 @@ fn placeholder_row<'a>(app: &'a App, p: Palette, id: ModelId) -> Element<'a, Mes
         .style(move |_| p.list_row_look(wash, ring, hovered));
     mouse_area(column![cell, super::widgets::hairline(p)])
         .on_press(Message::Select(id))
-        .on_double_click(Message::OpenModel(id))
+        .on_release(Message::Released(id))
         .interaction(iced::mouse::Interaction::Pointer)
         .on_enter(Message::Hover(Some(id)))
         .on_exit(Message::Hover(None))
