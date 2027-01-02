@@ -338,13 +338,51 @@ impl Form {
 }
 
 /// The prompt for secrets this computer doesn't have.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Prompt {
     pub secret: String,
     pub passphrase: String,
     pub remember: bool,
     pub busy: bool,
     pub error: Option<String>,
+}
+
+impl Default for Prompt {
+    /// Remembers by default, as the setup form does: continuing with it off
+    /// also removes what is stored, and the prompt would be back next time.
+    fn default() -> Prompt {
+        Prompt {
+            secret: String::new(),
+            passphrase: String::new(),
+            remember: true,
+            busy: false,
+            error: None,
+        }
+    }
+}
+
+impl Prompt {
+    /// Whether everything `t` needs is filled in.
+    pub fn can_unlock(&self, t: &TargetConfig) -> bool {
+        !self.busy
+            && (!needs_secret(&t.target) || !self.secret.is_empty())
+            && (!t.encrypted || !self.passphrase.is_empty())
+    }
+}
+
+/// The prompt's title and body: they name what `t` needs, which for an
+/// unencrypted backup is never a passphrase.
+pub fn prompt_text(t: &TargetConfig) -> (&'static str, &'static str) {
+    let one = "backup-prompt-body";
+    let both = "backup-prompt-body-both";
+    let key = matches!(t.target, Target::S3 { .. });
+    match (needs_secret(&t.target), t.encrypted) {
+        (true, true) if key => ("backup-prompt-title-key-passphrase", both),
+        (true, true) => ("backup-prompt-title-password-passphrase", both),
+        (true, false) if key => ("backup-prompt-title-key", one),
+        (true, false) => ("backup-prompt-title-password", one),
+        (false, _) => ("backup-prompt-title-passphrase", one),
+    }
 }
 
 /// A backup job in progress.
@@ -483,7 +521,8 @@ pub enum Bx {
     PromptInput(Field, String),
     PromptRemember(bool),
     Unlock,
-    Unlocked(Result<(), Arc<CoreError>>),
+    /// Whether the secrets are kept as asked (true when not asked to).
+    Unlocked(Result<bool, Arc<CoreError>>),
     DismissError,
 }
 
@@ -839,13 +878,15 @@ impl App {
             }
             Bx::Saved(Ok((config, _secrets, remembered))) => {
                 let remember = self.backup.form.as_ref().is_some_and(|f| f.remember);
-                if remember && !remembered {
-                    self.backup.error = Some(t("backup-not-remembered"));
-                }
                 self.backup.form = None;
                 self.backup.config = Some(config);
                 self.backup.secrets_known = true;
-                Task::batch([self.load_backup(), self.back_up_now()])
+                let tasks = Task::batch([self.load_backup(), self.back_up_now()]);
+                // After starting the backup, which clears the last error.
+                if remember && !remembered {
+                    self.backup.error = Some(t("backup-not-remembered"));
+                }
+                tasks
             }
             Bx::Saved(Err(e)) => {
                 if let Some(f) = &mut self.backup.form {
@@ -933,6 +974,9 @@ impl App {
                     return Task::none();
                 };
                 let p = &mut self.backup.prompt;
+                if !p.can_unlock(&t) {
+                    return Task::none();
+                }
                 p.busy = true;
                 p.error = None;
                 let secrets = TargetSecrets {
@@ -947,13 +991,14 @@ impl App {
                 Task::perform(
                     async move {
                         engine.test_target(&t.target, &secrets).await?;
-                        engine.set_target_secrets(t.id, &secrets, remember);
-                        Ok(())
+                        let kept = engine.set_target_secrets(t.id, &secrets, remember);
+                        Ok(kept || !remember)
                     },
-                    |r: Result<(), CoreError>| Message::Backup(Bx::Unlocked(r.map_err(Arc::new))),
+                    |r: Result<bool, CoreError>| Message::Backup(Bx::Unlocked(r.map_err(Arc::new))),
                 )
             }
-            Bx::Unlocked(Ok(())) => {
+            Bx::Unlocked(Ok(kept)) => {
+                self.backup.error = (!kept).then(|| t("backup-not-remembered"));
                 self.backup.prompt = Prompt::default();
                 self.backup.secrets_known = true;
                 self.backup
@@ -1090,6 +1135,64 @@ mod tests {
         assert_eq!(s.save_blocker(), Some(t("backup-need-secret")));
         s.secret = "x".into();
         assert_eq!(s.save_blocker(), Some(t("backup-need-passphrase")));
+    }
+
+    fn ftps(encrypted: bool) -> TargetConfig {
+        TargetConfig {
+            id: 1,
+            target: Target::Ftps {
+                host: "nas.local".into(),
+                port: 21,
+                user: "max".into(),
+                path: "backups".into(),
+                implicit: false,
+                trusted_cert: None,
+            },
+            encrypted,
+        }
+    }
+
+    #[test]
+    fn prompt_asks_only_for_what_the_target_needs() {
+        let plain = ftps(false);
+        let (title, body) = prompt_text(&plain);
+        assert!(!t(title).contains("passphrase"), "{}", t(title));
+        assert!(!t(body).contains("passphrase"));
+        let mut p = Prompt::default();
+        assert!(p.remember, "else continuing forgets a stored password");
+        assert!(!p.can_unlock(&plain));
+        p.secret = "x".into();
+        assert!(p.can_unlock(&plain));
+
+        let sealed = ftps(true);
+        let title = t(prompt_text(&sealed).0);
+        assert!(title.contains("password") && title.contains("passphrase"));
+        assert!(!p.can_unlock(&sealed));
+        p.passphrase = "orbit violin".into();
+        assert!(p.can_unlock(&sealed));
+    }
+
+    /// Starting the first backup clears the last error; it took this
+    /// warning with it, so nobody learned the password wasn't stored.
+    #[tokio::test]
+    async fn a_password_that_could_not_be_stored_is_said() {
+        let mut a = app();
+        let dir = tempfile::tempdir().unwrap();
+        a.engine = Some(printdex_core::Engine::open(dir.path()).await.unwrap());
+        a.backup.form = Some(Form::new(&[]));
+        let config = BackupConfig {
+            targets: vec![ftps(false)],
+            ..BackupConfig::default()
+        };
+        let _ = a.on_backup(Bx::Saved(Ok((config, TargetSecrets::default(), false))));
+        assert!(a.backup.busy(), "the first backup starts");
+        assert_eq!(a.backup.error, Some(t("backup-not-remembered")));
+
+        a.backup.error = None;
+        let _ = a.on_backup(Bx::Unlocked(Ok(false)));
+        assert_eq!(a.backup.error, Some(t("backup-not-remembered")));
+        let _ = a.on_backup(Bx::Unlocked(Ok(true)));
+        assert_eq!(a.backup.error, None);
     }
 
     #[test]

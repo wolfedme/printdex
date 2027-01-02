@@ -313,6 +313,36 @@ async fn keyring_unavailable_keeps_passphrase_for_session() {
     assert!(!e.target_secrets_known(&e.backup_config().await.unwrap().targets[0]));
 }
 
+/// An unencrypted backup keeps only the server's password, and that alone
+/// is enough after a restart.
+#[tokio::test]
+async fn unencrypted_target_needs_no_passphrase() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let os = Arc::new(MemoryBackend::default());
+    let e = engine(&data, Some(os.clone())).await;
+    let saved = e
+        .configure_backup(BackupConfig {
+            targets: vec![TargetConfig {
+                id: 0,
+                target: s3(),
+                encrypted: false,
+            }],
+            ..BackupConfig::default()
+        })
+        .await
+        .unwrap();
+    let secrets = TargetSecrets {
+        secret: Some(SECRET.into()),
+        passphrase: String::new(),
+    };
+    assert!(e.set_target_secrets(saved.targets[0].id, &secrets, true));
+    assert_eq!(os.values(), [SECRET]);
+    drop(e);
+    let e = engine(&data, Some(os)).await;
+    assert!(e.target_secrets_known(&saved.targets[0]));
+}
+
 /// Two installs back up to the same folder, without a passphrase at first.
 #[tokio::test]
 async fn passphrase_added_after_setup() {

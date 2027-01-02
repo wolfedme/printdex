@@ -121,6 +121,12 @@ impl Store {
             tracing::warn!(error = %e, "reading the credential store failed");
             None
         })?;
+        // KWallet answers with "" for an entry whose value it lost (it was
+        // stopped before writing it). No secret is ever empty: ask again.
+        if v.is_empty() {
+            tracing::warn!("the credential store returned an empty secret");
+            return None;
+        }
         self.session().insert(key.to_owned(), v.clone());
         Some(v)
     }
@@ -174,6 +180,13 @@ mod tests {
         // Not remembered: gone after the session, and removed from the OS.
         assert!(!b.set("k", "w", false));
         assert_eq!(b.get("k").as_deref(), Some("w"));
+        assert_eq!(Store::with_backend(Some(os)).get("k"), None);
+    }
+
+    #[test]
+    fn an_empty_stored_secret_counts_as_missing() {
+        let os = Arc::new(MemoryBackend::default());
+        os.set("k", "").unwrap();
         assert_eq!(Store::with_backend(Some(os)).get("k"), None);
     }
 
