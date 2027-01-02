@@ -442,6 +442,7 @@ Soft, consistent corners: 14px on panes (model panes, viewer, recipe card, log f
 - **Toggle:** a secondary button that stays down (Queue drawer, folder sections, an entry of the filter menu): Signal Wash, Signal Ink and a half-strength accent edge, so it stays as solid as its neighbours.
 - **Pick lists** look like the other menu buttons: pane fill, `rule` border and a 14px chevron, never the toolkit's triangle.
 - **Scrollbars:** 6px, 2px clear of the edge; `rule` at rest, a third ink when hovered.
+- **Icon colour:** the label's colour on filled, ghost and disabled buttons; `ink-2` beside a full-`ink` label (`Palette::button_icon`).
 
 ### Focus
 App-drawn: a 2px accent ring outside a 1px gap in the `ground` colour, on exactly one element at a time. Tab and Shift+Tab move it through inputs, buttons, segments, chips and switches (iced can only focus text inputs, so `view/focus.rs` wraps the rest); Enter or Space presses the focused control. Focus only comes from the keyboard: a click never shows the ring, and a click or Escape drops it. Disabled controls are skipped.

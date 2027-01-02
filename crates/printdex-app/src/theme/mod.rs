@@ -822,6 +822,18 @@ impl Palette {
         }
     }
 
+    /// Icon colour for a button drawn in `style`. Beside a full-ink label
+    /// the icon steps back to `ink-2`; on a filled, ghost or disabled
+    /// button it takes the label's own colour, which is the one picked to
+    /// be readable there.
+    pub fn button_icon(&self, style: &button::Style) -> Color {
+        if style.text_color == self.n.ink {
+            self.n.ink_2
+        } else {
+            style.text_color
+        }
+    }
+
     pub fn button_secondary(&self, status: button::Status) -> button::Style {
         let (bg, fg, border) = match status {
             button::Status::Pressed => (self.t.accent_soft, self.t.accent_ink, self.t.accent),
@@ -1381,6 +1393,25 @@ mod tests {
                     contrast(p.n.on_rail, p.t.rail) >= 4.5,
                     "{t:?} {mode:?} rail"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn button_icons_read_on_every_fill() {
+        use button::Status::{Active, Disabled};
+        for t in ColorTheme::ALL {
+            for mode in [Mode::Light, Mode::Dark] {
+                let p = Palette::new(t, mode, Surface::Solid);
+                let at = format!("{t:?} {mode:?}");
+                let icon = |s: button::Style| p.button_icon(&s);
+                assert_eq!(icon(p.button_primary(Active)), p.t.on_primary, "{at}");
+                assert_eq!(icon(p.button_danger(Active)), Color::WHITE, "{at}");
+                // Quiet buttons keep the quieter icon.
+                assert_eq!(icon(p.button_secondary(Active)), p.n.ink_2, "{at}");
+                assert_eq!(icon(p.button_ghost(Active)), p.n.ink_2, "{at}");
+                assert_eq!(icon(p.button_primary(Disabled)), p.n.ink_3, "{at}");
+                assert_eq!(icon(p.button_secondary(Disabled)), p.n.ink_3, "{at}");
             }
         }
     }
