@@ -10,7 +10,8 @@ use super::settings::{heading, setting, small_button};
 use super::widgets::{self, icon_button, segmented};
 use crate::app::{App, Message};
 use crate::backup_ui::{
-    BackupUi, Bx, Field, Form, Kind, Probe, StatusLine, UPLOAD_LIMITS, needs_secret, target_kinds,
+    BackupUi, Bx, Field, Form, Kind, Probe, StatusLine, UPLOAD_LIMITS, needs_secret, prompt_text,
+    target_kinds,
 };
 use crate::format::size;
 use crate::i18n::{Arg, t, t_args};
@@ -810,16 +811,16 @@ fn prompt<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message>> {
         return None;
     }
     let pr = &b.prompt;
-    let mut col = column![sub_heading(
-        p,
-        t("backup-prompt-title"),
-        t("backup-prompt-body")
-    )]
-    .spacing(theme::S4);
+    let (title, body) = prompt_text(target);
+    let mut col = column![sub_heading(p, t(title), t(body))].spacing(theme::S4);
     if needs_secret(&target.target) {
         col = col.push(input(
             p,
-            t("backup-field-secret"),
+            t(if matches!(target.target, Target::S3 { .. }) {
+                "backup-field-secret-key"
+            } else {
+                "backup-field-password"
+            }),
             "",
             &pr.secret,
             |v| Message::Backup(Bx::PromptInput(Field::Secret, v)),
@@ -851,7 +852,7 @@ fn prompt<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message>> {
         Icon::Check,
         t("backup-unlock"),
         Palette::button_primary,
-        (!pr.busy).then_some(Message::Backup(Bx::Unlock)),
+        pr.can_unlock(target).then_some(Message::Backup(Bx::Unlock)),
     ));
     col = col.push(actions);
     Some(
@@ -892,7 +893,7 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
     if let Some(pr) = prompt(app, p) {
         col = col.push(pr);
     }
-    // The prompt above already asks for the passphrase.
+    // The prompt above already asks for what is missing.
     let attention: Vec<_> = b
         .attention
         .iter()
