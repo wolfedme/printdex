@@ -60,7 +60,7 @@ fn adhesion_text(a: Adhesion) -> String {
     }
 }
 
-/// A small data chip: words in Figtree, numbers in mono.
+/// A small data chip: words in Inter, numbers in mono.
 pub fn chip<'a>(p: Palette, s: String, mono: bool) -> Element<'a, Message> {
     container(
         text(s)

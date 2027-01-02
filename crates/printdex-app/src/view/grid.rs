@@ -260,7 +260,7 @@ fn pane<'a>(app: &'a App, p: Palette, m: &GridMetrics, hit: &ModelHit) -> Elemen
     let number_w = text_width(&number, theme::SIZE_DATA, theme::FONT_DATA);
     let meta = super::prints::card_chips(p, hit, !app.search.query.filter.fits_on.is_empty())
         .unwrap_or_else(|| {
-            // A folder is a word, not measured data: Figtree, not mono.
+            // A folder is a word, not measured data: Inter, not mono.
             // Models at the library root have no folder to show.
             if folder.is_empty() {
                 return Space::new().into();

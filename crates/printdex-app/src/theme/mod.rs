@@ -58,10 +58,12 @@ pub const SIZE_CAPTION: f32 = 12.0;
 pub const SIZE_GROUP: f32 = 11.0;
 pub const SIZE_DATA: f32 = 11.0;
 
-const FIGTREE: &str = "Figtree";
+/// Inter under a name of our own, so an Inter installed on the computer (often
+/// another version) can never be picked instead of the bundled one.
+const INTER: &str = "Printdex Inter";
 const MONO: &str = "JetBrains Mono";
 
-pub const FONT_BODY: Font = Font::with_name(FIGTREE);
+pub const FONT_BODY: Font = Font::with_name(INTER);
 pub const FONT_MEDIUM: Font = Font {
     weight: font::Weight::Medium,
     ..FONT_BODY
@@ -76,12 +78,13 @@ pub const FONT_BOLD: Font = Font {
 };
 pub const FONT_DATA: Font = Font::with_name(MONO);
 
-/// Font files bundled with the app (SIL OFL 1.1, Latin subset).
+/// Font files bundled with the app (SIL OFL 1.1). Inter covers Latin with
+/// Central and Eastern European letters, JetBrains Mono basic Latin.
 pub const FONT_FILES: [&[u8]; 6] = [
-    include_bytes!("../../assets/fonts/Figtree-400.ttf"),
-    include_bytes!("../../assets/fonts/Figtree-500.ttf"),
-    include_bytes!("../../assets/fonts/Figtree-600.ttf"),
-    include_bytes!("../../assets/fonts/Figtree-700.ttf"),
+    include_bytes!("../../assets/fonts/Inter-400.ttf"),
+    include_bytes!("../../assets/fonts/Inter-500.ttf"),
+    include_bytes!("../../assets/fonts/Inter-600.ttf"),
+    include_bytes!("../../assets/fonts/Inter-700.ttf"),
     include_bytes!("../../assets/fonts/JetBrainsMono-400.ttf"),
     include_bytes!("../../assets/fonts/JetBrainsMono-500.ttf"),
 ];
@@ -1270,6 +1273,19 @@ pub fn mix(a: Color, b: Color, amount: f32) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A family name that doesn't match falls back to a system font without
+    /// any error, so check the names inside the bundled files.
+    #[test]
+    fn bundled_fonts_carry_the_family_names_used() {
+        let has = |file: &[u8], name: &str| {
+            let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            file.windows(utf16.len()).any(|w| w == utf16)
+        };
+        let (inter, mono) = FONT_FILES.split_at(4);
+        assert!(inter.iter().all(|f| has(f, INTER)));
+        assert!(mono.iter().all(|f| has(f, MONO)));
+    }
 
     #[test]
     fn hex_parses_rgb_and_rgba() {

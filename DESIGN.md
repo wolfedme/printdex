@@ -79,43 +79,43 @@ colors:
   contact-shadow-dark: "oklch(0.05 0.01 165 / 0.5)"
 typography:
   display:
-    fontFamily: "Figtree, system-ui, sans-serif"
+    fontFamily: "Inter, system-ui, sans-serif"
     fontSize: "24px"
     fontWeight: 700
     lineHeight: 1.15
     letterSpacing: "0em"
   title:
-    fontFamily: "Figtree, system-ui, sans-serif"
+    fontFamily: "Inter, system-ui, sans-serif"
     fontSize: "19px"
     fontWeight: 700
     lineHeight: 1.25
     letterSpacing: "0em"
   section:
-    fontFamily: "Figtree, system-ui, sans-serif"
+    fontFamily: "Inter, system-ui, sans-serif"
     fontSize: "15px"
     fontWeight: 700
     lineHeight: 1.3
     letterSpacing: "0em"
   body:
-    fontFamily: "Figtree, system-ui, sans-serif"
+    fontFamily: "Inter, system-ui, sans-serif"
     fontSize: "13px"
     fontWeight: 400
     lineHeight: 1.4
     letterSpacing: "0em"
   body-strong:
-    fontFamily: "Figtree, system-ui, sans-serif"
+    fontFamily: "Inter, system-ui, sans-serif"
     fontSize: "13px"
     fontWeight: 600
     lineHeight: 1.3
     letterSpacing: "0em"
   caption:
-    fontFamily: "Figtree, system-ui, sans-serif"
+    fontFamily: "Inter, system-ui, sans-serif"
     fontSize: "12px"
     fontWeight: 500
     lineHeight: 1.4
     letterSpacing: "0em"
   group-label:
-    fontFamily: "Figtree, system-ui, sans-serif"
+    fontFamily: "Inter, system-ui, sans-serif"
     fontSize: "11px"
     fontWeight: 600
     lineHeight: 1.4
@@ -267,7 +267,7 @@ Screens recorded: library grid, list view, no results, model, log a print, setti
 - Frosted glass panes over one OS-compositor blur; solid tints wherever blur is unavailable.
 - Model previews are opaque and drawn in their material colour (PETG teal, PLA orange, TPU magenta, ASA/ABS neutral, unknown in natural filament), standing in a tray of that colour.
 - One accent per colour theme, for selection, focus, the main action, pressed segments and the active sidebar item.
-- Figtree for the interface, JetBrains Mono only for measured and numbered data.
+- Inter for the interface, JetBrains Mono only for measured and numbered data.
 - 14px panes, 10px controls, full-round recipe chips; solid 1px borders only.
 - Colour theme is a user setting with five generated presets; light, dark and system theme are a separate setting.
 
@@ -371,10 +371,10 @@ Glass sets keep the alphas in Neutral above. Retired keys in old settings files 
 
 ## Typography
 
-**Body Font:** Figtree (with system-ui, sans-serif)
+**Body Font:** Inter (with system-ui, sans-serif)
 **Label/Mono Font:** JetBrains Mono (with ui-monospace, monospace)
 
-**Character:** Figtree is friendly and compact for dense lists; JetBrains Mono marks values you could type into a slicer. Both are SIL OFL and bundled with the app.
+**Character:** Inter has tall lowercase letters that stay readable at the 11–13px most labels use; JetBrains Mono marks values you could type into a slicer. Both are SIL OFL and bundled with the app, Inter under the family name "Printdex Inter" so an installed copy is never used instead.
 
 ### Hierarchy
 - **Display** (700, 24px, 1.15): model name in the model header.
@@ -386,7 +386,7 @@ Glass sets keep the alphas in Neutral above. Retired keys in old settings files 
 - **Data** (JetBrains Mono, 11–13px, tabular figures): catalogue numbers, measurements, temperatures, file sizes, paths, recipe values, key caps.
 
 ### Named Rules
-**The Mono Means Measured Rule.** JetBrains Mono only for text that carries digits as data: measurements, catalogue numbers, paths, sizes, recipe values (plus keyboard key caps). Words stay in Figtree even inside a data chip ("PETG", "supports"), and so do counts and dates in running text ("3 parts", "Attempt 3", "12 Nov"), which use tabular figures.
+**The Mono Means Measured Rule.** JetBrains Mono only for text that carries digits as data: measurements, catalogue numbers, paths, sizes, recipe values (plus keyboard key caps). Words stay in Inter even inside a data chip ("PETG", "supports"), and so do counts and dates in running text ("3 parts", "Attempt 3", "12 Nov"), which use tabular figures.
 
 **The No Tracking Rule.** No letter-spacing anywhere, including uppercase group labels.
 
@@ -406,7 +406,7 @@ Layout rules (refined 2026-11-20):
 - **One gutter.** Toolbar, grid, list, model header, model body and status bars all use the same 20px side gutter, so content keeps its left edge when moving between library and model.
 - **Headings hug their content.** A section heading sits 8px above what it names and 24px below the group before it (model view: preview, Parts, Notes, Other files). The model view's two columns are 24px apart.
 - **Cards end on one line.** On a model pane the name sits on top (up to two lines; one line, cut with "…", when a last print follows it) with the last print 4px under it. The bottom line sits at the same height on every card: recipe chips or folder on the left, the catalogue number on the right, never on the name's line. Pane height stays fixed for the virtualized grid.
-- **Mixed sizes share a baseline.** Small text beside a title (the library and model count of a section heading, the count beside the page title) stands on the title's baseline, in Figtree.
+- **Mixed sizes share a baseline.** Small text beside a title (the library and model count of a section heading, the count beside the page title) stands on the title's baseline, in Inter.
 - **Controls over a preview share a middle line.** Checkbox top left, star and Queue top right, all centred on one line 6px from the well's edge; a favourite's star at rest sits on it too.
 - **Part tiles fill the column.** Part tiles are at least 100px wide and widen so a full row ends flush with the preview pane above; the still preview shrinks with a narrow main column instead of being clipped.
 - **Key hints are pairs.** In status bars a key cap sits 4px from its label and 16px from the next hint.
