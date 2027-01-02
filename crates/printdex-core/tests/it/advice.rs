@@ -259,10 +259,10 @@ async fn advise_off_is_off_error() {
 async fn advise_claude_without_key_is_no_key() {
     let fx = Fx::new(&[("m/cube.stl", box_stl([0.0; 3], [20.0; 3]))]).await;
     let id = fx.only_model().await;
-    fx.engine.set_ai_key(None);
     let cfg = printdex_core::advice::AiConfig::Claude {
         model: "claude-opus-5-5".into(),
     };
+    fx.engine.set_ai_key(&cfg, None);
     let r = fx
         .engine
         .advise(
@@ -419,4 +419,31 @@ async fn after_failure_sends_photos_only_when_pictures_on() {
     // Four renders plus the attempt's photo; nothing with pictures off.
     assert_eq!(*on.images.lock().unwrap(), vec![5]);
     assert_eq!(*off.images.lock().unwrap(), vec![0]);
+}
+
+/// Each service keeps its own key, and only a server of one's own goes
+/// without.
+#[tokio::test]
+async fn online_services_have_their_own_keys() {
+    use printdex_core::advice::{AdviceError, AiConfig, Service};
+    let fx = Fx::new(&[("m/cube.stl", box_stl([0.0; 3], [20.0; 3]))]).await;
+    let groq = AiConfig::online(Service::Groq);
+    let mistral = AiConfig::online(Service::Mistral);
+    fx.engine.set_ai_key(&groq, Some(" gsk-1 "));
+    assert!(fx.engine.has_ai_key(&groq));
+    assert!(!fx.engine.has_ai_key(&mistral));
+    assert_eq!(fx.engine.ai_test(&mistral).await, Err(AdviceError::NoKey));
+    fx.engine.set_ai_key(&groq, None);
+    assert!(!fx.engine.has_ai_key(&groq));
+
+    let own = AiConfig::Online {
+        service: Service::Other,
+        url: "http://127.0.0.1:9/v1".into(),
+        model: "m".into(),
+        vision: false,
+    };
+    assert!(matches!(
+        fx.engine.ai_test(&own).await,
+        Err(AdviceError::Unreachable(_))
+    ));
 }

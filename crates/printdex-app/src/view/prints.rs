@@ -4,7 +4,7 @@
 use super::anim::{Indicator, Slide};
 use super::focus::button;
 use iced::widget::{
-    Space, column, container, image, mouse_area, pick_list, row, text, text_editor, text_input,
+    Space, column, container, image, mouse_area, row, text, text_editor, text_input,
 };
 use iced::{Alignment, Color, Element, Length, Padding, keyboard};
 use printdex_core::{
@@ -118,7 +118,13 @@ fn setting_chips<'a>(p: Palette, s: &PrintSettings, duration: Option<u32>) -> El
         (None, None) => {}
     }
     if let Some(sup) = s.supports {
-        r = r.push(chip(p, supports_text(sup), false));
+        // On its own the word needs its subject: "None" says nothing.
+        let key = match sup {
+            Supports::None => "chip-supports-none",
+            Supports::Normal => "chip-supports-normal",
+            Supports::Tree => "chip-supports-tree",
+        };
+        r = r.push(chip(p, t(key), false));
     }
     if let Some(d) = duration {
         r = r.push(chip(p, format_duration(d), true));
@@ -881,12 +887,19 @@ pub fn form<'a>(app: &'a App, p: Palette, f: &'a LogForm) -> Element<'a, Message
             let on = f.outcome == Some(o);
             seg = seg.push(
                 button(
-                    row![
-                        icons::icon(icon, theme::ICON_DENSE, if on { color } else { p.n.ink_3 }),
-                        text(word).size(theme::SIZE_BODY),
-                    ]
-                    .spacing(theme::S2)
-                    .align_y(Alignment::Center),
+                    container(
+                        row![
+                            icons::icon(
+                                icon,
+                                theme::ICON_DENSE,
+                                if on { color } else { p.n.ink_3 }
+                            ),
+                            text(word).size(theme::SIZE_BODY),
+                        ]
+                        .spacing(theme::S3)
+                        .align_y(Alignment::Center),
+                    )
+                    .center_x(Length::Fill),
                 )
                 .width(Length::Fill)
                 .padding([4.0, theme::S4])
@@ -1835,19 +1848,21 @@ fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
     };
     picks.push(SlicedPick::Choose);
     picks.push(SlicedPick::Off(in_recipe));
-    let file_pick = pick_list(picks, selected, |x| match x {
-        SlicedPick::File(source, _) => pr(Pr::PickSliced(Some(SlicedChoice {
-            source,
-            plate: None,
-        }))),
-        SlicedPick::Choose => pr(Pr::ChooseSlicedFile),
-        SlicedPick::Off(_) => pr(Pr::PickSliced(None)),
-    })
-    .width(Length::Fill)
-    .text_size(theme::SIZE_BODY)
-    .padding([5.0, theme::S4])
-    .style(move |_, st| p.pick(st))
-    .menu_style(move |_| p.pick_menu());
+    let file_pick = widgets::pick(
+        p,
+        picks,
+        selected,
+        (theme::CONTROL_SMALL + 2.0, Length::Fill),
+        None,
+        |x| match x {
+            SlicedPick::File(source, _) => pr(Pr::PickSliced(Some(SlicedChoice {
+                source,
+                plate: None,
+            }))),
+            SlicedPick::Choose => pr(Pr::ChooseSlicedFile),
+            SlicedPick::Off(_) => pr(Pr::PickSliced(None)),
+        },
+    );
     let mut line = row![
         column![
             text(t(if in_recipe {
@@ -1885,17 +1900,19 @@ fn sliced_row<'a>(p: Palette, f: &'a LogForm) -> Element<'a, Message> {
                 text(t("form-sliced-plate"))
                     .size(theme::SIZE_DATA)
                     .color(p.n.ink_2),
-                pick_list(plates, selected, move |x: PlatePick| {
-                    pr(Pr::PickSliced(Some(SlicedChoice {
-                        source: source.clone(),
-                        plate: Some(x.0),
-                    })))
-                })
-                .width(Length::Fill)
-                .text_size(theme::SIZE_BODY)
-                .padding([5.0, theme::S4])
-                .style(move |_, st| p.pick(st))
-                .menu_style(move |_| p.pick_menu()),
+                widgets::pick(
+                    p,
+                    plates,
+                    selected,
+                    (theme::CONTROL_SMALL + 2.0, Length::Fill),
+                    None,
+                    move |x: PlatePick| {
+                        pr(Pr::PickSliced(Some(SlicedChoice {
+                            source: source.clone(),
+                            plate: Some(x.0),
+                        })))
+                    }
+                ),
             ]
             .spacing(theme::S1)
             .width(112),

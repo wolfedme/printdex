@@ -264,252 +264,153 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         foot = foot.push(line);
     }
 
-    let on_queue = app.screen == Screen::Queue;
-    let queue = super::widgets::with_tip(
-        p,
-        button(
-            row![
-                icons::icon(
-                    Icon::List,
-                    theme::ICON,
-                    if on_queue {
-                        p.t.accent_ink
-                    } else {
-                        p.n.on_rail_2
-                    }
-                ),
-                text(t("sidebar-queue"))
-                    .size(theme::SIZE_BODY)
-                    .font(if on_queue {
-                        theme::FONT_STRONG
-                    } else {
-                        theme::FONT_BODY
-                    })
-                    .width(Length::Fill),
-                queue_count(app, p, p.n.on_rail_2),
-            ]
-            .spacing(theme::ICON_GAP)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(theme::RAIL_ITEM_HEIGHT)
-        .padding([5, 8])
-        .style(move |_, status| p.rail_item(on_queue, status))
-        .on_press(if on_queue {
-            Message::Back
-        } else {
-            Message::OpenQueue
-        }),
-        t("sidebar-queue-tip"),
-    );
-
-    let on_filament = app.screen == Screen::Filament;
     let low = app.filament.low_count();
-    let mut filament_row = row![
-        icons::icon(
-            Icon::Spool,
-            theme::ICON,
-            if on_filament {
-                p.t.accent_ink
-            } else {
-                p.n.on_rail_2
-            }
-        ),
-        text(t("sidebar-filament"))
-            .size(theme::SIZE_BODY)
-            .width(Length::Fill),
-    ]
-    .spacing(theme::ICON_GAP)
-    .align_y(Alignment::Center);
-    if low > 0 {
-        filament_row = filament_row.push(
-            container(
-                text(low.to_string())
-                    .size(theme::SIZE_DATA)
-                    .font(theme::FONT_DATA)
-                    .color(p.status.partial),
-            )
-            .padding([0.0, theme::S3])
-            .style(move |_| container::Style {
-                background: Some(p.status.partial_soft.into()),
-                border: iced::Border {
-                    radius: theme::RADIUS_CHIP.into(),
-                    ..iced::Border::default()
-                },
-                ..container::Style::default()
-            }),
-        );
-    }
-    let filament = super::widgets::with_tip(
-        p,
-        button(filament_row)
-            .width(Length::Fill)
-            .height(theme::RAIL_ITEM_HEIGHT)
-            .padding([5, 8])
-            .style(move |_, status| p.rail_item(on_filament, status))
-            .on_press(if on_filament {
-                Message::Back
-            } else {
-                Message::OpenFilament
-            }),
-        if low > 0 {
-            t_args("sidebar-filament-low", &[("n", Arg::count(low as u64))])
-        } else {
-            t("sidebar-filament-tip")
-        },
-    );
-
-    let on_printers = app.screen == Screen::Printers;
     let due = app.printers.due_count();
-    let mut printers_row = row![
-        icons::icon(
-            Icon::Printer,
-            theme::ICON,
-            if on_printers {
-                p.t.accent_ink
-            } else {
-                p.n.on_rail_2
-            }
-        ),
-        text(t("sidebar-printers"))
-            .size(theme::SIZE_BODY)
-            .width(Length::Fill),
-    ]
-    .spacing(theme::ICON_GAP)
-    .align_y(Alignment::Center);
-    if due > 0 {
-        printers_row = printers_row.push(
-            container(
-                text(due.to_string())
-                    .size(theme::SIZE_DATA)
-                    .font(theme::FONT_DATA)
-                    .color(p.status.fail),
-            )
-            .padding([0.0, theme::S3])
-            .style(move |_| container::Style {
-                background: Some(p.status.fail_soft.into()),
-                border: iced::Border {
-                    radius: theme::RADIUS_CHIP.into(),
-                    ..iced::Border::default()
-                },
-                ..container::Style::default()
-            }),
-        );
-    }
-    let printers = super::widgets::with_tip(
-        p,
-        button(printers_row)
-            .width(Length::Fill)
-            .height(theme::RAIL_ITEM_HEIGHT)
-            .padding([5, 8])
-            .style(move |_, status| p.rail_item(on_printers, status))
-            .on_press(if on_printers {
-                Message::Back
-            } else {
-                Message::OpenPrinters
-            }),
-        if due > 0 {
-            t_args("sidebar-printers-due", &[("n", Arg::count(due as u64))])
-        } else {
-            t("sidebar-printers-tip")
-        },
-    );
-
-    let on_presets = app.screen == Screen::Presets;
     let attention = app.presets.attention();
-    let mut presets_row = row![
-        icons::icon(
-            Icon::Presets,
-            theme::ICON,
-            if on_presets {
-                p.t.accent_ink
-            } else {
-                p.n.on_rail_2
-            }
+    let partial = |n: usize| {
+        (n > 0).then(|| super::widgets::count_badge(n, p.status.partial, p.status.partial_soft))
+    };
+    let pages = column![
+        page_link(
+            app,
+            p,
+            (Icon::List, t("sidebar-queue")),
+            (Screen::Queue, Message::OpenQueue),
+            Some(queue_count(app, p, p.n.on_rail_2)),
+            Some(t("sidebar-queue-tip")),
         ),
-        text(t("sidebar-presets"))
-            .size(theme::SIZE_BODY)
-            .width(Length::Fill),
+        page_link(
+            app,
+            p,
+            (Icon::Spool, t("sidebar-filament")),
+            (Screen::Filament, Message::OpenFilament),
+            partial(low),
+            Some(if low > 0 {
+                t_args("sidebar-filament-low", &[("n", Arg::count(low as u64))])
+            } else {
+                t("sidebar-filament-tip")
+            }),
+        ),
+        // Due is something to do, not something that failed: amber.
+        page_link(
+            app,
+            p,
+            (Icon::Printer, t("sidebar-printers")),
+            (Screen::Printers, Message::OpenPrinters),
+            partial(due),
+            Some(if due > 0 {
+                t_args("sidebar-printers-due", &[("n", Arg::count(due as u64))])
+            } else {
+                t("sidebar-printers-tip")
+            }),
+        ),
+        page_link(
+            app,
+            p,
+            (Icon::Presets, t("sidebar-presets")),
+            (Screen::Presets, Message::OpenPresets),
+            // A dot while presets wait to be restored or dismissed.
+            attention.then(|| attention_dot(p)),
+            Some(t(if attention {
+                "sidebar-presets-attention"
+            } else {
+                "sidebar-presets-tip"
+            })),
+        ),
+        page_link(
+            app,
+            p,
+            (Icon::Settings, t("sidebar-settings")),
+            (Screen::Settings, Message::OpenSettings),
+            Some(super::widgets::key(p, "Ctrl ,")),
+            None,
+        ),
     ]
-    .spacing(theme::ICON_GAP)
-    .align_y(Alignment::Center);
-    if attention {
-        // A dot while presets wait to be restored or dismissed.
-        presets_row = presets_row.push(
-            container(iced::widget::Space::new().width(8).height(8)).style(move |_| {
+    .spacing(theme::S1);
+
+    container(
+        column![
+            groups,
+            foot,
+            // The pages stay put while the lists above scroll under them.
+            container(iced::widget::Space::new().width(Length::Fill).height(1)).style(move |_| {
                 container::Style {
-                    background: Some(p.status.fail.into()),
-                    border: iced::Border {
-                        radius: theme::RADIUS_CHIP.into(),
-                        ..iced::Border::default()
-                    },
+                    background: Some(p.n.rail_rule.into()),
                     ..container::Style::default()
                 }
             }),
-        );
-    }
-    let presets = super::widgets::with_tip(
-        p,
-        button(presets_row)
-            .width(Length::Fill)
-            .height(theme::RAIL_ITEM_HEIGHT)
-            .padding([5, 8])
-            .style(move |_, status| p.rail_item(on_presets, status))
-            .on_press(if on_presets {
-                Message::Back
-            } else {
-                Message::OpenPresets
-            }),
-        if attention {
-            t("sidebar-presets-attention")
-        } else {
-            t("sidebar-presets-tip")
-        },
-    );
-
-    let on_settings = app.screen == Screen::Settings;
-    let settings = button(
-        row![
-            icons::icon(
-                Icon::Settings,
-                theme::ICON,
-                if on_settings {
-                    p.t.accent_ink
-                } else {
-                    p.n.on_rail_2
-                }
-            ),
-            text(t("sidebar-settings"))
-                .size(theme::SIZE_BODY)
-                .width(Length::Fill),
-            text("Ctrl ,")
-                .size(theme::SIZE_DATA)
-                .font(theme::FONT_DATA)
-                .color(p.n.on_rail_2),
+            pages,
         ]
-        .spacing(theme::ICON_GAP)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(theme::RAIL_ITEM_HEIGHT)
-    .padding([5, 8])
-    .style(move |_, status| p.rail_item(on_settings, status))
-    .on_press(if on_settings {
-        Message::Back
-    } else {
-        Message::OpenSettings
-    });
-
-    container(
-        column![groups, foot, queue, filament, printers, presets, settings]
-            .spacing(theme::S4)
-            .height(Length::Fill),
+        .spacing(theme::S4)
+        .height(Length::Fill),
     )
     .width(theme::SIDEBAR_WIDTH)
     .height(Length::Fill)
     .padding(theme::S5)
     .style(move |_| p.rail())
     .into()
+}
+
+/// A page of its own, pinned under the lists. Pressing the open page's
+/// row goes back. `end` sits at the right: a count, a badge or a key.
+fn page_link<'a>(
+    app: &App,
+    p: Palette,
+    (icon, label): (Icon, String),
+    (screen, open): (Screen, Message),
+    end: Option<Element<'a, Message>>,
+    tip: Option<String>,
+) -> Element<'a, Message> {
+    let on = app.screen == screen;
+    let mut r = row![
+        icons::icon(
+            icon,
+            theme::ICON,
+            if on { p.t.accent_ink } else { p.n.on_rail_2 }
+        ),
+        text(label)
+            .size(theme::SIZE_BODY)
+            .font(if on {
+                theme::FONT_STRONG
+            } else {
+                theme::FONT_BODY
+            })
+            .width(Length::Fill),
+    ]
+    .spacing(theme::ICON_GAP)
+    .align_y(Alignment::Center);
+    if let Some(end) = end {
+        r = r.push(end);
+    }
+    let link = button(container(r).center_y(Length::Fill))
+        .width(Length::Fill)
+        .height(theme::RAIL_ITEM_HEIGHT)
+        // The lists above keep 4px more for their scrollbar; the numbers
+        // line up down the whole sidebar.
+        .padding(iced::Padding {
+            left: 8.0,
+            right: 8.0 + theme::S4,
+            ..iced::Padding::ZERO
+        })
+        .style(move |_, status| p.rail_item(on, status))
+        .on_press(if on { Message::Back } else { open });
+    match tip {
+        Some(tip) => super::widgets::with_side_tip(p, link, tip),
+        None => link.into(),
+    }
+}
+
+fn attention_dot<'a>(p: Palette) -> Element<'a, Message> {
+    container(iced::widget::Space::new().width(8).height(8))
+        .style(move |_| container::Style {
+            background: Some(p.status.partial.into()),
+            border: iced::Border {
+                radius: theme::RADIUS_CHIP.into(),
+                ..iced::Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 /// Indent per folder level in the sidebar tree.

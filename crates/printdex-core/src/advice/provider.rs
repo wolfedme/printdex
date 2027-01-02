@@ -1,5 +1,6 @@
 //! Where advice comes from: the user's chosen AI (spec "Providers"). Off by
-//! default; a local Ollama server or Claude with the user's own key.
+//! default; a local Ollama server, or an online service with the user's own
+//! key.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -25,6 +26,110 @@ pub enum AiConfig {
     Claude {
         model: String,
     },
+    Online {
+        service: Service,
+        /// Base address, only for [`Service::Other`].
+        url: String,
+        model: String,
+        /// Whether `model` reads pictures, from the service's model list.
+        vision: bool,
+    },
+}
+
+impl AiConfig {
+    /// `service` with its usual model.
+    pub fn online(service: Service) -> AiConfig {
+        let (model, vision) = service.default_model();
+        AiConfig::Online {
+            service,
+            url: String::new(),
+            model: model.to_owned(),
+            vision,
+        }
+    }
+
+    /// Where this choice's API key is kept in the secrets store; `None` when
+    /// it takes no key.
+    pub(crate) fn key_slot(&self) -> Option<&'static str> {
+        match self {
+            AiConfig::Off | AiConfig::Local { .. } => None,
+            AiConfig::Claude { .. } => Some("ai-claude-key"),
+            AiConfig::Online { service, .. } => Some(match service {
+                Service::Groq => "ai-groq-key",
+                Service::OpenRouter => "ai-openrouter-key",
+                Service::Gemini => "ai-gemini-key",
+                Service::Mistral => "ai-mistral-key",
+                Service::Other => "ai-other-key",
+            }),
+        }
+    }
+}
+
+/// An online service that speaks the OpenAI chat API. What each costs and
+/// does with the data is in the app's strings (`ai-about-*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Service {
+    Groq,
+    OpenRouter,
+    Gemini,
+    Mistral,
+    /// Any other service or server, at the user's address.
+    Other,
+}
+
+impl Service {
+    pub const ALL: [Service; 5] = [
+        Service::Groq,
+        Service::OpenRouter,
+        Service::Gemini,
+        Service::Mistral,
+        Service::Other,
+    ];
+
+    /// Base address of its API.
+    pub fn url(self) -> Option<&'static str> {
+        match self {
+            Service::Groq => Some("https://api.groq.com/openai/v1"),
+            Service::OpenRouter => Some("https://openrouter.ai/api/v1"),
+            Service::Gemini => Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+            Service::Mistral => Some("https://api.mistral.ai/v1"),
+            Service::Other => None,
+        }
+    }
+
+    /// Its own name.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Service::Groq => Some("Groq"),
+            Service::OpenRouter => Some("OpenRouter"),
+            Service::Gemini => Some("Google Gemini"),
+            Service::Mistral => Some("Mistral"),
+            Service::Other => None,
+        }
+    }
+
+    /// Where the user makes a key.
+    pub fn key_page(self) -> Option<&'static str> {
+        match self {
+            Service::Groq => Some("https://console.groq.com/keys"),
+            Service::OpenRouter => Some("https://openrouter.ai/settings/keys"),
+            Service::Gemini => Some("https://aistudio.google.com/apikey"),
+            Service::Mistral => Some("https://console.mistral.ai/api-keys"),
+            Service::Other => None,
+        }
+    }
+
+    /// The model picked until the user picks one, and whether it reads
+    /// pictures (checked 2027-01-01).
+    pub fn default_model(self) -> (&'static str, bool) {
+        match self {
+            Service::Groq => ("openai/gpt-oss-120b", false),
+            Service::OpenRouter => ("openrouter/free", true),
+            Service::Gemini => ("gemini-3.8-flash", true),
+            Service::Mistral => ("mistral-small-latest", true),
+            Service::Other => ("", false),
+        }
+    }
 }
 
 /// A PNG to send along.
@@ -46,6 +151,8 @@ pub enum AdviceError {
     KeyRejected,
     #[error("model {0} not found")]
     ModelNotFound(String),
+    #[error("{0} needs a paid plan or credits")]
+    NeedsPlan(String),
     #[error("rate limited")]
     RateLimited,
     #[error("the AI declined to answer")]
@@ -69,6 +176,10 @@ pub trait AdviceProvider: Send + Sync {
     fn label(&self) -> String;
     /// Whether pictures can be sent.
     fn reads_images(&self) -> bool;
+    /// Most pictures one question may carry.
+    fn max_images(&self) -> usize {
+        usize::MAX
+    }
     /// Asks once; the answer's raw JSON text.
     fn advise<'a>(&'a self, ctx: &'a AdviceContext, images: &'a [Image]) -> AdviceFuture<'a>;
 }

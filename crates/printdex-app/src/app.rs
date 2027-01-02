@@ -323,6 +323,8 @@ pub struct App {
     pub updates: crate::updates::Updates,
     /// Release notes shown over the app ("What's new").
     pub whats_new: Option<Vec<crate::whats_new::Release>>,
+    /// The keyboard shortcuts sheet is open.
+    pub shortcuts: bool,
     /// Settings › AI and the advice panels.
     pub ai: crate::ai_ui::AiUi,
     /// Settings › Backup and the sidebar status line.
@@ -473,7 +475,7 @@ impl Seen {
         Seen {
             screen: app.screen,
             section: app.settings_section,
-            dialog: app.files.dialog.is_some() || app.whats_new.is_some(),
+            dialog: app.files.dialog.is_some() || app.whats_new.is_some() || app.shortcuts,
             menu: (
                 app.files.open_menu,
                 app.files.material_menu,
@@ -497,7 +499,7 @@ impl Seen {
             form: app.prints.form.is_some(),
             fresh: app.prints.fresh,
             filter_bar: app.filter_menu,
-            selection_bar: app.files.picked.len() >= 2,
+            selection_bar: !app.files.picked.is_empty(),
             error: app.error.is_some(),
             nav: on_library.then(|| app.search.query.scope.clone()),
             tags: app.org.data.as_ref().map(|(id, d)| (*id, d.tags.clone())),
@@ -627,7 +629,11 @@ pub enum Message {
     Report(ReportUx),
     Updates(crate::updates::Ux),
     WhatsNew(crate::whats_new::Wx),
+    /// Show or hide the keyboard shortcuts sheet.
+    Shortcuts(bool),
     Backup(crate::backup_ui::Bx),
+    /// Adding or changing a backup target's passphrase.
+    Passphrase(crate::passphrase::Px),
     Sync(crate::sync_ui::Sx),
     Ai(crate::ai_ui::Ax),
     Filament(crate::filament_ui::Fx),
@@ -679,7 +685,10 @@ pub enum Message {
     Scrolled(GridViewport),
     WindowResized(Size),
     Window(crate::chrome::Wx),
+    /// The button went down on a card or list row.
     Select(ModelId),
+    /// The button was let go over a card or list row.
+    Released(ModelId),
     Hover(Option<ModelId>),
     Nav(Move),
     FocusSearch,
@@ -781,6 +790,7 @@ impl App {
             preset_watch: None,
             updates: crate::updates::Updates::default(),
             whats_new: None,
+            shortcuts: false,
             backup: crate::backup_ui::BackupUi::default(),
             sync: crate::sync_ui::SyncUi::default(),
             ai: crate::ai_ui::AiUi {
@@ -924,7 +934,7 @@ impl App {
         }
     }
 
-    fn set_selected(&mut self, id: Option<ModelId>) {
+    pub(crate) fn set_selected(&mut self, id: Option<ModelId>) {
         self.motion
             .selection_changed(self.selected, id, std::time::Instant::now());
         self.selected = id;
@@ -1215,7 +1225,12 @@ impl App {
             Message::Files(f) => self.on_files(f),
             Message::Updates(u) => self.on_updates(u),
             Message::WhatsNew(w) => self.on_whats_new(w),
+            Message::Shortcuts(open) => {
+                self.shortcuts = open;
+                Task::none()
+            }
             Message::Backup(b) => self.on_backup(b),
+            Message::Passphrase(m) => self.on_passphrase(m),
             Message::Sync(m) => self.on_sync(m),
             Message::Ai(m) => self.on_ai(m),
             Message::Filament(m) => self.on_filament(m),
@@ -1308,7 +1323,7 @@ impl App {
                     self.scans.retain(|id, _| running.contains(id));
                 }
                 self.changes.everything = true;
-                self.arm_changes()
+                Task::batch([self.arm_changes(), self.backup_events_lost()])
             }
             Message::ChangesSettled => self.refresh_changes(),
             Message::QuerySort(sort) => {
@@ -1514,13 +1529,23 @@ impl App {
             Message::Window(wx) => self.on_window(wx),
             Message::Select(id) => {
                 self.motion.pressed(id, std::time::Instant::now());
-                self.click_select(id);
+                self.card_press(id);
                 self.set_selected(Some(id));
                 // With the drawer open, the press may become a drag.
                 self.card_pressed(id);
                 Task::none()
             }
+            Message::Released(id) => {
+                if self.files.press.take() == Some(id) {
+                    return self.update(Message::OpenModel(id));
+                }
+                Task::none()
+            }
             Message::Hover(id) => {
+                // Off the card with the button down: not a click any more.
+                if self.files.press != id {
+                    self.files.press = None;
+                }
                 self.motion
                     .hover_changed(self.hovered, id, std::time::Instant::now());
                 self.hovered = id;
@@ -1582,6 +1607,7 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Escape if self.shortcuts => self.update(Message::Shortcuts(false)),
             Message::Escape if self.whats_new.is_some() => {
                 self.update(Message::WhatsNew(crate::whats_new::Wx::Close))
             }
@@ -3034,6 +3060,22 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
         Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
             Some(Message::Files(crate::files::Fx::Modifiers(m)))
         }
+        // By what the keys type, not where they are: "?" and "/" need
+        // Shift on many layouts.
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: keyboard::Key::Character(c),
+            modifiers,
+            ..
+        }) if status == event::Status::Ignored
+            && !modifiers.command()
+            && matches!(c.as_str(), "?" | "/") =>
+        {
+            Some(if c.as_str() == "?" {
+                Message::Shortcuts(true)
+            } else {
+                Message::FocusSearch
+            })
+        }
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
             let free = status == event::Status::Ignored;
             use crate::files::Fx;
@@ -3071,7 +3113,6 @@ fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<
                 keyboard::Key::Character("l") if free && !modifiers.command() => {
                     Some(Message::Prints(Pr::OpenLog))
                 }
-                keyboard::Key::Character("/") if free => Some(Message::FocusSearch),
                 // Log a print: the outcome by its first letter (ignored
                 // when no form is open).
                 keyboard::Key::Character(c @ ("s" | "p"))
@@ -3595,17 +3636,63 @@ pub(crate) mod tests {
     fn ctrl_click_toggles_selection() {
         let mut a = app();
         let ids = four(&mut a);
-        let _ = a.update(Message::Select(ids[0]));
-        assert!(a.files.picked.is_empty(), "a plain click picks one");
+        // The card under the cursor is not picked along.
+        let _ = a.update(Message::Select(ids[1]));
+        assert!(a.files.picked.is_empty(), "a plain click picks nothing");
         with_mods(&mut a, keyboard::Modifiers::COMMAND);
+        let _ = a.update(Message::Select(ids[0]));
         let _ = a.update(Message::Select(ids[2]));
         assert_eq!(picked(&a), [ids[0], ids[2]]);
         let _ = a.update(Message::Select(ids[0]));
         assert_eq!(picked(&a), [ids[2]]);
-        with_mods(&mut a, keyboard::Modifiers::empty());
+        // Letting go after a Ctrl-click opens nothing.
+        let _ = a.update(Message::Released(ids[0]));
+        assert_eq!(a.screen, Screen::Library);
+    }
+
+    #[test]
+    fn one_click_opens_a_card_and_keeps_the_selection() {
+        let mut a = app();
+        let ids = four(&mut a);
+        let _ = a.update(Message::Files(crate::files::Fx::Toggle(ids[0])));
         let _ = a.update(Message::Select(ids[3]));
-        assert!(a.files.picked.is_empty());
+        assert_eq!(a.screen, Screen::Library, "opens when let go");
+        let _ = a.update(Message::Released(ids[3]));
+        assert_eq!(a.screen, Screen::Model(ids[3]));
         assert_eq!(a.action_targets(), [ids[3]]);
+        assert_eq!(picked(&a), [ids[0]]);
+    }
+
+    #[test]
+    fn a_press_that_leaves_the_card_opens_nothing() {
+        let mut a = app();
+        let ids = four(&mut a);
+        let _ = a.update(Message::Hover(Some(ids[0])));
+        let _ = a.update(Message::Select(ids[0]));
+        let _ = a.update(Message::Hover(None));
+        let _ = a.update(Message::Hover(Some(ids[0])));
+        let _ = a.update(Message::Released(ids[0]));
+        assert_eq!(a.screen, Screen::Library);
+        // Let go without a press of its own (the folder link took it).
+        let _ = a.update(Message::Released(ids[1]));
+        assert_eq!(a.screen, Screen::Library);
+    }
+
+    #[test]
+    fn the_checkbox_toggles_and_shift_extends() {
+        let mut a = app();
+        let ids = four(&mut a);
+        let toggle = |a: &mut App, i: usize| {
+            let _ = a.update(Message::Files(crate::files::Fx::Toggle(ids[i])));
+        };
+        toggle(&mut a, 1);
+        assert_eq!(picked(&a), [ids[1]]);
+        with_mods(&mut a, keyboard::Modifiers::SHIFT);
+        toggle(&mut a, 3);
+        assert_eq!(picked(&a), &ids[1..=3]);
+        with_mods(&mut a, keyboard::Modifiers::empty());
+        toggle(&mut a, 2);
+        assert_eq!(picked(&a), [ids[1], ids[3]]);
     }
 
     #[test]
@@ -3626,6 +3713,33 @@ pub(crate) mod tests {
         assert!(a.files.picked.is_empty());
         let _ = a.update(Message::Files(crate::files::Fx::SelectAll));
         assert_eq!(picked(&a), ids);
+    }
+
+    #[test]
+    fn question_mark_opens_the_shortcuts_and_esc_closes_them() {
+        // "?" and "/" by what is typed: Shift+ß and Shift+7 on a German
+        // keyboard.
+        let typed = |plain: &str, c: &str| {
+            on_event(
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Character(plain.into()),
+                    modified_key: keyboard::Key::Character(c.into()),
+                    physical_key: key::Physical::Code(key::Code::Minus),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::SHIFT,
+                    text: Some(c.into()),
+                    repeat: false,
+                }),
+                event::Status::Ignored,
+                window::Id::unique(),
+            )
+        };
+        assert!(matches!(typed("7", "/"), Some(Message::FocusSearch)));
+        let mut a = app();
+        let _ = a.update(typed("ß", "?").unwrap());
+        assert!(a.shortcuts);
+        let _ = a.update(Message::Escape);
+        assert!(!a.shortcuts);
     }
 
     #[test]

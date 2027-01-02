@@ -2,8 +2,8 @@
 
 use super::anim::Slide;
 use super::focus::button;
-use iced::widget::{Space, container, row, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::{Space, container, pick_list, row, scrollable, stack, text};
+use iced::{Alignment, Element, Length, Padding};
 
 use crate::app::Message;
 use crate::format::civil_date;
@@ -46,11 +46,12 @@ pub fn icon_button<'a>(
     style: fn(&Palette, iced::widget::button::Status) -> iced::widget::button::Style,
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
-    let fg = if on_press.is_some() {
-        p.n.ink_2
+    let idle = if on_press.is_some() {
+        iced::widget::button::Status::Active
     } else {
-        p.n.ink_3
+        iced::widget::button::Status::Disabled
     };
+    let fg = p.button_icon(&style(&p, idle));
     button(
         row![
             icons::icon(icon, theme::ICON, fg),
@@ -73,14 +74,212 @@ pub fn with_tip<'a>(
     content: impl Into<Element<'a, Message>>,
     label: String,
 ) -> Element<'a, Message> {
+    tip_at(p, content, label, iced::widget::tooltip::Position::Bottom)
+}
+
+/// [`with_tip`] beside the control, for rows in a list: below, it would
+/// cover the next row.
+pub fn with_side_tip<'a>(
+    p: Palette,
+    content: impl Into<Element<'a, Message>>,
+    label: String,
+) -> Element<'a, Message> {
+    tip_at(p, content, label, iced::widget::tooltip::Position::Right)
+}
+
+fn tip_at<'a>(
+    p: Palette,
+    content: impl Into<Element<'a, Message>>,
+    label: String,
+    at: iced::widget::tooltip::Position,
+) -> Element<'a, Message> {
     iced::widget::tooltip(
         content,
         container(text(label).size(theme::SIZE_CAPTION))
             .padding([3.0, theme::S3])
             .style(move |_| p.tooltip()),
-        iced::widget::tooltip::Position::Bottom,
+        at,
     )
+    .gap(theme::S2)
     .into()
+}
+
+/// The page's vertical scrollbar: slim, and clear of the window edge.
+pub fn slim() -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(6)
+            .scroller_width(6)
+            .margin(2),
+    )
+}
+
+/// Room a [`pick`] keeps free at its right end for the chevron.
+const PICK_HANDLE: f32 = theme::S4 + theme::ICON_DENSE + theme::S3;
+
+/// A pick list as every other menu button: the same chevron, a hairline
+/// and the app's menu. `tall` px is its height, `width` its width.
+pub fn pick<'a, T, L, V>(
+    p: Palette,
+    options: L,
+    selected: Option<V>,
+    (tall, width): (f32, Length),
+    placeholder: Option<String>,
+    on_pick: impl Fn(T) -> Message + 'a,
+) -> Element<'a, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    L: std::borrow::Borrow<[T]> + 'a,
+    V: std::borrow::Borrow<T> + 'a,
+{
+    // 13px text in iced's default 1.3 line.
+    let line = theme::SIZE_BODY * 1.3;
+    let pad = ((tall - line) / 2.0).max(0.0);
+    let mut list = pick_list(options, selected, on_pick)
+        .handle(pick_list::Handle::None)
+        .width(width)
+        .text_size(theme::SIZE_BODY)
+        .text_line_height(iced::Pixels(line))
+        .padding(Padding {
+            top: pad,
+            bottom: pad,
+            left: theme::S4 + theme::S1,
+            right: PICK_HANDLE,
+        })
+        .style(move |_, status| p.pick(status))
+        .menu_style(move |_| p.pick_menu());
+    if let Some(words) = placeholder {
+        list = list.placeholder(words);
+    }
+    stack![
+        list,
+        container(icons::icon(Icon::ChevronDown, theme::ICON_DENSE, p.n.ink_2))
+            .padding(Padding {
+                right: theme::S4,
+                ..Padding::ZERO
+            })
+            .align_right(Length::Fill)
+            .center_y(Length::Fill),
+    ]
+    .into()
+}
+
+/// A key's name as a small cap: "Esc", "Ctrl ,".
+pub fn key<'a>(p: Palette, name: &'static str) -> Element<'a, Message> {
+    container(
+        text(name)
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(p.n.ink_2)
+            .wrapping(text::Wrapping::None),
+    )
+    .padding([1.0, 5.0])
+    .style(move |_| p.key_cap())
+    .into()
+}
+
+/// A round count in a status colour (spools to reorder, tasks due).
+pub fn count_badge<'a>(n: usize, ink: iced::Color, wash: iced::Color) -> Element<'a, Message> {
+    container(
+        text(n.to_string())
+            .size(theme::SIZE_DATA)
+            .font(theme::FONT_DATA)
+            .color(ink),
+    )
+    .padding([0.0, theme::S3])
+    .style(move |_| container::Style {
+        background: Some(wash.into()),
+        border: iced::Border {
+            radius: theme::RADIUS_CHIP.into(),
+            ..iced::Border::default()
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// Side of the box that picks a model.
+pub const PICK_BOX: f32 = 20.0;
+
+/// The checkbox that picks model `id`: a box at the start of a button the
+/// caller sizes, so the whole button takes the press.
+pub fn pick_box<'a>(
+    p: Palette,
+    id: printdex_core::ModelId,
+    picked: bool,
+) -> iced::widget::Button<'a, Message> {
+    let mark: Element<'a, Message> = if picked {
+        icons::icon(Icon::Check, theme::ICON_DENSE, p.t.on_primary).into()
+    } else {
+        Space::new().into()
+    };
+    let square = container(mark)
+        .center(PICK_BOX)
+        .style(move |_| p.pick_box(picked));
+    // Not a Tab stop: there is one on every card.
+    iced::widget::button(container(square).center_y(Length::Fill))
+        .padding(0)
+        .style(|_, _| iced::widget::button::Style::default())
+        .on_press(Message::Files(crate::files::Fx::Toggle(id)))
+}
+
+/// Width of `content` on one line.
+pub fn text_width(content: &str, size: f32, font: iced::Font) -> f32 {
+    use iced::advanced::text::{self, Paragraph};
+    if content.is_empty() {
+        return 0.0;
+    }
+    iced::advanced::graphics::text::Paragraph::with_text(text::Text {
+        content,
+        bounds: iced::Size::INFINITE,
+        size: size.into(),
+        line_height: text::LineHeight::default(),
+        font,
+        align_x: text::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+    })
+    .min_width()
+}
+
+/// `content` on one line of `width`, its end replaced by "…" when it is
+/// longer (iced 0.14 can only clip).
+pub fn ellipsize(content: &str, size: f32, font: iced::Font, width: f32) -> String {
+    if text_width(content, size, font) <= width {
+        return content.to_owned();
+    }
+    let chars: Vec<char> = content.chars().collect();
+    let cut = |n: usize| {
+        let kept: String = chars.iter().take(n).collect();
+        format!("{}…", kept.trim_end())
+    };
+    // The most characters that still fit.
+    let (mut fits, mut over) = (0, chars.len());
+    while over - fits > 1 {
+        let mid = usize::midpoint(fits, over);
+        if text_width(&cut(mid), size, font) <= width {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    cut(fits)
+}
+
+/// Small Figtree text beside a larger title in a centred row, moved down
+/// so both stand on one baseline (iced centres boxes, not baselines).
+pub fn on_baseline<'a>(
+    small: impl Into<Element<'a, Message>>,
+    size: f32,
+    title: f32,
+) -> Element<'a, Message> {
+    // Figtree's baseline is 0.35 em under the middle of its line, and
+    // padding on top moves a centred box by half of itself.
+    let top = (2.0 * 0.35 * (title - size)).round();
+    container(small)
+        .padding(iced::Padding::ZERO.top(top))
+        .into()
 }
 
 /// Section heading with an optional caption after it.
@@ -144,9 +343,9 @@ pub fn segmented<'a, T: Copy + PartialEq + 'a>(
             content = content.push(text(l).size(theme::SIZE_BODY));
         }
         r = r.push(
-            button(content)
+            button(container(content).center_y(Length::Fill))
                 .height(theme::CONTROL_HEIGHT - 6.0)
-                .padding([4.0, theme::S4])
+                .padding([0.0, theme::S4])
                 .style(move |_, status| p.segment_over_indicator(is_active, status))
                 .radius(theme::RADIUS_CONTROL - 3.0)
                 .on_press(on_pick(value)),
@@ -234,4 +433,20 @@ pub fn centered_empty<'a>(content: Element<'a, Message>) -> Element<'a, Message>
         .padding([theme::S7, theme::S8])
         .center(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_names_end_in_an_ellipsis_that_fits() {
+        let cut = |s: &str, w| ellipsize(s, theme::SIZE_BODY, theme::FONT_STRONG, w);
+        assert_eq!(cut("Vase", 172.0), "Vase");
+        let long = "Gridfinity_Lid_2x1_Aufhänger_With_Label_Slot";
+        let short = cut(long, 172.0);
+        assert!(short.ends_with('…') && short.len() < long.len(), "{short}");
+        assert!(text_width(&short, theme::SIZE_BODY, theme::FONT_STRONG) <= 172.0);
+        assert_eq!(cut(long, 0.0), "…");
+    }
 }

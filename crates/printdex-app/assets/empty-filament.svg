@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120">
+  <!-- The filament drawer: three spools, full, half and nearly done. Drawn by tools/gen_empty.py. -->
+<ellipse cx="64" cy="103" rx="24.0" ry="4.2" fill="#000" fill-opacity="0.16"/>
+<circle cx="71" cy="69" r="30" fill="#7f8c9a" fill-opacity="0.35" stroke="#7f8c9a" stroke-width="1"/>
+<circle cx="68" cy="70" r="21.0" fill="#b54481"/>
+<circle cx="64" cy="72" r="30" fill="#7f8c9a" fill-opacity="0.22" stroke="#7f8c9a" stroke-width="1"/>
+<circle cx="64" cy="72" r="21.0" fill="#de75b4" stroke="#943569" stroke-width="1"/>
+<circle cx="64" cy="72" r="13.6" fill="none" stroke="#f6b7e0" stroke-opacity="0.55" stroke-width="0.8"/>
+<circle cx="64" cy="72" r="17.6" fill="none" stroke="#f6b7e0" stroke-opacity="0.55" stroke-width="0.8"/>
+<circle cx="64" cy="72" r="9.6" fill="#f6b7e0" stroke="#943569" stroke-width="1"/>
+<circle cx="64" cy="72" r="4.0" fill="#943569"/>
+<ellipse cx="174" cy="103" rx="20.8" ry="3.6" fill="#000" fill-opacity="0.16"/>
+<circle cx="181" cy="73" r="26" fill="#7f8c9a" fill-opacity="0.35" stroke="#7f8c9a" stroke-width="1"/>
+<circle cx="178" cy="74" r="14.6" fill="#d16631"/>
+<circle cx="174" cy="76" r="26" fill="#7f8c9a" fill-opacity="0.22" stroke="#7f8c9a" stroke-width="1"/>
+<circle cx="174" cy="76" r="14.6" fill="#f49752" stroke="#ae5528" stroke-width="1"/>
+<circle cx="174" cy="76" r="12.3" fill="none" stroke="#ffca91" stroke-opacity="0.55" stroke-width="0.8"/>
+<circle cx="174" cy="76" r="8.3" fill="#ffca91" stroke="#ae5528" stroke-width="1"/>
+<circle cx="174" cy="76" r="3.5" fill="#ae5528"/>
+<ellipse cx="118" cy="103" rx="30.4" ry="5.3" fill="#000" fill-opacity="0.16"/>
+<circle cx="125" cy="61" r="38" fill="#7f8c9a" fill-opacity="0.35" stroke="#7f8c9a" stroke-width="1"/>
+<circle cx="122" cy="62" r="34.2" fill="#008693"/>
+<circle cx="118" cy="64" r="38" fill="#7f8c9a" fill-opacity="0.22" stroke="#7f8c9a" stroke-width="1"/>
+<circle cx="118" cy="64" r="34.2" fill="#2bb3b9" stroke="#006d78" stroke-width="1"/>
+<circle cx="118" cy="64" r="16.2" fill="none" stroke="#90e2e1" stroke-opacity="0.55" stroke-width="0.8"/>
+<circle cx="118" cy="64" r="20.2" fill="none" stroke="#90e2e1" stroke-opacity="0.55" stroke-width="0.8"/>
+<circle cx="118" cy="64" r="24.2" fill="none" stroke="#90e2e1" stroke-opacity="0.55" stroke-width="0.8"/>
+<circle cx="118" cy="64" r="28.2" fill="none" stroke="#90e2e1" stroke-opacity="0.55" stroke-width="0.8"/>
+<circle cx="118" cy="64" r="32.2" fill="none" stroke="#90e2e1" stroke-opacity="0.55" stroke-width="0.8"/>
+<circle cx="118" cy="64" r="12.2" fill="#90e2e1" stroke="#006d78" stroke-width="1"/>
+<circle cx="118" cy="64" r="5.1" fill="#006d78"/>
+</svg>

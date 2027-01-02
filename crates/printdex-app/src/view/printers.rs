@@ -110,6 +110,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     } else {
         scrollable(container(body).width(Length::Fill).padding(theme::S7))
             .height(Length::Fill)
+            .direction(super::widgets::slim())
             .style(move |_, s| p.scrollbar(s))
             .into()
     };
@@ -301,7 +302,7 @@ fn unadded_band<'a>(p: Palette, u: &'a UnaddedPrinter) -> Element<'a, Message> {
 fn empty<'a>(p: Palette) -> Element<'a, Message> {
     super::empty::page(
         p,
-        Icon::Printer,
+        super::empty::Picture::Printers,
         t("printers-empty-title"),
         t("printers-empty-body"),
         Some(super::empty::action(

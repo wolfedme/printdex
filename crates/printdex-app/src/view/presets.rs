@@ -51,7 +51,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     } else if ui.rows.is_empty() {
         widgets::centered_empty(super::empty::page(
             p,
-            Icon::Search,
+            super::empty::Picture::Results,
             t("presets-no-match-title"),
             t("presets-no-match-body"),
             None,
@@ -232,7 +232,7 @@ fn alert_band<'a>(ui: &'a PresetsUi, p: Palette, a: &'a AlertRow) -> Element<'a,
 fn empty<'a>(p: Palette) -> Element<'a, Message> {
     super::empty::page(
         p,
-        Icon::Presets,
+        super::empty::Picture::Presets,
         t("presets-empty-title"),
         t("presets-empty-body"),
         Some(super::empty::action(
@@ -330,6 +330,7 @@ fn list<'a>(ui: &'a PresetsUi, p: Palette) -> Element<'a, Message> {
                 top: 0.0,
             }))
             .height(Length::Fill)
+            .direction(super::widgets::slim())
             .style(move |_, s| p.scrollbar(s)),
         ]
         .height(Length::Fill),
@@ -516,6 +517,7 @@ fn panel<'a>(ui: &'a PresetsUi, p: Palette, r: &'a PresetListRow) -> Element<'a,
     container(
         scrollable(container(col).padding(theme::S6))
             .height(Length::Fill)
+            .direction(super::widgets::slim())
             .style(move |_, s| p.scrollbar(s)),
     )
     .width(PANEL_WIDTH)

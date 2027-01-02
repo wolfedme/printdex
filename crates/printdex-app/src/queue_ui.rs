@@ -607,7 +607,7 @@ impl App {
         if key == QKey::Favourite && self.prints.form.is_some() {
             return Some(Message::Prints(Pr::Outcome(AttemptResult::Failed)));
         }
-        let several = self.screen == Screen::Library && self.files.picked.len() >= 2;
+        let several = self.screen == Screen::Library && !self.files.picked.is_empty();
         match key {
             QKey::Favourite if several => Some(Qu::FavouritePicked.into()),
             QKey::Favourite => self
@@ -1435,6 +1435,9 @@ pub fn files_ok(item: &QueueItem) -> bool {
 
 /// "2 of 4 left".
 pub fn left_text(item: &QueueItem) -> String {
+    if item.entry.wanted == 1 && item.left == 1 {
+        return t("queue-pane-once");
+    }
     t_args(
         "queue-pane-left",
         &[
@@ -1442,6 +1445,30 @@ pub fn left_text(item: &QueueItem) -> String {
             ("wanted", Arg::str(item.entry.wanted.to_string())),
         ],
     )
+}
+
+/// "Start now, done by 18:40": when a print of `minutes` started at `now`
+/// is off the plate; the day too once it runs past midnight.
+pub fn finish_text(minutes: u32, now: &jiff::ZonedDateTime) -> Option<String> {
+    let end = now
+        .checked_add(jiff::Span::new().minutes(i64::from(minutes)))
+        .ok()?;
+    let days = end.date().since(now.date()).ok()?.get_days();
+    let time = Arg::str(end.strftime("%H:%M").to_string());
+    Some(match days {
+        0 => t_args("queue-finish", &[("time", time)]),
+        1 => t_args("queue-finish-tomorrow", &[("time", time)]),
+        _ => t_args(
+            "queue-finish-on",
+            &[
+                (
+                    "date",
+                    Arg::str(crate::view::date(end.timestamp().as_millisecond())),
+                ),
+                ("time", time),
+            ],
+        ),
+    })
 }
 
 /// When a done entry was done: "Done today", "Done yesterday", else
@@ -1949,6 +1976,18 @@ mod tests {
     use super::*;
     use crate::app::tests::{app, deliver, hit, key, model_open};
     use iced::keyboard::Modifiers;
+
+    #[test]
+    fn finish_says_the_day_once_past_midnight() {
+        let now = jiff::civil::date(2027, 1, 1)
+            .at(16, 0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap();
+        let at = |m| finish_text(m, &now).unwrap();
+        assert!(at(160).contains("done by") && at(160).contains("18:40"));
+        assert!(at(600).contains("tomorrow") && at(600).contains("02:00"));
+        assert!(at(60 * 50).contains("3 Jan 2027"), "{}", at(60 * 50));
+    }
 
     fn queued(name: &str, place: u32) -> printdex_core::ModelHit {
         printdex_core::ModelHit {

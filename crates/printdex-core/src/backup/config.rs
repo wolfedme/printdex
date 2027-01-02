@@ -218,10 +218,23 @@ impl Engine {
         .map_err(|e| BackupError::Repository(e.to_string()))?
     }
 
+    /// The backup at target `id` doesn't open with the passphrase this
+    /// install has (another computer changed it): forgets it, so the user
+    /// is asked for the new one.
+    pub(crate) async fn forget_passphrase(&self, id: i64) -> Result<()> {
+        self.secrets.delete(&self.secret_key(id, "passphrase"));
+        self.db.set_target_encrypted(id, true).await
+    }
+
     /// Changes target `id`'s passphrase ("" turns encryption off). Existing
-    /// snapshots stay readable with the new one.
+    /// snapshots stay readable with the new one. Waits for a running job.
+    /// Returns whether the passphrase was remembered, like
+    /// [`Engine::set_target_secrets`].
     pub async fn change_passphrase(&self, id: i64, new: &str, remember: bool) -> Result<bool> {
         self.user_write(async {
+            // No job may open the repository with the old passphrase while
+            // it changes, nor keep one open.
+            let mut slot = self.backup.hold().await;
             let config = self.backup_config().await?;
             let t = config
                 .targets
@@ -234,11 +247,16 @@ impl Engine {
             let new_owned = new.to_owned();
             let target = t.target.clone();
             tokio::task::spawn_blocking(move || {
-                let mut repo = Repo::open(&target, &secrets, &RepoOptions::default())?;
-                repo.change_passphrase(&new_owned)
+                match Repo::open(&target, &secrets, &RepoOptions::default()) {
+                    Ok(mut repo) => repo.change_passphrase(&new_owned),
+                    // Nothing backed up yet: the first backup uses it.
+                    Err(crate::CoreError::Backup(BackupError::NoRepository)) => Ok(()),
+                    Err(e) => Err(e),
+                }
             })
             .await
             .map_err(|e| BackupError::Repository(e.to_string()))??;
+            slot.close();
             self.db.set_target_encrypted(id, !new.is_empty()).await?;
             Ok(self
                 .secrets

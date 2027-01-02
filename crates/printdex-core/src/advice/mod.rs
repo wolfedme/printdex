@@ -8,7 +8,10 @@ pub mod context;
 pub mod facts;
 pub mod findings;
 pub mod ollama;
+pub mod online;
 pub mod provider;
+#[cfg(test)]
+mod test_http;
 pub mod views;
 
 pub use answer::{Answer, BadAnswer, FIELDS, SuggestedField, answer_schema, parse_answer};
@@ -17,4 +20,4 @@ pub use context::{
 };
 pub use facts::{AS_IS, Axis, OrientationFacts, PartFacts, Turn, facts_of, rotate};
 pub use findings::{Finding, FindingKind, findings, scale_to_fit};
-pub use provider::{AdviceError, AdviceProvider, AiConfig, Image};
+pub use provider::{AdviceError, AdviceProvider, AiConfig, Image, Service};

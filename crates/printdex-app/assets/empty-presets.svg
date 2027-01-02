@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120">
+  <!-- Presets: one cube in thick, medium and fine layers. Drawn by tools/gen_empty.py. -->
+<ellipse cx="120.0" cy="74.0" rx="44.0" ry="19.8" fill="#000" fill-opacity="0.16"/>
+<polygon points="76.0,74.0 120.0,93.8 120.0,77.8 76.0,58.0" fill="#2bb3b9" stroke="#006d78" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="164.0,74.0 120.0,93.8 120.0,77.8 164.0,58.0" fill="#008693" stroke="#006d78" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="120.0,38.2 164.0,58.0 120.0,77.8 76.0,58.0" fill="#90e2e1" stroke="#006d78" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="76.0,51.0 120.0,70.8 120.0,60.8 76.0,41.0" fill="#f49752" stroke="#ae5528" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="164.0,51.0 120.0,70.8 120.0,60.8 164.0,41.0" fill="#d16631" stroke="#ae5528" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="120.0,21.2 164.0,41.0 120.0,60.8 76.0,41.0" fill="#ffca91" stroke="#ae5528" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="76.0,34.0 120.0,53.8 120.0,47.8 76.0,28.0" fill="#de75b4" stroke="#943569" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="164.0,34.0 120.0,53.8 120.0,47.8 164.0,28.0" fill="#b54481" stroke="#943569" stroke-width="1" stroke-linejoin="round"/>
+<polygon points="120.0,8.2 164.0,28.0 120.0,47.8 76.0,28.0" fill="#f6b7e0" stroke="#943569" stroke-width="1" stroke-linejoin="round"/>
+</svg>

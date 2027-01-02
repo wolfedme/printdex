@@ -111,7 +111,7 @@ pub fn actions<'a>(app: &'a App, p: Palette, hit: &ModelHit) -> Element<'a, Mess
             .spacing(theme::S3)
             .align_y(Alignment::Center),
         )
-        .center_x(Length::Fill),
+        .center(Length::Fill),
     )
     .width(QUEUE_BUTTON_WIDTH)
     .height(theme::CONTROL_SMALL)
@@ -345,6 +345,7 @@ pub fn view<'a>(app: &App, p: Palette, pop: &QueuePopover) -> Element<'a, Messag
     container(
         scrollable(container(body).padding(theme::S5))
             .height(Length::Shrink)
+            .direction(super::widgets::slim())
             .style(move |_, s| p.scrollbar(s)),
     )
     .width(Length::Fill)

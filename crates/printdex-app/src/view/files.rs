@@ -265,7 +265,7 @@ pub fn toast(app: &App, p: Palette) -> Option<Element<'_, Message>> {
             .align_y(Alignment::End)
             .padding(iced::Padding {
                 // Clear of the selection bar while it shows.
-                bottom: if app.files.picked.len() >= 2 {
+                bottom: if !app.files.picked.is_empty() {
                     theme::S8 + SELECTION_BAR_HEIGHT
                 } else {
                     theme::S8
@@ -298,10 +298,10 @@ fn undo_button<'a>(p: Palette, msg: Message) -> Element<'a, Message> {
 /// Height of the selection bar: a 32px control with 6px above and below.
 const SELECTION_BAR_HEIGHT: f32 = theme::CONTROL_HEIGHT + 2.0 * theme::S3;
 
-/// "3 selected" with the actions, while more than one model is picked.
+/// "3 selected" with the actions, while any model is picked.
 pub fn selection_bar<'a>(app: &'a App, p: Palette) -> Option<Element<'a, Message>> {
     let n = app.files.picked.len();
-    if n < 2 {
+    if n == 0 {
         return None;
     }
     let read_only = app.targets_read_only();
