@@ -64,7 +64,6 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
             t("settings-storage"),
         ),
         (SettingsSection::Backup, Icon::Backup, t("settings-backup")),
-        (SettingsSection::Sync, Icon::Sync, t("settings-sync")),
         (
             SettingsSection::Presets,
             Icon::Presets,
@@ -112,8 +111,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
         SettingsSection::Apps => apps(app, p),
         SettingsSection::Ai => super::ai::settings(app, p),
         SettingsSection::Storage => storage(app, p),
-        SettingsSection::Backup => super::backup::view(app, p),
-        SettingsSection::Sync => super::sync::view(app, p),
+        SettingsSection::Backup => super::places::view(app, p),
         SettingsSection::Presets => presets(app, p),
         SettingsSection::About => about(app, p),
     };
@@ -444,7 +442,7 @@ fn library_row<'a>(app: &'a App, p: Palette, lib: &'a Library) -> Element<'a, Me
                 p,
                 Icon::Sync,
                 t("sync-this-library"),
-                Some(Message::Sync(crate::sync_ui::Sx::SyncLibrary(lib.id)))
+                Some(Message::Places(crate::places_ui::Lx::AddInside(lib.id)))
             ),
             icon_only(
                 p,

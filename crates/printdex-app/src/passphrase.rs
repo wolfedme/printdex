@@ -1,4 +1,5 @@
-//! Adding or changing the passphrase of a place backups already go to.
+//! Adding or changing the passphrase of a place that is already set up, for
+//! backup and sync alike.
 //! Works on one target id and keeps its own state and messages, so it can
 //! sit wherever a target is shown (see `view/passphrase.rs`).
 
@@ -21,6 +22,8 @@ pub struct PassphraseForm {
     pub ack: bool,
     pub remember: bool,
     pub saving: bool,
+    /// "Remove the passphrase" was pressed and waits for the confirm.
+    pub removing: bool,
     pub error: Option<String>,
 }
 
@@ -33,6 +36,7 @@ impl PassphraseForm {
             ack: false,
             remember: true,
             saving: false,
+            removing: false,
             error: None,
         }
     }
@@ -61,6 +65,9 @@ pub enum Px {
     Ack(bool),
     Remember(bool),
     Save,
+    /// "Remove the passphrase": asks first.
+    AskRemove(bool),
+    Remove,
     /// Whether the passphrase was remembered on this computer.
     Saved(Result<bool, Arc<CoreError>>),
 }
@@ -85,16 +92,23 @@ impl App {
             Px::Repeat(v) => f.repeat = v,
             Px::Ack(on) => f.ack = on,
             Px::Remember(on) => f.remember = on,
-            Px::Save => {
+            Px::AskRemove(on) => f.removing = on,
+            Px::Save | Px::Remove => {
                 let Some(engine) = self.engine.clone() else {
                     return Task::none();
                 };
-                if f.saving || f.blocker().is_some() {
+                let remove = matches!(msg, Px::Remove);
+                if f.saving || (!remove && f.blocker().is_some()) {
                     return Task::none();
                 }
                 f.saving = true;
                 f.error = None;
-                let (id, new, remember) = (f.target, f.passphrase.clone(), f.remember);
+                let new = if remove {
+                    String::new()
+                } else {
+                    f.passphrase.clone()
+                };
+                let (id, remember) = (f.target, f.remember);
                 return Task::perform(
                     async move {
                         engine
@@ -106,9 +120,8 @@ impl App {
                 );
             }
             Px::Saved(Ok(remembered)) => {
-                if f.remember && !remembered {
-                    self.backup.error = Some(t("backup-not-remembered"));
-                }
+                let lost = f.remember && !remembered && !f.removing;
+                self.places.not_remembered |= lost;
                 self.backup.passphrase = None;
                 return self.load_backup();
             }

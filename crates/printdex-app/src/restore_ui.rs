@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use iced::Task;
 use printdex_core::backup::{
-    FileChange, FileDiff, ModelRestoreDest, ReplacedData, RestoredData, SnapshotInfo,
+    FileChange, FileDiff, ModelRestoreDest, ReplacedData, RestoredData, SnapshotInfo, Target,
+    TargetSecrets,
 };
 use printdex_core::{CoreError, Library, LibraryId, ModelId};
 
@@ -41,7 +42,7 @@ pub struct Wizard {
 
 impl Wizard {
     pub fn new() -> Wizard {
-        let mut form = Form::new(&[]);
+        let mut form = Form::new();
         // Folders are often unencrypted, remote targets usually not; the
         // passphrase field shows either way once encryption is on.
         form.set_kind(Kind::Folder);
@@ -133,6 +134,9 @@ pub struct RestoreUi {
 pub enum Rx {
     Start,
     Cancel,
+    /// Restore from a place that is already set up.
+    Place(i64),
+    Access(Result<(Target, TargetSecrets), Arc<CoreError>>),
     Kind(Kind),
     Input(Field, String),
     Encrypted(bool),
@@ -322,6 +326,36 @@ impl App {
                 self.restore.wizard = None;
                 Task::none()
             }
+            Rx::Place(id) => {
+                let Some(engine) = self.engine.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move { engine.place_access(id).await.map_err(Arc::new) },
+                    |r| Message::Restore(Rx::Access(r)),
+                )
+            }
+            Rx::Access(Ok((target, secrets))) => {
+                let Some(w) = self.wizard() else {
+                    return Task::none();
+                };
+                if w.step != Step::Target {
+                    return Task::none();
+                }
+                w.form = Form::from_target(&target);
+                w.form.secret = secrets.secret.unwrap_or_default();
+                w.form.encrypted = !secrets.passphrase.is_empty();
+                w.form.passphrase = secrets.passphrase;
+                w.error = None;
+                // A secret that isn't known here is asked for instead.
+                self.on_restore(Rx::Find)
+            }
+            Rx::Access(Err(e)) => {
+                if let Some(w) = self.wizard() {
+                    w.error = Some(err_text(&e));
+                }
+                Task::none()
+            }
             Rx::Kind(k) => {
                 if let Some(w) = self.wizard() {
                     w.form.set_kind(k);
@@ -350,7 +384,7 @@ impl App {
                 }
                 Task::none()
             }
-            Rx::PickFolder => Task::perform(pick_folder(t("backup-pick-folder"), None), |p| {
+            Rx::PickFolder => Task::perform(pick_folder(t("place-pick-folder"), None), |p| {
                 Message::Restore(Rx::FolderPicked(p))
             }),
             Rx::FolderPicked(Some(p)) => {

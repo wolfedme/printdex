@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::backup::repo::probe;
-use crate::backup::{Repo, RepoOptions, Target, TargetConfig, TargetSecrets};
+use crate::backup::{Attention, Repo, RepoOptions, Target, TargetConfig, TargetSecrets};
 use crate::db::places::PlaceRow;
 use crate::db::{SpaceKind, SpaceRow};
 use crate::engine::Engine;
@@ -53,8 +53,22 @@ pub struct PlaceInfo {
     pub space: Option<SpaceInfo>,
     /// When the last data backup to this place finished.
     pub last_backup: Option<i64>,
-    /// The login or passphrase isn't known here, or no longer fits.
-    pub needs_secrets: bool,
+    /// What has to be entered before the place can be used.
+    pub missing: Missing,
+}
+
+/// Secrets that aren't known on this computer, or no longer fit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Missing {
+    /// The server's password or secret key.
+    pub login: bool,
+    pub passphrase: bool,
+}
+
+impl Missing {
+    pub fn any(self) -> bool {
+        self.login || self.passphrase
+    }
 }
 
 /// What a test found of one job's data.
@@ -66,6 +80,8 @@ pub enum Found {
     Opens,
     /// It is there, and needs another passphrase.
     Locked,
+    /// It is there without a passphrase, but one was given.
+    Plain,
 }
 
 /// What [`Engine::test_place`] found.
@@ -75,6 +91,24 @@ pub struct PlaceCheck {
     pub sync: Found,
     /// Computers that sync here.
     pub computers: usize,
+}
+
+impl PlaceCheck {
+    /// Whether the passphrase doesn't fit what is there.
+    pub fn refused(&self) -> bool {
+        [self.backup, self.sync]
+            .iter()
+            .any(|f| matches!(f, Found::Locked | Found::Plain))
+    }
+}
+
+/// A place that was added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceAdded {
+    pub id: i64,
+    /// The login and passphrase survive a restart (false when asked not
+    /// to, or when this computer couldn't store them).
+    pub remembered: bool,
 }
 
 /// What switching sync on did.
@@ -315,9 +349,7 @@ impl Engine {
     pub async fn places(&self) -> Result<Vec<PlaceInfo>> {
         let config = self.backup_config().await?;
         let mut spaces = self.sync_status().await?;
-        let passphrase_wrong = self
-            .backup_attention()
-            .contains(&crate::backup::Attention::PassphraseNeeded);
+        let attention = self.backup_attention();
         let mut out = Vec::new();
         for row in self.db.places().await? {
             let at = match Self::at(&row) {
@@ -349,9 +381,14 @@ impl Engine {
                 _ => None,
             };
             let sync = space.as_ref().is_some_and(|s| s.active);
-            let needs_secrets = self.known_secrets(&row).await.is_err()
-                || (sync && space.as_ref().is_some_and(|s| s.locked))
-                || (backup && passphrase_wrong);
+            let (login, pass) = self.place_secrets(&row).await?;
+            let asks = matches!(&at, PlaceAt::Target(t) if crate::backup::config::needs_secret(t));
+            let missing = Missing {
+                login: asks
+                    && (login.is_none() || (backup && attention.contains(&Attention::Credentials))),
+                passphrase: row.encrypted
+                    && (pass.is_none() || (sync && space.as_ref().is_some_and(|s| s.locked))),
+            };
             out.push(PlaceInfo {
                 id: row.id,
                 at,
@@ -362,7 +399,7 @@ impl Engine {
                 sync,
                 space,
                 last_backup,
-                needs_secrets,
+                missing,
             });
         }
         Ok(out)
@@ -380,7 +417,19 @@ impl Engine {
             out.backup = match open_backup(target, secrets).await {
                 Ok(Some(_)) => Found::Opens,
                 Ok(None) => Found::Nothing,
-                Err(CoreError::Backup(BackupError::WrongPassphrase)) => Found::Locked,
+                Err(CoreError::Backup(BackupError::WrongPassphrase)) => {
+                    let plain = TargetSecrets {
+                        passphrase: String::new(),
+                        ..secrets.clone()
+                    };
+                    if !secrets.passphrase.is_empty()
+                        && matches!(open_backup(target, &plain).await, Ok(Some(_)))
+                    {
+                        Found::Plain
+                    } else {
+                        Found::Locked
+                    }
+                }
                 Err(e) => return Err(e),
             };
         }
@@ -390,7 +439,11 @@ impl Engine {
             out.sync = match opens(&file, &secrets.passphrase).await {
                 Ok(()) => Found::Opens,
                 Err(CoreError::Sync(SyncError::WrongPassphrase | SyncError::PassphraseNeeded)) => {
-                    Found::Locked
+                    if file.locked() {
+                        Found::Locked
+                    } else {
+                        Found::Plain
+                    }
                 }
                 Err(e) => return Err(e),
             };
@@ -406,11 +459,11 @@ impl Engine {
         at: PlaceAt,
         secrets: &TargetSecrets,
         remember: bool,
-    ) -> Result<i64> {
+    ) -> Result<PlaceAdded> {
         self.user_write(async {
             self.refuse_duplicate(&at, None).await?;
             let check = self.test_place(&at, secrets).await?;
-            if check.backup == Found::Locked || check.sync == Found::Locked {
+            if check.refused() {
                 return Err(BackupError::WrongPassphrase.into());
             }
             let encrypted = !secrets.passphrase.is_empty();
@@ -422,11 +475,14 @@ impl Engine {
                 }
                 PlaceAt::Library(l) => self.db.insert_place(None, Some(*l), encrypted).await?,
             };
+            let mut remembered = true;
             if let Some(s) = &secrets.secret {
-                self.set_place_login(id, s, remember);
+                remembered &= self.set_place_login(id, s, remember);
             }
-            self.set_place_passphrase(id, &secrets.passphrase, remember);
-            Ok(id)
+            if encrypted {
+                remembered &= self.set_place_passphrase(id, &secrets.passphrase, remember);
+            }
+            Ok(PlaceAdded { id, remembered })
         })
         .await
     }
@@ -620,7 +676,8 @@ impl Engine {
     /// Changes a place's address or login (`None` keeps the login). The
     /// data it is used for must be at the new address, unless
     /// `start_fresh`: then backup and sync begin anew there and the old
-    /// files stay where they are.
+    /// files stay where they are. Returns whether a new login was
+    /// remembered.
     pub async fn edit_place(
         &self,
         id: i64,
@@ -628,7 +685,7 @@ impl Engine {
         login: Option<&str>,
         remember: bool,
         start_fresh: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let row = self.place_row(id).await?;
         if row.kind == SpaceKind::Library {
             return Err(BackupError::TargetInvalid.into());
@@ -645,7 +702,7 @@ impl Engine {
             passphrase: pass.filter(|_| row.encrypted).unwrap_or_default(),
         };
         let check = self.test_place(&at, &secrets).await?;
-        if check.backup == Found::Locked || check.sync == Found::Locked {
+        if check.refused() {
             return Err(BackupError::WrongPassphrase.into());
         }
         let job = self.backup.hold().await;
@@ -667,36 +724,36 @@ impl Engine {
             return Err(PlaceError::NothingThere.into());
         }
         let resume = space.as_ref().is_some_and(|s| s.active) && sync_gone;
-        self.user_write(async {
-            let kind = crate::backup::config::kind(&target);
-            let json = to_json(&target)?;
-            self.db
-                .update_place(id, kind, &json, &space_name(&target))
-                .await?;
-            if let Some(s) = &secrets.secret {
-                self.set_place_login(id, s, remember);
-            }
-            if moved && backup {
-                // Counts as a new backup place: the next backup runs soon.
-                self.db.set_backup_targets(&[]).await?;
+        let remembered = self
+            .user_write(async {
+                let kind = crate::backup::config::kind(&target);
+                let json = to_json(&target)?;
                 self.db
-                    .set_backup_targets(&[(id, kind.to_owned(), json, row.encrypted)])
+                    .update_place(id, kind, &json, &space_name(&target))
                     .await?;
-            }
-            if let Some(s) = space.filter(|_| sync_gone) {
-                self.db.remove_space(s.id).await?;
-                self.forget_space(s.id);
-            }
-            Ok(())
-        })
-        .await?;
+                // An untouched login stays stored as it is.
+                let remembered = login.is_none_or(|s| self.set_place_login(id, s, remember));
+                if moved && backup {
+                    // Counts as a new backup place: the next backup runs soon.
+                    self.db.set_backup_targets(&[]).await?;
+                    self.db
+                        .set_backup_targets(&[(id, kind.to_owned(), json, row.encrypted)])
+                        .await?;
+                }
+                if let Some(s) = space.filter(|_| sync_gone) {
+                    self.db.remove_space(s.id).await?;
+                    self.forget_space(s.id);
+                }
+                Ok(remembered)
+            })
+            .await?;
         drop((job, running));
         self.backup.retry.store(true, Ordering::Relaxed);
         self.sync.poke.notify_one();
         if resume {
             self.set_place_sync(id, true).await?;
         }
-        Ok(())
+        Ok(remembered)
     }
 
     /// Changes a place's passphrase for backup and sync ("" removes it).
@@ -771,40 +828,71 @@ impl Engine {
         &self,
         id: i64,
         login: Option<&str>,
-        passphrase: &str,
+        passphrase: Option<&str>,
         remember: bool,
     ) -> Result<bool> {
         self.user_write(async {
             let row = self.place_row(id).await?;
             let at = Self::at(&row)?;
+            let (old_login, old_pass) = self.place_secrets(&row).await?;
             let secrets = TargetSecrets {
-                secret: match login {
-                    Some(l) => Some(l.to_owned()),
-                    None => self.place_secrets(&row).await?.0,
+                secret: login.map(str::to_owned).or(old_login),
+                passphrase: match passphrase {
+                    Some(p) => p.to_owned(),
+                    None if row.encrypted => old_pass.ok_or(BackupError::SecretsNeeded)?,
+                    None => String::new(),
                 },
-                passphrase: passphrase.to_owned(),
             };
             let check = self.test_place(&at, &secrets).await?;
-            if check.backup == Found::Locked || check.sync == Found::Locked {
+            if check.refused() {
                 return Err(BackupError::WrongPassphrase.into());
             }
             let mut stored = true;
-            if let Some(l) = &secrets.secret {
+            // Only what was entered: the rest stays stored as it is.
+            if let Some(l) = login {
                 stored &= self.set_place_login(id, l, remember);
             }
-            stored &= self.set_place_passphrase(id, passphrase, remember);
+            if let Some(passphrase) = passphrase {
+                stored &= self.set_place_passphrase(id, passphrase, remember);
+            }
             self.db
-                .set_place_encrypted(id, !passphrase.is_empty())
+                .set_place_encrypted(id, !secrets.passphrase.is_empty())
                 .await?;
+            // What failed for lack of them is no longer worth showing.
             if let Some(s) = self.space_at(id).await? {
                 lock(&self.sync.keys).remove(&s.id);
                 lock(&self.sync.rejected).remove(&s.id);
+                self.db.set_space_result(s.id, None, None).await?;
+            }
+            if self
+                .backup_config()
+                .await?
+                .targets
+                .iter()
+                .any(|t| t.id == id)
+            {
+                let mut left = self.backup_attention();
+                left.retain(|a| !matches!(a, Attention::PassphraseNeeded | Attention::Credentials));
+                self.publish_attention(left);
             }
             self.backup.retry.store(true, Ordering::Relaxed);
             self.sync.poke.notify_one();
             Ok(stored)
         })
         .await
+    }
+
+    /// Address and known secrets of a place, to restore from it.
+    pub async fn place_access(&self, id: i64) -> Result<(Target, TargetSecrets)> {
+        let row = self.place_row(id).await?;
+        let (secret, pass) = self.place_secrets(&row).await?;
+        Ok((
+            parse(&row)?,
+            TargetSecrets {
+                secret,
+                passphrase: pass.filter(|_| row.encrypted).unwrap_or_default(),
+            },
+        ))
     }
 
     /// Joins a backup and a sync setup from before places into one place

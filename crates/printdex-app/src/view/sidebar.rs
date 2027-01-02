@@ -257,10 +257,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
     for (id, scan) in &app.scans {
         foot = foot.push(scan_block(app, p, *id, scan));
     }
-    if let Some(line) = super::backup::status(&app.backup, p) {
-        foot = foot.push(line);
-    }
-    if let Some(line) = super::sync::status(app, p) {
+    if let Some(line) = super::places::status(app, p) {
         foot = foot.push(line);
     }
 

@@ -32,6 +32,7 @@ mod motion;
 mod nav;
 mod org;
 mod passphrase;
+mod places_ui;
 mod presets_ui;
 mod printers_ui;
 mod prints;

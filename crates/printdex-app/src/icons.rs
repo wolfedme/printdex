@@ -86,6 +86,7 @@ icon_files! {
     Skip => "skip-forward.svg",
     Printer => "printer.svg",
     Wrench => "wrench.svg",
+    Server => "server.svg",
 }
 
 /// `icon` at `size` px, tinted `color`.

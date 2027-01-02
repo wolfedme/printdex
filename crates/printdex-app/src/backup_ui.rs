@@ -1,6 +1,6 @@
-//! Settings › Backup: the target setup form, per-library model switches,
-//! schedule, history, the sidebar status line and the prompt for secrets
-//! that aren't stored on this computer.
+//! Backups in Settings › Backup & sync: per-library model switches,
+//! schedule, history and running jobs, and the address fields that places
+//! and the restore wizard share. Setting a place up is in `places_ui.rs`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -9,11 +9,11 @@ use std::sync::Arc;
 use iced::Task;
 use printdex_core::backup::{
     Attention, BackupConfig, BackupKind, BackupRun, BackupScheduler, BackupScope, ModelSchedule,
-    Target, TargetCheck, TargetConfig, TargetSecrets, default_models_on,
+    Target, TargetConfig, TargetSecrets,
 };
-use printdex_core::{BackupError, CoreError, Library, LibraryId};
+use printdex_core::{BackupError, CoreError, LibraryId};
 
-use crate::app::{App, Message, Screen, SettingsSection};
+use crate::app::{App, Message};
 use crate::i18n::t;
 
 /// How many past jobs the history shows.
@@ -87,17 +87,7 @@ pub enum Field {
     TrustedCert,
 }
 
-/// The result of "Test connection".
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Probe {
-    #[default]
-    None,
-    Testing,
-    Ok(TargetCheck),
-    Failed(String),
-}
-
-/// The setup form for a new target.
+/// Where something is stored, and the login and passphrase for it.
 #[derive(Clone, Default)]
 pub struct Form {
     pub kind: Option<Kind>,
@@ -128,26 +118,14 @@ pub struct Form {
     pub ack: bool,
     /// Keep the secrets in the OS credential store.
     pub remember: bool,
-    /// Which libraries' model files to back up.
-    pub models: Vec<(LibraryId, bool)>,
-    pub probe: Probe,
-    /// Save was pressed: the test runs first, then the confirm step.
-    pub saving: bool,
-    /// Asking before the first model upload.
-    pub confirming: bool,
 }
 
 impl Form {
-    /// A fresh form: a folder target, model switches at their defaults
-    /// (nothing is uploaded until the user confirms).
-    pub fn new(libraries: &[Library]) -> Form {
+    /// A fresh form for a folder.
+    pub fn new() -> Form {
         let mut f = Form {
             remember: true,
-            port: "22".into(),
-            models: libraries
-                .iter()
-                .map(|l| (l.id, default_models_on(l.kind)))
-                .collect(),
+            port: SFTP_PORT.into(),
             ..Form::default()
         };
         f.set_kind(Kind::Folder);
@@ -158,7 +136,6 @@ impl Form {
     pub fn set_kind(&mut self, kind: Kind) {
         self.kind = Some(kind);
         self.encrypted = kind != Kind::Folder;
-        self.probe = Probe::None;
         // Keep a typed port, but swap the other protocol's default.
         let port = self.port.trim();
         match kind {
@@ -224,13 +201,11 @@ impl Form {
                     }
                     .into();
                 }
-                self.probe = Probe::None;
                 return;
             }
             Field::TrustedCert => {
                 self.trusted_cert = Some(value).filter(|v| !v.trim().is_empty());
                 self.untrusted = None;
-                self.probe = Probe::None;
                 return;
             }
             // A trusted certificate belongs to one server.
@@ -242,9 +217,6 @@ impl Form {
         }
         if let Some(slot) = self.field(field) {
             *slot = value;
-        }
-        if !matches!(field, Field::Passphrase | Field::Passphrase2) {
-            self.probe = Probe::None;
         }
     }
 
@@ -304,47 +276,6 @@ impl Form {
         }
         None
     }
-
-    /// Why the form can't be saved yet (`None`: it can).
-    pub fn save_blocker(&self) -> Option<String> {
-        if self.target().is_none() {
-            return Some(t("backup-need-fields"));
-        }
-        if let Some(b) = self.test_blocker() {
-            return Some(b);
-        }
-        if self.encrypted {
-            if self.passphrase.is_empty() {
-                return Some(t("backup-need-passphrase"));
-            }
-            if self.passphrase != self.passphrase2 {
-                return Some(t("backup-passphrase-mismatch"));
-            }
-            if !self.ack {
-                return Some(t("backup-need-ack"));
-            }
-        }
-        None
-    }
-
-    pub fn can_save(&self) -> bool {
-        !self.saving && self.save_blocker().is_none()
-    }
-
-    /// Libraries whose models the form would back up.
-    pub fn models_on(&self) -> impl Iterator<Item = LibraryId> + '_ {
-        self.models.iter().filter(|(_, on)| *on).map(|(id, _)| *id)
-    }
-}
-
-/// The prompt for secrets this computer doesn't have.
-#[derive(Clone, Default)]
-pub struct Prompt {
-    pub secret: String,
-    pub passphrase: String,
-    pub remember: bool,
-    pub busy: bool,
-    pub error: Option<String>,
 }
 
 /// A backup job in progress.
@@ -385,7 +316,6 @@ pub struct BackupUi {
     pub size: Option<u64>,
     /// Bytes of each library's files (what a first model backup reads).
     pub estimates: HashMap<LibraryId, u64>,
-    pub form: Option<Form>,
     pub running: Option<Running>,
     /// "Back up now" was pressed and its jobs haven't all ended.
     pub requested: bool,
@@ -394,12 +324,10 @@ pub struct BackupUi {
     pub attention: Vec<Attention>,
     /// The library whose model switch waits for "Back up models".
     pub confirm_models: Option<LibraryId>,
-    pub confirm_remove: bool,
     /// Whether the target's secrets are known (else the prompt shows).
     pub secrets_known: bool,
     /// Whether "Remember on this computer" survives a restart here.
     pub persistent: bool,
-    pub prompt: Prompt,
     /// The open "add a passphrase" form.
     pub passphrase: Option<crate::passphrase::PassphraseForm>,
     pub error: Option<String>,
@@ -448,26 +376,6 @@ pub enum Bx {
     Loaded(Result<Loaded, Arc<CoreError>>),
     SchedulerStarted(Arc<BackupScheduler>),
     Size(Result<Option<u64>, Arc<CoreError>>),
-    /// The sidebar line: opens Settings › Backup.
-    Open,
-    StartSetup,
-    CancelSetup,
-    Kind(Kind),
-    Input(Field, String),
-    Encrypted(bool),
-    Ack(bool),
-    Remember(bool),
-    FormModels(LibraryId, bool),
-    PickFolder,
-    FolderPicked(Option<PathBuf>),
-    PickKeyFile,
-    KeyFilePicked(Option<PathBuf>),
-    Test,
-    Tested(Result<TargetCheck, Arc<CoreError>>),
-    Save,
-    ConfirmSave,
-    BackToForm,
-    Saved(Result<(BackupConfig, TargetSecrets, bool), Arc<CoreError>>),
     Models(LibraryId, bool),
     ConfirmModels,
     CancelModels,
@@ -477,13 +385,6 @@ pub enum Bx {
     BackUpNow,
     Cancel,
     Ran(Result<(), Arc<CoreError>>),
-    AskRemove,
-    CancelRemove,
-    ConfirmRemove,
-    PromptInput(Field, String),
-    PromptRemember(bool),
-    Unlock,
-    Unlocked(Result<(), Arc<CoreError>>),
     DismissError,
 }
 
@@ -516,12 +417,13 @@ pub(crate) fn err_text(e: &CoreError) -> String {
 }
 
 impl App {
-    /// Loads the backup settings, history and size estimates.
+    /// Loads the places, then the backup settings, history and size
+    /// estimates.
     pub(crate) fn load_backup(&self) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
-        Task::perform(
+        let backup = Task::perform(
             async move {
                 let config = engine.backup_config().await?;
                 let runs = engine.backup_runs(HISTORY).await?;
@@ -542,7 +444,8 @@ impl App {
                 })
             },
             |r: Result<_, CoreError>| Message::Backup(Bx::Loaded(r.map_err(Arc::new))),
-        )
+        );
+        Task::batch([self.load_sync(), backup])
     }
 
     fn measure_backup(&self) -> Task<Message> {
@@ -598,7 +501,7 @@ impl App {
         self.save_backup_config(config)
     }
 
-    fn back_up_now(&mut self) -> Task<Message> {
+    pub(crate) fn back_up_now(&mut self) -> Task<Message> {
         let Some(engine) = self.engine.clone() else {
             return Task::none();
         };
@@ -618,66 +521,6 @@ impl App {
                     .map_err(Arc::new)
             },
             |r| Message::Backup(Bx::Ran(r)),
-        )
-    }
-
-    /// Saves the setup form: the target, the model switches, then the
-    /// secrets.
-    fn save_backup_form(&mut self) -> Task<Message> {
-        let Some(form) = self.backup.form.as_mut() else {
-            return Task::none();
-        };
-        let Some(target) = form.target() else {
-            return Task::none();
-        };
-        form.confirming = false;
-        form.saving = true;
-        let mut config = self.backup.config.clone().unwrap_or_default();
-        config.targets = vec![TargetConfig {
-            id: 0,
-            target,
-            encrypted: form.encrypted,
-        }];
-        config.libraries.clone_from(&form.models);
-        let secrets = form.secrets();
-        let remember = form.remember;
-        let Some(engine) = self.engine.clone() else {
-            return Task::none();
-        };
-        Task::perform(
-            async move {
-                let saved = engine.configure_backup(config).await?;
-                let id = saved.targets.first().map_or(0, |t| t.id);
-                let remembered = engine.set_target_secrets(id, &secrets, remember);
-                Ok((saved, secrets, remembered))
-            },
-            |r: Result<_, CoreError>| Message::Backup(Bx::Saved(r.map_err(Arc::new))),
-        )
-    }
-
-    fn test_backup_form(&mut self) -> Task<Message> {
-        let Some(form) = self.backup.form.as_mut() else {
-            return Task::none();
-        };
-        let Some(target) = form.target() else {
-            return Task::none();
-        };
-        if form.test_blocker().is_some() {
-            return Task::none();
-        }
-        form.probe = Probe::Testing;
-        let secrets = form.secrets();
-        let Some(engine) = self.engine.clone() else {
-            return Task::none();
-        };
-        Task::perform(
-            async move {
-                engine
-                    .test_target(&target, &secrets)
-                    .await
-                    .map_err(Arc::new)
-            },
-            |r| Message::Backup(Bx::Tested(r)),
         )
     }
 
@@ -704,155 +547,6 @@ impl App {
             }
             Bx::Size(Ok(size)) => {
                 self.backup.size = size;
-                Task::none()
-            }
-            Bx::Open => {
-                self.screen = Screen::Settings;
-                self.settings_section = SettingsSection::Backup;
-                self.load_backup()
-            }
-            Bx::StartSetup => {
-                self.backup.form = Some(Form::new(&self.libraries));
-                self.backup.error = None;
-                Task::none()
-            }
-            Bx::CancelSetup => {
-                self.backup.form = None;
-                Task::none()
-            }
-            Bx::Kind(kind) => {
-                if let Some(f) = &mut self.backup.form {
-                    f.set_kind(kind);
-                }
-                Task::none()
-            }
-            Bx::Input(field, value) => {
-                if let Some(f) = &mut self.backup.form {
-                    f.set(field, value);
-                }
-                Task::none()
-            }
-            Bx::Encrypted(on) => {
-                if let Some(f) = &mut self.backup.form {
-                    f.encrypted = on;
-                    f.probe = Probe::None;
-                }
-                Task::none()
-            }
-            Bx::Ack(on) => {
-                if let Some(f) = &mut self.backup.form {
-                    f.ack = on;
-                }
-                Task::none()
-            }
-            Bx::Remember(on) => {
-                if let Some(f) = &mut self.backup.form {
-                    f.remember = on;
-                }
-                Task::none()
-            }
-            Bx::FormModels(lib, on) => {
-                if let Some(f) = &mut self.backup.form
-                    && let Some(m) = f.models.iter_mut().find(|(id, _)| *id == lib)
-                {
-                    m.1 = on;
-                }
-                Task::none()
-            }
-            Bx::PickFolder => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title(t("backup-pick-folder"))
-                        .pick_folder()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                },
-                |p| Message::Backup(Bx::FolderPicked(p)),
-            ),
-            Bx::PickKeyFile => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title(t("backup-pick-key"))
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                },
-                |p| Message::Backup(Bx::KeyFilePicked(p)),
-            ),
-            Bx::FolderPicked(Some(path)) => {
-                if let Some(f) = &mut self.backup.form {
-                    f.set(Field::Path, path.display().to_string());
-                }
-                Task::none()
-            }
-            Bx::KeyFilePicked(Some(path)) => {
-                if let Some(f) = &mut self.backup.form {
-                    f.set(Field::KeyFile, path.display().to_string());
-                }
-                Task::none()
-            }
-            Bx::FolderPicked(None) | Bx::KeyFilePicked(None) => Task::none(),
-            Bx::Test => self.test_backup_form(),
-            Bx::Tested(result) => {
-                let Some(f) = &mut self.backup.form else {
-                    return Task::none();
-                };
-                match result {
-                    Ok(check) => {
-                        f.probe = Probe::Ok(check);
-                        if f.saving {
-                            f.saving = false;
-                            if f.models_on().next().is_some() {
-                                f.confirming = true;
-                                Task::none()
-                            } else {
-                                self.save_backup_form()
-                            }
-                        } else {
-                            Task::none()
-                        }
-                    }
-                    Err(e) => {
-                        f.saving = false;
-                        f.note_error(&e);
-                        f.probe = Probe::Failed(err_text(&e));
-                        Task::none()
-                    }
-                }
-            }
-            Bx::Save => {
-                let Some(f) = &mut self.backup.form else {
-                    return Task::none();
-                };
-                if !f.can_save() {
-                    return Task::none();
-                }
-                f.saving = true;
-                self.test_backup_form()
-            }
-            Bx::ConfirmSave => self.save_backup_form(),
-            Bx::BackToForm => {
-                if let Some(f) = &mut self.backup.form {
-                    f.confirming = false;
-                }
-                Task::none()
-            }
-            Bx::Saved(Ok((config, _secrets, remembered))) => {
-                let remember = self.backup.form.as_ref().is_some_and(|f| f.remember);
-                if remember && !remembered {
-                    self.backup.error = Some(t("backup-not-remembered"));
-                }
-                self.backup.form = None;
-                self.backup.config = Some(config);
-                self.backup.secrets_known = true;
-                Task::batch([self.load_backup(), self.back_up_now()])
-            }
-            Bx::Saved(Err(e)) => {
-                if let Some(f) = &mut self.backup.form {
-                    f.saving = false;
-                    f.note_error(&e);
-                    f.probe = Probe::Failed(err_text(&e));
-                }
                 Task::none()
             }
             Bx::Models(lib, true) => {
@@ -900,72 +594,6 @@ impl App {
                     self.backup.error = Some(err_text(&e));
                 }
                 self.load_backup()
-            }
-            Bx::AskRemove => {
-                self.backup.confirm_remove = true;
-                Task::none()
-            }
-            Bx::CancelRemove => {
-                self.backup.confirm_remove = false;
-                Task::none()
-            }
-            Bx::ConfirmRemove => {
-                self.backup.confirm_remove = false;
-                self.backup.passphrase = None;
-                self.backup.size = None;
-                self.backup.attention.clear();
-                self.change_config(|c| c.targets.clear())
-            }
-            Bx::PromptInput(field, value) => {
-                match field {
-                    Field::Secret => self.backup.prompt.secret = value,
-                    _ => self.backup.prompt.passphrase = value,
-                }
-                Task::none()
-            }
-            Bx::PromptRemember(on) => {
-                self.backup.prompt.remember = on;
-                Task::none()
-            }
-            Bx::Unlock => {
-                let (Some(engine), Some(t)) = (self.engine.clone(), self.backup.target().cloned())
-                else {
-                    return Task::none();
-                };
-                let p = &mut self.backup.prompt;
-                p.busy = true;
-                p.error = None;
-                let secrets = TargetSecrets {
-                    secret: needs_secret(&t.target).then(|| p.secret.clone()),
-                    passphrase: if t.encrypted {
-                        p.passphrase.clone()
-                    } else {
-                        String::new()
-                    },
-                };
-                let remember = p.remember;
-                Task::perform(
-                    async move {
-                        engine.test_target(&t.target, &secrets).await?;
-                        engine.set_target_secrets(t.id, &secrets, remember);
-                        Ok(())
-                    },
-                    |r: Result<(), CoreError>| Message::Backup(Bx::Unlocked(r.map_err(Arc::new))),
-                )
-            }
-            Bx::Unlocked(Ok(())) => {
-                self.backup.prompt = Prompt::default();
-                self.backup.secrets_known = true;
-                self.backup
-                    .attention
-                    .retain(|a| !matches!(a, Attention::PassphraseNeeded | Attention::Credentials));
-                // Libraries waiting after a restore can now offer their files.
-                Task::batch([self.load_backup(), self.load_pending()])
-            }
-            Bx::Unlocked(Err(e)) => {
-                self.backup.prompt.busy = false;
-                self.backup.prompt.error = Some(err_text(&e));
-                Task::none()
             }
             Bx::DismissError => {
                 self.backup.error = None;
@@ -1021,7 +649,7 @@ impl App {
             }
             E::BackupNeedsAttention(list) => {
                 self.backup.attention = list;
-                Task::none()
+                self.load_sync()
             }
             _ => Task::none(),
         }
@@ -1029,7 +657,7 @@ impl App {
 }
 
 /// Sets `lib`'s model switch in `config`.
-fn set_models(config: &mut BackupConfig, lib: LibraryId, on: bool) {
+pub(crate) fn set_models(config: &mut BackupConfig, lib: LibraryId, on: bool) {
     match config.libraries.iter_mut().find(|(id, _)| *id == lib) {
         Some(entry) => entry.1 = on,
         None => config.libraries.push((lib, on)),
@@ -1061,38 +689,6 @@ mod tests {
     }
 
     #[test]
-    fn setup_requires_ack_when_encrypted() {
-        let mut f = Form::new(&[]);
-        f.set(Field::Path, "/media/usb/backups".into());
-        // A folder starts unencrypted and can be saved as it is.
-        assert!(!f.encrypted);
-        assert!(f.can_save());
-        f.encrypted = true;
-        assert!(!f.can_save());
-        f.passphrase = "orbit violin".into();
-        f.passphrase2 = "orbit violin".into();
-        assert_eq!(f.save_blocker(), Some(t("backup-need-ack")));
-        f.ack = true;
-        assert!(f.can_save());
-        f.passphrase2 = "orbit violín".into();
-        assert_eq!(f.save_blocker(), Some(t("backup-passphrase-mismatch")));
-        // Remote targets start encrypted and need their secret.
-        let mut s = Form::new(&[]);
-        s.set_kind(Kind::S3);
-        assert!(s.encrypted);
-        for (field, v) in [
-            (Field::Endpoint, "https://s3.example.com"),
-            (Field::Bucket, "prints"),
-            (Field::KeyId, "AKIA"),
-        ] {
-            s.set(field, v.into());
-        }
-        assert_eq!(s.save_blocker(), Some(t("backup-need-secret")));
-        s.secret = "x".into();
-        assert_eq!(s.save_blocker(), Some(t("backup-need-passphrase")));
-    }
-
-    #[test]
     fn first_model_backup_needs_confirm() {
         let mut a = app();
         configured(&mut a);
@@ -1110,17 +706,6 @@ mod tests {
         // Switching off needs no confirmation.
         let _ = a.on_backup(Bx::Models(lib, false));
         assert!(!a.backup.config.as_ref().unwrap().models_on(lib));
-
-        // The setup form confirms before saving when models are on.
-        let mut f = Form::new(&[]);
-        f.models = vec![(lib, true)];
-        f.set(Field::Path, "/backups".into());
-        f.saving = true;
-        a.backup.form = Some(f);
-        let _ = a.on_backup(Bx::Tested(Ok(TargetCheck { has_backup: false })));
-        let f = a.backup.form.as_ref().unwrap();
-        assert!(f.confirming);
-        assert!(!f.saving);
     }
 
     #[test]
@@ -1214,7 +799,7 @@ mod tests {
 
     #[test]
     fn ftps_form_builds_its_target() {
-        let mut f = Form::new(&[]);
+        let mut f = Form::new();
         f.set_kind(Kind::Ftps);
         assert_eq!(f.port, "21");
         assert!(f.encrypted);
@@ -1250,7 +835,7 @@ mod tests {
 
     #[test]
     fn ftps_trusts_a_refused_certificate_for_one_server() {
-        let mut f = Form::new(&[]);
+        let mut f = Form::new();
         f.set_kind(Kind::Ftps);
         for (fld, v) in [
             (Field::Host, "nas"),

@@ -2,7 +2,7 @@
 
 pub mod ai;
 mod anim;
-mod backup;
+pub(crate) mod backup;
 mod drawer;
 mod dropdown;
 mod empty;
@@ -14,6 +14,7 @@ mod list;
 mod model;
 mod organize;
 mod passphrase;
+pub(crate) mod places;
 mod presets;
 mod preview;
 mod printers;
