@@ -20,9 +20,12 @@ use rustic_core::{
 use tokio::runtime::Runtime;
 
 use super::ftps::Ftps;
+use super::transfer::Transfer;
 
 /// Retries per request before an error counts.
 const RETRIES: usize = 5;
+/// How long removing a cancelled upload may take.
+const CLEAN_UP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The runtime OpenDAL's blocking API runs its futures on. Backups run on
 /// blocking threads, never on the engine's async workers.
@@ -54,11 +57,14 @@ pub struct Throttle(pub u32);
 pub struct RemoteBackend {
     inner: Inner,
     location: String,
+    /// Follows uploads and stops them when the operation is cancelled.
+    transfer: Arc<Transfer>,
 }
 
 #[derive(Clone, Debug)]
 enum Inner {
-    Dal(Operator),
+    /// The same operator, blocking and async.
+    Dal(Box<Operator>, opendal::Operator),
     Ftps(Arc<Ftps>),
 }
 
@@ -96,11 +102,12 @@ impl RemoteBackend {
             )
         })?;
         let _guard = rt.enter();
-        let op = Operator::new(op)
+        let blocking = Operator::new(op.clone())
             .map_err(|e| backend_err("Setting up the backup target failed.", e))?;
         Ok(Self {
-            inner: Inner::Dal(op),
+            inner: Inner::Dal(Box::new(blocking), op),
             location,
+            transfer: Arc::default(),
         })
     }
 
@@ -109,13 +116,46 @@ impl RemoteBackend {
         Self {
             location: ftps.location(),
             inner: Inner::Ftps(ftps),
+            transfer: Arc::default(),
         }
+    }
+
+    /// Uploads report to `transfer` and stop when it is cancelled.
+    pub fn watched_by(mut self, transfer: Arc<Transfer>) -> Self {
+        self.transfer = transfer;
+        self
+    }
+
+    /// Uploads `bytes`, giving up (and removing what arrived) when the
+    /// operation is cancelled.
+    fn write_dal(
+        &self,
+        op: &opendal::Operator,
+        path: &str,
+        content: BytesList,
+    ) -> RusticResult<()> {
+        const WHAT: &str = "Writing to the backup target failed.";
+        let cancel = self.transfer.token();
+        runtime()
+            .map_err(|e| backend_err(WHAT, e))?
+            .block_on(async {
+                tokio::select! {
+                    done = op.write(path, content.into_vec()) => {
+                        done.map(|_| ()).map_err(|e| backend_err(WHAT, e))
+                    }
+                    () = cancel.cancelled() => {
+                        // Best effort: a pack no index names is harmless.
+                        let _ = tokio::time::timeout(CLEAN_UP, op.delete(path)).await;
+                        Err(RusticError::new(ErrorKind::Other, "cancelled"))
+                    }
+                }
+            })
     }
 
     /// Writes and removes `name` at the target's root.
     pub fn probe(&self, name: &str) -> RusticResult<()> {
         match &self.inner {
-            Inner::Dal(op) => {
+            Inner::Dal(op, _) => {
                 op.write(name, b"printdex".to_vec())
                     .map_err(|e| backend_err("Writing to the backup target failed.", e))?;
                 op.delete(name)
@@ -141,7 +181,7 @@ impl RemoteBackend {
 
     fn list_entries(&self, tpe: FileType) -> RusticResult<Vec<(Id, u64)>> {
         let op = match &self.inner {
-            Inner::Dal(op) => op,
+            Inner::Dal(op, _) => op,
             Inner::Ftps(f) => {
                 let files = f
                     .list_files_recursive(tpe.dirname())
@@ -199,7 +239,7 @@ impl ReadBackend for RemoteBackend {
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         if tpe == FileType::Config {
             let op = match &self.inner {
-                Inner::Dal(op) => op,
+                Inner::Dal(op, _) => op,
                 Inner::Ftps(f) => {
                     return match f.size("config") {
                         Ok(Some(n)) => {
@@ -230,7 +270,7 @@ impl ReadBackend for RemoteBackend {
         const WHAT: &str = "Reading the backup target failed.";
         let path = Self::path(tpe, id);
         match &self.inner {
-            Inner::Dal(op) => Ok(op.read(&path).map_err(|e| backend_err(WHAT, e))?.to_bytes()),
+            Inner::Dal(op, _) => Ok(op.read(&path).map_err(|e| backend_err(WHAT, e))?.to_bytes()),
             Inner::Ftps(f) => match f.read(&path).map_err(|e| backend_err(WHAT, e))? {
                 Some(b) => Ok(Bytes::from(b)),
                 None => Err(backend_err(
@@ -250,7 +290,7 @@ impl ReadBackend for RemoteBackend {
         length: u32,
     ) -> RusticResult<Bytes> {
         let op = match &self.inner {
-            Inner::Dal(op) => op,
+            Inner::Dal(op, _) => op,
             Inner::Ftps(f) => {
                 return f
                     .read_range(&Self::path(tpe, id), u64::from(offset), u64::from(length))
@@ -276,7 +316,7 @@ impl ReadBackend for RemoteBackend {
 impl RemoteBackend {
     fn config_exists(&self) -> RusticResult<bool> {
         let op = match &self.inner {
-            Inner::Dal(op) => op,
+            Inner::Dal(op, _) => op,
             Inner::Ftps(f) => {
                 return f
                     .size("config")
@@ -296,7 +336,7 @@ impl WriteBackend for RemoteBackend {
     fn create(&self) -> RusticResult<()> {
         const WHAT: &str = "Creating the backup repository failed.";
         let mk = |p: String| match &self.inner {
-            Inner::Dal(op) => op.create_dir(&p).map_err(|e| backend_err(WHAT, e)),
+            Inner::Dal(op, _) => op.create_dir(&p).map_err(|e| backend_err(WHAT, e)),
             Inner::Ftps(f) => f.create_dir(&p).map_err(|e| backend_err(WHAT, e)),
         };
         for tpe in ALL_FILE_TYPES {
@@ -317,13 +357,10 @@ impl WriteBackend for RemoteBackend {
     ) -> RusticResult<()> {
         const WHAT: &str = "Writing to the backup target failed.";
         match &self.inner {
-            Inner::Dal(op) => {
-                op.write(&Self::path(tpe, id), content.into_vec())
-                    .map_err(|e| backend_err(WHAT, e))?;
-            }
+            Inner::Dal(_, op) => self.write_dal(op, &Self::path(tpe, id), content)?,
             Inner::Ftps(f) => {
                 let bytes: Vec<u8> = content.into_vec().concat();
-                f.write(&Self::path(tpe, id), &bytes)
+                f.write_watched(&Self::path(tpe, id), &bytes, &*self.transfer)
                     .map_err(|e| backend_err(WHAT, e))?;
             }
         }
@@ -333,7 +370,7 @@ impl WriteBackend for RemoteBackend {
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
         const WHAT: &str = "Deleting from the backup target failed.";
         match &self.inner {
-            Inner::Dal(op) => op
+            Inner::Dal(op, _) => op
                 .delete(&Self::path(tpe, id))
                 .map_err(|e| backend_err(WHAT, e)),
             Inner::Ftps(f) => f

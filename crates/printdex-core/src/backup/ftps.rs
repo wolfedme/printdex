@@ -62,8 +62,28 @@ pub enum FtpsError {
     Full,
     #[error("the FTPS server refused the request: {0}")]
     Refused(String),
+    /// The upload's [`UploadWatch`] asked to stop.
+    #[error("the upload was stopped")]
+    Stopped,
     #[error("FTPS: {0}")]
     Other(String),
+}
+
+/// Follows an upload, and can stop it halfway.
+pub trait UploadWatch {
+    /// Checked between chunks and before every attempt.
+    fn stopped(&self) -> bool;
+    /// How much of the file has been sent. Starts over when the connection
+    /// broke and the file is sent again.
+    fn sent(&self, bytes: u64);
+}
+
+/// Watches nothing.
+impl UploadWatch for () {
+    fn stopped(&self) -> bool {
+        false
+    }
+    fn sent(&self, _bytes: u64) {}
 }
 
 /// How to reach an FTPS target.
@@ -556,12 +576,21 @@ impl Ftps {
 
     /// Runs `op` on a connection, retrying on a fresh one when the
     /// connection breaks or the server is briefly unavailable.
-    fn with<T>(
+    fn with<T>(&self, op: impl FnMut(&mut Conn) -> Result<T, FtpError>) -> Result<T, FtpsError> {
+        self.with_attempts(ATTEMPTS, &(), op)
+    }
+
+    fn with_attempts<T>(
         &self,
+        attempts: u32,
+        watch: &dyn UploadWatch,
         mut op: impl FnMut(&mut Conn) -> Result<T, FtpError>,
     ) -> Result<T, FtpsError> {
         let mut last = None;
-        for attempt in 0..ATTEMPTS {
+        for attempt in 0..attempts {
+            if watch.stopped() {
+                return Err(FtpsError::Stopped);
+            }
             if attempt > 1 {
                 std::thread::sleep(Duration::from_millis(500 << attempt));
             }
@@ -583,6 +612,9 @@ impl Ftps {
                     let err = self.error(e);
                     if keep {
                         self.give_back(c);
+                    }
+                    if watch.stopped() {
+                        return Err(FtpsError::Stopped);
                     }
                     match err {
                         FtpsError::Unreachable(_) => last = Some(err),
@@ -737,6 +769,17 @@ impl Ftps {
     /// Writes (or replaces) a file: uploads to a temporary name next to it,
     /// then renames it into place.
     pub fn write(&self, path: &str, bytes: &[u8]) -> Result<(), FtpsError> {
+        self.write_watched(path, bytes, &())
+    }
+
+    /// [`Ftps::write`], telling `watch` how far it is and stopping with
+    /// [`FtpsError::Stopped`] when it says so.
+    pub fn write_watched(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        watch: &dyn UploadWatch,
+    ) -> Result<(), FtpsError> {
         let (dir, name) = match path.rsplit_once('/') {
             Some((d, n)) => (d, n),
             None => ("", path),
@@ -748,16 +791,24 @@ impl Ftps {
         } else {
             format!("{dir}/{tmp_name}")
         };
-        let res = self.with(|c| {
+        let res = self.with_attempts(ATTEMPTS, watch, |c| {
             let mut s = c.ftp.put_with_stream(&tmp)?;
+            let mut sent = 0;
             for chunk in bytes.chunks(CHUNK) {
                 if let Some(t) = &self.throttle {
                     t.take(chunk.len());
+                }
+                if watch.stopped() {
+                    // Mid-transfer, so the connection can't be used again.
+                    c.broken = true;
+                    return Err(FtpError::ConnectionError(std::io::Error::other("stopped")));
                 }
                 if let Err(e) = s.write_all(chunk) {
                     c.broken = true;
                     return Err(FtpError::ConnectionError(e));
                 }
+                sent += chunk.len() as u64;
+                watch.sent(sent);
             }
             s.finish()?;
             match c.ftp.rename(tmp.as_str(), path) {
@@ -770,8 +821,14 @@ impl Ftps {
                 Err(e) => Err(e),
             }
         });
-        if res.is_err() {
-            let _ = self.with(|c| c.ftp.rm(&tmp));
+        if let Err(e) = &res {
+            // Someone waits for a stopped upload: try the clean-up once.
+            let attempts = if *e == FtpsError::Stopped {
+                1
+            } else {
+                ATTEMPTS
+            };
+            let _ = self.with_attempts(attempts, &(), |c| c.ftp.rm(&tmp));
         }
         res
     }

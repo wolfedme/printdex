@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use printdex_core::backup::secrets::{MemoryBackend, SecretBackend, Store};
 use printdex_core::backup::{
-    BackupConfig, ModelSchedule, Repo, RepoOptions, Schedule, Target, TargetConfig, TargetSecrets,
+    BackupConfig, BackupScope, ModelSchedule, Repo, RepoOptions, Schedule, SnapshotFilter, Target,
+    TargetConfig, TargetSecrets,
 };
 use printdex_core::{BackupError, CoreError, Engine};
 
@@ -310,4 +311,92 @@ async fn keyring_unavailable_keeps_passphrase_for_session() {
     )
     .await;
     assert!(!e.target_secrets_known(&e.backup_config().await.unwrap().targets[0]));
+}
+
+/// Two installs back up to the same folder, without a passphrase at first.
+#[tokio::test]
+async fn passphrase_added_after_setup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = Target::Folder {
+        path: tmp.path().join("backups"),
+    };
+    let set_up = async |name: &str| {
+        let e = engine(&tmp.path().join(name), None).await;
+        let saved = e
+            .configure_backup(BackupConfig {
+                targets: vec![TargetConfig {
+                    id: 0,
+                    target: folder.clone(),
+                    encrypted: false,
+                }],
+                ..BackupConfig::default()
+            })
+            .await
+            .unwrap();
+        e.set_target_secrets(saved.targets[0].id, &TargetSecrets::default(), false);
+        (e, saved.targets[0].id)
+    };
+    let (a, id) = set_up("a").await;
+    let (b, b_id) = set_up("b").await;
+    a.backup_now(BackupScope::Data).await.unwrap();
+    b.backup_now(BackupScope::Data).await.unwrap();
+
+    a.change_passphrase(id, PASSPHRASE, false).await.unwrap();
+    assert!(a.backup_config().await.unwrap().targets[0].encrypted);
+    // Backups go on, and the earlier ones are still there.
+    a.backup_now(BackupScope::Data).await.unwrap();
+    let with = |p: &str| TargetSecrets {
+        secret: None,
+        passphrase: p.into(),
+    };
+    let wrong = Repo::open(&folder, &with(""), &RepoOptions::default());
+    assert!(matches!(
+        wrong,
+        Err(CoreError::Backup(BackupError::WrongPassphrase))
+    ));
+    let repo = Repo::open(&folder, &with(PASSPHRASE), &RepoOptions::default()).unwrap();
+    assert_eq!(repo.snapshots(&SnapshotFilter::default()).unwrap().len(), 3);
+
+    // The other install starts over (its repository was still open) and
+    // then knows that it has to ask.
+    drop(b);
+    let b = engine(&tmp.path().join("b"), None).await;
+    let err = b.backup_now(BackupScope::Data).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::Backup(BackupError::WrongPassphrase)),
+        "{err:?}"
+    );
+    let t = b.backup_config().await.unwrap().targets[0].clone();
+    assert!(t.encrypted && !b.target_secrets_known(&t));
+    b.set_target_secrets(b_id, &with(PASSPHRASE), false);
+    b.backup_now(BackupScope::Data).await.unwrap();
+}
+
+#[tokio::test]
+async fn passphrase_set_before_the_first_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(&tmp.path().join("data"), None).await;
+    let folder = Target::Folder {
+        path: tmp.path().join("backups"),
+    };
+    let saved = e
+        .configure_backup(BackupConfig {
+            targets: vec![TargetConfig {
+                id: 0,
+                target: folder.clone(),
+                encrypted: false,
+            }],
+            ..BackupConfig::default()
+        })
+        .await
+        .unwrap();
+    e.change_passphrase(saved.targets[0].id, PASSPHRASE, false)
+        .await
+        .unwrap();
+    e.backup_now(BackupScope::Data).await.unwrap();
+    let secrets = TargetSecrets {
+        secret: None,
+        passphrase: PASSPHRASE.into(),
+    };
+    Repo::open(&folder, &secrets, &RepoOptions::default()).unwrap();
 }

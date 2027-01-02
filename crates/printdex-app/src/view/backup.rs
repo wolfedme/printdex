@@ -951,9 +951,32 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
                 printdex_core::backup::BackupKind::Prune => t("backup-run-prune"),
                 printdex_core::backup::BackupKind::Check => t("backup-run-check"),
             };
+            // The files are stored; the snapshot itself comes last.
+            let finishing = r.total > 0 && r.done >= r.total;
+            // Clean-up and checks are short and run to their end.
+            let backs_up = matches!(
+                r.kind,
+                printdex_core::backup::BackupKind::Data
+                    | printdex_core::backup::BackupKind::Models(_)
+            );
+            let label = if b.cancelling {
+                t("backup-cancelling")
+            } else {
+                match r.kind {
+                    printdex_core::backup::BackupKind::Prune => t("backup-running-prune"),
+                    printdex_core::backup::BackupKind::Check => t("backup-running-check"),
+                    _ if finishing => t_args("backup-finishing", &[("what", Arg::str(what))]),
+                    _ => t_args("backup-running", &[("what", Arg::str(what))]),
+                }
+            };
+            let cancel: Element<'_, Message> = if b.cancelling || !backs_up {
+                Space::new().into()
+            } else {
+                small_button(p, t("backup-cancel"), Message::Backup(Bx::Cancel))
+            };
             column![
                 row![
-                    text(t_args("backup-running", &[("what", Arg::str(what))]))
+                    text(label)
                         .size(theme::SIZE_BODY)
                         .color(p.n.ink)
                         .width(Length::Fill),
@@ -965,7 +988,7 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
                     .size(theme::SIZE_DATA)
                     .font(theme::FONT_DATA)
                     .color(p.n.ink_2),
-                    small_button(p, t("backup-cancel"), Message::Backup(Bx::Cancel)),
+                    cancel,
                 ]
                 .spacing(theme::S4)
                 .align_y(Alignment::Center),
@@ -983,6 +1006,10 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
             .spacing(theme::S3)
             .into()
         }
+        None if b.requested => text(t("backup-starting"))
+            .size(theme::SIZE_BODY)
+            .color(p.n.ink)
+            .into(),
         None => row![
             text(match b.last_ok() {
                 Some(ms) => t_args("backup-last", &[("time", Arg::str(when(ms)))]),
@@ -1040,6 +1067,25 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
         state,
     ]
     .spacing(theme::S5);
+    if let Some(f) = b.passphrase.as_ref().filter(|f| f.target == target.id) {
+        card = card
+            .push(widgets::hairline(p))
+            .push(super::passphrase::form(
+                p,
+                f,
+                target.encrypted,
+                b.busy(),
+                b.persistent,
+            ));
+    } else if b.secrets_known {
+        card = card.push(
+            row![
+                Space::new().width(Length::Fill),
+                super::passphrase::open_button(p, target.id, target.encrypted),
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
     if b.confirm_remove {
         card = card.push(
             row![
@@ -1231,8 +1277,7 @@ fn configured(app: &App, p: Palette) -> Element<'_, Message> {
                 Icon::Remove,
                 t("backup-remove"),
                 Palette::button_secondary,
-                (!b.confirm_remove && b.running.is_none())
-                    .then_some(Message::Backup(Bx::AskRemove)),
+                (!b.confirm_remove && !b.busy()).then_some(Message::Backup(Bx::AskRemove)),
             ),
         ]
         .align_y(Alignment::Center),

@@ -13,6 +13,7 @@ mod grid;
 mod list;
 mod model;
 mod organize;
+mod passphrase;
 mod presets;
 mod preview;
 mod printers;
